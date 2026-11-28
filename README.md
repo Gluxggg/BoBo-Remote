@@ -26,9 +26,12 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v7.6.6`）
+### 核心速览（`v7.6.7`）
 
-- **UU 风格极简界面重构、设备目录增删去重、端口自愈与首次直连/跨网握手根治（`v7.6.6` 新增）**：
+- **物理弹簧滑块动效、UU 风格在线体系、全量 78 枚精准图标与六级字体规范（`v7.6.7` 新增）**：
+  - **弹簧滑块与共享滑轨选项卡（[`UiTransition.cs`](src/UiTransition.cs) · [`RemoteTheme.cs`](src/RemoteTheme.cs)）**：新增 `SpringSmooth` 二阶阻尼弹簧曲线，`Theme.Switch` 采用无硬边框柔灰轨 + 纯白悬浮圆钮（按压弹性拉宽 + `240 ms` 弹簧回弹），去掉冗余「开/关」尾字并修复初态闪烁；新增共享滑块选项卡 `SlidingTabStrip`、`SettingRow` 行高光与 `IconTile` 联动放大、`SlimScrollViewport` 平滑滚轮、`电脑/手机` 分组箭头 `90°` 旋转及按钮图标微动效；
+  - **UU 风格「在线」微标签与六级桌面字体（[`MainForm.Devices.cs`](src/MainForm.Devices.cs) · [`MainForm.Pages.cs`](src/MainForm.Pages.cs) · [`MainForm.cs`](src/MainForm.cs)）**：重构 `Theme.Badge` 与 `SelfDeviceTitle`（`5px` 细边角圆点 + 翠绿呼吸光晕、设备头像在线角标及侧边栏快捷设备绿点，传入底色彻底消灭 ClearType 彩边）；确立 `9pt–16.25pt` 六级清晰字阶与克制粗体；扩展至 `78` 枚专题矢量 `Glyph` 并覆盖设置四大页签与全部右键弹出菜单；
+- **UU 风格极简界面重构、设备目录增删去重、端口自愈与首次直连/跨网握手根治（`v7.6.6`）**：
   - **初连稳定性与被控端口自愈（[`BoBoStreamClient.cs`](src/Backend/BoBoStreamClient.cs) · [`BoBoHostServer.cs`](src/Backend/BoBoHostServer.cs) · [`BoBoEmbeddedTailnet.cs`](src/Backend/BoBoEmbeddedTailnet.cs) · [`main.go`](native/bobo-tsnet/main.go)）**：彻底拦截握手超时取消关闭 `TcpClient` 导致的 `.NET ObjectDisposedException`（“无法访问已释放的对象”）文案泄漏，增加冷启动内置 `tsnet` 就绪等待、`BoBoCore.dll` 后台预热、`ProbeHostAsync` / `ConnectAndStartStreamAsync` 首次瞬态自动重试；禁用全链路 TCP/UDP 句柄子进程继承，新增备用端口（`49820..49829`）无缝绑定与释放后 `TryPromoteToRequestedPort()` 自动升回 `49810`，并支持通过 `POST /forward-target` 在不断开 WireGuard 会话的情况下热更新 `BoBoTsNet` 转发目标；
   - **极简设备与协助体验（[`MainForm.Devices.cs`](src/MainForm.Devices.cs) · [`MainForm.Pages.cs`](src/MainForm.Pages.cs) · [`RemoteTheme.cs`](src/RemoteTheme.cs) · [`Settings.cs`](src/Backend/Settings.cs)）**：重构 `全部设备`（合并多路重复节点、排除本机自连、分列电脑/手机卡片，支持手动添加设备、重命名与移除/恢复隐藏）、点击 `• • • •` 区域直接生成并脉冲高亮 4 位配对码、将 `防窥与显示` 纳入 `设置` 标签页、优化卡片悬停与页面滑入动效，并折叠默认高级中转控件以大幅提升留白与信息可读性；
 - **高刷（`120 / 144 Hz`）超清/原画清晰度与防坍缩全面根治（`v7.6.5`）**：
@@ -65,7 +68,7 @@
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.6.6`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.6.7`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端常设会员付费墙 | 缺少防窥、文件传输或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2K @ 90 Hz 跨网**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、2 GiB 文件传输全部开放 |
@@ -113,7 +116,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v7.6.6` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v7.6.7` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航与 iOS 观看 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（144 Hz 联动 + `2 MiB` VBV + 无锁 Helper 重建/`SendSAS`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + `1 ms` UDP Pacer + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -126,11 +129,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v7.6.6`）
+### 当前已落地架构（`BoBo6.2` · `v7.6.7`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.6.6)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.6.7)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]
@@ -230,11 +233,11 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**`v7.6.6` 已验证测试矩阵**：
+**`v7.6.7` 已验证测试矩阵**：
 - **本地 Windows 与纯 Go 全量回归**：
   - 原生 `BoBoCore.dll` 自检 **`17/17`** 通过（含高刷动态 `FPS` 重开、`2 MiB` VBV/`MaxQP` 编码、`32 帧 / 12 MiB` 解码队列、`1920×1080` D3D11 NV12 上传、回退 PTS 单调防护、中游强关键帧 `SPS/PPS` 与 `1088→1080` 视口裁切冷解码、`2022×1138 → 2016×1136` `16×8` 对齐、`Winlogon` 动态切桌线程重生与 `90 Hz` 管线，MSVC `/W4 /WX` 零警告）
   - 纯 Go `native/bobo-tsnet` **`11/11`** 单测（含 `/forward-target` 热更新校验）+ `--self-test` 通过；纯 Go `tools/bobo-relay` **`6/6`** 单测通过（含活跃连接 `DrainTimeout` 限时退出测试）
-  - 托管核心 `BoBo远程.exe --self-test` 全量通过（涵盖握手黑洞超时/竞态释放 `ObjectDisposedException` 隔离、端口占用回退 `49820..49829` 与释放升回、设备目录去重隐藏别名、以及 `v7.6.5` 高刷/管道/`DPAPI`/`BoBoTsNet` 校验与 `BoBo6.2`–`v7.6.1` 全部回归，零 `/warn:4` 警告）
+  - 托管核心 `BoBo远程.exe --self-test` 全量通过（涵盖 **`78` 枚全量矢量 `Glyph` 离屏绘制**、`SpringSmooth` 物理弹簧缓动、六级字体规范、`Switch` 初态同步、UU 在线微标签/滑动选项卡/设备在线角标渲染、握手黑洞超时/竞态释放隔离、端口占用自愈升回、设备目录管理以及 `BoBo6.2`–`v7.6.6` 全部回归，零 `/warn:4` 警告）
   - 安装器 `BoBoRemote-Setup-x64.exe --self-test`、`CurtainSmoke` 及 PowerShell BOM + AST 校验全数通过
 - **GitHub Actions 四端 CI / Release 流水线**：自动跑通 Windows x64（含 CI `--self-test` 失败日志直出）、Android（`testDebugUnitTest` + 固定密钥 `v2+v3` 签名校验 `assembleRelease`）、Apple `BoBoAppleCore` Swift XCTest 与 macOS DMG / iOS IPA 构建并发布 `SHA256SUMS.txt`。（注：上述为本地 AMD/软件模拟与 CI 自动化自检；NVIDIA RTX ↔ NVIDIA / NVIDIA ↔ AMD 真机跨卡串流、Windows 登录后锁屏/UAC/Helper 重启恢复及校园网/热点实网延时丢包仍需物理多卡双机实测验证。）
 
@@ -311,7 +314,7 @@ BoBo-Remote/
 | **V7.3 (`v7.3.0` – `v7.3.2`)** | **全量 P1 + 商务简约重构、防窥 2ms Z序加固与 120 Hz 微交互动画**：① 标准 AEAD **`AES-128-GCM`**；② **GCC 拥塞控制**与动态 FEC；③ **全四端加密 `UDP+FEC/NACK`**；④ **`AAC-LC 96 kbps`** 音频；⑤ **商务简约分组白卡 UI**、`v7.3.1` **2 ms 防窥突发守卫**与 `v7.3.2` **按需 120 Hz 微交互动效引擎** | ✅ 已完成 |
 | **V7.4 (`v7.4.0`)** | **校园网/热点跨网直连与 2K @ 90 Hz 架构升级**：① 端到端硬件 **`H.265 (HEVC)`** 协商与平滑 H.264 回退；② 内置 `BoBoTsNet` **`:49811` UDP 监听 + `/udp-bridge`** 与 `1060 B` MTU 防分片；③ **IPv6 直连竞速 + 国内 RFC 5389 STUN / ICE-Lite 双向打洞**与路径自动升优；④ **`bobo-relay` UDP `:49811` 盲中转 + 内置 `:49812` STUN 服务**；⑤ 消除 TCP `depth>2 + 1500ms` 僵死并将跨网 ABR 全面开放至 **2K @ 90 Hz / 30 Mbps** | ✅ 已完成 |
 | **V7.5 (`v7.5.0`)** | **跨网低延迟直连穿透、全时抗缓冲膨胀与 90 Hz 解耦管线**：① **Capture+Encode 双线程解耦 + 4 槽 GPU NV12 环形池**与微秒 VBlank 节拍消除 `30 FPS` 半频阶梯；② 固定档位启用 **全时 GCC 抗缓冲膨胀上限模式（保 90 Hz）** + `4ms` 微突发步调；③ **OS 内核路由 IPv6/STUN + 对称 NAT 相邻端口扩展 + `1.4s` 持续打洞与无感升优** + `2–4 MiB` 本地/中继缓冲；④ **`36 帧 / 4 MiB` 高 RTT NACK 恢复与乱序宽限放宽** | ✅ 已完成 |
-| **V7.6 (`v7.6.0` – `v7.6.6`)** | **UU 风格极简重构、初连容错、高刷超清、跨显卡互通与安全加固**：① **极简界面与初连自愈（`v7.6.6`）**：重构设备目录与设置整合、点击生成配对码、禁用跨进程句柄继承与备用口释放自动升回 `:49810`、`BoBoTsNet` `/forward-target` 热切、冷启动跨网就绪等待、拦截 `ObjectDisposedException` 并支持初连瞬态自动重试；② **高刷（`120/144 Hz`）超清/原画清晰度与防坍缩（`v7.6.5`）**：分辨率+帧率动态扩档（最高 `80 Mbps`）、`2 MiB` VBV/`MaxQP`、`1 ms` UDP Pacer、发送后渐进重传缓存消融假 NACK、手动档防坍缩地板与 `32 帧/12 MiB` 解码队列；③ **NVIDIA ↔ AMD / Intel 跨显卡 & Optimus 双显卡适配**（NVENC `STREAM_CHANGE` 重协商、LUID GPU 上传环、单调 PTS、全 `VPS/SPS/PPS` 补全与 `1088/1472` 填充边裁切 + `IMFSample` 保活）；④ 修复单实例管道泄漏 + `16` 实例双监听零空窗 Helper/进程镜像鉴权 + DXGI 释放重连桌面工作线程穿透 `Winlogon` + `16×8` 编码对齐消除绿边；⑤ `%ProgramFiles%\BoBoRemote\Service` ACL 隔离、全 `256` 位 SHA-256/`LoadLibraryExW`、`authorized-peers.dpapi` 绑定证书密封、`BOP7` 无状态打洞、**Wire-Budget-First Pacing** 与 Android `v2+v3` 签名迁移 | ✅ 已完成 |
+| **V7.6 (`v7.6.0` – `v7.6.7`)** | **弹簧动效/UU 在线规范/全量图标 (`v7.6.7`) + 极简重构/初连容错/高刷跨卡加固**：① **视觉与动效精雕（`v7.6.7`）**：新增 `SpringSmooth` 物理弹簧滑块、共享滑轨 `SlidingTabStrip`、`SettingRow` 悬停联动、平滑滚轮与折叠箭头过渡；重构 ClearType 无彩边绿点 `在线` 微标签与设备在线角标；落地六级桌面字阶规范与 `78` 枚全界面精准矢量图标（含菜单项）；② **极简界面与初连自愈（`v7.6.6`）**：重构设备目录与设置整合、点击生成配对码、禁用跨进程句柄继承与备用口释放自动升回 `:49810`、`BoBoTsNet` `/forward-target` 热切、冷启动跨网就绪等待、拦截 `ObjectDisposedException` 并支持初连瞬态自动重试；③ **高刷（`120/144 Hz`）超清/原画清晰度与防坍缩（`v7.6.5`）**：分辨率+帧率动态扩档（最高 `80 Mbps`）、`2 MiB` VBV/`MaxQP`、`1 ms` UDP Pacer、发送后渐进重传缓存消融假 NACK、手动档防坍缩地板与 `32 帧/12 MiB` 解码队列；④ **NVIDIA ↔ AMD / Intel 跨显卡 & Optimus 双显卡适配**（NVENC `STREAM_CHANGE` 重协商、LUID GPU 上传环、单调 PTS、全 `VPS/SPS/PPS` 补全与 `1088/1472` 填充边裁切 + `IMFSample` 保活）；⑤ 修复单实例管道泄漏 + `16` 实例双监听零空窗 Helper/进程镜像鉴权 + DXGI 释放重连桌面工作线程穿透 `Winlogon` + `16×8` 编码对齐消除绿边；⑥ `%ProgramFiles%\BoBoRemote\Service` ACL 隔离、全 `256` 位 SHA-256/`LoadLibraryExW`、`authorized-peers.dpapi` 绑定证书密封、`BOP7` 无状态打洞、**Wire-Budget-First Pacing** 与 Android `v2+v3` 签名迁移 | ✅ 已完成 |
 | **V8 / P2** | `AV1` / `H.264 4:4:4` 编码协商（代码/设计极致锐度）、HDR 与高刷新率多屏增强、Android/Apple 原生 HEVC 硬编互通、TURN/TCP 443 穿透、社区公益中继与 Linux 客户端探索 | 🚧 规划 / 演进中 |
 
 ---
