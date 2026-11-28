@@ -1156,7 +1156,7 @@ namespace DualRemote
                 dlg.MinimizeBox = false;
                 dlg.StartPosition = FormStartPosition.CenterParent;
                 dlg.BackColor = Theme.Workspace;
-                dlg.ClientSize = new Size(524, 316);
+                dlg.ClientSize = new Size(548, 322);
                 dlg.Icon = appIcon ?? Icon;
 
                 var root = Theme.Grid(1);
@@ -1174,7 +1174,7 @@ namespace DualRemote
                 Theme.FillColumn(titleStack);
                 titleStack.Padding = new Padding(0, 2, 0, 0);
                 Theme.Row(titleStack, 40, Theme.Text("BoBo远程 v" + AppUpdater.CurrentVersion, Theme.TextSize.Title, Theme.Ink));
-                Theme.Row(titleStack, 22, Theme.Text("低延迟高帧率双端远程桌面 · 隐私防窥便携版", Theme.TextSize.Small, Theme.Muted));
+                Theme.Row(titleStack, 22, Theme.Text("四端原生低延迟高刷远程桌面 · 锁屏穿透与物理防窥", Theme.TextSize.Small, Theme.Muted));
                 Theme.Row(hero, 64, logoBox, null, titleStack);
                 Theme.Row(root, 64, hero);
                 Theme.Row(root, 14);
@@ -1182,12 +1182,12 @@ namespace DualRemote
                 var infoCard = new Theme.Card { Padding = new Padding(16, 12, 16, 12) };
                 var ic = Theme.Grid(1);
                 Theme.FillColumn(ic);
-                Theme.Row(ic, 25, Theme.Text("• 全内置核心：BoBo V6 原生单文件内核（DXGI/GDI + MF H.264 + D3D11VA + WASAPI + TLS 1.2）", Theme.TextSize.Small, Theme.BodyInk));
-                Theme.Row(ic, 25, Theme.Text("• 安全机制：双端必开 BoBo远程 + 4 位临时配对码 HMAC-SHA256 双向授权（零外置独立内核）", Theme.TextSize.Small, Theme.BodyInk));
-                Theme.Row(ic, 25, Theme.Text("• 隐私与互传：WDA_EXCLUDEFROMCAPTURE 毫秒级防窥壁纸 + 内置 SHA-256 极速文件传输", Theme.TextSize.Small, Theme.BodyInk));
-                Theme.Row(ic, 25, Theme.Text("• 配置目录：" + RecentStore.DirPath, Theme.TextSize.Small, Theme.Muted));
+                Theme.Row(ic, 26, Theme.Text("• 自研内核：BoBo6.2 四端互通（DXGI + 硬件 H.265/H.264 144Hz + D3D11VA + AAC-LC）", Theme.TextSize.Small, Theme.BodyInk));
+                Theme.Row(ic, 26, Theme.Text("• 网络与安全：TLS 1.2 钉扎 + 4 位配对码授权 + AES-128-GCM 加密 UDP/FEC/NACK", Theme.TextSize.Small, Theme.BodyInk));
+                Theme.Row(ic, 26, Theme.Text("• 跨网与隐私：内置免装 Tailscale / IPv6 打洞 + 锁屏穿透服务 + 物理级防窥壁纸", Theme.TextSize.Small, Theme.BodyInk));
+                Theme.Row(ic, 26, Theme.Text("• 配置目录：" + RecentStore.DirPath, Theme.TextSize.Small, Theme.Muted));
                 infoCard.Controls.Add(ic);
-                Theme.Row(root, 130, infoCard);
+                Theme.Row(root, 134, infoCard);
                 Theme.Row(root, 16);
 
                 var footer = Theme.Grid(6);
