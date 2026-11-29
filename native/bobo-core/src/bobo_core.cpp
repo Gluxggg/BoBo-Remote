@@ -854,7 +854,14 @@ struct BoBoClientSession {
     bool ctrlAltSoloActive = false;
     bool llLWinDown = false;
     bool llRWinDown = false;
+    bool llLCtrlDown = false;
+    bool llRCtrlDown = false;
+    bool llLAltDown = false;
+    bool llRAltDown = false;
+    bool llLShiftDown = false;
+    bool llRShiftDown = false;
     bool llInterceptedDown[256] = {};
+    bool llSwallowUp[256] = {};
     bool hasLastRawAbs = false;
     LONG lastRawAbsX = 0;
     LONG lastRawAbsY = 0;
@@ -1249,11 +1256,74 @@ static bool IsBoBoLocalClientHotkey(uint16_t vk, bool ctrl, bool alt, bool shift
     return false;
 }
 
+static void DisableWindowIme(HWND hwnd) {
+    if (!hwnd) return;
+    HMODULE hImm = GetModuleHandleW(L"imm32.dll");
+    if (!hImm) hImm = LoadLibraryExW(L"imm32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!hImm) return;
+    using FnImmAssociateContext = HANDLE (WINAPI*)(HWND, HANDLE);
+    auto fn = reinterpret_cast<FnImmAssociateContext>(GetProcAddress(hImm, "ImmAssociateContext"));
+    if (fn) fn(hwnd, nullptr);
+}
+
+static uint16_t ResolveLeftRightVirtualKey(uint16_t vk, LPARAM lParam) {
+    UINT scanCode = (static_cast<UINT>(lParam) >> 16) & 0xFFu;
+    bool isExt = (lParam & (1L << 24)) != 0;
+    if (vk == VK_PROCESSKEY) {
+        UINT mapped = MapVirtualKeyW(scanCode, MAPVK_VSC_TO_VK_EX);
+        if (mapped == 0 || mapped == VK_PROCESSKEY) return 0;
+        vk = static_cast<uint16_t>(mapped);
+    }
+    if (vk == VK_SHIFT) {
+        UINT mapped = MapVirtualKeyW(scanCode, MAPVK_VSC_TO_VK_EX);
+        return (mapped == VK_RSHIFT) ? static_cast<uint16_t>(VK_RSHIFT) : static_cast<uint16_t>(VK_LSHIFT);
+    }
+    if (vk == VK_CONTROL) {
+        return isExt ? static_cast<uint16_t>(VK_RCONTROL) : static_cast<uint16_t>(VK_LCONTROL);
+    }
+    if (vk == VK_MENU) {
+        return isExt ? static_cast<uint16_t>(VK_RMENU) : static_cast<uint16_t>(VK_LMENU);
+    }
+    return vk;
+}
+
 static void ClearClientSysKeyTracking(BoBoClientSession* st) {
     if (!st) return;
     st->llLWinDown = false;
     st->llRWinDown = false;
+    st->llLCtrlDown = false;
+    st->llRCtrlDown = false;
+    st->llLAltDown = false;
+    st->llRAltDown = false;
+    st->llLShiftDown = false;
+    st->llRShiftDown = false;
     std::memset(st->llInterceptedDown, 0, sizeof(st->llInterceptedDown));
+    std::memset(st->llSwallowUp, 0, sizeof(st->llSwallowUp));
+}
+
+static void UpdateLowLevelModifierState(BoBoClientSession* st, uint16_t vk, bool down, bool extended) {
+    if (!st) return;
+    switch (vk) {
+        case VK_LCONTROL: st->llLCtrlDown = down; break;
+        case VK_RCONTROL: st->llRCtrlDown = down; break;
+        case VK_CONTROL:
+            if (extended) st->llRCtrlDown = down;
+            else st->llLCtrlDown = down;
+            break;
+        case VK_LMENU: st->llLAltDown = down; break;
+        case VK_RMENU: st->llRAltDown = down; break;
+        case VK_MENU:
+            if (extended) st->llRAltDown = down;
+            else st->llLAltDown = down;
+            break;
+        case VK_LSHIFT: st->llLShiftDown = down; break;
+        case VK_RSHIFT: st->llRShiftDown = down; break;
+        case VK_SHIFT:
+            if (!down) { st->llLShiftDown = false; st->llRShiftDown = false; }
+            else st->llLShiftDown = true;
+            break;
+        default: break;
+    }
 }
 
 static LRESULT CALLBACK ClientLowLevelKeyProc(int nCode, WPARAM wParam, LPARAM lParam) {
@@ -1266,24 +1336,34 @@ static LRESULT CALLBACK ClientLowLevelKeyProc(int nCode, WPARAM wParam, LPARAM l
             bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
             bool extended = ((kb->flags & LLKHF_EXTENDED) != 0) || IsExtendedVirtualKey(vk);
 
-            if (isUp && vk < 256 && st->llInterceptedDown[vk]) {
-                st->llInterceptedDown[vk] = false;
+            if (isUp) {
+                UpdateLowLevelModifierState(st, vk, false, extended);
                 if (vk == VK_LWIN) st->llLWinDown = false;
                 else if (vk == VK_RWIN) st->llRWinDown = false;
-                if (!st->viewOnly && st->onInput) {
-                    BoBoInputPacket pkt = {};
-                    pkt.kind = 5;
-                    pkt.flags = static_cast<uint8_t>(extended ? 2 : 0);
-                    pkt.a = static_cast<int16_t>(vk);
-                    st->onInput(&pkt, st->userCtx);
+
+                if (vk < 256 && st->llSwallowUp[vk]) {
+                    st->llSwallowUp[vk] = false;
+                    return 1;
                 }
-                return 1;
+                if (vk < 256 && st->llInterceptedDown[vk]) {
+                    st->llInterceptedDown[vk] = false;
+                    if (!st->viewOnly && st->onInput) {
+                        BoBoInputPacket pkt = {};
+                        pkt.kind = 5;
+                        pkt.flags = static_cast<uint8_t>(extended ? 2 : 0);
+                        pkt.a = static_cast<int16_t>(vk);
+                        st->onInput(&pkt, st->userCtx);
+                    }
+                    return 1;
+                }
             }
 
             if (st->sendSysKeys && !st->viewOnly && st->onInput && IsClientFocused(st) && (isDown || isUp)) {
-                bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-                bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 || (kb->flags & LLKHF_ALTDOWN) != 0;
-                bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                if (isDown) UpdateLowLevelModifierState(st, vk, true, extended);
+
+                bool ctrlDown = st->llLCtrlDown || st->llRCtrlDown || (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                bool altDown = st->llLAltDown || st->llRAltDown || (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 || (kb->flags & LLKHF_ALTDOWN) != 0;
+                bool shiftDown = st->llLShiftDown || st->llRShiftDown || (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
 
                 if (IsBoBoLocalClientHotkey(vk, ctrlDown, altDown, shiftDown)) {
                     return CallNextHookEx(nullptr, nCode, wParam, lParam);
@@ -1292,9 +1372,14 @@ static LRESULT CALLBACK ClientLowLevelKeyProc(int nCode, WPARAM wParam, LPARAM l
                 bool isWinKey = (vk == VK_LWIN || vk == VK_RWIN) && !(ctrlDown && altDown);
                 bool winHeld = st->llLWinDown || st->llRWinDown;
 
-                // Physical Win+L cannot be synthesized on remote hosts; trigger remote lock RPC instead.
+                // Physical Win+L cannot be synthesized on remote hosts; trigger remote lock RPC and swallow key-ups cleanly.
                 if (isDown && vk == 'L' && winHeld && !ctrlDown && !altDown && !shiftDown) {
+                    bool hadLWin = st->llLWinDown;
+                    bool hadRWin = st->llRWinDown;
                     ClearClientSysKeyTracking(st);
+                    st->llSwallowUp['L'] = true;
+                    if (hadLWin) st->llSwallowUp[VK_LWIN] = true;
+                    if (hadRWin) st->llSwallowUp[VK_RWIN] = true;
                     BoBoInputPacket rel = { 6, 0, 0, 0 };
                     st->onInput(&rel, st->userCtx);
                     if (st->onHotkey) st->onHotkey(9, 0, st->userCtx);
@@ -1304,6 +1389,7 @@ static LRESULT CALLBACK ClientLowLevelKeyProc(int nCode, WPARAM wParam, LPARAM l
                 // Ctrl+Alt+End triggers remote Ctrl+Alt+Del (SAS) cleanly.
                 if (isDown && vk == VK_END && ctrlDown && altDown && !shiftDown) {
                     st->ctrlAltSoloActive = false;
+                    st->llSwallowUp[VK_END] = true;
                     if (st->onHotkey) st->onHotkey(11, 0, st->userCtx);
                     return 1;
                 }
@@ -1719,16 +1805,33 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
         case WM_XBUTTONUP:
             { BoBoInputPacket p = { 3, 0, static_cast<int16_t>(GET_XBUTTON_WPARAM(wParam) == XBUTTON1 ? 4 : 5), 0 }; EmitInput(st, p); }
             return TRUE;
-        case WM_MOUSEWHEEL:
-            { BoBoInputPacket p = { 4, 0, static_cast<int16_t>(GET_WHEEL_DELTA_WPARAM(wParam)), 0 }; EmitInput(st, p); }
+        case WM_MOUSEWHEEL: {
+            if (st->freeMouse && !st->pointerInVideoRect) {
+                POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                if (ScreenToClient(hwnd, &pt) && EmitAbsMouseAtClientPoint(st, pt.x, pt.y)) {
+                    st->pointerInVideoRect = true;
+                }
+            }
+            BoBoInputPacket p = { 4, 0, static_cast<int16_t>(GET_WHEEL_DELTA_WPARAM(wParam)), 0 };
+            EmitInput(st, p);
             return 0;
-        case WM_MOUSEHWHEEL:
-            { BoBoInputPacket p = { 4, 1, static_cast<int16_t>(GET_WHEEL_DELTA_WPARAM(wParam)), 0 }; EmitInput(st, p); }
+        }
+        case WM_MOUSEHWHEEL: {
+            if (st->freeMouse && !st->pointerInVideoRect) {
+                POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+                if (ScreenToClient(hwnd, &pt) && EmitAbsMouseAtClientPoint(st, pt.x, pt.y)) {
+                    st->pointerInVideoRect = true;
+                }
+            }
+            BoBoInputPacket p = { 4, 1, static_cast<int16_t>(GET_WHEEL_DELTA_WPARAM(wParam)), 0 };
+            EmitInput(st, p);
             return 0;
+        }
 
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
-            uint16_t vk = static_cast<uint16_t>(wParam);
+            uint16_t vk = ResolveLeftRightVirtualKey(static_cast<uint16_t>(wParam), lParam);
+            if (vk == 0) return 0;
             bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 || vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL;
             bool alt = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 || vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU;
             bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -1794,7 +1897,8 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
 
         case WM_KEYUP:
         case WM_SYSKEYUP: {
-            uint16_t vk = static_cast<uint16_t>(wParam);
+            uint16_t vk = ResolveLeftRightVirtualKey(static_cast<uint16_t>(wParam), lParam);
+            if (vk == 0) return 0;
             bool isCtrlOrAlt = (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU);
             if (isCtrlOrAlt && st->ctrlAltSoloActive) {
                 st->ctrlAltSoloActive = false;
@@ -2450,6 +2554,34 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
               "acc=" + std::to_string(acc) + " sync=" + std::to_string(syncRc.load()) + " uipi=" + std::to_string(uipi));
     }
 
+    // 11. Keyboard L/R modifier resolution, VK_PROCESSKEY recovery, lock-key no-op & release-all tracking
+    {
+        UINT rShiftSc = MapVirtualKeyW(VK_RSHIFT, MAPVK_VK_TO_VSC);
+        UINT aSc = MapVirtualKeyW('A', MAPVK_VK_TO_VSC);
+        LPARAM rShiftLp = static_cast<LPARAM>(rShiftSc & 0xFFu) << 16;
+        LPARAM rCtrlLp = static_cast<LPARAM>(1L << 24);
+        LPARAM lAltLp = 0;
+        LPARAM procALp = static_cast<LPARAM>(aSc & 0xFFu) << 16;
+        bool modResolveOk =
+            ResolveLeftRightVirtualKey(VK_SHIFT, rShiftLp) == VK_RSHIFT &&
+            ResolveLeftRightVirtualKey(VK_CONTROL, rCtrlLp) == VK_RCONTROL &&
+            ResolveLeftRightVirtualKey(VK_MENU, lAltLp) == VK_LMENU &&
+            ResolveLeftRightVirtualKey(VK_PROCESSKEY, procALp) == 'A' &&
+            ResolveLeftRightVirtualKey(VK_PROCESSKEY, 0) == 0;
+
+        uint8_t curMask = static_cast<uint8_t>(
+            ((GetKeyState(VK_CAPITAL) & 1) ? 1u : 0u) |
+            ((GetKeyState(VK_NUMLOCK) & 1) ? 2u : 0u) |
+            ((GetKeyState(VK_SCROLL) & 1) ? 4u : 0u));
+        BoBoInputPacket lockNoop = { 9, curMask, 0, 0 };
+        BoBoInputPacket relAll = { 6, 0, 0, 0 };
+        BoBoHost_InjectInput(0, &lockNoop);
+        BoBoHost_InjectInput(0, &relAll);
+        check("Keyboard L/R VK resolution, VK_PROCESSKEY recovery & lock/release-all paths",
+              modResolveOk,
+              "modResolve=" + std::to_string(modResolveOk ? 1 : 0));
+    }
+
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";
 
     std::string finalReport = log.str();
@@ -2694,6 +2826,7 @@ static std::atomic<int> g_prevCursorY{ -2147483647 };
 static std::atomic<int> g_stuckMoveCount{ 0 };
 static std::atomic<uint64_t> g_stuckSinceMs{ 0 };
 static std::atomic<uint64_t> g_setCursorFallbackUntilMs{ 0 };
+static std::atomic<uint8_t> g_injectedKeyDown[256];
 
 BOBO_API void __stdcall BoBoHost_InjectInput(int32_t monitorIndex, const BoBoInputPacket* pkt) {
     if (!pkt) return;
@@ -2845,8 +2978,10 @@ BOBO_API void __stdcall BoBoHost_InjectInput(int32_t monitorIndex, const BoBoInp
         case 5: { // Keyboard key
             g_lastRemoteKeyInjectMs.store(GetTickCount64(), std::memory_order_release);
             uint16_t vk = static_cast<uint16_t>(pkt->a) & 0xFF;
+            if (vk == 0 || vk == VK_PROCESSKEY) break;
             bool down = (pkt->flags & 1) != 0;
             bool extended = ((pkt->flags & 2) != 0) || IsExtendedVirtualKey(vk);
+            g_injectedKeyDown[vk].store(down ? 1 : 0, std::memory_order_relaxed);
             inp.type = INPUT_KEYBOARD;
             inp.ki.wVk = vk;
             inp.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
@@ -2855,11 +2990,25 @@ BOBO_API void __stdcall BoBoHost_InjectInput(int32_t monitorIndex, const BoBoInp
             SendInput(1, &inp, sizeof(INPUT));
             break;
         }
-        case 6: { // Release all modifier keys and any remote-held mouse buttons
+        case 6: { // Release all tracked held keys, standard modifiers, and remote-held mouse buttons
             uint64_t nowMs = GetTickCount64();
             g_lastRemoteKeyInjectMs.store(nowMs, std::memory_order_release);
+            bool released[256] = {};
+            for (int vk = 1; vk < 255; ++vk) {
+                if (g_injectedKeyDown[vk].exchange(0, std::memory_order_acq_rel) != 0) {
+                    released[vk] = true;
+                    INPUT u = {};
+                    u.type = INPUT_KEYBOARD;
+                    u.ki.wVk = static_cast<WORD>(vk);
+                    u.ki.wScan = static_cast<WORD>(MapVirtualKeyW(static_cast<UINT>(vk), MAPVK_VK_TO_VSC));
+                    u.ki.dwFlags = KEYEVENTF_KEYUP | (IsExtendedVirtualKey(static_cast<uint16_t>(vk)) ? KEYEVENTF_EXTENDEDKEY : 0);
+                    u.ki.dwExtraInfo = kBoBoInjectedMagic;
+                    SendInput(1, &u, sizeof(INPUT));
+                }
+            }
             const WORD mods[] = { VK_LSHIFT, VK_RSHIFT, VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU, VK_LWIN, VK_RWIN };
             for (WORD vk : mods) {
+                if (released[vk]) continue;
                 INPUT u = {};
                 u.type = INPUT_KEYBOARD;
                 u.ki.wVk = vk;
@@ -2946,6 +3095,29 @@ BOBO_API void __stdcall BoBoHost_InjectInput(int32_t monitorIndex, const BoBoInp
             break;
         }
         case 8: { // V6.2 Mobile system navigation (no-op on Windows host)
+            break;
+        }
+        case 9: { // Sync lock-key toggles: bit0=CapsLock, bit1=NumLock, bit2=ScrollLock
+            g_lastRemoteKeyInjectMs.store(GetTickCount64(), std::memory_order_release);
+            const struct { WORD vk; uint8_t bit; } lockDefs[] = {
+                { VK_CAPITAL, 1u }, { VK_NUMLOCK, 2u }, { VK_SCROLL, 4u }
+            };
+            for (const auto& ld : lockDefs) {
+                bool curOn = (GetKeyState(ld.vk) & 1) != 0;
+                bool wantOn = (pkt->flags & ld.bit) != 0;
+                if (curOn != wantOn) {
+                    bool ext = IsExtendedVirtualKey(ld.vk);
+                    INPUT pair[2] = {};
+                    pair[0].type = INPUT_KEYBOARD;
+                    pair[0].ki.wVk = ld.vk;
+                    pair[0].ki.wScan = static_cast<WORD>(MapVirtualKeyW(ld.vk, MAPVK_VK_TO_VSC));
+                    pair[0].ki.dwFlags = ext ? KEYEVENTF_EXTENDEDKEY : 0;
+                    pair[0].ki.dwExtraInfo = kBoBoInjectedMagic;
+                    pair[1] = pair[0];
+                    pair[1].ki.dwFlags |= KEYEVENTF_KEYUP;
+                    SendInput(2, pair, sizeof(INPUT));
+                }
+            }
             break;
         }
         default:
@@ -3299,6 +3471,7 @@ BOBO_API void* __stdcall BoBoClient_Create(
         delete st;
         return nullptr;
     }
+    DisableWindowIme(vpHwnd);
     st->viewportHwnd = vpHwnd;
     g_activeClient.store(st, std::memory_order_release);
 

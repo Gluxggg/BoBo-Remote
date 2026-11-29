@@ -1735,11 +1735,25 @@ namespace DualRemote
                             {
                                 clientRequestedDisconnectLock = true;
                             }
+                            else if (BoBoProtocol.GetBool(msg, "clearDeferredLock", false))
+                            {
+                                clientRequestedDisconnectLock = false;
+                            }
                             else
                             {
                                 Action lockReq = LockWorkstationRequested;
                                 if (lockReq != null) { try { lockReq(); } catch { } }
                                 else WindowsSession.TryLockWorkstation();
+                            }
+                            continue;
+                        }
+
+                        if (msgType == "SYNC_LOCK_KEYS")
+                        {
+                            int mask = BoBoProtocol.GetInt(msg, "mask", -1);
+                            if (mask >= 0 && authorized && hostStarted && object.ReferenceEquals(activeStreamConn, conn))
+                            {
+                                nativeHost.InjectInput(activeMonitorIndex, new BoBoInputPacket { Kind = 9, Flags = (byte)(mask & 7), A = 0, B = 0 });
                             }
                             continue;
                         }

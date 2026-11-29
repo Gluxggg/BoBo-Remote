@@ -647,6 +647,7 @@ namespace DualRemote
             RunV762LockScreenAndSecuritySelfTests();
             RunHighRefreshUltraQualitySelfTests();
             RunV768BitrateShortcutAndDisconnectSelfTests();
+            RunV769DisconnectKeyboardAndWheelSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -927,10 +928,11 @@ namespace DualRemote
                     var sessionEndedEvt = new System.Threading.ManualResetEventSlim(false);
                     var privOffEvt = new System.Threading.ManualResetEventSlim(false);
                     var privAckEvt = new System.Threading.ManualResetEventSlim(false);
+                    bool sessionEndedLockFlag = false;
                     server.SessionStateChanged += delegate(bool active, string peer, bool reqPriv)
                     {
                         if (active) { sessionStarted = true; sessionRequestedPrivacy = reqPriv; }
-                        else sessionEndedEvt.Set();
+                        else { sessionEndedLockFlag = reqPriv; sessionEndedEvt.Set(); }
                     };
                     server.PrivacyStateController = delegate(bool enable)
                     {
@@ -1054,14 +1056,26 @@ namespace DualRemote
                         {
                             authClient.SendInputPacket(new BoBoInputPacket { Kind = 2, Flags = 0, A = 3, B = -2 });
                         }
+                        authClient.SendDisconnectLockPreference(true);
+                        int curLockMask = 0;
+                        try
+                        {
+                            if (System.Windows.Forms.Control.IsKeyLocked(System.Windows.Forms.Keys.CapsLock)) curLockMask |= 1;
+                            if (System.Windows.Forms.Control.IsKeyLocked(System.Windows.Forms.Keys.NumLock)) curLockMask |= 2;
+                            if (System.Windows.Forms.Control.IsKeyLocked(System.Windows.Forms.Keys.Scroll)) curLockMask |= 4;
+                        }
+                        catch { }
+                        authClient.SendSyncLockKeys(curLockMask);
+                        authClient.SendDisconnectLockPreference(false);
+                        System.Threading.Thread.Sleep(40);
                         authClient.SendInputPacket(new BoBoInputPacket { Kind = 6, Flags = 0, A = 0, B = 0 });
                         authClient.SendSetPrivacy(false);
                         authClient.Disconnect();
                     }
 
-                    Check("被控端退出动作：主控断开后主机收到会话结束通知",
-                        sessionEndedEvt.Wait(3000) && !server.HasActiveRemoteSession,
-                        "active=" + server.HasActiveRemoteSession);
+                    Check("被控端退出动作：主控断开后主机收到会话结束通知且未误触发强制锁屏",
+                        sessionEndedEvt.Wait(3000) && !server.HasActiveRemoteSession && !sessionEndedLockFlag,
+                        "active=" + server.HasActiveRemoteSession + " lockFlag=" + sessionEndedLockFlag);
                     sessionEndedEvt.Dispose();
 
                     // 2d. Built-in TLS SHA-256 file transfer
@@ -3155,6 +3169,70 @@ namespace DualRemote
             {
                 try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
             }
+        }
+
+        private static void RunV769DisconnectKeyboardAndWheelSelfTests()
+        {
+            Log("");
+            Log("—— v7.6.9 断连锁屏核验、6 槽组合键防丢、滚轮不抢焦与平滑滚动自检 ——");
+
+            // 1. UDP 6-slot discrete combo piggyback recovery & dedup (Win+Shift+S down + up)
+            var txCodec = new BoBoUdpInputCodec();
+            var rxCodec = new BoBoUdpInputCodec();
+            int[] comboDownUp = { 0x5B, 0xA0, 0x53, 0x53, 0xA0, 0x5B };
+            byte[] lastPkt = null;
+            for (int i = 0; i < comboDownUp.Length; i++)
+            {
+                bool isDown = i < 3;
+                byte f = (byte)((isDown ? 1 : 0) | (BoBoStreamClient.IsExtendedVirtualKey(comboDownUp[i]) ? 2 : 0));
+                lastPkt = txCodec.BuildPacket(false, new BoBoInputPacket(), false, 0, 0,
+                    new BoBoInputPacket { Kind = 5, Flags = f, A = (short)comboDownUp[i], B = 0 });
+            }
+            List<BoBoInputPacket> recovered = rxCodec.ParseAndDeduplicate(lastPkt);
+            List<BoBoInputPacket> duplicate = rxCodec.ParseAndDeduplicate(lastPkt);
+            bool comboRecoveredOk = recovered.Count == 6 && duplicate.Count == 0;
+            for (int i = 0; comboRecoveredOk && i < 6; i++)
+            {
+                bool expectDown = i < 3;
+                bool expectExt = (comboDownUp[i] == 0x5B);
+                if (recovered[i].Kind != 5 || recovered[i].A != comboDownUp[i] ||
+                    ((recovered[i].Flags & 1) != 0) != expectDown ||
+                    ((recovered[i].Flags & 2) != 0) != expectExt)
+                {
+                    comboRecoveredOk = false;
+                }
+            }
+            Check("V7.6.9 键盘组合键 6 槽 UDP 冗余补全与去重：3 键按放首五包全丢仍完整还原且不重复注入",
+                comboRecoveredOk,
+                "recovered=" + recovered.Count + " dup=" + duplicate.Count);
+
+            // 2. MainForm wheel isolation & curtain wheel burst exclusion
+            IntPtr mainHwnd = new IntPtr(0x1001);
+            IntPtr streamHwnd = new IntPtr(0x2002);
+            bool wheelNotBurst = !PrivacyCurtainManager.IsEdgeOrPopupTriggerInput(new BoBoInputPacket { Kind = 4, A = 120 })
+                && PrivacyCurtainManager.IsEdgeOrPopupTriggerInput(new BoBoInputPacket { Kind = 3, A = 1 })
+                && PrivacyCurtainManager.IsEdgeOrPopupTriggerInput(new BoBoInputPacket { Kind = 5, A = 0x41 });
+            bool blockedByStreamMsg = !MainForm.ShouldOwnerHandleWheel(mainHwnd, streamHwnd, mainHwnd, false, false);
+            bool blockedByStreamCover = !MainForm.ShouldOwnerHandleWheel(mainHwnd, mainHwnd, streamHwnd, true, false);
+            bool allowedOnMain = MainForm.ShouldOwnerHandleWheel(mainHwnd, mainHwnd, mainHwnd, true, false);
+            bool allowedForComboPopup = MainForm.ShouldOwnerHandleWheel(mainHwnd, streamHwnd, streamHwnd, true, true);
+            Check("V7.6.9 鼠标滚轮全局路由隔离与防窥突发豁免：不抢占远控画面滚轮且不触发 2ms 防窥风暴",
+                wheelNotBurst && blockedByStreamMsg && blockedByStreamCover && allowedOnMain && allowedForComboPopup,
+                "burst=" + !wheelNotBurst + " msgBlk=" + blockedByStreamMsg + " covBlk=" + blockedByStreamCover);
+
+            // 3. SlimScrollViewport precision hi-res touchpad direct wheel scroll & HostDisconnectAction default
+            bool directHiResOk = false;
+            using (var vp = new RemoteTheme.SlimScrollViewport { Size = new System.Drawing.Size(360, 200) })
+            using (var panel = new System.Windows.Forms.Panel { Size = new System.Drawing.Size(340, 800) })
+            {
+                vp.Controls.Add(panel);
+                vp.ScrollByWheel(-30);
+                directHiResOk = panel.Top < 0;
+            }
+            var defPrivacy = new PrivacyWallpaperConfig();
+            Check("V7.6.9 高精度触摸板滚轮直达（无延迟动画卡顿）与被控默认回桌面策略",
+                directHiResOk && defPrivacy.DisconnectAction == HostDisconnectAction.ReturnToDesktop && !defPrivacy.LockOnRemoteDisconnect,
+                "hiRes=" + directHiResOk + " defAction=" + defPrivacy.DisconnectAction);
         }
 
         private static bool ReadExactSync(System.Net.Sockets.NetworkStream stream, byte[] buf, int count)

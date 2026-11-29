@@ -205,8 +205,8 @@ namespace DualRemote
 
         internal static bool IsEdgeOrPopupTriggerInput(BoBoInputPacket pkt)
         {
-            // Mouse clicks, wheels, keys/IME typing, or touch can raise shell/IME topmost overlays.
-            if (pkt.Kind == 3 || pkt.Kind == 4 || pkt.Kind == 5 || pkt.Kind == 7) return true;
+            // Mouse clicks, keys/IME typing, or touch can raise shell/IME topmost overlays.
+            if (pkt.Kind == 3 || pkt.Kind == 5 || pkt.Kind == 7) return true;
             // Absolute normalized mouse move (0..65535): guard top/bottom/left/right edge trigger zones.
             if (pkt.Kind == 1)
             {

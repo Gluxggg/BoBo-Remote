@@ -1434,6 +1434,26 @@ namespace DualRemote
                         if (TryLockHostWorkstationCleanly(hadCurtain))
                         {
                             message = "远控会话已结束，已恢复显示并自动锁定 Windows。";
+                            var lockVerify = new Timer { Interval = 240 };
+                            lockVerify.Tick += delegate
+                            {
+                                lockVerify.Stop();
+                                lockVerify.Dispose();
+                                if (IsDisposed || privacyGuard.SessionLocked) return;
+                                if (boboHostServer != null && boboHostServer.HasActiveRemoteSession) return;
+                                if (!BoBoCoreInterop.IsInputDesktopAccessible())
+                                {
+                                    privacyGuard.OnSessionLock(false);
+                                    return;
+                                }
+                                bool retryOk = TryLockHostWorkstationCleanly(false);
+                                if (!retryOk && BoBoCoreInterop.IsInputDesktopAccessible())
+                                {
+                                    ShowDisplayBanner("远控会话已结束，Windows 未接受自动锁屏请求（请确认系统未禁锁屏）。", Theme.PillTone.Warning);
+                                    deviceBanner.Set("远控会话已结束，Windows 未接受自动锁屏请求（请确认系统未禁锁屏）。", Theme.PillTone.Warning);
+                                }
+                            };
+                            lockVerify.Start();
                         }
                         else
                         {
@@ -1489,12 +1509,12 @@ namespace DualRemote
                 privacyGuard.OnSessionLock(hadCurtain);
                 return true;
             }
-            if (WindowsSession.TryLockWorkstation())
+            bool invoked = WindowsSession.TryLockWorkstation();
+            if (!BoBoCoreInterop.IsInputDesktopAccessible())
             {
                 privacyGuard.OnSessionLock(hadCurtain);
-                return true;
             }
-            return false;
+            return invoked;
         }
 
         private Task BeginLocalPairingAsync()
@@ -2895,6 +2915,14 @@ namespace DualRemote
             UpdatePrivacyIndicators();
         }
 
+        internal static bool ShouldOwnerHandleWheel(IntPtr ownerHandle, IntPtr msgRoot, IntPtr cursorRoot, bool ownerIsActive, bool hasOwnerOpenCombo)
+        {
+            if (ownerIsActive && hasOwnerOpenCombo) return true;
+            if (msgRoot != IntPtr.Zero && msgRoot != ownerHandle) return false;
+            if (cursorRoot != IntPtr.Zero && cursorRoot != ownerHandle) return false;
+            return true;
+        }
+
         /// <summary>
         /// 统一窗口消息过滤器：
         /// 1. 鼠标滚轮全局路由到当前 SlimScrollViewport；
@@ -2907,6 +2935,7 @@ namespace DualRemote
             private const int WmLButtonDown = 0x0201;
             private const int WmLButtonUp = 0x0202;
             private const int WmCaptureChanged = 0x0215;
+            private const uint GaRoot = 2u;
 
             private enum ResizeEdge { None, Left, Right, Top, Bottom, TopLeft, TopRight, BottomLeft, BottomRight }
 
@@ -3088,6 +3117,13 @@ namespace DualRemote
 
             private bool HandleWheel(ref Message m)
             {
+                IntPtr msgRoot = m.HWnd != IntPtr.Zero ? GetAncestor(m.HWnd, GaRoot) : IntPtr.Zero;
+                if (msgRoot == IntPtr.Zero) msgRoot = m.HWnd;
+                Point cursor = Control.MousePosition;
+                IntPtr cursorHwnd = WindowFromPoint(new PointStruct { X = cursor.X, Y = cursor.Y });
+                IntPtr cursorRoot = cursorHwnd != IntPtr.Zero ? GetAncestor(cursorHwnd, GaRoot) : IntPtr.Zero;
+                if (cursorRoot == IntPtr.Zero) cursorRoot = cursorHwnd;
+
                 Control target = Control.FromHandle(m.HWnd);
                 if (target != null)
                 {
@@ -3095,12 +3131,17 @@ namespace DualRemote
                     if (combo != null && combo.DroppedDown && combo.Items.Count > combo.MaxDropDownItems) return false;
                 }
                 ComboBox openCombo = Theme.StyledChoiceBox.ActiveDroppedChoice ?? Theme.StyledChoiceBox.FindDroppedComboBox(owner);
-                if (openCombo != null && openCombo.DroppedDown)
+                bool hasOpenCombo = openCombo != null && openCombo.DroppedDown;
+                bool ownerActive = Form.ActiveForm == owner;
+                if (!ShouldOwnerHandleWheel(owner.Handle, msgRoot, cursorRoot, ownerActive, hasOpenCombo))
+                {
+                    return false;
+                }
+                if (hasOpenCombo)
                 {
                     if (openCombo.Items.Count > openCombo.MaxDropDownItems) return false;
                     try { openCombo.DroppedDown = false; } catch { }
                 }
-                Point cursor = Control.MousePosition;
                 if (!owner.Bounds.Contains(cursor)) return false;
 
                 foreach (Control page in owner.pages)
@@ -3166,6 +3207,12 @@ namespace DualRemote
 
         [DllImport("user32.dll")]
         private static extern bool GetMonitorInfo(IntPtr hMonitor, ref MonitorInfoStruct lpmi);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr WindowFromPoint(PointStruct pt);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);

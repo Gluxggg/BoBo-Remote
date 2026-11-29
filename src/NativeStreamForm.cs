@@ -282,7 +282,7 @@ namespace DualRemote
 
             topBarMousePillBtn = CreateTopBarButton("锁鼠 · 按 Ctrl+Alt 释放", Theme.ButtonStyle.WarningSoft, Theme.Glyph.Lock, dpi);
             topBarMousePillBtn.Visible = false;
-            topBarMousePillBtn.Click += delegate { ApplyMouseModeSelection(ControlMouseMode.Free, true); };
+            topBarMousePillBtn.Click += delegate { ApplyMouseModeSelection(ControlMouseMode.Free, true); FocusChildViewport(); };
             leftFlow.Controls.Add(topBarMousePillBtn);
 
             var topBarActions = new FlowLayoutPanel
@@ -313,6 +313,7 @@ namespace DualRemote
                 }
                 ApplyVolumeToNative();
                 RefreshTopBarVisuals();
+                FocusChildViewport();
             };
 
             topBarControlCenterBtn = CreateTopBarButton("控制中心", Theme.ButtonStyle.Chip, Theme.Glyph.Sliders, dpi);
@@ -408,6 +409,7 @@ namespace DualRemote
             Activated += delegate
             {
                 FocusChildViewport();
+                SyncLocalLockKeysToRemote();
             };
 
             KeyDown += delegate(object s, KeyEventArgs e)
@@ -466,7 +468,8 @@ namespace DualRemote
                 if (!closingIntentionally)
                 {
                     closingIntentionally = true;
-                    CleanupSessionResources(true);
+                    bool shouldLockRemote = lockHostOnDisconnect && remoteSessionConnected;
+                    CleanupSessionResources(true, shouldLockRemote, restoreHostAudioOnDisconnect);
                 }
                 try { if (hudOverlay != null && !hudOverlay.IsDisposed) hudOverlay.Close(); } catch { }
                 try { if (hintToast != null && !hintToast.IsDisposed) hintToast.Close(); } catch { }
@@ -679,6 +682,8 @@ namespace DualRemote
                     lockHostOnDisconnect = on;
                     if (LockHostOnDisconnectPreferenceChanged != null)
                         try { LockHostOnDisconnectPreferenceChanged(on); } catch { }
+                    BoBoStreamClient sc = streamClient;
+                    if (sc != null && sc.IsConnected) sc.SendDisconnectLockPreference(on);
                     ShowToastHint(on ? "已开启：断开远控后被控端将自动锁屏" : "已关闭：断开远控后不自动锁屏");
                 },
                 OnToggleMuteHostAudio = delegate(bool muteHost)
@@ -1286,9 +1291,11 @@ namespace DualRemote
                         ApplyMouseModeSelection(ControlMouseMode.ViewOnly, false);
                     }
                     remoteSessionConnected = true;
+                    if (lockHostOnDisconnect) client.SendDisconnectLockPreference(true);
                     SyncChildViewportSize();
                     SendViewportIfChanged();
                     FocusChildViewport();
+                    SyncLocalLockKeysToRemote();
                     StartStatsPollingTimer();
                     if (hudVisible && hudOverlay != null && !hudOverlay.IsDisposed)
                     {
@@ -1726,10 +1733,105 @@ namespace DualRemote
         [DllImport("user32.dll")]
         private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 
+        [DllImport("user32.dll")]
+        private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+
         private void FocusChildViewport()
         {
             BoBoCoreInterop.BoBoClientNativeHandle nc = nativeClient;
             if (nc != null) nc.Focus();
+        }
+
+        private void SyncLocalLockKeysToRemote()
+        {
+            if (!remoteSessionConnected || closingIntentionally || mouseMode == ControlMouseMode.ViewOnly) return;
+            BoBoStreamClient sc = streamClient;
+            if (sc == null || !sc.IsConnected) return;
+            int mask = 0;
+            try
+            {
+                if (Control.IsKeyLocked(Keys.CapsLock)) mask |= 1;
+                if (Control.IsKeyLocked(Keys.NumLock)) mask |= 2;
+                if (Control.IsKeyLocked(Keys.Scroll)) mask |= 4;
+            }
+            catch { return; }
+            sc.SendSyncLockKeys(mask);
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            Keys code = keyData & Keys.KeyCode;
+            bool ctrl = (keyData & Keys.Control) != 0;
+            bool alt = (keyData & Keys.Alt) != 0;
+            bool shift = (keyData & Keys.Shift) != 0;
+
+            bool isLocalHotkey =
+                (ctrl && alt && shift && (code == Keys.Q || code == Keys.B || code == Keys.S || code == Keys.Z)) ||
+                (ctrl && alt && !shift && (code == Keys.F || code == Keys.U || code == Keys.G || code == Keys.M || code == Keys.Right));
+
+            if (!isLocalHotkey && remoteSessionConnected && !closingIntentionally &&
+                mouseMode != ControlMouseMode.ViewOnly && (topBarMenuSession == null || !topBarMenuSession.IsOpen))
+            {
+                BoBoStreamClient sc = streamClient;
+                if (sc != null && sc.IsConnected)
+                {
+                    FocusChildViewport();
+                    int vk = (int)code;
+                    long lp = msg.LParam.ToInt64();
+                    uint scancode = (uint)((lp >> 16) & 0xFFL);
+                    bool isExt = (lp & (1L << 24)) != 0;
+                    if (vk == (int)Keys.ProcessKey)
+                    {
+                        uint mapped = MapVirtualKey(scancode, 3u);
+                        if (mapped == 0u || mapped == (uint)Keys.ProcessKey) return true;
+                        vk = (int)mapped;
+                    }
+                    if (vk == 0x10)
+                    {
+                        uint mappedShift = MapVirtualKey(scancode, 3u);
+                        vk = (mappedShift == 0xA1u) ? 0xA1 : 0xA0;
+                    }
+                    else if (vk == 0x11)
+                    {
+                        vk = isExt ? 0xA3 : 0xA2;
+                    }
+                    else if (vk == 0x12)
+                    {
+                        vk = isExt ? 0xA5 : 0xA4;
+                    }
+                    byte flags = (byte)(1 | ((isExt || BoBoStreamClient.IsExtendedVirtualKey(vk)) ? 2 : 0));
+                    sc.SendInputPacket(new BoBoInputPacket { Kind = 5, Flags = flags, A = (short)vk, B = 0 });
+                    return true;
+                }
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            const int WmMouseWheel = 0x020A;
+            const int WmMouseHWheel = 0x020E;
+            if ((m.Msg == WmMouseWheel || m.Msg == WmMouseHWheel) &&
+                remoteSessionConnected && !closingIntentionally && mouseMode != ControlMouseMode.ViewOnly &&
+                (topBarMenuSession == null || !topBarMenuSession.IsOpen))
+            {
+                BoBoStreamClient sc = streamClient;
+                if (sc != null && sc.IsConnected && videoHost != null && videoHost.IsHandleCreated &&
+                    videoHost.RectangleToScreen(videoHost.ClientRectangle).Contains(Control.MousePosition))
+                {
+                    short delta = (short)((long)m.WParam >> 16);
+                    sc.SendInputPacket(new BoBoInputPacket
+                    {
+                        Kind = 4,
+                        Flags = (byte)(m.Msg == WmMouseHWheel ? 1 : 0),
+                        A = delta,
+                        B = 0
+                    });
+                    m.Result = IntPtr.Zero;
+                    return;
+                }
+            }
+            base.WndProc(ref m);
         }
 
         private void ShowStatusOverlay(string title, string detail, bool isError)

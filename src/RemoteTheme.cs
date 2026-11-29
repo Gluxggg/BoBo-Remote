@@ -2254,6 +2254,7 @@ namespace DualRemote
             private bool dragging;
             private bool thumbHot;
             private float thumbGrab;
+            private long lastSmoothPaintTicks;
 
             internal int MaxContentWidth = 1680;
             internal bool SuspendResponsiveLayout;
@@ -2296,6 +2297,13 @@ namespace DualRemote
 
             private void ApplySmoothScrollStep()
             {
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                if (scrollTransition.IsRunning && lastSmoothPaintTicks != 0 &&
+                    ((now - lastSmoothPaintTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency) < 14.0)
+                {
+                    return;
+                }
+                lastSmoothPaintTicks = now;
                 ApplyOffsetImmediate((int)Math.Round(scrollTransition.Value));
             }
 
@@ -2303,14 +2311,16 @@ namespace DualRemote
             {
                 if (!HasOverflow()) return;
                 StyledChoiceBox.CloseAnyDroppedDown();
-                if (!Visible || !IsHandleCreated || !UiTransition.AreAnimationsEnabled())
+                int step = (int)Math.Round(delta * 0.55);
+                if (step == 0 && delta != 0) step = delta > 0 ? 1 : -1;
+                if (!Visible || !IsHandleCreated || !UiTransition.AreAnimationsEnabled() || Math.Abs(delta) < 120)
                 {
-                    SetOffset(offset - delta / 3);
+                    SetOffset(offset - step);
                     return;
                 }
                 int baseTarget = scrollTransition.IsRunning ? wheelTargetOffset : offset;
-                wheelTargetOffset = Math.Max(0, Math.Min(MaxOffset(), baseTarget - (int)Math.Round(delta * 0.45)));
-                scrollTransition.AnimateTo(wheelTargetOffset, 150, UiEase.EaseOutCubic);
+                wheelTargetOffset = Math.Max(0, Math.Min(MaxOffset(), baseTarget - step));
+                scrollTransition.AnimateTo(wheelTargetOffset, 95, UiEase.EaseOutCubic);
             }
 
             internal void ResetScroll()
@@ -2502,7 +2512,7 @@ namespace DualRemote
                 int shift = (int)Math.Round((1f - entranceTransition.Value) * 10f * GetDpiScale(this));
                 if (content != null) content.Location = new Point(content.Left, -offset + shift);
                 if (thumbHot && !dragging && !IsOverThumb(PointToClient(Cursor.Position))) UpdateThumbState(false);
-                Invalidate();
+                InvalidateScrollbar();
             }
 
             private void GetScrollbarGeometry(out RectangleF track, out RectangleF thumb)

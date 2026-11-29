@@ -1306,6 +1306,7 @@ namespace DualRemote
             private int activeClientHandlers;
             private BoBoCoreInterop.BoBoHostNativeHandle activeHostHandle;
             private long sessionToken;
+            private long lastInputDesktopSyncTicks;
 
             internal int InjectedPacketCount { get { return Volatile.Read(ref injectedPackets); } }
             internal int SasCallCount { get { return Volatile.Read(ref sasCalls); } }
@@ -1611,7 +1612,14 @@ namespace DualRemote
                             int monIdx = ReadInt32LE(payload, 6);
                             EnqueueInputAction(delegate
                             {
-                                BoBoCoreInterop.SyncInputDesktop();
+                                bool isHighFreqPointer = (pkt.Kind == 1 || pkt.Kind == 2 || pkt.Kind == 4);
+                                long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+                                if (!isHighFreqPointer || lastInputDesktopSyncTicks == 0 ||
+                                    ((nowTicks - lastInputDesktopSyncTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency) >= 120.0)
+                                {
+                                    BoBoCoreInterop.SyncInputDesktop();
+                                    lastInputDesktopSyncTicks = nowTicks;
+                                }
                                 BoBoCoreInterop.InjectInput(monIdx, pkt);
                                 Interlocked.Increment(ref injectedPackets);
                             });

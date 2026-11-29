@@ -2367,7 +2367,7 @@ namespace DualRemote
     {
         private readonly object txGate = new object();
         private uint nextDiscreteSeq;
-        private readonly List<KeyValuePair<uint, BoBoInputPacket>> recentDiscrete = new List<KeyValuePair<uint, BoBoInputPacket>>(4);
+        private readonly List<KeyValuePair<uint, BoBoInputPacket>> recentDiscrete = new List<KeyValuePair<uint, BoBoInputPacket>>(8);
 
         private readonly object rxGate = new object();
         private uint maxAppliedDiscreteSeq;
@@ -2382,7 +2382,7 @@ namespace DualRemote
                 {
                     uint seq = ++nextDiscreteSeq;
                     recentDiscrete.Add(new KeyValuePair<uint, BoBoInputPacket>(seq, newDiscrete.Value));
-                    if (recentDiscrete.Count > 3) recentDiscrete.RemoveAt(0);
+                    if (recentDiscrete.Count > 6) recentDiscrete.RemoveAt(0);
                 }
 
                 int dCount = recentDiscrete.Count;

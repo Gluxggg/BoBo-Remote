@@ -2323,7 +2323,8 @@ namespace DualRemote
                     short fdy = (short)Math.Max(-32767, Math.Min(32767, flushRelDy));
                     byte[] discPkt = codec.BuildPacket(flushAbs, absToFlush, fdx != 0 || fdy != 0, fdx, fdy, pkt);
                     SendUdpRaw(uc, cr, BoBoUdpPacketType.Input, discPkt, ep);
-                    if (latestPacketLossPct >= 0.3 || latestRttMs >= 25.0)
+                    bool mustRedundantlyFlush = (pkt.Kind == 3 || pkt.Kind == 5 || pkt.Kind == 6);
+                    if (mustRedundantlyFlush || latestPacketLossPct >= 0.3 || latestRttMs >= 25.0)
                     {
                         // Spaced 10ms redundant copy for burst loss on Wi-Fi / WAN links:
                         // carries seq-deduplicated discrete events and only replays abs if no newer move intervened.
@@ -2505,6 +2506,24 @@ namespace DualRemote
             SendJsonFireAndForget(cmd);
         }
 
+        internal void SendDisconnectLockPreference(bool lockOnDisconnect)
+        {
+            var cmd = new Dictionary<string, object>();
+            cmd["type"] = "LOCK_WORKSTATION";
+            if (lockOnDisconnect) cmd["deferUntilDisconnect"] = true;
+            else cmd["clearDeferredLock"] = true;
+            SendJsonFireAndForget(cmd);
+        }
+
+        internal void SendSyncLockKeys(int lockMask)
+        {
+            if (!connected) return;
+            var cmd = new Dictionary<string, object>();
+            cmd["type"] = "SYNC_LOCK_KEYS";
+            cmd["mask"] = lockMask & 7;
+            SendJsonFireAndForget(cmd);
+        }
+
         internal void SendClipboardText(string text)
         {
             if (string.IsNullOrEmpty(text)) return;
@@ -2520,12 +2539,25 @@ namespace DualRemote
             if (vks == null || vks.Length == 0 || !connected) return;
             for (int i = 0; i < vks.Length; i++)
             {
-                SendInputPacket(new BoBoInputPacket { Kind = 5, Flags = 1, A = (short)vks[i], B = 0 });
+                byte f = (byte)(1 | (IsExtendedVirtualKey(vks[i]) ? 2 : 0));
+                SendInputPacket(new BoBoInputPacket { Kind = 5, Flags = f, A = (short)vks[i], B = 0 });
             }
             for (int i = vks.Length - 1; i >= 0; i--)
             {
-                SendInputPacket(new BoBoInputPacket { Kind = 5, Flags = 0, A = (short)vks[i], B = 0 });
+                byte f = (byte)(IsExtendedVirtualKey(vks[i]) ? 2 : 0);
+                SendInputPacket(new BoBoInputPacket { Kind = 5, Flags = f, A = (short)vks[i], B = 0 });
             }
+        }
+
+        internal static bool IsExtendedVirtualKey(int vk)
+        {
+            int code = vk & 0xFF;
+            if (code >= 0x21 && code <= 0x28) return true; // PageUp..Down
+            return code == 0x5B || code == 0x5C || code == 0x5D // LWin, RWin, Apps
+                || code == 0x2C // PrintScreen
+                || code == 0x2D || code == 0x2E // Insert, Delete
+                || code == 0xA3 || code == 0xA5 // RControl, RMenu
+                || code == 0x90 || code == 0x6F; // NumLock, Divide
         }
 
         internal void SendSas()
@@ -2780,6 +2812,7 @@ namespace DualRemote
                     var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                     EnqueueSend(BoBoPacketType.ControlJson, 0, SerializeJsonPayload(disc), tcs);
                     try { tcs.Task.Wait(250); } catch { }
+                    try { if (tcp != null && tcp.Client != null && tcp.Client.Connected) tcp.Client.Shutdown(SocketShutdown.Send); } catch { }
                 }
             }
             catch { }
