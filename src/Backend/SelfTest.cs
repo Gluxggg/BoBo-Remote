@@ -3526,20 +3526,55 @@ namespace DualRemote
 
             var abrManual = new BoBoAdaptiveBitrateController(false, 49000, 120, 12.0, true);
             int dummyBps, dummyFps;
-            bool singleBpCut = abrManual.OnCongestionBackpressure(out dummyBps, out dummyFps);
-            bool held49AfterSingle = !singleBpCut && abrManual.CurrentBitrateKbps == 49000 && !abrManual.IsCongestionThrottled;
-            abrManual.OnCongestionBackpressure(out dummyBps, out dummyFps);
-            bool thirdBpCut = abrManual.OnCongestionBackpressure(out dummyBps, out dummyFps);
-            bool throttledFlag = abrManual.IsCongestionThrottled && abrManual.CurrentBitrateKbps < 49000;
+            bool held49Before6 = true;
+            for (int hit = 1; hit <= 5; hit++)
+            {
+                if (abrManual.OnCongestionBackpressure(out dummyBps, out dummyFps) ||
+                    abrManual.CurrentBitrateKbps != 49000 ||
+                    abrManual.IsCongestionThrottled)
+                {
+                    held49Before6 = false;
+                }
+            }
+            bool sixthBpCut = abrManual.OnCongestionBackpressure(out dummyBps, out dummyFps);
+            bool throttledFlag = abrManual.IsCongestionThrottled && abrManual.CurrentBitrateKbps < 49000 && abrManual.TargetBitrateKbps == 49000;
 
             var abrWan120 = new BoBoAdaptiveBitrateController(true, 30000, 120, 48.0, false);
             var abrWan144 = new BoBoAdaptiveBitrateController(false, 50000, 144, 65.0, false);
             bool highFpsUnlocked = abrWan120.CurrentFps == 120 && abrWan144.CurrentFps == 144;
 
-            Check("V7.6.11 49M 精准编码反推、手工档位单次背压抗抖动及广域网 120/144 帧解锁",
-                enc49 == 49000 && held49AfterSingle && thirdBpCut && throttledFlag && highFpsUnlocked,
-                "enc49=" + enc49 + " wire49=" + wire49 + " held=" + held49AfterSingle
-                + " cut3=" + thirdBpCut + " thr=" + throttledFlag + " wanFps=" + abrWan120.CurrentFps + "/" + abrWan144.CurrentFps);
+            var abrManual71 = new BoBoAdaptiveBitrateController(false, 71000, 120, 12.0, false);
+            int tmp71Bps, tmp71Fps;
+            for (int bi = 0; bi < 6; bi++) abrManual71.OnCongestionBackpressure(out tmp71Bps, out tmp71Fps);
+            bool target71Preserved = abrManual71.TargetBitrateKbps == 71000;
+
+            bool recursiveLocksOk = true;
+            try
+            {
+                var clientRwField = typeof(BoBoCoreInterop.BoBoClientNativeHandle).GetField(
+                    "rwLock", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                var hostRwField = typeof(BoBoCoreInterop.BoBoHostNativeHandle).GetField(
+                    "rwLock", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                using (var dummyCliLock = new BoBoCoreInterop.BoBoClientNativeHandle(IntPtr.Zero, null, null))
+                using (var dummyHostLock = new BoBoCoreInterop.BoBoHostNativeHandle(IntPtr.Zero, null, null))
+                {
+                    var cliRw = clientRwField != null ? clientRwField.GetValue(dummyCliLock) as System.Threading.ReaderWriterLockSlim : null;
+                    var hostRw = hostRwField != null ? hostRwField.GetValue(dummyHostLock) as System.Threading.ReaderWriterLockSlim : null;
+                    recursiveLocksOk = cliRw != null && hostRw != null
+                        && cliRw.RecursionPolicy == System.Threading.LockRecursionPolicy.SupportsRecursion
+                        && hostRw.RecursionPolicy == System.Threading.LockRecursionPolicy.SupportsRecursion;
+                }
+            }
+            catch
+            {
+                recursiveLocksOk = false;
+            }
+
+            Check("V7.6.11 49M 精准编码反推、手工档位连续背压抗抖动、71M 目标留存、递归读锁及广域网 120/144 帧解锁",
+                enc49 == 49000 && held49Before6 && sixthBpCut && throttledFlag && highFpsUnlocked && target71Preserved && recursiveLocksOk,
+                "enc49=" + enc49 + " wire49=" + wire49 + " held=" + held49Before6
+                + " cut6=" + sixthBpCut + " thr=" + throttledFlag + " tgt71=" + target71Preserved
+                + " recLock=" + recursiveLocksOk + " wanFps=" + abrWan120.CurrentFps + "/" + abrWan144.CurrentFps);
 
             // 2. Relay scheduler UDP telemetry parsing, saturation/drop penalty & control center menus
             string healthyJson = "{\"ok\":true,\"accepting\":true,\"load\":0.15,\"cpuPct\":10,\"activeSessions\":2,\"maxSessions\":20,\"activeUdpSessions\":2,\"maxUdpSessions\":40,\"bandwidthMbps\":12.5,\"udpBandwidthMbps\":10.2,\"maxBandwidthMbps\":200,\"udpDroppedPackets\":0,\"region\":\"cn-a\"}";
@@ -3568,7 +3603,7 @@ namespace DualRemote
             List<CcMenuItem> dispSub = (dispMenu != null && dispMenu.SubmenuBuilder != null) ? dispMenu.SubmenuBuilder() : new List<CcMenuItem>();
             List<CcMenuItem> qualSub = (qualMenu != null && qualMenu.SubmenuBuilder != null) ? qualMenu.SubmenuBuilder() : new List<CcMenuItem>();
             List<CcMenuItem> fileSub = (fileMenu != null && fileMenu.SubmenuBuilder != null) ? fileMenu.SubmenuBuilder() : new List<CcMenuItem>();
-            bool ccMenusClean = qualSub.Any(x => x.Text == "真彩增强 (H.265)")
+            bool ccMenusClean = qualSub.Any(x => x.Text == "高效画质 (H.265)")
                 && qualSub.Any(x => x.Text == "标准兼容 (H.264)")
                 && !qualSub.Any(x => x.Text == "HDR")
                 && !dispSub.Any(x => !string.IsNullOrEmpty(x.Text) && x.Text.StartsWith("缩放 100%", StringComparison.Ordinal))
@@ -3580,10 +3615,23 @@ namespace DualRemote
                 TargetBitrateKbps = 49000, EncoderBitrateKbps = 34000, MeasuredRecvKbps = 33000, BandwidthLimited = true
             });
 
-            Check("V7.6.11 中转 UDP 占满/丢包降分迁移 + 浮窗去无效选项 + HUD 带宽受限提示",
+            BoBoRelayScheduler.ResetDropHistoryForTest();
+            var rWin = new BoBoCustomRelay { Id = "win-drop", Host = "127.0.0.1", Port = 49814, Weight = 100 };
+            var sWin0 = new BoBoRelayProbeSnapshot { Relay = rWin, Reachable = true, RttMs = 20.0, HasServerLoad = true, ServerLoad = 0.20, Accepting = true, ActiveSessions = 2, MaxSessions = 20, ActiveUdpSessions = 2, MaxUdpSessions = 40, UdpDroppedPackets = 500 };
+            long winT0 = DateTime.UtcNow.Ticks;
+            double winScore0 = BoBoRelayScheduler.ComputeScore(rWin, sWin0, BoBoRelaySelectionMode.DynamicLoadBalanced, winT0);
+            double winScoreIdle = BoBoRelayScheduler.ComputeScore(rWin, sWin0, BoBoRelaySelectionMode.DynamicLoadBalanced, winT0 + TimeSpan.FromSeconds(15).Ticks);
+            var sWinDrop = new BoBoRelayProbeSnapshot { Relay = rWin, Reachable = true, RttMs = 20.0, HasServerLoad = true, ServerLoad = 0.20, Accepting = true, ActiveSessions = 2, MaxSessions = 20, ActiveUdpSessions = 2, MaxUdpSessions = 40, UdpDroppedPackets = 520 };
+            double winScoreDrop = BoBoRelayScheduler.ComputeScore(rWin, sWinDrop, BoBoRelaySelectionMode.DynamicLoadBalanced, winT0 + TimeSpan.FromSeconds(30).Ticks);
+            double winScoreRecover = BoBoRelayScheduler.ComputeScore(rWin, sWinDrop, BoBoRelaySelectionMode.DynamicLoadBalanced, winT0 + TimeSpan.FromSeconds(45).Ticks);
+            bool relayWindowDeltaOk = Math.Abs(winScoreIdle - winScore0) < 0.001
+                && winScoreDrop > winScore0 + 100.0
+                && Math.Abs(winScoreRecover - winScore0) < 0.001;
+
+            Check("V7.6.11 中转 UDP 占满/时间窗丢包增量降分迁移 + 浮窗去无效选项 + HUD 带宽受限提示",
                 parsedH && parsedC && actUdpC == 40 && dropC == 18 && sC.Score > sH.Score + 1500.0 && migrateUdp
-                && ccMenusClean && hudLimitedLine.IndexOf("(带宽受限)", StringComparison.Ordinal) >= 0,
-                "scoreH=" + sH.Score + " scoreC=" + sC.Score + " mig=" + migrateUdp + " cc=" + ccMenusClean);
+                && ccMenusClean && hudLimitedLine.IndexOf("(带宽受限)", StringComparison.Ordinal) >= 0 && relayWindowDeltaOk,
+                "scoreH=" + sH.Score + " scoreC=" + sC.Score + " mig=" + migrateUdp + " cc=" + ccMenusClean + " winDelta=" + relayWindowDeltaOk);
 
             // 3. Pinned identity conflict rejection + Chunked file resume & idempotent dedup
             string dir = Path.Combine(Path.GetTempPath(), "BoBoV7611-Test-" + Guid.NewGuid().ToString("N"));
@@ -3675,7 +3723,29 @@ namespace DualRemote
                         + " match=" + contentMatches
                         + " dedup=" + (dedupProg.Completed && dedupProg.Resumed && string.Equals(dedupProg.SavedPath, savedResumeFile, StringComparison.OrdinalIgnoreCase)));
 
-                    // 4. Bidirectional pull: remote directory browse, protected credential-dir block, pinned identity rejection & interrupted pull resume
+                    // 4. Shared-root scoping, independent read/write revocation, 100%-part pull recovery & SESSION_ENDED disconnect policy
+                    BoBoRemoteDirListing listUnshared = BoBoStreamClient.ListRemoteDirectoryAsync(
+                        "127.0.0.1", portA, dir, cId, System.Threading.CancellationToken.None, hA.NodeId, hA.CertThumbprint).GetAwaiter().GetResult();
+                    BoBoFileTransferProgress pullUnshared = BoBoStreamClient.PullFileAsync(
+                        "127.0.0.1", portA, srcFile, pullSaveDir, cId, null, System.Threading.CancellationToken.None,
+                        hA.NodeId, hA.CertThumbprint, "tidunshared01").GetAwaiter().GetResult();
+
+                    srvA.AddSharedFileRoot(dir);
+
+                    srvA.AllowRemoteFileRead = false;
+                    BoBoRemoteDirListing listReadOff = BoBoStreamClient.ListRemoteDirectoryAsync(
+                        "127.0.0.1", portA, dir, cId, System.Threading.CancellationToken.None, hA.NodeId, hA.CertThumbprint).GetAwaiter().GetResult();
+                    BoBoFileTransferProgress pullReadOff = BoBoStreamClient.PullFileAsync(
+                        "127.0.0.1", portA, srcFile, pullSaveDir, cId, null, System.Threading.CancellationToken.None,
+                        hA.NodeId, hA.CertThumbprint, "tidreadoff01").GetAwaiter().GetResult();
+                    srvA.AllowRemoteFileRead = true;
+
+                    srvA.AllowRemoteFileWrite = false;
+                    BoBoFileTransferProgress sendWriteOff = BoBoStreamClient.SendFileAsync(
+                        "127.0.0.1", portA, srcFile, cId, null, System.Threading.CancellationToken.None,
+                        hA.NodeId, hA.CertThumbprint, "tidwriteoff01").GetAwaiter().GetResult();
+                    srvA.AllowRemoteFileWrite = true;
+
                     BoBoRemoteDirListing listOk = BoBoStreamClient.ListRemoteDirectoryAsync(
                         "127.0.0.1", portA, dir, cId, System.Threading.CancellationToken.None, hA.NodeId, hA.CertThumbprint).GetAwaiter().GetResult();
                     BoBoRemoteDirListing listProtected = BoBoStreamClient.ListRemoteDirectoryAsync(
@@ -3703,6 +3773,26 @@ namespace DualRemote
                         hA.NodeId, hA.CertThumbprint, tidPull).GetAwaiter().GetResult();
                     savedPulledFile = resumedPull.SavedPath;
 
+                    // 100%-complete .part before FILE_PULL_DONE recovery via persisted .meta
+                    string srcShaHex = BoBoHostServer.ComputeFileSha256Hex(srcFile);
+                    string tidFull100 = BoBoStreamClient.ComputeDeterministicTransferId(hA.NodeId, srcFile, rawData.Length, new FileInfo(srcFile).LastWriteTimeUtc.Ticks);
+                    string fullPart100 = Path.Combine(pullSaveDir, ".bobo-pull-full100-" + Guid.NewGuid().ToString("N") + ".part");
+                    File.WriteAllBytes(fullPart100, rawData);
+                    File.WriteAllLines(BoBoStreamClient.GetPullMetaFilePath(pullSaveDir, tidFull100), new string[]
+                    {
+                        srcFile,
+                        rawData.Length.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                        srcShaHex,
+                        fullPart100
+                    }, new UTF8Encoding(false));
+                    BoBoFileTransferProgress full100Pull = BoBoStreamClient.PullFileAsync(
+                        "127.0.0.1", portA, srcFile, pullSaveDir, cId, null, System.Threading.CancellationToken.None,
+                        hA.NodeId, hA.CertThumbprint, tidFull100).GetAwaiter().GetResult();
+                    bool full100Recovered = full100Pull.Completed && full100Pull.Resumed
+                        && !string.IsNullOrEmpty(full100Pull.SavedPath) && File.Exists(full100Pull.SavedPath)
+                        && File.ReadAllBytes(full100Pull.SavedPath).SequenceEqual(rawData);
+                    try { if (!string.IsNullOrEmpty(full100Pull.SavedPath) && File.Exists(full100Pull.SavedPath)) File.Delete(full100Pull.SavedPath); } catch { }
+
                     string pfxAttempt = Path.Combine(hA.StoreDirectory, "node.pfx");
                     BoBoFileTransferProgress pullProtected = BoBoStreamClient.PullFileAsync(
                         "127.0.0.1", portA, pfxAttempt, pullSaveDir, cId, null, System.Threading.CancellationToken.None,
@@ -3718,13 +3808,71 @@ namespace DualRemote
                     bool foundSampleEntry = listOk.Ok && listOk.Entries != null
                         && listOk.Entries.Any(x => !x.IsDirectory && string.Equals(x.FullPath, Path.GetFullPath(srcFile), StringComparison.OrdinalIgnoreCase));
 
-                    Check("V7.6.11 会话内双向目录浏览/密钥目录隔离、取回文件身份防窜与断点续传",
-                        foundSampleEntry && !listProtected.Ok && !listMismatch.Ok && listMismatch.IdentityConflict
-                        && resumedPull.Completed && resumedPull.Resumed && pullMatches
-                        && !pullProtected.Completed && !pullConflict.Completed && pullConflict.IdentityConflict,
-                        "list=" + foundSampleEntry + " protList=" + !listProtected.Ok + " misList=" + listMismatch.IdentityConflict
+                    bool sessionEndedNoAutoOk = false;
+                    bool hostDisabledRejected = false;
+                    using (var discEvt = new System.Threading.ManualResetEventSlim(false))
+                    using (var discCts = new System.Threading.CancellationTokenSource())
+                    using (var cliEnd = new BoBoStreamClient(cId))
+                    {
+                        cliEnd.Disconnected += delegate { discEvt.Set(); };
+                        var connEnd = cliEnd.ConnectAndStartStreamAsync(
+                            new BoBoStreamStartOptions
+                            {
+                                Host = "127.0.0.1",
+                                Port = portA,
+                                Width = 640,
+                                Height = 360,
+                                Fps = 30,
+                                BitrateKbps = 4000,
+                                ExpectedHostNodeId = hA.NodeId,
+                                ExpectedHostThumbprint = hA.CertThumbprint
+                            },
+                            null, discCts.Token).GetAwaiter().GetResult();
+                        if (connEnd.Item1)
+                        {
+                            System.Threading.Thread.Sleep(60);
+                            srvA.DisconnectAllActiveStreams("主机主动断开测试", "HOST_USER_DISCONNECT");
+                            bool gotDisc = discEvt.Wait(3000);
+                            sessionEndedNoAutoOk = gotDisc
+                                && !cliEnd.LastDisconnectAllowsAutoReconnect
+                                && string.Equals(cliEnd.LastDisconnectCode, "HOST_USER_DISCONNECT", StringComparison.Ordinal);
+                        }
+                    }
+
+                    srvA.AllowIncomingControl = false;
+                    using (var disCts = new System.Threading.CancellationTokenSource())
+                    using (var cliDis = new BoBoStreamClient(cId))
+                    {
+                        var disRes = cliDis.ConnectAndStartStreamAsync(
+                            new BoBoStreamStartOptions
+                            {
+                                Host = "127.0.0.1",
+                                Port = portA,
+                                Width = 640,
+                                Height = 360,
+                                Fps = 30,
+                                BitrateKbps = 4000,
+                                ExpectedHostNodeId = hA.NodeId,
+                                ExpectedHostThumbprint = hA.CertThumbprint
+                            },
+                            null, disCts.Token).GetAwaiter().GetResult();
+                        hostDisabledRejected = !disRes.Item1 && string.Equals(disRes.Item2, "HOST_DISABLED", StringComparison.Ordinal);
+                    }
+                    srvA.AllowIncomingControl = true;
+
+                    Check("V7.6.11 会话内共享范围隔离、读写独立撤销、100%分片续传收尾及主动断开/禁用拦截",
+                        !listUnshared.Ok && !pullUnshared.Completed
+                        && !listReadOff.Ok && !pullReadOff.Completed && !sendWriteOff.Completed
+                        && foundSampleEntry && !listProtected.Ok && !listMismatch.Ok && listMismatch.IdentityConflict
+                        && resumedPull.Completed && resumedPull.Resumed && pullMatches && full100Recovered
+                        && !pullProtected.Completed && !pullConflict.Completed && pullConflict.IdentityConflict
+                        && sessionEndedNoAutoOk && hostDisabledRejected,
+                        "unsh=" + (!listUnshared.Ok && !pullUnshared.Completed)
+                        + " rwOff=" + (!listReadOff.Ok && !pullReadOff.Completed && !sendWriteOff.Completed)
+                        + " list=" + foundSampleEntry + " protList=" + !listProtected.Ok + " misList=" + listMismatch.IdentityConflict
                         + " pull=" + resumedPull.Completed + "/" + resumedPull.Resumed + " match=" + pullMatches
-                        + " protPull=" + !pullProtected.Completed + " confPull=" + pullConflict.IdentityConflict);
+                        + " full100=" + full100Recovered
+                        + " sessEnd=" + sessionEndedNoAutoOk + " hostDis=" + hostDisabledRejected);
                 }
             }
             finally

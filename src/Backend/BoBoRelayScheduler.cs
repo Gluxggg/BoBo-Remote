@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -183,6 +184,79 @@ namespace DualRemote
             }
         }
 
+        private sealed class RelayDropSample
+        {
+            internal long LastDrops;
+            internal long LastSampleUtcTicks;
+            internal long RecentDeltaDrops;
+        }
+
+        private static readonly ConcurrentDictionary<string, RelayDropSample> dropHistory =
+            new ConcurrentDictionary<string, RelayDropSample>(StringComparer.OrdinalIgnoreCase);
+
+        internal static void ResetDropHistoryForTest()
+        {
+            dropHistory.Clear();
+        }
+
+        private static long ComputeRecentDropDelta(BoBoCustomRelay relay, BoBoRelayProbeSnapshot snap, long nowUtcTicks)
+        {
+            string key = (relay != null && !string.IsNullOrEmpty(relay.Id))
+                ? relay.Id
+                : (relay != null ? relay.EndpointText : "");
+            if (string.IsNullOrEmpty(key)) return 0L;
+
+            long curDrops = Math.Max(0L, snap.UdpDroppedPackets);
+            RelayDropSample prev;
+            if (!dropHistory.TryGetValue(key, out prev) || prev == null)
+            {
+                dropHistory[key] = new RelayDropSample
+                {
+                    LastDrops = curDrops,
+                    LastSampleUtcTicks = nowUtcTicks,
+                    RecentDeltaDrops = 0L
+                };
+                return 0L;
+            }
+
+            long elapsedTicks = nowUtcTicks - prev.LastSampleUtcTicks;
+            if (elapsedTicks < 0 || elapsedTicks > TimeSpan.FromSeconds(180).Ticks || curDrops < prev.LastDrops)
+            {
+                dropHistory[key] = new RelayDropSample
+                {
+                    LastDrops = curDrops,
+                    LastSampleUtcTicks = nowUtcTicks,
+                    RecentDeltaDrops = 0L
+                };
+                return 0L;
+            }
+
+            long delta = curDrops - prev.LastDrops;
+            if (delta > 0)
+            {
+                dropHistory[key] = new RelayDropSample
+                {
+                    LastDrops = curDrops,
+                    LastSampleUtcTicks = nowUtcTicks,
+                    RecentDeltaDrops = delta
+                };
+                return delta;
+            }
+
+            if (elapsedTicks < TimeSpan.FromSeconds(10).Ticks)
+            {
+                return prev.RecentDeltaDrops;
+            }
+
+            dropHistory[key] = new RelayDropSample
+            {
+                LastDrops = curDrops,
+                LastSampleUtcTicks = nowUtcTicks,
+                RecentDeltaDrops = 0L
+            };
+            return 0L;
+        }
+
         internal static double ComputeScore(
             BoBoCustomRelay relay,
             BoBoRelayProbeSnapshot snap,
@@ -213,8 +287,9 @@ namespace DualRemote
                 : 0.0;
             double l = snap.HasServerLoad ? Math.Max(Clamp01(snap.ServerLoad), udpRatio) : 0.25;
             double loadPenalty = (l * 60.0) + (l > 0.70 ? (l - 0.70) * 400.0 : 0.0);
-            double udpDropPenalty = snap.UdpDroppedPackets > 0
-                ? Math.Min(600.0, 40.0 + snap.UdpDroppedPackets * 5.0)
+            long recentDropDelta = ComputeRecentDropDelta(relay, snap, nowUtcTicks);
+            double udpDropPenalty = recentDropDelta > 0
+                ? Math.Min(600.0, 40.0 + recentDropDelta * 5.0)
                 : 0.0;
             bool saturated = !snap.Accepting
                 || (snap.HasServerLoad && l >= 0.98)

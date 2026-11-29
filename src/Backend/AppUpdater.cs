@@ -67,7 +67,7 @@ namespace DualRemote
         internal const string FullSetupAssetName = "BoBoRemote-Setup-x64.exe";
         internal const string Sha256SumsAssetName = "SHA256SUMS.txt";
         internal const string VersionResourceName = "DualRemote.app-version.txt";
-        internal const string FallbackVersion = "7.6.11";
+        internal const string FallbackVersion = "7.6.12";
 
         /// <summary>当前内嵌架构指纹；与发布流水线写入 SHA256SUMS.txt 的 # engines= 对齐。从 V5 升级至 V6 时强制走完整安装包以彻底清理旧外置引擎。</summary>
         internal const string CurrentEnginesStamp = "bobo-v6-allinone-inproc";
@@ -827,11 +827,46 @@ namespace DualRemote
                     }
                 }
 
-                CopyTreeWithRetry(fullSource, fullTarget);
-                UpdateUninstallDisplayVersion(fullTarget, version);
+                string rollbackDir = Path.Combine(UpdatesCacheRoot, ".rollback-" + Guid.NewGuid().ToString("N"));
+                var newlyAddedPaths = new List<string>();
+                BackupTargetFilesForRollback(fullSource, fullTarget, rollbackDir, newlyAddedPaths);
+
+                try
+                {
+                    CopyTreeWithRetry(fullSource, fullTarget);
+                }
+                catch
+                {
+                    RestoreRollbackBackup(rollbackDir, fullTarget, newlyAddedPaths);
+                    TryDeleteDirectoryQuietly(rollbackDir);
+                    return 5;
+                }
 
                 if (File.Exists(launchedExe))
                 {
+                    if (!RunSmokeCheck(launchedExe, fullTarget, 5000))
+                    {
+                        RestoreRollbackBackup(rollbackDir, fullTarget, newlyAddedPaths);
+                        TryDeleteDirectoryQuietly(rollbackDir);
+                        try
+                        {
+                            if (File.Exists(launchedExe))
+                            {
+                                var revPsi = new ProcessStartInfo(launchedExe)
+                                {
+                                    WorkingDirectory = fullTarget,
+                                    UseShellExecute = true
+                                };
+                                using (Process p = Process.Start(revPsi)) { }
+                            }
+                        }
+                        catch { }
+                        return 6;
+                    }
+
+                    UpdateUninstallDisplayVersion(fullTarget, version);
+                    TryDeleteDirectoryQuietly(rollbackDir);
+
                     string upgReason;
                     if (svcInstalled && BoBoSystemService.NeedsServiceUpgradeOrMigration(out upgReason))
                     {
@@ -876,12 +911,117 @@ namespace DualRemote
                         if (proc != null) proc.Dispose();
                     }
                 }
+                else
+                {
+                    TryDeleteDirectoryQuietly(rollbackDir);
+                }
                 return 0;
             }
             catch
             {
                 return 5;
             }
+        }
+
+        private static bool RunSmokeCheck(string exePath, string workDir, int timeoutMs)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(exePath, "--smoke-check")
+                {
+                    WorkingDirectory = workDir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    WindowStyle = ProcessWindowStyle.Hidden
+                };
+                using (Process p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    if (!p.WaitForExit(Math.Max(1500, timeoutMs)))
+                    {
+                        try { p.Kill(); } catch { }
+                        return false;
+                    }
+                    return p.ExitCode == 0;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void BackupTargetFilesForRollback(string srcRoot, string dstRoot, string backupRoot, List<string> newlyAddedPaths)
+        {
+            foreach (string srcFile in Directory.GetFiles(srcRoot))
+            {
+                string name = Path.GetFileName(srcFile);
+                string dstFile = Path.Combine(dstRoot, name);
+                if (File.Exists(dstFile))
+                {
+                    Directory.CreateDirectory(backupRoot);
+                    CopyFileWithRetry(dstFile, Path.Combine(backupRoot, name));
+                }
+                else if (newlyAddedPaths != null)
+                {
+                    newlyAddedPaths.Add(dstFile);
+                }
+            }
+            foreach (string srcSub in Directory.GetDirectories(srcRoot))
+            {
+                string name = Path.GetFileName(srcSub);
+                string dstSub = Path.Combine(dstRoot, name);
+                string bakSub = Path.Combine(backupRoot, name);
+                if (Directory.Exists(dstSub))
+                {
+                    BackupTargetFilesForRollback(srcSub, dstSub, bakSub, newlyAddedPaths);
+                }
+                else
+                {
+                    CollectSrcRelativeFiles(srcSub, dstSub, newlyAddedPaths);
+                }
+            }
+        }
+
+        private static void CollectSrcRelativeFiles(string srcDir, string dstDir, List<string> newlyAddedPaths)
+        {
+            if (newlyAddedPaths == null) return;
+            foreach (string file in Directory.GetFiles(srcDir))
+            {
+                newlyAddedPaths.Add(Path.Combine(dstDir, Path.GetFileName(file)));
+            }
+            foreach (string sub in Directory.GetDirectories(srcDir))
+            {
+                CollectSrcRelativeFiles(sub, Path.Combine(dstDir, Path.GetFileName(sub)), newlyAddedPaths);
+            }
+        }
+
+        private static void RestoreRollbackBackup(string backupRoot, string dstRoot, List<string> newlyAddedPaths)
+        {
+            try
+            {
+                if (newlyAddedPaths != null)
+                {
+                    for (int i = 0; i < newlyAddedPaths.Count; i++)
+                    {
+                        try { if (File.Exists(newlyAddedPaths[i])) File.Delete(newlyAddedPaths[i]); } catch { }
+                    }
+                }
+                if (Directory.Exists(backupRoot))
+                {
+                    CopyTreeWithRetry(backupRoot, dstRoot);
+                }
+            }
+            catch { }
+        }
+
+        private static void TryDeleteDirectoryQuietly(string dir)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir)) Directory.Delete(dir, true);
+            }
+            catch { }
         }
 
         private static bool TryRunElevatedServiceSwitch(string exePath, string switchArg, int timeoutMs)

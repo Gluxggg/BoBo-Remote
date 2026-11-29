@@ -15,7 +15,9 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <map>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -48,8 +50,7 @@ private:
     std::mutex startMutex_;
     std::condition_variable startCv_;
     bool startReady_ = false;
-    bool originalMuteSaved_ = false;
-    BOOL originalMuteState_ = FALSE;
+    std::map<std::wstring, BOOL> savedDeviceMuteStates_;
     std::mutex muteMutex_;
 
     BoBoAudioFrameCallback callback_ = nullptr;

@@ -568,22 +568,26 @@ void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrate
     v.ulVal = static_cast<ULONG>(vbvBytes);
     api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
-    // Align MaxQP ceiling & QualityVsSpeed with quality tiers so Original/Ultra presets produce visibly sharper text.
-    uint32_t maxQp = 42u;
-    uint32_t qvs = 35u;
-    if (bitrateKbps >= 45000u) {
-        maxQp = 24u;
-        qvs = (bitrateKbps <= 100000u) ? 75u : 45u;
+    // Align MinQP / MaxQP & QualityVsSpeed with quality tiers so Original/Ultra/HD produce distinct clarity.
+    uint32_t minQp = 24u;
+    uint32_t maxQp = 38u;
+    uint32_t qvs = 40u;
+    if (bitrateKbps >= 50000u) {
+        minQp = 8u;
+        maxQp = 18u;
+        qvs = 85u;
     } else if (bitrateKbps >= 28000u) {
-        maxQp = 27u;
+        minQp = 14u;
+        maxQp = 25u;
         qvs = 70u;
-    } else if (bitrateKbps >= 16000u) {
+    } else if (bitrateKbps >= 14000u) {
+        minQp = 20u;
         maxQp = 32u;
         qvs = 55u;
-    } else if (bitrateKbps >= 8000u) {
-        maxQp = 36u;
-        qvs = 45u;
     }
+    v.vt = VT_UI4;
+    v.ulVal = minQp;
+    api->SetValue(&CODECAPI_AVEncVideoMinQP, &v);
     v.ulVal = maxQp;
     api->SetValue(&CODECAPI_AVEncVideoMaxQP, &v);
     v.ulVal = qvs;

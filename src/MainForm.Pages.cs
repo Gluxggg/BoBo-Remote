@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.IO;
@@ -756,6 +757,30 @@ namespace DualRemote
                     ApplyHostSnapshotToUi();
                 }));
 
+            AddGroupedSettingRow(list, true, Theme.Glyph.CloudDownload, "允许远程读取共享文件",
+                "允许已授权主控端浏览共享目录并拉取文件",
+                PreferenceToggle("允许远程读取共享文件", allowRemoteFileRead, delegate(bool value)
+                {
+                    allowRemoteFileRead = value;
+                    if (boboHostServer != null) boboHostServer.AllowRemoteFileRead = value;
+                }));
+
+            AddGroupedSettingRow(list, true, Theme.Glyph.Send, "允许接收远程文件",
+                "允许已授权主控端向本机「下载\\BoBoRemote」发送文件",
+                PreferenceToggle("允许接收远程文件", allowRemoteFileWrite, delegate(bool value)
+                {
+                    allowRemoteFileWrite = value;
+                    if (boboHostServer != null) boboHostServer.AllowRemoteFileWrite = value;
+                }));
+
+            AddGroupedSettingRow(list, true, Theme.Glyph.Folder, "允许浏览全部本地磁盘",
+                "关闭时仅共享「桌面 / 下载 / 文档」目录（更安全）",
+                PreferenceToggle("允许浏览全部本地磁盘", allowFullDriveBrowse, delegate(bool value)
+                {
+                    allowFullDriveBrowse = value;
+                    if (boboHostServer != null) boboHostServer.AllowFullDriveBrowse = value;
+                }));
+
             AddGroupedSettingRow(list, true, Theme.Glyph.Key, "本机设备码：" + BoBoIdentityStore.Default.FormattedDeviceCode,
                 "管理本机已授权的远控设备名单",
                 BuildEngineActionRow(true, "管理授权", delegate { ShowAuthorizedPeersDialog(); }), 186);
@@ -1006,12 +1031,19 @@ namespace DualRemote
 
         private void ShowHostStatusPopover()
         {
-            var menu = CreateCleanPopupMenu();
+            var menu = CreateCleanPopupMenu(false);
             bool serverUp = boboHostServer != null && boboHostServer.IsRunning;
             string hostState = (serverUp && boboHostServer.AllowIncomingControl)
                 ? ("被控就绪 · 端口 " + boboHostServer.ListeningPort)
                 : (serverUp ? "已暂停被控" : "被控服务未启动");
-            var header = new ToolStripMenuItem("本机：" + Environment.MachineName + "  (" + hostState + ")") { Enabled = false };
+            int vertPad = (int)Math.Round(5 * Theme.GetDpiScale());
+            int horizPad = (int)Math.Round(10 * Theme.GetDpiScale());
+            var header = new ToolStripMenuItem("本机：" + Environment.MachineName + "  (" + hostState + ")")
+            {
+                Enabled = false,
+                ShowShortcutKeys = false,
+                Padding = new Padding(horizPad, vertPad, horizPad, vertPad)
+            };
             menu.Items.Add(header);
             menu.Items.Add(new ToolStripSeparator());
 
@@ -1020,10 +1052,10 @@ namespace DualRemote
             string ts = string.IsNullOrEmpty(hostSnapshot.TailscaleIpv4) ? "未登录" : hostSnapshot.TailscaleIpv4;
             string v6 = string.IsNullOrEmpty(hostSnapshot.PublicIpv6) ? "无公网 IPv6" : ShortenIpv6(hostSnapshot.PublicIpv6);
 
-            AddPopupItem(menu, "复制本机 BoBo 设备码：" + code, delegate { CopyHostAddress("本机 BoBo 设备码", code); }, Theme.Glyph.Copy);
-            AddPopupItem(menu, "复制局域网 IP：" + lan, delegate { CopyHostAddress("局域网 IP", hostSnapshot.LanIpv4); }, Theme.Glyph.Copy);
-            AddPopupItem(menu, "复制 Tailscale IP：" + ts, delegate { CopyHostAddress("Tailscale IP", hostSnapshot.TailscaleIpv4); }, Theme.Glyph.Copy);
-            AddPopupItem(menu, "复制公网 IPv6：" + v6, delegate { CopyHostAddress("公网 IPv6", hostSnapshot.PublicIpv6); }, Theme.Glyph.Copy);
+            AddPopupItem(menu, "复制本机 BoBo 设备码：" + code, delegate { CopyHostAddress("本机 BoBo 设备码", code); }, Theme.Glyph.None);
+            AddPopupItem(menu, "复制局域网 IP：" + lan, delegate { CopyHostAddress("局域网 IP", hostSnapshot.LanIpv4); }, Theme.Glyph.None);
+            AddPopupItem(menu, "复制 Tailscale IP：" + ts, delegate { CopyHostAddress("Tailscale IP", hostSnapshot.TailscaleIpv4); }, Theme.Glyph.None);
+            AddPopupItem(menu, "复制公网 IPv6：" + v6, delegate { CopyHostAddress("公网 IPv6", hostSnapshot.PublicIpv6); }, Theme.Glyph.None);
             menu.Items.Add(new ToolStripSeparator());
 
             EmbeddedTailnetSnapshot emb = BoBoEmbeddedTailnet.Default.LatestSnapshot;
@@ -1031,14 +1063,14 @@ namespace DualRemote
             if (embRunning)
             {
                 AddPopupItem(menu, "退出内置跨网账号（" + (string.IsNullOrEmpty(emb.DisplayName) ? emb.SelfIp4 : emb.DisplayName) + "）",
-                    delegate { var _ = CancelOrLogoutEmbeddedTailnetAsync(); }, Theme.Glyph.Exit);
+                    delegate { var _ = CancelOrLogoutEmbeddedTailnetAsync(); }, Theme.Glyph.None);
             }
             else
             {
                 AddPopupItem(menu, "登录内置跨网账号（Tailscale）",
-                    delegate { var _ = HandleCrossNetCardClickAsync(); }, Theme.Glyph.Globe);
+                    delegate { var _ = HandleCrossNetCardClickAsync(); }, Theme.Glyph.None);
             }
-            AddPopupItem(menu, "前往「开始协助」生成 4 位配对码", delegate { ShowPage(AssistPage); }, Theme.Glyph.Key);
+            AddPopupItem(menu, "前往「开始协助」生成 4 位配对码", delegate { ShowPage(AssistPage); }, Theme.Glyph.None);
 
             int menuW = Math.Max(DevicePixels(270), menu.PreferredSize.Width);
             Point pt = topStatusBtn.PointToScreen(new Point(topStatusBtn.Width - menuW, topStatusBtn.Height + DevicePixels(6)));
@@ -1046,12 +1078,30 @@ namespace DualRemote
         }
 
         private static readonly Font PopupMenuFont = Theme.GetFont(Theme.TextSize.Label);
+        private static readonly Dictionary<int, Bitmap> MenuIconPlaceholders = new Dictionary<int, Bitmap>();
 
-        private ContextMenuStrip CreateCleanPopupMenu()
+        private static Bitmap GetMenuPlaceholderIcon(int sizePx)
         {
+            lock (MenuIconPlaceholders)
+            {
+                Bitmap bmp;
+                if (!MenuIconPlaceholders.TryGetValue(sizePx, out bmp) || bmp == null)
+                {
+                    bmp = new Bitmap(sizePx, sizePx, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                    MenuIconPlaceholders[sizePx] = bmp;
+                }
+                return bmp;
+            }
+        }
+
+        private ContextMenuStrip CreateCleanPopupMenu(bool showIcons = true)
+        {
+            int icoPx = Math.Max(16, (int)Math.Round(16 * Theme.GetDpiScale()));
             var menu = new ContextMenuStrip
             {
-                ShowImageMargin = false,
+                ShowImageMargin = showIcons,
+                ShowCheckMargin = false,
+                ImageScalingSize = new Size(icoPx, icoPx),
                 BackColor = Theme.Paper,
                 ForeColor = Theme.Ink,
                 Font = PopupMenuFont,
@@ -1080,15 +1130,25 @@ namespace DualRemote
         private static void AddPopupItem(ContextMenuStrip menu, string text, EventHandler click,
             Theme.Glyph glyph = Theme.Glyph.None, bool danger = false)
         {
-            int leftPad = (int)Math.Round(30 * Theme.GetDpiScale());
-            int vertPad = (int)Math.Round(6 * Theme.GetDpiScale());
-            int rightPad = (int)Math.Round(14 * Theme.GetDpiScale());
+            float scale = Theme.GetDpiScale();
+            int icoPx = Math.Max(16, (int)Math.Round(16 * scale));
+            int leftPad = (menu != null && menu.ShowImageMargin)
+                ? (int)Math.Round(4 * scale)
+                : (int)Math.Round(10 * scale);
+            int vertPad = (int)Math.Round(6 * scale);
+            int rightPad = (int)Math.Round(14 * scale);
             var item = new ToolStripMenuItem(text)
             {
+                ShowShortcutKeys = false,
                 Padding = new Padding(leftPad, vertPad, rightPad, vertPad),
                 ForeColor = danger ? Theme.Alert : Theme.Ink,
                 Tag = glyph
             };
+            if (menu != null && menu.ShowImageMargin && glyph != Theme.Glyph.None)
+            {
+                item.Image = GetMenuPlaceholderIcon(icoPx);
+                item.ImageScaling = ToolStripItemImageScaling.None;
+            }
             item.Click += click;
             menu.Items.Add(item);
         }
@@ -1103,6 +1163,12 @@ namespace DualRemote
                     e.Graphics.DrawRectangle(pen, 0, 0, e.AffectedBounds.Width - 1, e.AffectedBounds.Height - 1);
             }
 
+            protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
+            {
+                using (var b = new SolidBrush(Theme.Paper))
+                    e.Graphics.FillRectangle(b, e.AffectedBounds);
+            }
+
             protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
             {
                 var rect = new Rectangle(4, 1, e.Item.Width - 8, e.Item.Height - 2);
@@ -1112,29 +1178,29 @@ namespace DualRemote
                     using (var b = new SolidBrush(Theme.Paper)) e.Graphics.FillRectangle(b, e.Item.ContentRectangle);
             }
 
+            protected override void OnRenderItemImage(ToolStripItemImageRenderEventArgs e)
+            {
+                if (!(e.Item.Tag is Theme.Glyph)) return;
+                var glyph = (Theme.Glyph)e.Item.Tag;
+                if (glyph == Theme.Glyph.None) return;
+                float scale = Math.Max(1f, e.Graphics.DpiX / 96f);
+                float icoSize = Math.Max(13f, 14.5f * scale);
+                float ix = e.ImageRectangle.Left + (e.ImageRectangle.Width - icoSize) * 0.5f;
+                float iy = (e.Item.Height - icoSize) * 0.5f;
+                Color iconColor = (e.Item.ForeColor == Theme.Alert)
+                    ? Theme.Alert
+                    : (e.Item.Selected && e.Item.Enabled ? Theme.Accent : Theme.BodyInk);
+                Theme.DrawGlyph(e.Graphics, glyph, new RectangleF(ix, iy, icoSize, icoSize), iconColor);
+            }
+
             protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
             {
+                if (string.IsNullOrEmpty(e.Text)) return;
                 Color rowBg = (e.Item.Selected && e.Item.Enabled) ? Theme.SurfaceSubtle : Theme.Paper;
                 Color textColor = !e.Item.Enabled ? Theme.Muted : e.Item.ForeColor;
                 e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-                TextRenderer.DrawText(e.Graphics, e.Item.Text, e.TextFont, e.TextRectangle, textColor, rowBg,
+                TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, e.TextRectangle, textColor, rowBg,
                     e.TextFormat | TextFormatFlags.NoPrefix);
-
-                if (e.Item.Tag is Theme.Glyph)
-                {
-                    var glyph = (Theme.Glyph)e.Item.Tag;
-                    if (glyph != Theme.Glyph.None)
-                    {
-                        float scale = Math.Max(1f, e.Graphics.DpiX / 96f);
-                        float icoSize = Math.Max(13f, 14.5f * scale);
-                        float ix = Math.Max(10f * scale, e.TextRectangle.Left - icoSize - 8f * scale);
-                        float iy = (e.Item.Height - icoSize) * 0.5f;
-                        Color iconColor = (e.Item.ForeColor == Theme.Alert)
-                            ? Theme.Alert
-                            : (e.Item.Selected && e.Item.Enabled ? Theme.Accent : Theme.BodyInk);
-                        Theme.DrawGlyph(e.Graphics, glyph, new RectangleF(ix, iy, icoSize, icoSize), iconColor);
-                    }
-                }
             }
         }
 
@@ -1742,6 +1808,9 @@ namespace DualRemote
                     if (lines.Length > 24 && int.TryParse(lines[24], out savedCustomBps)
                         && savedCustomBps >= 1000 && savedCustomBps <= BoBoUdpFec.MaxEncoderBitrateKbps)
                         customBitrateKbps = savedCustomBps;
+                    allowRemoteFileRead = ReadFlag(lines, 25, true);
+                    allowRemoteFileWrite = ReadFlag(lines, 26, true);
+                    allowFullDriveBrowse = ReadFlag(lines, 27, false);
                 }
                 else
                 {
@@ -1794,7 +1863,10 @@ namespace DualRemote
                     ((int)preferredConnectionRoute).ToString(),
                     WriteFlag(preferCompressedAudio),
                     "1", // 系统快捷键默认同步已完成迁移
-                    customBitrateKbps.ToString()
+                    customBitrateKbps.ToString(),
+                    WriteFlag(allowRemoteFileRead),
+                    WriteFlag(allowRemoteFileWrite),
+                    WriteFlag(allowFullDriveBrowse)
                 });
                 ShowSettingsBanner("设置已自动保存到本机。", Theme.PillTone.Success);
             }

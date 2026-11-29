@@ -1166,7 +1166,7 @@ namespace DualRemote
         internal sealed class BoBoHostNativeHandle : IDisposable
         {
             private IntPtr handle;
-            private readonly object gate = new object();
+            private readonly ReaderWriterLockSlim rwLock = new ReaderWriterLockSlim(LockRecursionPolicy.SupportsRecursion);
             // Keep strong refs so native callbacks cannot be GC'd
             private readonly BoBoVideoFrameNativeCallback keepVid;
             private readonly BoBoAudioFrameNativeCallback keepAud;
@@ -1182,11 +1182,13 @@ namespace DualRemote
             {
                 get
                 {
-                    lock (gate)
+                    rwLock.EnterReadLock();
+                    try
                     {
                         if (handle == IntPtr.Zero || fnHostGetAudioCodec == null) return AudioCodecAdpcm;
                         try { return fnHostGetAudioCodec(handle); } catch { return AudioCodecAdpcm; }
                     }
+                    finally { rwLock.ExitReadLock(); }
                 }
             }
 
@@ -1194,104 +1196,126 @@ namespace DualRemote
             {
                 get
                 {
-                    lock (gate)
+                    rwLock.EnterReadLock();
+                    try
                     {
                         if (handle == IntPtr.Zero || fnHostGetVideoCodec == null) return VideoCodecH264;
                         try { return fnHostGetVideoCodec(handle); } catch { return VideoCodecH264; }
                     }
+                    finally { rwLock.ExitReadLock(); }
                 }
             }
 
             internal bool Reconfigure(int monitorIndex, int width, int height, int fps, int bitrateKbps)
             {
-                lock (gate)
+                rwLock.EnterReadLock();
+                try
                 {
                     if (handle == IntPtr.Zero) return false;
                     return fnHostReconfigure(handle, monitorIndex, width, height, fps, bitrateKbps) != 0;
                 }
+                finally { rwLock.ExitReadLock(); }
             }
 
             internal bool SetBitrate(int bitrateKbps)
             {
-                lock (gate)
+                rwLock.EnterReadLock();
+                try
                 {
                     if (handle == IntPtr.Zero || fnHostSetBitrate == null) return false;
                     return fnHostSetBitrate(handle, bitrateKbps) != 0;
                 }
+                finally { rwLock.ExitReadLock(); }
             }
 
             internal bool SetFps(int fps)
             {
-                lock (gate)
+                rwLock.EnterReadLock();
+                try
                 {
                     if (handle == IntPtr.Zero || fnHostSetFps == null) return false;
                     return fnHostSetFps(handle, fps) != 0;
                 }
+                finally { rwLock.ExitReadLock(); }
             }
 
             internal void SetPreferHevc(bool preferHevc)
             {
-                lock (gate)
+                rwLock.EnterReadLock();
+                try
                 {
                     if (handle != IntPtr.Zero && fnHostSetPreferHevc != null)
                         fnHostSetPreferHevc(handle, preferHevc ? 1 : 0);
                 }
+                finally { rwLock.ExitReadLock(); }
             }
 
             internal void SetCompositeCursor(bool enable)
             {
-                lock (gate)
+                rwLock.EnterReadLock();
+                try
                 {
                     if (handle != IntPtr.Zero && fnHostSetCompositeCursor != null)
                         fnHostSetCompositeCursor(handle, enable ? 1 : 0);
                 }
+                finally { rwLock.ExitReadLock(); }
             }
 
             internal void RequestKeyframe()
             {
-                lock (gate)
+                rwLock.EnterReadLock();
+                try
                 {
                     if (handle != IntPtr.Zero) fnHostRequestKeyframe(handle);
                 }
+                finally { rwLock.ExitReadLock(); }
             }
 
             internal void SetMuteHost(bool mute)
             {
-                lock (gate)
+                rwLock.EnterReadLock();
+                try
                 {
                     if (handle != IntPtr.Zero) fnHostSetMuteHost(handle, mute ? 1 : 0);
                 }
+                finally { rwLock.ExitReadLock(); }
             }
 
             internal void SetRestoreAudioOnStop(bool restore)
             {
-                lock (gate)
+                rwLock.EnterReadLock();
+                try
                 {
                     if (handle != IntPtr.Zero && fnHostSetRestoreAudioOnStop != null)
                         fnHostSetRestoreAudioOnStop(handle, restore ? 1 : 0);
                 }
+                finally { rwLock.ExitReadLock(); }
             }
 
             internal int ActualBitrateKbps
             {
                 get
                 {
-                    lock (gate)
+                    rwLock.EnterReadLock();
+                    try
                     {
                         if (handle == IntPtr.Zero || fnHostGetActualBitrateKbps == null) return 0;
                         try { return fnHostGetActualBitrateKbps(handle); } catch { return 0; }
                     }
+                    finally { rwLock.ExitReadLock(); }
                 }
             }
 
             public void Dispose()
             {
                 IntPtr toDestroy;
-                lock (gate)
+                rwLock.EnterWriteLock();
+                try
                 {
                     toDestroy = handle;
                     handle = IntPtr.Zero;
                 }
+                finally { rwLock.ExitWriteLock(); }
                 if (toDestroy != IntPtr.Zero)
                 {
                     try { fnHostDestroy(toDestroy); } catch { }
@@ -1304,7 +1328,7 @@ namespace DualRemote
         internal sealed class BoBoClientNativeHandle : IDisposable
         {
             private IntPtr handle;
-            private readonly ReaderWriterLockSlim rwLock = new ReaderWriterLockSlim(LockRecursionPolicy.NoRecursion);
+            private readonly ReaderWriterLockSlim rwLock = new ReaderWriterLockSlim(LockRecursionPolicy.SupportsRecursion);
             private readonly BoBoClientInputNativeCallback keepInp;
             private readonly BoBoClientHotkeyNativeCallback keepHk;
 

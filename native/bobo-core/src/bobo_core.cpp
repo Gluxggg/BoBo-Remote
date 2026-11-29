@@ -58,11 +58,14 @@ struct BoBoHostSession {
         int32_t bitrateKbps = 14000;
         int32_t fps = 60;
         int32_t monitorIndex = 0;
+        uint64_t reconfigSeq = 0;
         Microsoft::WRL::ComPtr<ID3D11Device> zeroCopyDev;
     };
 
     std::atomic<bool> running{ false };
     std::atomic<bool> reconfigPending{ false };
+    std::atomic<uint64_t> reconfigSeqPending{ 0 };
+    std::atomic<bool> forceEncoderReopen{ false };
     std::atomic<bool> keyframePending{ true };
     std::atomic<bool> compositeCursor{ true }; // Default true for V6.2 legacy clients; V6.3 sets 0 in Free Mouse for 0ms local cursor + zero-copy GPU!
     std::atomic<int32_t> liveBitratePending{ 0 };
@@ -93,6 +96,11 @@ struct BoBoHostSession {
     std::mutex frameMutex;
     std::condition_variable frameCv;
     std::condition_variable pauseCv;
+    std::mutex reconfigDoneMutex;
+    std::condition_variable reconfigDoneCv;
+    uint64_t reconfigRequestedSeq = 0;
+    uint64_t reconfigAppliedSeq = 0;
+    bool reconfigAppliedOk = true;
     StagedCaptureFrame staged;
     bool encodePauseRequested = false;
     bool encodePaused = false;
@@ -100,6 +108,18 @@ struct BoBoHostSession {
     int stagedGpuSlot = -1;
     int encodingGpuSlot = -1;
     std::chrono::steady_clock::time_point startClock = std::chrono::steady_clock::now();
+
+    void CompleteReconfigSeq(uint64_t seq, bool ok) {
+        if (seq == 0) return;
+        {
+            std::lock_guard<std::mutex> lk(reconfigDoneMutex);
+            if (seq >= reconfigAppliedSeq) {
+                reconfigAppliedSeq = seq;
+                reconfigAppliedOk = ok;
+            }
+        }
+        reconfigDoneCv.notify_all();
+    }
 
     static uint32_t QueryMonitorRefreshHz(int32_t monIdx) {
         std::vector<MONITORINFOEXW> mons;
@@ -151,12 +171,19 @@ struct BoBoHostSession {
                 });
 
                 if (encodePauseRequested) {
+                    uint64_t droppedSeq = staged.reconfigSeq;
                     staged.pending = false;
+                    staged.reconfigSeq = 0;
                     staged.gpuTex.Reset();
                     staged.zeroCopyDev.Reset();
                     staged.gpuSlot = -1;
                     stagedGpuSlot = -1;
                     lk.unlock();
+                    if (droppedSeq != 0) {
+                        uint64_t expectedZero = 0;
+                        reconfigSeqPending.compare_exchange_strong(expectedZero, droppedSeq, std::memory_order_acq_rel);
+                        reconfigPending.store(true, std::memory_order_release);
+                    }
                     if (encOpen) {
                         encoder.Close();
                         encOpen = false;
@@ -181,6 +208,7 @@ struct BoBoHostSession {
 
                 work = std::move(staged);
                 staged.pending = false;
+                staged.reconfigSeq = 0;
                 staged.gpuTex.Reset();
                 staged.zeroCopyDev.Reset();
                 staged.gpuSlot = -1;
@@ -211,8 +239,9 @@ struct BoBoHostSession {
                 ((needZeroCopy && !encoder.IsD3D11ZeroCopy() && encoderAllowZeroCopy.load(std::memory_order_acquire)) ||
                  (!needZeroCopy && encoder.IsD3D11ZeroCopy()));
             bool codecMismatch = encOpen && (wantHevc != lastAttemptedHevc);
+            bool forceReopen = forceEncoderReopen.exchange(false, std::memory_order_acq_rel);
             if (!encOpen || encW != work.width || encH != work.height || encFps != reqEncFps ||
-                work.monitorIndex != encMon || zeroCopyMismatch || codecMismatch ||
+                work.monitorIndex != encMon || zeroCopyMismatch || codecMismatch || forceReopen ||
                 encoderResetRequested.exchange(false)) {
                 encoder.Close();
                 encOpen = false;
@@ -236,7 +265,9 @@ struct BoBoHostSession {
                     encoderAllowZeroCopy.store(encoder.IsD3D11ZeroCopy(), std::memory_order_release);
                     keyframePending.store(true, std::memory_order_release);
                     work.forceKey = true;
+                    CompleteReconfigSeq(work.reconfigSeq, true);
                 } else {
+                    CompleteReconfigSeq(work.reconfigSeq, false);
                     std::lock_guard<std::mutex> lk(frameMutex);
                     encodingGpuSlot = -1;
                     keyframePending.store(true, std::memory_order_release);
@@ -250,6 +281,7 @@ struct BoBoHostSession {
                     actualEncoderBitrateKbps.store(static_cast<int32_t>(encoder.BitrateKbps()), std::memory_order_release);
                     encBps = baseBps;
                 }
+                CompleteReconfigSeq(work.reconfigSeq, true);
             }
 
             bool useGpuThisFrame = encoder.IsD3D11ZeroCopy() && (work.gpuTex != nullptr);
@@ -305,6 +337,14 @@ struct BoBoHostSession {
         }
 
         encoder.Close();
+        {
+            std::lock_guard<std::mutex> lk(reconfigDoneMutex);
+            if (reconfigRequestedSeq > reconfigAppliedSeq) {
+                reconfigAppliedSeq = reconfigRequestedSeq;
+                reconfigAppliedOk = false;
+            }
+        }
+        reconfigDoneCv.notify_all();
         if (SUCCEEDED(hrCo)) CoUninitialize();
     }
 
@@ -369,6 +409,7 @@ struct BoBoHostSession {
         };
 
         auto nextDeadline = std::chrono::steady_clock::now();
+        uint64_t activeReconfigSeq = 0;
 
         while (running.load(std::memory_order_acquire)) {
             if (NeedsInputDesktopSwitch()) {
@@ -380,6 +421,12 @@ struct BoBoHostSession {
                 resumeEncode();
                 if (!running.load(std::memory_order_acquire)) break;
                 if (!switchedOk) {
+                    if (activeReconfigSeq != 0) {
+                        uint64_t expectedZero = 0;
+                        reconfigSeqPending.compare_exchange_strong(expectedZero, activeReconfigSeq, std::memory_order_acq_rel);
+                        reconfigPending.store(true, std::memory_order_release);
+                        activeReconfigSeq = 0;
+                    }
                     // GPU/GDI driver left a hidden window on this thread so SetThreadDesktop got ERROR_BUSY; respawn a fresh worker thread.
                     outRespawnRequested = true;
                     break;
@@ -392,8 +439,15 @@ struct BoBoHostSession {
             bool wantComposite = compositeCursor.load(std::memory_order_acquire);
             bool allowZeroCopy = encoderAllowZeroCopy.load(std::memory_order_acquire);
             bool capDeviceChanged = initialized && capturer.UsingDxgi() && (capturer.DeviceGeneration() != curCapDeviceGen);
+            bool reconfigTriggered = reconfigPending.exchange(false, std::memory_order_acq_rel);
+            if (reconfigTriggered) {
+                uint64_t pendingSeq = reconfigSeqPending.exchange(0, std::memory_order_acq_rel);
+                if (pendingSeq > activeReconfigSeq) {
+                    activeReconfigSeq = pendingSeq;
+                }
+            }
 
-            if (!initialized || capDeviceChanged || reconfigPending.exchange(false, std::memory_order_acq_rel)) {
+            if (!initialized || capDeviceChanged || reconfigTriggered) {
                 int32_t reqMon, reqW, reqH, reqFps, reqBps;
                 bool reqHevc;
                 {
@@ -421,6 +475,12 @@ struct BoBoHostSession {
                         break;
                     }
                     if (NeedsInputDesktopSwitch() && !SyncThreadToInputDesktop(nullptr)) {
+                        if (activeReconfigSeq != 0) {
+                            uint64_t expectedZero = 0;
+                            reconfigSeqPending.compare_exchange_strong(expectedZero, activeReconfigSeq, std::memory_order_acq_rel);
+                            reconfigPending.store(true, std::memory_order_release);
+                            activeReconfigSeq = 0;
+                        }
                         resumeEncode();
                         outRespawnRequested = true;
                         break;
@@ -440,6 +500,10 @@ struct BoBoHostSession {
                         nextDeadline = std::chrono::steady_clock::now();
                     } else {
                         initialized = false;
+                        if (activeReconfigSeq != 0) {
+                            CompleteReconfigSeq(activeReconfigSeq, false);
+                            activeReconfigSeq = 0;
+                        }
                         resumeEncode();
                         Sleep(40);
                         continue;
@@ -476,6 +540,7 @@ struct BoBoHostSession {
             if (curFps < 90 && capWaitMs < 4) capWaitMs = 4;
 
             bool forceKey = keyframePending.exchange(false, std::memory_order_acq_rel);
+            if (activeReconfigSeq != 0) forceKey = true;
             int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(frameStart - startClock).count();
             bool needKeepalive = hasEmittedAnyRealFrame && (nowMs - lastEncodedMs.load(std::memory_order_acquire) >= 1000);
             bool warmup = hasEmittedAnyRealFrame && (sentFrameCount.load(std::memory_order_acquire) < 3);
@@ -552,6 +617,10 @@ struct BoBoHostSession {
             }
             if (!hasGpuFrame && !hasCpuFrame) {
                 keyframePending.store(true, std::memory_order_release);
+                if (activeReconfigSeq != 0) {
+                    CompleteReconfigSeq(activeReconfigSeq, false);
+                    activeReconfigSeq = 0;
+                }
                 if (!capOk && running.load(std::memory_order_acquire)) {
                     Sleep(35);
                     nextDeadline = std::chrono::steady_clock::now();
@@ -583,6 +652,10 @@ struct BoBoHostSession {
                     staged.bitrateKbps = curBps;
                     staged.fps = curFps;
                     staged.monitorIndex = curMon;
+                    if (activeReconfigSeq > staged.reconfigSeq) {
+                        staged.reconfigSeq = activeReconfigSeq;
+                    }
+                    activeReconfigSeq = 0;
                     staged.zeroCopyDev = (capturer.UsingDxgi() && !curCompositeCursor) ? capturer.Device() : nullptr;
                     stagedGpuSlot = staged.gpuSlot;
                 }
@@ -1997,6 +2070,21 @@ static bool HasFillerNal(const uint8_t* data, size_t len, bool isHevc) {
 void BoBoClientSession::RunDecodeLoop() {
     HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     auto lastPresentClock = std::chrono::steady_clock::time_point{};
+    int consecutiveDecodeOrPresentFailures = 0;
+    auto recoverVideoPipeline = [&]() {
+        decoder.CloseCodec();
+        decoderOpened = false;
+        std::string recErr;
+        if (renderer.RecoverDevice(recErr)) {
+            decoder.Initialize(renderer.Device(), recErr);
+        }
+        {
+            std::lock_guard<std::mutex> qlk(queueMutex);
+            decodeQueue.ResetForKeyframe(std::chrono::steady_clock::now(), false, true);
+        }
+        EmitHotkey(this, 13, 0);
+        consecutiveDecodeOrPresentFailures = 0;
+    };
     while (alive.load(std::memory_order_acquire)) {
         QueuedH264Frame item;
         double qWaitMs = 0.0;
@@ -2013,6 +2101,11 @@ void BoBoClientSession::RunDecodeLoop() {
 
         std::lock_guard<std::mutex> dlk(decodeMutex);
         if (!alive.load(std::memory_order_acquire)) break;
+
+        if (renderer.IsDeviceRemoved()) {
+            recoverVideoPipeline();
+            continue;
+        }
 
         uint32_t w = item.width > 0 ? item.width : videoW;
         uint32_t h = item.height > 0 ? item.height : videoH;
@@ -2033,12 +2126,20 @@ void BoBoClientSession::RunDecodeLoop() {
                     statsDecoderName = decoder.ActiveDecoderName();
                 }
             }
-            if (!decoderOpened) continue;
+            if (!decoderOpened) {
+                if (++consecutiveDecodeOrPresentFailures >= 4 || renderer.IsDeviceRemoved()) {
+                    recoverVideoPipeline();
+                }
+                continue;
+            }
         }
 
         auto t0 = std::chrono::steady_clock::now();
         int64_t pts100ns = std::chrono::duration_cast<std::chrono::microseconds>(t0.time_since_epoch()).count() * 10LL;
         if (!decoder.SubmitAccessUnit(item.data.data(), item.data.size(), pts100ns, err)) {
+            if (++consecutiveDecodeOrPresentFailures >= 8 || renderer.IsDeviceRemoved()) {
+                recoverVideoPipeline();
+            }
             continue;
         }
 
@@ -2092,8 +2193,15 @@ void BoBoClientSession::RunDecodeLoop() {
             auto tRen1 = std::chrono::steady_clock::now();
             if (ok) {
                 presented = 1;
+                consecutiveDecodeOrPresentFailures = 0;
                 lastPresentClock = tRen1;
                 renMs = std::chrono::duration<double, std::milli>(tRen1 - tRen0).count();
+            } else {
+                if (renderer.IsDeviceRemoved() || ++consecutiveDecodeOrPresentFailures >= 4) {
+                    latestFrame = DecodedFrame{};
+                    recoverVideoPipeline();
+                    continue;
+                }
             }
         }
         latestFrame = DecodedFrame{};
@@ -2921,26 +3029,57 @@ BOBO_API int32_t __stdcall BoBoHost_Reconfigure(
     int32_t fps,
     int32_t bitrateKbps) {
     auto* session = static_cast<BoBoHostSession*>(handle);
-    if (!session) return 0;
+    if (!session || !session->running.load(std::memory_order_acquire)) return 0;
+    bool needReopenEncoder = false;
     {
         std::lock_guard<std::mutex> lk(session->cfgMutex);
+        int32_t prevBps = session->bitrateKbps;
+        int32_t prevFps = session->fps;
+        int32_t prevW = session->targetWidth;
+        int32_t prevH = session->targetHeight;
+        int32_t prevMon = session->monitorIndex;
         if (monitorIndex >= 0) session->monitorIndex = monitorIndex;
         if (targetWidth > 0) session->targetWidth = targetWidth;
         if (targetHeight > 0) session->targetHeight = targetHeight;
         if (fps > 0) session->fps = fps;
         if (bitrateKbps > 0) session->bitrateKbps = bitrateKbps;
+        int32_t bpsDelta = std::abs(session->bitrateKbps - prevBps);
+        if (session->monitorIndex != prevMon || session->targetWidth != prevW ||
+            session->targetHeight != prevH || session->fps != prevFps ||
+            (prevBps > 0 && bpsDelta * 100 >= prevBps * 15)) {
+            needReopenEncoder = true;
+        }
     }
     if (fps >= 15 && fps <= 144) {
         session->liveFpsTarget.store(fps, std::memory_order_release);
     }
     if (bitrateKbps >= 500 && bitrateKbps <= kMaxHostBitrateKbps) {
         session->liveBitratePending.store(bitrateKbps, std::memory_order_release);
-        session->actualEncoderBitrateKbps.store(bitrateKbps, std::memory_order_release);
     }
     InvalidateHostMonitorCache();
-    session->reconfigPending.store(true);
-    session->keyframePending.store(true);
-    return 1;
+    uint64_t seq = 0;
+    {
+        std::lock_guard<std::mutex> lk(session->reconfigDoneMutex);
+        seq = ++session->reconfigRequestedSeq;
+        if (needReopenEncoder) {
+            session->forceEncoderReopen.store(true, std::memory_order_release);
+        }
+    }
+    session->reconfigSeqPending.store(seq, std::memory_order_release);
+    session->reconfigPending.store(true, std::memory_order_release);
+    session->keyframePending.store(true, std::memory_order_release);
+
+    std::unique_lock<std::mutex> waitLk(session->reconfigDoneMutex);
+    bool signaled = session->reconfigDoneCv.wait_for(
+        waitLk,
+        std::chrono::milliseconds(2000),
+        [&]() {
+            return !session->running.load(std::memory_order_acquire) || session->reconfigAppliedSeq >= seq;
+        });
+    if (!signaled || !session->running.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    return session->reconfigAppliedOk ? 1 : 0;
 }
 
 BOBO_API int32_t __stdcall BoBoHost_SetBitrate(void* handle, int32_t bitrateKbps) {
@@ -2951,7 +3090,6 @@ BOBO_API int32_t __stdcall BoBoHost_SetBitrate(void* handle, int32_t bitrateKbps
         session->bitrateKbps = bitrateKbps;
     }
     session->liveBitratePending.store(bitrateKbps, std::memory_order_release);
-    session->actualEncoderBitrateKbps.store(bitrateKbps, std::memory_order_release);
     return 1;
 }
 
@@ -3031,6 +3169,7 @@ BOBO_API void __stdcall BoBoHost_Destroy(void* handle) {
     session->running.store(false);
     session->frameCv.notify_all();
     session->pauseCv.notify_all();
+    session->reconfigDoneCv.notify_all();
     session->audioCap.Stop();
     if (session->videoThread.joinable()) {
         session->videoThread.join();

@@ -122,6 +122,9 @@ namespace DualRemote
         private string lastStalledEndpoint = "";
         private readonly System.Windows.Forms.Timer reconfigureAckTimer;
         private bool reconfigurePending;
+        private int latestReconfigureRequestId;
+        private bool inFocusViewport;
+        private bool inResizeViewport;
         private int lastConfirmedMonitorIndex;
         private int lastConfirmedWidth;
         private int lastConfirmedHeight;
@@ -175,6 +178,8 @@ namespace DualRemote
         internal string Host { get { return host; } }
         internal int TargetPort { get { return targetPort; } }
         internal string HostDisplayName { get { return hostDisplayName; } }
+        internal string PinnedHostNodeId { get { return pinnedHostNodeId ?? ""; } }
+        internal string PinnedHostThumbprint { get { return pinnedHostThumbprint ?? ""; } }
         internal bool IsWindowedMode { get { return windowedMode; } }
         internal bool IsFreeMouseMode { get { return freeMouseMode; } }
         internal bool IsHudVisible { get { return hudVisible; } }
@@ -751,7 +756,7 @@ namespace DualRemote
                     }
                     trueColor = tc;
                     preferHevc = tc;
-                    ShowToastHint(tc ? "已切换为真彩增强（HEVC H.265 优先）" : "已切换为标准兼容（AVC H.264）");
+                    ShowToastHint(tc ? "已切换为高效画质（HEVC H.265 优先）" : "已切换为标准兼容（AVC H.264）");
                     await SwitchQualityAsync(currentWidth, currentHeight, currentFps, currentBitrateKbps, currentModeTag);
                 },
                 OnToggleHdr = async delegate(bool on)
@@ -1089,17 +1094,11 @@ namespace DualRemote
             BoBoStreamClient sc = streamClient;
             if (sc == null || !sc.IsConnected || remoteMonitors == null || index < 0 || index >= remoteMonitors.Count || index == activeMonitorIndex) return;
             if (!reconfigurePending) SaveConfirmedReconfigureSnapshot();
-            activeMonitorIndex = index;
             BoBoMonitorDescriptor m = remoteMonitors[index];
-            if (m.Width > 0 && m.Height > 0)
-            {
-                hostNativeWidth = m.Width;
-                hostNativeHeight = m.Height;
-            }
+            int reqId = ++latestReconfigureRequestId;
             BeginReconfigureAckWait();
-            sc.SendReconfigure(activeMonitorIndex, currentWidth, currentHeight, currentFps, currentBitrateKbps, autoBitrate, preferHevc, preserveNativeResolution);
-            RefreshTopBarVisuals();
-            ShowToastHint("正在切换至显示屏 " + (activeMonitorIndex + 1) + "（" + m.Name + "）");
+            sc.SendReconfigure(index, currentWidth, currentHeight, currentFps, currentBitrateKbps, autoBitrate, preferHevc, preserveNativeResolution, reqId);
+            ShowToastHint("正在切换至显示屏 " + (index + 1) + "（" + m.Name + "）…");
         }
 
         private void SaveConfirmedReconfigureSnapshot()
@@ -1383,8 +1382,9 @@ namespace DualRemote
             if (remoteSessionConnected && sc != null && sc.IsConnected)
             {
                 // V6 热切换：原连接无缝调整分辨率/帧率/码率，零黑屏不断连
+                int reqId = ++latestReconfigureRequestId;
                 BeginReconfigureAckWait();
-                sc.SendReconfigure(activeMonitorIndex, currentWidth, currentHeight, currentFps, currentBitrateKbps, autoBitrate, preferHevc, preserveNativeResolution);
+                sc.SendReconfigure(activeMonitorIndex, currentWidth, currentHeight, currentFps, currentBitrateKbps, autoBitrate, preferHevc, preserveNativeResolution, reqId);
                 return;
             }
 
@@ -1426,22 +1426,72 @@ namespace DualRemote
             }
         }
 
-        internal async Task SwitchEndpointAsync(string newHost, int newPort, string reasonText)
+        internal Task<bool> SwitchEndpointAsync(string newHost, int newPort, string reasonText)
         {
-            if (IsDisposed || closingIntentionally || string.IsNullOrWhiteSpace(newHost)) return;
-            CancelReconnectLoop();
-            host = newHost.Trim();
-            targetPort = (newPort > 0 && newPort <= 65535) ? newPort : BoBoProtocol.DefaultTcpPort;
-            ShowStatusOverlay(
-                "正在动态切换中转节点",
-                string.IsNullOrEmpty(reasonText)
-                    ? ("已优选切换至 " + host + ":" + targetPort + "，正在重建加密传输通道…")
-                    : reasonText,
-                false);
-            await StartOrRestartStreamInternalAsync();
+            return SwitchEndpointAsync(newHost, newPort, 0, "", 0, reasonText);
         }
 
-        private async Task<Tuple<bool, string, string>> StartOrRestartStreamInternalAsync(bool preserveReconnectLoop = false)
+        internal async Task<bool> SwitchEndpointAsync(
+            string newHost,
+            int newPort,
+            int newUdpPort,
+            string newStunHost,
+            int newStunPort,
+            string reasonText)
+        {
+            if (IsDisposed || closingIntentionally || string.IsNullOrWhiteSpace(newHost)) return false;
+            CancelReconnectLoop();
+
+            string prevHost = host;
+            int prevPort = targetPort;
+            bool prevIsCustomRelay = isCustomRelayRoute;
+            int prevUdpPort = relayUdpPort;
+            string prevStunHost = customStunHost;
+            int prevStunPort = customStunPort;
+
+            host = newHost.Trim();
+            targetPort = (newPort > 0 && newPort <= 65535) ? newPort : BoBoProtocol.DefaultTcpPort;
+            isCustomRelayRoute = true;
+            relayUdpPort = (newUdpPort > 0 && newUdpPort <= 65535) ? newUdpPort : 0;
+            customStunHost = (newStunHost ?? "").Trim();
+            customStunPort = (newStunPort > 0 && newStunPort <= 65535) ? newStunPort : 0;
+
+            ShowStatusOverlay(
+                "正在验证新中转节点",
+                string.IsNullOrEmpty(reasonText)
+                    ? ("正在连接并验证节点 " + host + ":" + targetPort + "…")
+                    : reasonText,
+                false);
+
+            Tuple<bool, string, string> res = await StartOrRestartStreamInternalAsync(true, 9000);
+            if (res.Item1 && launchCts != null && !IsDisposed && !closingIntentionally)
+            {
+                bool presented = await WaitForFirstFramePresentedAsync(sessionGeneration, 6000, launchCts.Token);
+                if (presented) return true;
+            }
+            if (IsDisposed || closingIntentionally) return false;
+
+            host = prevHost;
+            targetPort = prevPort;
+            isCustomRelayRoute = prevIsCustomRelay;
+            relayUdpPort = prevUdpPort;
+            customStunHost = prevStunHost;
+            customStunPort = prevStunPort;
+
+            Tuple<bool, string, string> rollbackRes = await StartOrRestartStreamInternalAsync(true, 10000);
+            if (rollbackRes.Item1 && launchCts != null && !IsDisposed && !closingIntentionally)
+            {
+                bool rollbackPresented = await WaitForFirstFramePresentedAsync(sessionGeneration, 6000, launchCts.Token);
+                if (rollbackPresented) return false;
+            }
+            if (!IsDisposed && !closingIntentionally)
+            {
+                BeginAutoReconnectAsync("备用中转节点未出画，正在自动恢复原线路");
+            }
+            return false;
+        }
+
+        private async Task<Tuple<bool, string, string>> StartOrRestartStreamInternalAsync(bool preserveReconnectLoop = false, int connectTimeoutMs = 0)
         {
             if (!preserveReconnectLoop) CancelReconnectLoop();
             int gen = Interlocked.Increment(ref sessionGeneration);
@@ -1550,7 +1600,11 @@ namespace DualRemote
                     client.SendDisconnectPolicy(lockHostOnDisconnect, restoreHostAudioOnDisconnect);
                     SyncChildViewportSize();
                     SendViewportIfChanged();
-                    if (autoRemotePrivacyOnConnect) remotePrivacyActive = true;
+                    remotePrivacyActive = client.RemotePrivacyActive;
+                    if (autoRemotePrivacyOnConnect && !remotePrivacyActive)
+                    {
+                        ShowToastHint("被控端未能开启防窥黑屏（可能处于锁屏、UAC 或受限状态），当前未防窥");
+                    }
                     ShowStatusOverlay("通道已就绪，正在等待首帧画面",
                         "控制与安全通道已连通，正在等待首个有效桌面画面渲染上屏（" + currentModeTag + "）…", false);
                     StartStatsPollingTimer(150);
@@ -1624,6 +1678,7 @@ namespace DualRemote
                 SafeUiInvoke(delegate
                 {
                     if (gen != sessionGeneration || IsDisposed) return;
+                    if (res.RequestId > 0 && res.RequestId < latestReconfigureRequestId) return;
                     StopReconfigureAckWait();
                     if (!res.Ok)
                     {
@@ -1689,19 +1744,21 @@ namespace DualRemote
                 {
                     if (gen != sessionGeneration || closingIntentionally || switchingQuality || IsDisposed) return;
                     if (reconnecting) return;
+                    string discCode = client.LastDisconnectCode;
+                    bool allowAuto = client.LastDisconnectAllowsAutoReconnect;
                     string effectiveErr = string.IsNullOrEmpty(lastErrorMessage) ? (reason ?? "") : lastErrorMessage;
-                    if ((remoteSessionConnected || hasEverPresentedFrame) && IsRetriableReconnectError(null, effectiveErr))
+                    if (allowAuto && (remoteSessionConnected || hasEverPresentedFrame) && IsRetriableReconnectError(discCode, effectiveErr))
                     {
                         BeginAutoReconnectAsync(string.IsNullOrEmpty(effectiveErr) ? "连接意外中断" : effectiveErr);
                     }
-                    else if (remoteSessionConnected)
+                    else if (remoteSessionConnected || !allowAuto)
                     {
                         NotifyStatus("远程桌面会话已结束：" + (string.IsNullOrEmpty(reason) ? "对方已断开" : reason));
                         DisconnectAndClose(false);
                     }
                     else
                     {
-                        ShowFatalError(string.IsNullOrEmpty(effectiveErr) ? "连接未能完成" : effectiveErr, IsRetriableReconnectError(null, effectiveErr));
+                        ShowFatalError(string.IsNullOrEmpty(effectiveErr) ? "连接未能完成" : effectiveErr, IsRetriableReconnectError(discCode, effectiveErr));
                     }
                 });
             };
@@ -1739,7 +1796,8 @@ namespace DualRemote
                 IsCustomRelay = isCustomRelayRoute,
                 RelayUdpPort = relayUdpPort,
                 CustomStunHost = customStunHost,
-                CustomStunPort = customStunPort
+                CustomStunPort = customStunPort,
+                ConnectTimeoutMs = connectTimeoutMs
             };
 
             Tuple<bool, string, string> connRes;
@@ -1994,6 +2052,14 @@ namespace DualRemote
                     string.Equals(code, "PAIR_REQUIRED", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(code, "REJECTED", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(code, "ALLOW_INCOMING_OFF", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(code, "HOST_DISABLED", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(code, "HOST_USER_DISCONNECT", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(code, "AUTH_REVOKED", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(code, "AUTH_FAILED", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(code, "SESSION_SUPERSEDED", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(code, "HOST_SHUTDOWN", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(code, "HOST_DISCONNECTED", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(code, "SESSION_ENDED", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(code, "CORE_LOAD", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(code, "RENDER_INIT", StringComparison.OrdinalIgnoreCase))
                 {
@@ -2006,7 +2072,10 @@ namespace DualRemote
                     message.IndexOf("配对", StringComparison.Ordinal) >= 0 ||
                     message.IndexOf("设备身份", StringComparison.Ordinal) >= 0 ||
                     message.IndexOf("不允许被控", StringComparison.Ordinal) >= 0 ||
-                    message.IndexOf("关闭了「允许", StringComparison.Ordinal) >= 0)
+                    message.IndexOf("关闭了「允许", StringComparison.Ordinal) >= 0 ||
+                    message.IndexOf("主动断开", StringComparison.Ordinal) >= 0 ||
+                    message.IndexOf("授权已被", StringComparison.Ordinal) >= 0 ||
+                    message.IndexOf("另一台主控", StringComparison.Ordinal) >= 0)
                 {
                     return false;
                 }
@@ -2128,6 +2197,7 @@ namespace DualRemote
             {
                 int[] backoffsMs = new[] { 1000, 2000, 3000, 5000, 5000, 8000, 10000, 12000 };
                 List<Tuple<string, int>> candidates = BuildReconnectCandidates();
+                var conflictSkippedEndpoints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 string lastErr = string.IsNullOrEmpty(reason) ? "网络波动导致连接中断" : reason;
 
                 for (int round = 0; round < backoffsMs.Length; round++)
@@ -2151,6 +2221,7 @@ namespace DualRemote
                         }
                     }
 
+                    int validCandidatesThisRound = 0;
                     for (int ci = 0; ci < candidates.Count; ci++)
                     {
                         if (IsDisposed || closingIntentionally || cts.IsCancellationRequested) return;
@@ -2162,19 +2233,24 @@ namespace DualRemote
                         }
 
                         Tuple<string, int> cand = candidates[ci];
+                        string epKey = Engines.FormatHostPort(cand.Item1, cand.Item2);
+                        if (conflictSkippedEndpoints.Contains(epKey)) continue;
+                        validCandidatesThisRound++;
+
                         host = cand.Item1;
                         targetPort = cand.Item2;
                         ShowStatusOverlay("正在自动重连 " + hostDisplayName,
-                            "尝试通道 " + Engines.FormatHostPort(host, targetPort) + "（第 " + (round + 1) + "/" + backoffsMs.Length + " 轮 · 已锁定原设备身份）…",
+                            "尝试通道 " + epKey + "（第 " + (round + 1) + "/" + backoffsMs.Length + " 轮 · 已锁定原设备身份）…",
                             false);
 
-                        Tuple<bool, string, string> res = await StartOrRestartStreamInternalAsync(true);
+                        int remTimeoutMs = Math.Max(1500, (int)Math.Ceiling(TotalReconnectTimeoutMs - candElapsedMs));
+                        Tuple<bool, string, string> res = await StartOrRestartStreamInternalAsync(true, remTimeoutMs);
                         if (IsDisposed || closingIntentionally || cts.IsCancellationRequested) return;
                         if (res.Item1)
                         {
                             int waitBudgetMs = Math.Min(5500, Math.Max(1500, (int)(TotalReconnectTimeoutMs - ((Stopwatch.GetTimestamp() - reconnectStartTicks) * 1000.0 / Stopwatch.Frequency))));
                             ShowStatusOverlay("正在验证画面恢复 " + hostDisplayName,
-                                "通道 " + Engines.FormatHostPort(host, targetPort) + " 控制已连通，等待真实桌面首帧上屏…",
+                                "通道 " + epKey + " 控制已连通，等待真实桌面首帧上屏…",
                                 false);
                             bool frameShown = await WaitForFirstFramePresentedAsync(sessionGeneration, waitBudgetMs, cts.Token);
                             if (frameShown)
@@ -2188,7 +2264,7 @@ namespace DualRemote
                                 return;
                             }
                             if (IsDisposed || closingIntentionally || cts.IsCancellationRequested) return;
-                            lastErr = "通道 " + Engines.FormatHostPort(host, targetPort) + " 控制已连通但首帧上屏超时";
+                            lastErr = "通道 " + epKey + " 控制已连通但首帧上屏超时";
                             StopCurrentPlayerAndCancelCts(true);
                             continue;
                         }
@@ -2204,6 +2280,13 @@ namespace DualRemote
                             DisconnectAndClose(false);
                             return;
                         }
+                        if (string.Equals(res.Item2, "PEER_IDENTITY_CHANGED", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(res.Item2, "CERT_MISMATCH", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(res.Item2, "CERT_MISSING", StringComparison.OrdinalIgnoreCase))
+                        {
+                            conflictSkippedEndpoints.Add(epKey);
+                            continue;
+                        }
                         if (!IsRetriableReconnectError(res.Item2, res.Item3))
                         {
                             ShowFatalError(lastErr, false);
@@ -2211,7 +2294,8 @@ namespace DualRemote
                         }
                     }
 
-                    if (((Stopwatch.GetTimestamp() - reconnectStartTicks) * 1000.0 / Stopwatch.Frequency) >= TotalReconnectTimeoutMs)
+                    if (validCandidatesThisRound == 0 ||
+                        ((Stopwatch.GetTimestamp() - reconnectStartTicks) * 1000.0 / Stopwatch.Frequency) >= TotalReconnectTimeoutMs)
                     {
                         break;
                     }
@@ -2236,65 +2320,75 @@ namespace DualRemote
 
         private void HandleNativeHotkey(int hotkeyCode, int gen)
         {
-            if (gen != sessionGeneration || IsDisposed) return;
-            SafeUiInvoke(delegate
+            if (gen != sessionGeneration || IsDisposed || !IsHandleCreated) return;
+            try
             {
-                if (gen != sessionGeneration || IsDisposed) return;
-                switch (hotkeyCode)
+                BeginInvoke(new Action(delegate
                 {
-                    case 1: // ReleaseMouse (Ctrl+Alt solo tap)
-                        freeMouseMode = true;
-                        mouseMode = ControlMouseMode.Free;
-                        Engines.ReleaseCursorClip();
-                        BoBoStreamClient scRel = streamClient;
-                        if (scRel != null && scRel.IsConnected) scRel.SendSetCursorMode(false);
-                        RefreshTopBarVisuals();
-                        if (MouseModeChanged != null) { try { MouseModeChanged(true); } catch { } }
-                        RaiseToolbarHotkey();
-                        ShowToastHint("已释放鼠标 · 现在可直接点击悬浮球、控制中心或本机窗口");
-                        break;
-                    case 2: // Toolbar (Ctrl+Alt+Shift+B)
-                    case 8: // EdgeTop
-                        RaiseToolbarHotkey();
-                        break;
-                    case 3: // ToggleFullscreen (Ctrl+Alt+F)
-                        HandleToggleFullscreenRequest();
-                        break;
-                    case 4: // ToggleFloatBall (Ctrl+Alt+G)
-                        ToggleHideFloatBallInFullscreen();
-                        break;
-                    case 5: // ToggleMini (Ctrl+Alt+U)
-                        ToggleMiniWindowMode();
-                        break;
-                    case 6: // NextDisplay (Ctrl+Alt+Right)
-                        SwitchNextRemoteDisplay();
-                        break;
-                    case 7: // Disconnect (Ctrl+Alt+Shift+Q)
-                        DisconnectAndClose(true);
-                        break;
-                    case 9: // Win+L -> Remote LockWorkstation RPC
-                        {
-                            BoBoStreamClient scLock = streamClient;
-                            if (scLock != null && scLock.IsConnected)
+                    if (gen != sessionGeneration || IsDisposed) return;
+                    switch (hotkeyCode)
+                    {
+                        case 1: // ReleaseMouse (Ctrl+Alt solo tap)
+                            freeMouseMode = true;
+                            mouseMode = ControlMouseMode.Free;
+                            Engines.ReleaseCursorClip();
+                            BoBoStreamClient scRel = streamClient;
+                            if (scRel != null && scRel.IsConnected) scRel.SendSetCursorMode(false);
+                            RefreshTopBarVisuals();
+                            if (MouseModeChanged != null) { try { MouseModeChanged(true); } catch { } }
+                            RaiseToolbarHotkey();
+                            ShowToastHint("已释放鼠标 · 现在可直接点击悬浮球、控制中心或本机窗口");
+                            break;
+                        case 2: // Toolbar (Ctrl+Alt+Shift+B)
+                        case 8: // EdgeTop
+                            RaiseToolbarHotkey();
+                            break;
+                        case 3: // ToggleFullscreen (Ctrl+Alt+F)
+                            HandleToggleFullscreenRequest();
+                            break;
+                        case 4: // ToggleFloatBall (Ctrl+Alt+G)
+                            ToggleHideFloatBallInFullscreen();
+                            break;
+                        case 5: // ToggleMini (Ctrl+Alt+U)
+                            ToggleMiniWindowMode();
+                            break;
+                        case 6: // NextDisplay (Ctrl+Alt+Right)
+                            SwitchNextRemoteDisplay();
+                            break;
+                        case 7: // Disconnect (Ctrl+Alt+Shift+Q)
+                            DisconnectAndClose(true);
+                            break;
+                        case 9: // Win+L -> Remote LockWorkstation RPC
                             {
-                                scLock.SendLockWorkstation();
-                                ShowToastHint("已向被控端发送锁屏指令 (Win+L)");
+                                BoBoStreamClient scLock = streamClient;
+                                if (scLock != null && scLock.IsConnected)
+                                {
+                                    scLock.SendLockWorkstation();
+                                    ShowToastHint("已向被控端发送锁屏指令 (Win+L)");
+                                }
                             }
-                        }
-                        break;
-                    case 10: // Ctrl+Alt+Shift+S -> Toggle HUD
-                        if (ToggleHudRequested != null) ToggleHudRequested();
-                        else SetHudVisible(!hudVisible);
-                        break;
-                    case 11: // Ctrl+Alt+End -> Remote Ctrl+Alt+Del (SAS)
-                        SendRemoteKeys(new[] { 0x11, 0x12, 0x2E });
-                        ShowToastHint("已向被控端发送安全注意序列 (Ctrl+Alt+Del)");
-                        break;
-                    case 12: // First valid desktop frame presented on swapchain
-                        MarkFirstFramePresented(gen);
-                        break;
-                }
-            });
+                            break;
+                        case 10: // Ctrl+Alt+Shift+S -> Toggle HUD
+                            if (ToggleHudRequested != null) ToggleHudRequested();
+                            else SetHudVisible(!hudVisible);
+                            break;
+                        case 11: // Ctrl+Alt+End -> Remote Ctrl+Alt+Del (SAS)
+                            SendRemoteKeys(new[] { 0x11, 0x12, 0x2E });
+                            ShowToastHint("已向被控端发送安全注意序列 (Ctrl+Alt+Del)");
+                            break;
+                        case 12: // First valid desktop frame presented on swapchain
+                            MarkFirstFramePresented(gen);
+                            break;
+                        case 13: // Renderer / decoder recovered after device reset
+                            {
+                                BoBoStreamClient scIdr = streamClient;
+                                if (scIdr != null && scIdr.IsConnected) scIdr.SendRequestKeyframe();
+                            }
+                            break;
+                    }
+                }));
+            }
+            catch { }
         }
 
         private void CleanupSessionResources(bool cancelRemoteHost, bool lockOnDisconnect = false, bool restoreHostAudio = true)
@@ -2380,12 +2474,20 @@ namespace DualRemote
 
         private void SyncChildViewportSize()
         {
-            if (IsDisposed || videoHost == null) return;
-            int w = Math.Max(16, videoHost.ClientSize.Width);
-            int h = Math.Max(16, videoHost.ClientSize.Height);
-            BoBoCoreInterop.BoBoClientNativeHandle nc = nativeClient;
-            if (nc != null) nc.Resize(w, h);
-            QueueViewportUpdate();
+            if (inResizeViewport || IsDisposed || videoHost == null) return;
+            inResizeViewport = true;
+            try
+            {
+                int w = Math.Max(16, videoHost.ClientSize.Width);
+                int h = Math.Max(16, videoHost.ClientSize.Height);
+                BoBoCoreInterop.BoBoClientNativeHandle nc = nativeClient;
+                if (nc != null) nc.Resize(w, h);
+                QueueViewportUpdate();
+            }
+            finally
+            {
+                inResizeViewport = false;
+            }
         }
 
         private void QueueViewportUpdate()
@@ -2455,8 +2557,17 @@ namespace DualRemote
 
         private void FocusChildViewport()
         {
-            BoBoCoreInterop.BoBoClientNativeHandle nc = nativeClient;
-            if (nc != null) nc.Focus();
+            if (inFocusViewport || IsDisposed) return;
+            inFocusViewport = true;
+            try
+            {
+                BoBoCoreInterop.BoBoClientNativeHandle nc = nativeClient;
+                if (nc != null) nc.Focus();
+            }
+            finally
+            {
+                inFocusViewport = false;
+            }
         }
 
         private void SyncLocalLockKeysToRemote()
@@ -2666,7 +2777,8 @@ namespace DualRemote
                 BoBoStreamClient sc = streamClient;
                 if (sc != null && sc.IsConnected)
                 {
-                    sc.SendReconfigure(activeMonitorIndex, currentWidth, currentHeight, currentFps, currentBitrateKbps, autoBitrate, preferHevc, preserveNativeResolution);
+                    int reqId = ++latestReconfigureRequestId;
+                    sc.SendReconfigure(activeMonitorIndex, currentWidth, currentHeight, currentFps, currentBitrateKbps, autoBitrate, preferHevc, preserveNativeResolution, reqId);
                 }
             }
         }
@@ -2805,7 +2917,8 @@ namespace DualRemote
                     int idxShown = i + 1;
                     int totalShown = filePaths.Length;
                     string prefix = totalShown > 1 ? ("(" + idxShown + "/" + totalShown + ") ") : "";
-                    string tid = Guid.NewGuid().ToString("N").Substring(0, 16);
+                    var fiUp = new FileInfo(path);
+                    string tid = BoBoStreamClient.ComputeDeterministicTransferId(pinnedHostNodeId, path, fiUp.Length, fiUp.LastWriteTimeUtc.Ticks);
 
                     BoBoFileTransferProgress res = await BoBoStreamClient.SendFileWithFailoverAsync(
                         host,

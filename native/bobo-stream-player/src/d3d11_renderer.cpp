@@ -1,5 +1,6 @@
 #include "d3d11_renderer.h"
 
+#include <dxgi1_5.h>
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -56,6 +57,7 @@ void D3D11Renderer::ResetResourcesLocked() {
     lastFrameVisH_ = 0;
     hasLastFrame_ = false;
     hwVpFailedFallback_ = false;
+    allowTearing_ = false;
 }
 
 static void ConvertNv12Bt709StudioToBgra(
@@ -261,22 +263,40 @@ bool D3D11Renderer::AttachToHwndLocked(HWND targetHwnd, uint32_t width, uint32_t
     hr = adapter->GetParent(IID_PPV_ARGS(factory.GetAddressOf()));
     if (FAILED(hr)) { outError = FormatHr("GetParent IDXGIFactory2 failed", hr); return false; }
 
+    BOOL tearingSupported = FALSE;
+    Microsoft::WRL::ComPtr<IDXGIFactory5> factory5;
+    if (SUCCEEDED(factory.As(&factory5)) && factory5) {
+        if (FAILED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearingSupported, sizeof(tearingSupported)))) {
+            tearingSupported = FALSE;
+        }
+    }
+
     DXGI_SWAP_CHAIN_DESC1 scDesc = {};
     scDesc.Width = width > 0 ? width : 1280;
     scDesc.Height = height > 0 ? height : 720;
     scDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     scDesc.SampleDesc.Count = 1;
     scDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    scDesc.BufferCount = 2;
+    scDesc.BufferCount = 3;
     scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scDesc.Scaling = DXGI_SCALING_STRETCH;
     scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    scDesc.Flags = tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
 
+    allowTearing_ = false;
     hr = factory->CreateSwapChainForHwnd(device_.Get(), targetHwnd, &scDesc, nullptr, nullptr, swapChain_.ReleaseAndGetAddressOf());
+    if (FAILED(hr) && scDesc.Flags != 0u) {
+        scDesc.Flags = 0u;
+        hr = factory->CreateSwapChainForHwnd(device_.Get(), targetHwnd, &scDesc, nullptr, nullptr, swapChain_.ReleaseAndGetAddressOf());
+    }
     if (FAILED(hr)) {
+        scDesc.BufferCount = 2;
         scDesc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
         scDesc.Scaling = DXGI_SCALING_NONE;
+        scDesc.Flags = 0u;
         hr = factory->CreateSwapChainForHwnd(device_.Get(), targetHwnd, &scDesc, nullptr, nullptr, swapChain_.ReleaseAndGetAddressOf());
+    } else if (scDesc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD && (scDesc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0u) {
+        allowTearing_ = true;
     }
     if (FAILED(hr)) {
         outError = FormatHr("CreateSwapChainForHwnd failed", hr);
@@ -296,7 +316,12 @@ bool D3D11Renderer::ResizeSwapChain(uint32_t width, uint32_t height, std::string
     if (swapW_ == width && swapH_ == height) return true;
 
     context_->ClearState();
-    HRESULT hr = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+    UINT flags = allowTearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+    HRESULT hr = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, flags);
+    if (FAILED(hr) && flags != 0u) {
+        allowTearing_ = false;
+        hr = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+    }
     if (FAILED(hr)) {
         outError = FormatHr("ResizeBuffers failed", hr);
         return false;
@@ -514,7 +539,12 @@ bool D3D11Renderer::PresentNv12CpuSoftwareLocked(const uint8_t* yPlane, uint32_t
 
     context_->Unmap(swBgraTex_.Get(), 0);
     context_->CopyResource(backBuffer.Get(), swBgraTex_.Get());
-    hr = swapChain_->Present(0, 0);
+    UINT presentFlags = allowTearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+    hr = swapChain_->Present(0, presentFlags);
+    if (hr == DXGI_ERROR_INVALID_CALL && allowTearing_) {
+        allowTearing_ = false;
+        hr = swapChain_->Present(0, 0);
+    }
     if (FAILED(hr)) {
         outError = FormatHr("Present failed", hr);
         return false;
@@ -653,7 +683,12 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
         return trySoftwareFallbackOnVpFailure("VideoProcessorBlt failed", hr);
     }
 
-    hr = swapChain_->Present(0, 0);
+    UINT presentFlags = allowTearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+    hr = swapChain_->Present(0, presentFlags);
+    if (hr == DXGI_ERROR_INVALID_CALL && allowTearing_) {
+        allowTearing_ = false;
+        hr = swapChain_->Present(0, 0);
+    }
     if (FAILED(hr)) { outError = FormatHr("Present failed", hr); return false; }
 
     // Retain the latest presented remote desktop NV12 texture so screenshots can capture the clean decoded remote frame.
@@ -1031,6 +1066,45 @@ bool D3D11Renderer::PresentClearFrame(float r, float g, float b, std::string& ou
     context_->ClearRenderTargetView(rtv.Get(), clearColor);
     hr = swapChain_->Present(1, 0);
     if (FAILED(hr)) { outError = FormatHr("Present failed", hr); return false; }
+    return true;
+}
+
+bool D3D11Renderer::IsDeviceRemoved() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return device_ && FAILED(device_->GetDeviceRemovedReason());
+}
+
+bool D3D11Renderer::RecoverDevice(std::string& outError) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!attachedHwnd_ || !IsWindow(attachedHwnd_)) {
+        outError = "Renderer HWND unavailable for recovery";
+        return false;
+    }
+    const uint32_t prevSwapW = swapW_ > 0 ? swapW_ : 1280u;
+    const uint32_t prevSwapH = swapH_ > 0 ? swapH_ : 720u;
+    const uint32_t prevVideoW = videoW_;
+    const uint32_t prevVideoH = videoH_;
+    const int prevScaleMode = scaleMode_;
+    const bool wasSw = caps_.isSoftwareWarp;
+    std::string recErr;
+    bool ok = false;
+    if (!wasSw &&
+        InitializeDeviceLocked(allowWarpFallback_, recErr, false) &&
+        AttachToHwndLocked(attachedHwnd_, prevSwapW, prevSwapH, recErr)) {
+        ok = true;
+    } else if (allowWarpFallback_ &&
+               InitializeDeviceLocked(true, recErr, true) &&
+               AttachToHwndLocked(attachedHwnd_, prevSwapW, prevSwapH, recErr)) {
+        ok = true;
+    }
+    if (!ok) {
+        outError = recErr.empty() ? "D3D11 device recovery failed" : recErr;
+        return false;
+    }
+    videoW_ = prevVideoW;
+    videoH_ = prevVideoH;
+    scaleMode_ = prevScaleMode;
+    UpdateCachedViewportRectLocked();
     return true;
 }
 

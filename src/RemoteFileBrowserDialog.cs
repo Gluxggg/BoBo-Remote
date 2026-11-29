@@ -31,6 +31,7 @@ namespace DualRemote
         private readonly ListView listView;
         private readonly Label statusLabel;
         private readonly Button pullBtn;
+        private readonly Button resumeBtn;
         private readonly Button openLocalBtn;
         private readonly Button closeBtn;
 
@@ -39,6 +40,7 @@ namespace DualRemote
         private bool busy;
         private CancellationTokenSource activeCts;
         private readonly List<BoBoRemoteDirEntry> currentEntries = new List<BoBoRemoteDirEntry>();
+        private readonly List<BoBoRemoteDirEntry> resumableEntries = new List<BoBoRemoteDirEntry>();
 
         internal Action<string> OnNotifyStreamHost;
 
@@ -208,6 +210,13 @@ namespace DualRemote
             pullBtn.Enabled = false;
             pullBtn.Click += async delegate { await PullSelectedFilesAsync(); };
 
+            resumeBtn = Theme.Action("继续传输", Theme.ButtonStyle.Secondary, Theme.Glyph.Refresh);
+            resumeBtn.AutoSize = true;
+            resumeBtn.MinimumSize = new Size(0, btnH);
+            resumeBtn.Margin = new Padding(0, 0, (int)Math.Round(8 * dpi), 0);
+            resumeBtn.Enabled = false;
+            resumeBtn.Click += async delegate { await ResumePendingFilesAsync(); };
+
             openLocalBtn = Theme.Action("打开本机接收夹", Theme.ButtonStyle.Secondary, Theme.Glyph.Folder);
             openLocalBtn.AutoSize = true;
             openLocalBtn.MinimumSize = new Size(0, btnH);
@@ -225,6 +234,7 @@ namespace DualRemote
 
             btnFlow.Controls.Add(closeBtn);
             btnFlow.Controls.Add(pullBtn);
+            btnFlow.Controls.Add(resumeBtn);
             btnFlow.Controls.Add(openLocalBtn);
 
             bottomBar.Controls.Add(statusLabel, 0, 0);
@@ -266,16 +276,39 @@ namespace DualRemote
             if (busy)
             {
                 pullBtn.Enabled = false;
+                resumeBtn.Enabled = false;
                 return;
             }
             int fileCount = 0;
+            bool selectedResumable = false;
+            string recvDir = BoBoStreamClient.GetDefaultReceiveDirectory();
+            string scope = !string.IsNullOrEmpty(pinnedNodeId) ? pinnedNodeId : primaryHost;
             foreach (ListViewItem item in listView.SelectedItems)
             {
                 var entry = item.Tag as BoBoRemoteDirEntry;
-                if (entry != null && !entry.IsDirectory) fileCount++;
+                if (entry != null && !entry.IsDirectory)
+                {
+                    fileCount++;
+                    if (BoBoStreamClient.HasIncompletePullForEntry(recvDir, scope, entry.FullPath, entry.SizeBytes, entry.LastWriteUtcTicks))
+                    {
+                        selectedResumable = true;
+                    }
+                    else
+                    {
+                        for (int ri = 0; ri < resumableEntries.Count; ri++)
+                        {
+                            if (string.Equals(resumableEntries[ri].FullPath, entry.FullPath, StringComparison.OrdinalIgnoreCase))
+                            {
+                                selectedResumable = true;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
             pullBtn.Enabled = fileCount > 0;
             pullBtn.Text = fileCount > 1 ? ("取回 " + fileCount + " 个文件") : "取回到本机";
+            resumeBtn.Enabled = selectedResumable || resumableEntries.Count > 0;
         }
 
         private static string FormatByteSize(long bytes)
@@ -367,9 +400,36 @@ namespace DualRemote
             }
         }
 
-        private async Task PullSelectedFilesAsync()
+        private async Task ResumePendingFilesAsync()
         {
             if (IsDisposed || busy) return;
+            var targets = new List<BoBoRemoteDirEntry>();
+            string recvDir = BoBoStreamClient.GetDefaultReceiveDirectory();
+            string scope = !string.IsNullOrEmpty(pinnedNodeId) ? pinnedNodeId : primaryHost;
+            foreach (ListViewItem item in listView.SelectedItems)
+            {
+                var e = item.Tag as BoBoRemoteDirEntry;
+                if (e != null && !e.IsDirectory && !string.IsNullOrWhiteSpace(e.FullPath) &&
+                    BoBoStreamClient.HasIncompletePullForEntry(recvDir, scope, e.FullPath, e.SizeBytes, e.LastWriteUtcTicks))
+                {
+                    targets.Add(e);
+                }
+            }
+            if (targets.Count == 0 && resumableEntries.Count > 0)
+            {
+                targets.AddRange(resumableEntries);
+            }
+            if (targets.Count == 0)
+            {
+                await PullSelectedFilesAsync();
+                return;
+            }
+            await PullEntriesInternalAsync(targets);
+        }
+
+        private Task PullSelectedFilesAsync()
+        {
+            if (IsDisposed || busy) return Task.FromResult(0);
             var targets = new List<BoBoRemoteDirEntry>();
             foreach (ListViewItem item in listView.SelectedItems)
             {
@@ -377,7 +437,13 @@ namespace DualRemote
                 if (e != null && !e.IsDirectory && !string.IsNullOrWhiteSpace(e.FullPath))
                     targets.Add(e);
             }
-            if (targets.Count == 0) return;
+            if (targets.Count == 0) return Task.FromResult(0);
+            return PullEntriesInternalAsync(targets);
+        }
+
+        private async Task PullEntriesInternalAsync(List<BoBoRemoteDirEntry> targets)
+        {
+            if (IsDisposed || busy || targets == null || targets.Count == 0) return;
 
             CancelActiveOp();
             var cts = new CancellationTokenSource();
@@ -397,7 +463,8 @@ namespace DualRemote
                     BoBoRemoteDirEntry entry = targets[i];
                     int indexShown = i + 1;
                     int totalShown = targets.Count;
-                    string tid = Guid.NewGuid().ToString("N").Substring(0, 16);
+                    string scope = !string.IsNullOrEmpty(pinnedNodeId) ? pinnedNodeId : primaryHost;
+                    string tid = BoBoStreamClient.ComputeDeterministicTransferId(scope, entry.FullPath, entry.SizeBytes, entry.LastWriteUtcTicks);
 
                     statusLabel.ForeColor = Theme.Accent;
                     statusLabel.Text = "正在取回 (" + indexShown + "/" + totalShown + ") " + entry.Name + "…";
@@ -441,10 +508,27 @@ namespace DualRemote
                     {
                         okCount++;
                         lastSavedPath = res.SavedPath;
+                        resumableEntries.RemoveAll(delegate(BoBoRemoteDirEntry x)
+                        {
+                            return string.Equals(x.FullPath, entry.FullPath, StringComparison.OrdinalIgnoreCase);
+                        });
                     }
                     else
                     {
                         lastErr = string.IsNullOrEmpty(res.Error) ? ("取回 " + entry.Name + " 失败。") : res.Error;
+                        if (!res.IdentityConflict)
+                        {
+                            bool exists = false;
+                            for (int ri = 0; ri < resumableEntries.Count; ri++)
+                            {
+                                if (string.Equals(resumableEntries[ri].FullPath, entry.FullPath, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    exists = true;
+                                    break;
+                                }
+                            }
+                            if (!exists) resumableEntries.Add(entry);
+                        }
                         if (res.IdentityConflict) break;
                     }
                 }

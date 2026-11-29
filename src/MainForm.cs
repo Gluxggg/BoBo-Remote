@@ -36,6 +36,9 @@ namespace DualRemote
         private BoBoLocalPairSession localPairSession;
         private BoBoHostServer boboHostServer;
         private bool allowIncomingControl = true;
+        private bool allowRemoteFileRead = true;
+        private bool allowRemoteFileWrite = true;
+        private bool allowFullDriveBrowse = false;
         private bool fileTransferBusy;
 
         private Theme.SlidingTabStrip assistModeTabs;
@@ -376,12 +379,14 @@ namespace DualRemote
                 }
                 if (hkId == HotkeyPrivacyEnableId)
                 {
-                    ActivatePrivacyFromRemoteCommand();
+                    bool act = ActivatePrivacyFromRemoteCommand();
+                    if (boboHostServer != null) boboHostServer.NotifyPrivacyStateChanged(act);
                     return;
                 }
                 if (hkId == HotkeyPrivacyDisableId)
                 {
-                    DeactivatePrivacyFromRemoteCommand();
+                    bool act = DeactivatePrivacyFromRemoteCommand();
+                    if (boboHostServer != null) boboHostServer.NotifyPrivacyStateChanged(act);
                     return;
                 }
                 if (hkId == HotkeyRemoteLockId)
@@ -1279,6 +1284,13 @@ namespace DualRemote
                 {
                     boboHostServer = new BoBoHostServer(BoBoIdentityStore.Default, BoBoProtocol.DefaultTcpPort, true);
                     boboHostServer.AllowIncomingControl = allowIncomingControl;
+                    boboHostServer.AllowRemoteFileRead = allowRemoteFileRead;
+                    boboHostServer.AllowRemoteFileWrite = allowRemoteFileWrite;
+                    boboHostServer.AllowFullDriveBrowse = allowFullDriveBrowse;
+                    boboHostServer.QueryPrivacyState = delegate
+                    {
+                        return !IsDisposed && privacyCurtain != null && privacyCurtain.IsActive && !privacyCurtain.IsPreview;
+                    };
                     boboHostServer.SessionStateChanged += OnBoBoHostSessionStateChanged;
                     boboHostServer.LockWorkstationRequested += delegate
                     {
@@ -1419,6 +1431,14 @@ namespace DualRemote
                                 privacyGuard.OnManualActivate();
                                 ShowDisplayBanner(msg, Theme.PillTone.Info);
                             }
+                            else
+                            {
+                                ShowDisplayBanner(string.IsNullOrEmpty(msg) ? "防窥黑屏开启失败，桌面尚未遮挡。" : msg, Theme.PillTone.Warning);
+                            }
+                        }
+                        if (boboHostServer != null)
+                        {
+                            boboHostServer.NotifyPrivacyStateChanged(privacyCurtain != null && privacyCurtain.IsActive && !privacyCurtain.IsPreview);
                         }
                     }
                     else
@@ -1435,16 +1455,29 @@ namespace DualRemote
 
                     if (effectiveAction == HostDisconnectAction.KeepPrivacyCurtain && !privacyGuard.SessionLocked)
                     {
+                        bool kept = hadCurtain;
+                        string keepErr = "";
                         if (!hadCurtain)
                         {
                             ClearPrivacyButtonFocus();
-                            string keepMsg;
-                            privacyCurtain.Activate(privacyConfig, false, out keepMsg);
+                            kept = privacyCurtain.Activate(privacyConfig, false, out keepErr)
+                                && privacyCurtain.IsActive && !privacyCurtain.IsPreview;
                         }
-                        privacyGuard.OnManualActivate();
-                        string msgKeep = "远控会话已结束，本机保持防窥黑屏锁定（按 Ctrl+Alt+Shift+P 可本地解除）。";
-                        ShowDisplayBanner(msgKeep, Theme.PillTone.Info);
-                        deviceBanner.Set(msgKeep, Theme.PillTone.Info);
+                        if (kept)
+                        {
+                            privacyGuard.OnManualActivate();
+                            string msgKeep = "远控会话已结束，本机保持防窥黑屏锁定（按 Ctrl+Alt+Shift+P 可本地解除）。";
+                            ShowDisplayBanner(msgKeep, Theme.PillTone.Info);
+                            deviceBanner.Set(msgKeep, Theme.PillTone.Info);
+                        }
+                        else
+                        {
+                            string msgFail = string.IsNullOrEmpty(keepErr)
+                                ? "远控会话已结束，但防窥黑屏开启失败，当前桌面已暴露。"
+                                : ("远控会话已结束，防窥黑屏开启失败，当前桌面已暴露：" + keepErr);
+                            ShowDisplayBanner(msgFail, Theme.PillTone.Alert);
+                            deviceBanner.Set(msgFail, Theme.PillTone.Alert);
+                        }
                         return;
                     }
 
@@ -1786,7 +1819,7 @@ namespace DualRemote
                     if (idx < 0 || idx >= list.Count) return;
                     BoBoAuthorizedPeer target = list[idx];
                     BoBoIdentityStore.Default.RevokePeer(target.NodeId);
-                    if (boboHostServer != null) boboHostServer.DisconnectAllActiveStreams("授权已撤销");
+                    if (boboHostServer != null) boboHostServer.DisconnectAllActiveStreams("您的远程控制授权已被主机撤销", "AUTH_REVOKED");
                     reload();
                     UpdateDiagnosticsUi();
                     SetStatus("已撤销 " + target.DeviceName + " 的远程控制授权。", Theme.PillTone.Info);
@@ -2530,7 +2563,7 @@ namespace DualRemote
             bool hadHostSession = boboHostServer != null && boboHostServer.HasActiveRemoteSession;
             if (hadHostSession)
             {
-                boboHostServer.DisconnectAllActiveStreams("本机用户主动断开远控");
+                boboHostServer.DisconnectAllActiveStreams("本机用户主动断开远控", "HOST_USER_DISCONNECT");
                 hostCurrentlyControlled = false;
             }
             SyncActiveControlIndicators();
@@ -3011,16 +3044,19 @@ namespace DualRemote
                     if (privacyCurtain.Activate(privacyConfig, false, out msg))
                     {
                         ShowDisplayBanner(msg, Theme.PillTone.Success);
+                        if (boboHostServer != null) boboHostServer.NotifyPrivacyStateChanged(true);
                     }
                     else
                     {
                         privacyGuard.OnManualExit(DateTime.UtcNow);
+                        if (boboHostServer != null) boboHostServer.NotifyPrivacyStateChanged(false);
                     }
                 }
                 else if (action == PrivacyGuardAction.DeactivateAuto && privacyConfig.DisconnectAction != HostDisconnectAction.KeepPrivacyCurtain)
                 {
                     ClearPrivacyButtonFocus();
                     privacyCurtain.Deactivate(false);
+                    if (boboHostServer != null) boboHostServer.NotifyPrivacyStateChanged(false);
                     ShowDisplayBanner("远控会话已结束，已自动收起防窥壁纸。", Theme.PillTone.Info);
                 }
             }
@@ -3043,6 +3079,7 @@ namespace DualRemote
                 privacyGuard.OnManualExit(nowUtc);
                 ClearPrivacyButtonFocus();
                 privacyCurtain.Deactivate(triggerLock);
+                if (boboHostServer != null) boboHostServer.NotifyPrivacyStateChanged(privacyCurtain.IsActive && !privacyCurtain.IsPreview);
                 ShowDisplayBanner(triggerLock && privacyConfig.LockOnLocalExit
                     ? "已退出防窥屏并触发锁屏，解锁返回桌面后防窥将保持关闭。"
                     : "已退出防窥屏壁纸。", Theme.PillTone.Info);
@@ -3061,6 +3098,7 @@ namespace DualRemote
             string msg;
             bool ok = privacyCurtain.Activate(privacyConfig, false, out msg);
             if (!ok) privacyGuard.OnManualExit(nowUtc);
+            if (boboHostServer != null) boboHostServer.NotifyPrivacyStateChanged(ok && privacyCurtain.IsActive && !privacyCurtain.IsPreview);
             ShowDisplayBanner(msg, ok ? Theme.PillTone.Success : Theme.PillTone.Alert);
         }
 

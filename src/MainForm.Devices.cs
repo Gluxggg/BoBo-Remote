@@ -1309,16 +1309,21 @@ namespace DualRemote
             var menu = CreateCleanPopupMenu();
             bool serverUp = boboHostServer != null && boboHostServer.IsRunning;
             string portText = serverUp ? ("端口 " + boboHostServer.ListeningPort + (boboHostServer.IsUsingFallbackPort ? " (备用)" : "")) : "未启动";
-            var header = new ToolStripMenuItem("本机：" + Environment.MachineName + " · " + portText) { Enabled = false };
+            var header = new ToolStripMenuItem("本机：" + Environment.MachineName + " · " + portText)
+            {
+                Enabled = false,
+                ShowShortcutKeys = false,
+                Padding = new Padding(DevicePixels(10), DevicePixels(5), DevicePixels(14), DevicePixels(5))
+            };
             menu.Items.Add(header);
             menu.Items.Add(new ToolStripSeparator());
 
             string code = BoBoIdentityStore.Default.FormattedDeviceCode;
-            AddPopupItem(menu, "复制本机设备码：" + code, delegate { CopyHostAddress("本机设备码", code); }, Theme.Glyph.Copy);
+            AddPopupItem(menu, "复制本机设备码：" + code, delegate { CopyHostAddress("本机设备码", code); }, Theme.Glyph.None);
             if (!string.IsNullOrEmpty(hostSnapshot.LanIpv4))
-                AddPopupItem(menu, "复制局域网 IP：" + hostSnapshot.LanIpv4, delegate { CopyHostAddress("局域网 IP", hostSnapshot.LanIpv4); }, Theme.Glyph.Copy);
+                AddPopupItem(menu, "复制局域网 IP：" + hostSnapshot.LanIpv4, delegate { CopyHostAddress("局域网 IP", hostSnapshot.LanIpv4); }, Theme.Glyph.None);
             if (!string.IsNullOrEmpty(hostSnapshot.TailscaleIpv4))
-                AddPopupItem(menu, "复制跨网 IP：" + hostSnapshot.TailscaleIpv4, delegate { CopyHostAddress("跨网 IP", hostSnapshot.TailscaleIpv4); }, Theme.Glyph.Copy);
+                AddPopupItem(menu, "复制跨网 IP：" + hostSnapshot.TailscaleIpv4, delegate { CopyHostAddress("跨网 IP", hostSnapshot.TailscaleIpv4); }, Theme.Glyph.None);
             AddPopupItem(menu, "前往「开始协助」生成 4 位配对码", delegate { ShowPage(AssistPage); }, Theme.Glyph.Key);
 
             int hiddenCount = deviceCatalog != null ? deviceCatalog.HiddenKeys.Count : 0;
@@ -1344,7 +1349,12 @@ namespace DualRemote
             var menu = CreateCleanPopupMenu();
             string endpoint = peer.PrimaryEndpoint;
             DevicePresenceState presence = peer.EffectivePresence;
-            var infoHeader = new ToolStripMenuItem(endpoint + "  ·  " + peer.LinkText) { Enabled = false };
+            var infoHeader = new ToolStripMenuItem(endpoint + "  ·  " + peer.LinkText)
+            {
+                Enabled = false,
+                ShowShortcutKeys = false,
+                Padding = new Padding(DevicePixels(10), DevicePixels(5), DevicePixels(14), DevicePixels(5))
+            };
             menu.Items.Add(infoHeader);
             menu.Items.Add(new ToolStripSeparator());
 
@@ -1359,7 +1369,7 @@ namespace DualRemote
                 SelectAssistMode(1);
             }, Theme.Glyph.Send);
             AddPopupItem(menu, "修改备注名称…", delegate { ShowRenameDeviceDialog(peer, displayName); }, Theme.Glyph.Sliders);
-            AddPopupItem(menu, "复制设备地址：" + endpoint, delegate { CopyHostAddress("设备地址", endpoint); }, Theme.Glyph.Copy);
+            AddPopupItem(menu, "复制设备地址：" + endpoint, delegate { CopyHostAddress("设备地址", endpoint); }, Theme.Glyph.None);
 
             bool isFav = favorites.Exists(f => f.Stream && string.Equals(f.Address, endpoint, StringComparison.OrdinalIgnoreCase));
             AddPopupItem(menu, isFav ? "移出收藏设备" : "加入收藏设备", delegate

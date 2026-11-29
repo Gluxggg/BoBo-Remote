@@ -72,11 +72,13 @@ namespace DualRemote
         internal string ExpectedHostNodeId = "";
         internal string ExpectedHostThumbprint = "";
         internal bool PreserveNativeResolution = false;
+        internal int ConnectTimeoutMs = 0;
     }
 
     internal sealed class BoBoReconfigureResult
     {
         internal bool Ok;
+        internal int RequestId;
         internal int MonitorIndex;
         internal int Width;
         internal int Height;
@@ -177,6 +179,9 @@ namespace DualRemote
         private string connectedHostThumbprint = "";
         private long videoFramesReceived;
         private volatile bool hostBandwidthLimited;
+        private volatile bool remotePrivacyActive;
+        private volatile string lastDisconnectCode = "";
+        private volatile bool lastDisconnectAllowsAutoReconnect = true;
         private List<BoBoMonitorDescriptor> remoteMonitors = new List<BoBoMonitorDescriptor>();
 
         private sealed class UdpProbeCandidate
@@ -249,6 +254,9 @@ namespace DualRemote
         internal bool HostCursorComposited { get; private set; }
         internal string RemotePlatform { get; private set; }
         internal string RemoteHostControlMode { get; private set; }
+        internal bool RemotePrivacyActive { get { return remotePrivacyActive; } }
+        internal string LastDisconnectCode { get { return lastDisconnectCode ?? ""; } }
+        internal bool LastDisconnectAllowsAutoReconnect { get { return lastDisconnectAllowsAutoReconnect; } }
 
         internal BoBoStreamClient(BoBoIdentityStore identityStore)
         {
@@ -1011,6 +1019,100 @@ namespace DualRemote
                 "Downloads", "BoBoRemote");
         }
 
+        internal static string ComputeDeterministicTransferId(string scope, string pathOrName, long totalBytes, long lastWriteUtcTicks)
+        {
+            string raw = (scope ?? "") + "|" + (pathOrName ?? "") + "|" +
+                totalBytes.ToString(System.Globalization.CultureInfo.InvariantCulture) + "|" +
+                lastWriteUtcTicks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            using (SHA256 sha = SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(raw));
+                var sb = new StringBuilder(16);
+                for (int i = 0; i < 8; i++) sb.Append(hash[i].ToString("x2"));
+                return sb.ToString();
+            }
+        }
+
+        internal static string GetPullMetaFilePath(string saveDir, string transferId)
+        {
+            return Path.Combine(saveDir, ".bobo-pull-" + transferId + ".meta");
+        }
+
+        internal static bool TryLoadPullMeta(
+            string saveDir,
+            string transferId,
+            string remotePath,
+            out string partPath,
+            out long totalBytes,
+            out string knownSha)
+        {
+            partPath = "";
+            totalBytes = 0;
+            knownSha = "";
+            try
+            {
+                if (string.IsNullOrWhiteSpace(saveDir) || string.IsNullOrWhiteSpace(transferId)) return false;
+                string metaPath = GetPullMetaFilePath(saveDir, transferId);
+                if (!File.Exists(metaPath)) return false;
+                string[] lines = File.ReadAllLines(metaPath, Encoding.UTF8);
+                if (lines == null || lines.Length < 4) return false;
+                if (!string.Equals(lines[0], remotePath ?? "", StringComparison.Ordinal)) return false;
+                long parsedTotal;
+                if (!long.TryParse(lines[1], System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out parsedTotal) || parsedTotal < 0)
+                    return false;
+                string candSha = (lines[2] ?? "").Trim();
+                string candPart = (lines[3] ?? "").Trim();
+                if (string.IsNullOrEmpty(candPart) || !File.Exists(candPart)) return false;
+                long len = new FileInfo(candPart).Length;
+                if (len <= 0 || (parsedTotal > 0 && len > parsedTotal)) return false;
+                partPath = candPart;
+                totalBytes = parsedTotal;
+                knownSha = candSha;
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        private static void SavePullMeta(string saveDir, string transferId, string remotePath, long totalBytes, string shaHex, string partPath)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(saveDir) || string.IsNullOrWhiteSpace(transferId)) return;
+                File.WriteAllLines(GetPullMetaFilePath(saveDir, transferId), new string[]
+                {
+                    remotePath ?? "",
+                    totalBytes.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    shaHex ?? "",
+                    partPath ?? ""
+                }, Encoding.UTF8);
+            }
+            catch { }
+        }
+
+        private static void DeletePullMeta(string saveDir, string transferId)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(saveDir) || string.IsNullOrWhiteSpace(transferId)) return;
+                string metaPath = GetPullMetaFilePath(saveDir, transferId);
+                if (File.Exists(metaPath)) File.Delete(metaPath);
+            }
+            catch { }
+        }
+
+        internal static bool HasIncompletePullForEntry(string saveDir, string scope, string remotePath, long totalBytes, long lastWriteUtcTicks)
+        {
+            if (string.IsNullOrWhiteSpace(saveDir) || string.IsNullOrWhiteSpace(remotePath)) return false;
+            string tid = ComputeDeterministicTransferId(scope, remotePath, totalBytes, lastWriteUtcTicks);
+            string partPath;
+            long metaTotal;
+            string sha;
+            return TryLoadPullMeta(saveDir, tid, remotePath, out partPath, out metaTotal, out sha);
+        }
+
         internal static async Task<BoBoFileTransferProgress> SendFileWithFailoverAsync(
             string primaryHost,
             int primaryPort,
@@ -1333,6 +1435,18 @@ namespace DualRemote
                         }
                     }
                 }
+                if (existingResumeOffset == 0)
+                {
+                    string diskPart;
+                    long diskTotal;
+                    string diskSha;
+                    if (TryLoadPullMeta(saveDir, effectiveTid, remoteFilePath, out diskPart, out diskTotal, out diskSha))
+                    {
+                        tmpPartPath = diskPart;
+                        existingResumeOffset = new FileInfo(diskPart).Length;
+                        knownSha = diskSha;
+                    }
+                }
 
                 using (var client = new TcpClient())
                 {
@@ -1423,6 +1537,18 @@ namespace DualRemote
                                             }
                                         }
                                     }
+                                    if (existingResumeOffset == 0)
+                                    {
+                                        string diskPart2;
+                                        long diskTotal2;
+                                        string diskSha2;
+                                        if (TryLoadPullMeta(saveDir, effectiveTid, remoteFilePath, out diskPart2, out diskTotal2, out diskSha2))
+                                        {
+                                            tmpPartPath = diskPart2;
+                                            existingResumeOffset = new FileInfo(diskPart2).Length;
+                                            knownSha = diskSha2;
+                                        }
+                                    }
                                 }
 
                                 var pullReq = new Dictionary<string, object>();
@@ -1490,6 +1616,7 @@ namespace DualRemote
                                     UpdatedUtcTicks = DateTime.UtcNow.Ticks
                                 };
                                 pullTransferRecords[pullKey] = pullRec;
+                                SavePullMeta(saveDir, effectiveTid, remoteFilePath, totalBytes, offerSha, tmpPartPath);
 
                                 long currentOffset = acceptedResume;
                                 using (ct.Register(delegate { try { client.Close(); } catch { } }))
@@ -1553,6 +1680,7 @@ namespace DualRemote
                                     tmpPartPath = "";
                                     ClientPullRecord badRec;
                                     pullTransferRecords.TryRemove(pullKey, out badRec);
+                                    DeletePullMeta(saveDir, effectiveTid);
                                     prog.Error = finalLen != totalBytes
                                         ? "取回文件字节数与远端声明不一致，已丢弃。"
                                         : "取回文件 SHA-256 校验失败，已丢弃。";
@@ -1564,6 +1692,7 @@ namespace DualRemote
                                 tmpPartPath = "";
                                 ClientPullRecord doneRec;
                                 pullTransferRecords.TryRemove(pullKey, out doneRec);
+                                DeletePullMeta(saveDir, effectiveTid);
                                 completedCleanly = true;
                                 prog.Completed = true;
                                 prog.SavedPath = finalPath;
@@ -1600,11 +1729,16 @@ namespace DualRemote
                     try
                     {
                         long partialLen = new FileInfo(tmpPartPath).Length;
-                        if (partialLen <= 0 || (prog.TotalBytes > 0 && partialLen >= prog.TotalBytes))
+                        if (partialLen <= 0 || (prog.TotalBytes > 0 && partialLen > prog.TotalBytes))
                         {
                             File.Delete(tmpPartPath);
                             ClientPullRecord stale;
                             pullTransferRecords.TryRemove(pullKey, out stale);
+                            DeletePullMeta(saveDir, effectiveTid);
+                        }
+                        else if (pullRec != null)
+                        {
+                            lock (pullRec.Sync) { pullRec.UpdatedUtcTicks = DateTime.UtcNow.Ticks; }
                         }
                     }
                     catch { }
@@ -1681,10 +1815,16 @@ namespace DualRemote
             CancellationToken externalCt)
         {
             int targetPort = options.Port > 0 ? options.Port : BoBoProtocol.DefaultTcpPort;
+            long deadlineTicks = options.ConnectTimeoutMs > 0
+                ? (Stopwatch.GetTimestamp() + (long)(Math.Max(1500, options.ConnectTimeoutMs) * Stopwatch.Frequency / 1000.0))
+                : 0L;
             for (int attempt = 0; attempt < 2; attempt++)
             {
                 Disconnect();
                 sessionEstablished = false;
+                remotePrivacyActive = false;
+                lastDisconnectCode = "";
+                lastDisconnectAllowsAutoReconnect = true;
                 Interlocked.Exchange(ref disconnectSent, 0);
                 identity.EnsureLoaded();
                 nativeClient = nativeHandle;
@@ -1710,8 +1850,19 @@ namespace DualRemote
                     using (var hsCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
                     using (hsCts.Token.Register(delegate { try { if (tcp != null) tcp.Close(); } catch { } }))
                     {
+                        int hsBudgetMs = 12000;
+                        if (deadlineTicks > 0)
+                        {
+                            int remainMs = (int)((deadlineTicks - Stopwatch.GetTimestamp()) * 1000.0 / Stopwatch.Frequency);
+                            if (remainMs <= 0)
+                            {
+                                Disconnect();
+                                return Tuple.Create(false, "TIMEOUT", "重连总时限已到。");
+                            }
+                            hsBudgetMs = Math.Min(12000, Math.Max(1200, remainMs));
+                        }
                         activeTimeoutTok = hsCts.Token;
-                        hsCts.CancelAfter(12000);
+                        hsCts.CancelAfter(hsBudgetMs);
                         routedViaEmbeddedTailnet = await ConnectWithCancelAsync(tcp, options.Host, targetPort, hsCts.Token).ConfigureAwait(false);
 
                         ssl = new SslStream(tcp.GetStream(), false,
@@ -1798,8 +1949,19 @@ namespace DualRemote
                         using (var authCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
                         using (authCts.Token.Register(delegate { try { if (tcp != null) tcp.Close(); } catch { } }))
                         {
+                            int authBudgetMs = 8000;
+                            if (deadlineTicks > 0)
+                            {
+                                int remainAuthMs = (int)((deadlineTicks - Stopwatch.GetTimestamp()) * 1000.0 / Stopwatch.Frequency);
+                                if (remainAuthMs <= 0)
+                                {
+                                    Disconnect();
+                                    return Tuple.Create(false, "TIMEOUT", "重连总时限已到。");
+                                }
+                                authBudgetMs = Math.Min(8000, Math.Max(1000, remainAuthMs));
+                            }
                             activeTimeoutTok = authCts.Token;
-                            authCts.CancelAfter(8000);
+                            authCts.CancelAfter(authBudgetMs);
                             await BoBoProtocol.WriteJsonAsync(ssl, proofMsg, authCts.Token).ConfigureAwait(false);
                             authResFrame = await BoBoProtocol.ReadOneFrameAsync(ssl, authCts.Token, BoBoProtocol.MaxPreAuthPayloadBytes).ConfigureAwait(false);
                         }
@@ -1808,8 +1970,10 @@ namespace DualRemote
                             ? BoBoProtocol.ParseJsonPayload(authResFrame.Value.Payload) : null;
                         if (BoBoProtocol.GetStr(authRes, "type", "") != "AUTH_RESULT" || !BoBoProtocol.GetBool(authRes, "ok", false))
                         {
+                            string authCode = BoBoProtocol.GetStr(authRes, "code", "AUTH_FAILED");
+                            if (string.IsNullOrEmpty(authCode)) authCode = "AUTH_FAILED";
                             Disconnect();
-                            return Tuple.Create(false, "AUTH_FAILED", BoBoProtocol.GetStr(authRes, "error", "双向密钥身份校验未通过。"));
+                            return Tuple.Create(false, authCode, BoBoProtocol.GetStr(authRes, "error", "双向密钥身份校验未通过。"));
                         }
                     }
 
@@ -1919,7 +2083,9 @@ namespace DualRemote
                     {
                         throw new OperationCanceledException(externalCt);
                     }
-                    if (!(attempt == 0 && transient && !externalCt.IsCancellationRequested))
+                    bool hasDeadlineLeft = deadlineTicks == 0 ||
+                        ((deadlineTicks - Stopwatch.GetTimestamp()) * 1000.0 / Stopwatch.Frequency) > 800.0;
+                    if (!(attempt == 0 && transient && hasDeadlineLeft && !externalCt.IsCancellationRequested))
                     {
                         bool wasTimeout = false;
                         try { wasTimeout = activeTimeoutTok.CanBeCanceled && activeTimeoutTok.IsCancellationRequested; } catch { }
@@ -2032,6 +2198,7 @@ namespace DualRemote
                             string startedMode = BoBoProtocol.GetStr(msg, "hostControlMode", "");
                             if (!string.IsNullOrEmpty(startedMode)) RemoteHostControlMode = startedMode;
                             HostCursorComposited = BoBoProtocol.GetBool(msg, "hostCursorComposited", false);
+                            remotePrivacyActive = BoBoProtocol.GetBool(msg, "privacyActive", false);
                             string startedVideoCodec = BoBoProtocol.GetStr(msg, "videoCodec", "h264");
                             activeVideoCodecId = string.Equals(startedVideoCodec, "hevc", StringComparison.OrdinalIgnoreCase)
                                 ? BoBoCoreInterop.VideoCodecHevc
@@ -2062,6 +2229,7 @@ namespace DualRemote
                         else if (t == "RECONFIGURED")
                         {
                             bool ok = BoBoProtocol.GetBool(msg, "ok", true);
+                            int reqId = BoBoProtocol.GetInt(msg, "requestId", 0);
                             int actualBps = BoBoProtocol.GetInt(msg, "bitrateKbps", activeBitrateKbps);
                             if (actualBps > 0) activeBitrateKbps = actualBps;
                             int tgtBps = BoBoProtocol.GetInt(msg, "targetBitrateKbps", actualBps);
@@ -2082,6 +2250,7 @@ namespace DualRemote
                                 var recRes = new BoBoReconfigureResult
                                 {
                                     Ok = ok,
+                                    RequestId = reqId,
                                     MonitorIndex = BoBoProtocol.GetInt(msg, "monitorIndex", 0),
                                     Width = BoBoProtocol.GetInt(msg, "width", 0),
                                     Height = BoBoProtocol.GetInt(msg, "height", 0),
@@ -2169,8 +2338,16 @@ namespace DualRemote
                         else if (t == "PRIVACY_STATE")
                         {
                             bool act = BoBoProtocol.GetBool(msg, "active", false);
+                            remotePrivacyActive = act;
                             Action<bool> privEv = RemotePrivacyStateChanged;
                             if (privEv != null) { try { privEv(act); } catch { } }
+                        }
+                        else if (t == "SESSION_ENDED")
+                        {
+                            lastDisconnectCode = BoBoProtocol.GetStr(msg, "code", "SESSION_ENDED");
+                            lastDisconnectAllowsAutoReconnect = BoBoProtocol.GetBool(msg, "allowAutoReconnect", false);
+                            disconnectReason = BoBoProtocol.GetStr(msg, "reason", "对方已结束本次远控会话。");
+                            break;
                         }
                         else if (t == "HOST_NOTICE")
                         {
@@ -2186,6 +2363,7 @@ namespace DualRemote
                         {
                             string code = BoBoProtocol.GetStr(msg, "code", "ERROR");
                             string emsg = BoBoProtocol.GetStr(msg, "message", "远端返回错误。");
+                            lastDisconnectCode = code;
                             disconnectReason = emsg;
                             Action<string, string> errEv = StreamError;
                             if (errEv != null) { try { errEv(code, emsg); } catch { } }
@@ -3417,11 +3595,13 @@ namespace DualRemote
             int bitrateKbps,
             bool autoBitrate = true,
             bool? preferHevc = null,
-            bool preserveNativeResolution = false)
+            bool preserveNativeResolution = false,
+            int requestId = 0)
         {
             activeBitrateKbps = bitrateKbps;
             var cmd = new Dictionary<string, object>();
             cmd["type"] = "RECONFIGURE";
+            if (requestId > 0) cmd["requestId"] = requestId;
             cmd["monitorIndex"] = monitorIndex;
             cmd["width"] = width;
             cmd["height"] = height;

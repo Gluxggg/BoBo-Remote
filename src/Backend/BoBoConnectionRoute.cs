@@ -192,7 +192,9 @@ namespace DualRemote
             BoBoRelaySelectionMode mode,
             bool hasLoad,
             double load,
-            bool accepting)
+            bool accepting,
+            int udpPort = 0,
+            int stunPort = 0)
         {
             IPAddress norm = NormalizeAddress(remote);
             if (norm != null) RemoteAddress = norm;
@@ -201,6 +203,8 @@ namespace DualRemote
             CustomRelayId = relay != null ? (relay.Id ?? "") : "";
             CustomRelayName = relay != null ? (relay.Name ?? "").Trim() : "";
             CustomRelayEndpoint = relay != null ? (relay.EndpointText ?? "").Trim() : "";
+            CustomRelayUdpPort = (udpPort > 0 && udpPort <= 65535) ? udpPort : 0;
+            CustomRelayStunPort = (stunPort > 0 && stunPort <= 65535) ? stunPort : 0;
             if (rttMs > 0.0) LatestPathRttMs = rttMs;
             CustomRelaySelectionMode = mode;
             CustomRelayAutoScheduled = mode != BoBoRelaySelectionMode.Manual;

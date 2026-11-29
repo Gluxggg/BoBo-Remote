@@ -1579,13 +1579,12 @@ namespace DualRemote
                             int bitrate = ReadInt32LE(payload, 16);
                             byte hevcMode = payload.Length >= 21 ? payload[20] : (byte)0;
                             bool ok = false;
-                            lock (hostGate)
+                            BoBoCoreInterop.BoBoHostNativeHandle hLocal;
+                            lock (hostGate) { hLocal = activeHostHandle; }
+                            if (hLocal != null)
                             {
-                                if (activeHostHandle != null)
-                                {
-                                    if (hevcMode != 0) activeHostHandle.SetPreferHevc(hevcMode == 2);
-                                    ok = activeHostHandle.Reconfigure(monIdx, w, h, fps, bitrate);
-                                }
+                                if (hevcMode != 0) hLocal.SetPreferHevc(hevcMode == 2);
+                                ok = hLocal.Reconfigure(monIdx, w, h, fps, bitrate);
                             }
                             WritePipeMessage(pipe, writeLock, OpAck, new byte[] { ok ? (byte)1 : (byte)0 });
                         }

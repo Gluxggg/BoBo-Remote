@@ -67,6 +67,15 @@ bool WasapiLoopbackCapturer::RestoreMuteOnStop() const {
     return restoreMuteOnStop_.load(std::memory_order_acquire);
 }
 
+static std::wstring GetMmDeviceIdString(IMMDevice* dev) {
+    if (!dev) return std::wstring();
+    LPWSTR rawId = nullptr;
+    if (FAILED(dev->GetId(&rawId)) || !rawId) return std::wstring();
+    std::wstring result(rawId);
+    CoTaskMemFree(rawId);
+    return result;
+}
+
 void WasapiLoopbackCapturer::ApplySpeakerMute(bool mute) {
     std::lock_guard<std::mutex> lk(muteMutex_);
     HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -76,14 +85,18 @@ void WasapiLoopbackCapturer::ApplySpeakerMute(bool mute) {
         Microsoft::WRL::ComPtr<IMMDevice> dev;
         Microsoft::WRL::ComPtr<IAudioEndpointVolume> epv;
         if (SUCCEEDED(CoCreateInstance(kClsidMmDevEnum, nullptr, CLSCTX_ALL, kIidMmDevEnum, reinterpret_cast<void**>(en.GetAddressOf()))) &&
-            SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, dev.GetAddressOf())) &&
-            SUCCEEDED(dev->Activate(kIidAudioEndpointVol, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(epv.GetAddressOf())))) {
-            if (!originalMuteSaved_) {
-                if (SUCCEEDED(epv->GetMute(&originalMuteState_))) {
-                    originalMuteSaved_ = true;
+            SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, dev.GetAddressOf()))) {
+            std::wstring devId = GetMmDeviceIdString(dev.Get());
+            if (!devId.empty() &&
+                SUCCEEDED(dev->Activate(kIidAudioEndpointVol, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(epv.GetAddressOf())))) {
+                if (mute && savedDeviceMuteStates_.find(devId) == savedDeviceMuteStates_.end()) {
+                    BOOL curMute = FALSE;
+                    if (SUCCEEDED(epv->GetMute(&curMute))) {
+                        savedDeviceMuteStates_[devId] = curMute;
+                    }
                 }
+                epv->SetMute(mute ? TRUE : FALSE, nullptr);
             }
-            epv->SetMute(mute ? TRUE : FALSE, nullptr);
         }
     }
     if (needUninit) CoUninitialize();
@@ -96,142 +109,187 @@ void WasapiLoopbackCapturer::Stop() {
     }
     bool shouldRestore = restoreMuteOnStop_.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lk(muteMutex_);
-    if (originalMuteSaved_) {
+    if (!savedDeviceMuteStates_.empty()) {
         if (shouldRestore) {
             HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
             bool needUninit = SUCCEEDED(hrCo);
             {
                 Microsoft::WRL::ComPtr<IMMDeviceEnumerator> en;
-                Microsoft::WRL::ComPtr<IMMDevice> dev;
-                Microsoft::WRL::ComPtr<IAudioEndpointVolume> epv;
-                if (SUCCEEDED(CoCreateInstance(kClsidMmDevEnum, nullptr, CLSCTX_ALL, kIidMmDevEnum, reinterpret_cast<void**>(en.GetAddressOf()))) &&
-                    SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, dev.GetAddressOf())) &&
-                    SUCCEEDED(dev->Activate(kIidAudioEndpointVol, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(epv.GetAddressOf())))) {
-                    epv->SetMute(originalMuteState_, nullptr);
+                if (SUCCEEDED(CoCreateInstance(kClsidMmDevEnum, nullptr, CLSCTX_ALL, kIidMmDevEnum, reinterpret_cast<void**>(en.GetAddressOf())))) {
+                    for (const auto& entry : savedDeviceMuteStates_) {
+                        Microsoft::WRL::ComPtr<IMMDevice> dev;
+                        Microsoft::WRL::ComPtr<IAudioEndpointVolume> epv;
+                        if (SUCCEEDED(en->GetDevice(entry.first.c_str(), dev.GetAddressOf())) &&
+                            SUCCEEDED(dev->Activate(kIidAudioEndpointVol, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(epv.GetAddressOf())))) {
+                            epv->SetMute(entry.second, nullptr);
+                        }
+                    }
                 }
             }
             if (needUninit) CoUninitialize();
         }
-        originalMuteSaved_ = false;
+        savedDeviceMuteStates_.clear();
     }
 }
 
 void WasapiLoopbackCapturer::CaptureLoop() {
     HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-
-    Microsoft::WRL::ComPtr<IMMDeviceEnumerator> en;
-    Microsoft::WRL::ComPtr<IMMDevice> dev;
-    Microsoft::WRL::ComPtr<IAudioClient> client;
-    Microsoft::WRL::ComPtr<IAudioCaptureClient> cap;
-
-    if (FAILED(CoCreateInstance(kClsidMmDevEnum, nullptr, CLSCTX_ALL, kIidMmDevEnum, reinterpret_cast<void**>(en.GetAddressOf()))) ||
-        FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, dev.GetAddressOf())) ||
-        FAILED(dev->Activate(kIidAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf())))) {
-        SignalStartupComplete(kAudioCodecAdpcm);
-        if (SUCCEEDED(hrCo)) CoUninitialize();
-        return;
-    }
-
-    WAVEFORMATEX* mixFmt = nullptr;
-    if (FAILED(client->GetMixFormat(&mixFmt)) || !mixFmt) {
-        SignalStartupComplete(kAudioCodecAdpcm);
-        if (SUCCEEDED(hrCo)) CoUninitialize();
-        return;
-    }
-
-    int srcRate = static_cast<int>(mixFmt->nSamplesPerSec);
-    int srcCh = static_cast<int>(mixFmt->nChannels);
-    bool isFloat = (mixFmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
-    if (mixFmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mixFmt->cbSize >= 22) {
-        const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mixFmt);
-        if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) isFloat = true;
-    }
-
-    REFERENCE_TIME hnsBuf = 400000; // 40ms
-    HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, hnsBuf, 0, mixFmt, nullptr);
-    CoTaskMemFree(mixFmt);
-    if (FAILED(hr) ||
-        FAILED(client->GetService(kIidAudioCaptureClient, reinterpret_cast<void**>(cap.GetAddressOf()))) ||
-        FAILED(client->Start())) {
-        SignalStartupComplete(kAudioCodecAdpcm);
-        if (SUCCEEDED(hrCo)) CoUninitialize();
-        return;
-    }
-
-    MfAacEncoder aacEnc;
-    bool usingAac = false;
-    if (preferAac_.load(std::memory_order_acquire) && aacEnc.Open(srcRate, 2, 96000)) {
-        usingAac = true;
-    }
-    SignalStartupComplete(usingAac ? kAudioCodecAac : kAudioCodecAdpcm);
-
     std::vector<int16_t> stereoBuf;
     std::vector<uint8_t> adpcmBuf;
     std::vector<std::vector<uint8_t>> aacFrames;
     const int kChunkFrames = 480; // 10ms @ 48kHz for ADPCM
 
-    while (running_.load()) {
-        UINT32 packetLen = 0;
-        if (FAILED(cap->GetNextPacketSize(&packetLen)) || packetLen == 0) {
-            Sleep(5);
+    while (running_.load(std::memory_order_acquire)) {
+        Microsoft::WRL::ComPtr<IMMDeviceEnumerator> en;
+        Microsoft::WRL::ComPtr<IMMDevice> dev;
+        Microsoft::WRL::ComPtr<IAudioClient> client;
+        Microsoft::WRL::ComPtr<IAudioCaptureClient> cap;
+
+        if (FAILED(CoCreateInstance(kClsidMmDevEnum, nullptr, CLSCTX_ALL, kIidMmDevEnum, reinterpret_cast<void**>(en.GetAddressOf()))) ||
+            FAILED(en->GetDefaultAudioEndpoint(eRender, eConsole, dev.GetAddressOf())) ||
+            FAILED(dev->Activate(kIidAudioClient, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.GetAddressOf())))) {
+            SignalStartupComplete(kAudioCodecAdpcm);
+            for (int w = 0; w < 6 && running_.load(std::memory_order_acquire); ++w) Sleep(50);
             continue;
         }
-        while (packetLen > 0 && running_.load()) {
-            BYTE* data = nullptr;
-            UINT32 numFrames = 0;
-            DWORD flags = 0;
-            if (FAILED(cap->GetBuffer(&data, &numFrames, &flags, nullptr, nullptr))) break;
 
-            bool silent = ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0) || !data;
-            if (!silent && numFrames > 0) {
-                for (UINT32 f = 0; f < numFrames; ++f) {
-                    int16_t sL = 0, sR = 0;
-                    if (isFloat) {
-                        const float* fp = reinterpret_cast<const float*>(data) + static_cast<size_t>(f) * static_cast<size_t>(srcCh);
-                        float l = fp[0];
-                        float r = (srcCh >= 2) ? fp[1] : l;
-                        if (l > 1.0f) l = 1.0f; else if (l < -1.0f) l = -1.0f;
-                        if (r > 1.0f) r = 1.0f; else if (r < -1.0f) r = -1.0f;
-                        sL = static_cast<int16_t>(l * 32767.0f);
-                        sR = static_cast<int16_t>(r * 32767.0f);
-                    } else {
-                        const int16_t* sp = reinterpret_cast<const int16_t*>(data) + static_cast<size_t>(f) * static_cast<size_t>(srcCh);
-                        sL = sp[0];
-                        sR = (srcCh >= 2) ? sp[1] : sL;
+        std::wstring activeDevId = GetMmDeviceIdString(dev.Get());
+        if (desiredMute_.load(std::memory_order_acquire)) {
+            ApplySpeakerMute(true);
+        }
+
+        WAVEFORMATEX* mixFmt = nullptr;
+        if (FAILED(client->GetMixFormat(&mixFmt)) || !mixFmt) {
+            SignalStartupComplete(kAudioCodecAdpcm);
+            for (int w = 0; w < 6 && running_.load(std::memory_order_acquire); ++w) Sleep(50);
+            continue;
+        }
+
+        int srcRate = static_cast<int>(mixFmt->nSamplesPerSec);
+        int srcCh = static_cast<int>(mixFmt->nChannels);
+        bool isFloat = (mixFmt->wFormatTag == WAVE_FORMAT_IEEE_FLOAT);
+        if (mixFmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && mixFmt->cbSize >= 22) {
+            const auto* ext = reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(mixFmt);
+            if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) isFloat = true;
+        }
+
+        REFERENCE_TIME hnsBuf = 400000; // 40ms
+        HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, hnsBuf, 0, mixFmt, nullptr);
+        CoTaskMemFree(mixFmt);
+        if (FAILED(hr) ||
+            FAILED(client->GetService(kIidAudioCaptureClient, reinterpret_cast<void**>(cap.GetAddressOf()))) ||
+            FAILED(client->Start())) {
+            SignalStartupComplete(kAudioCodecAdpcm);
+            for (int w = 0; w < 6 && running_.load(std::memory_order_acquire); ++w) Sleep(50);
+            continue;
+        }
+
+        MfAacEncoder aacEnc;
+        bool usingAac = false;
+        if (preferAac_.load(std::memory_order_acquire) && aacEnc.Open(srcRate, 2, 96000)) {
+            usingAac = true;
+        }
+        SignalStartupComplete(usingAac ? kAudioCodecAac : kAudioCodecAdpcm);
+
+        stereoBuf.clear();
+        int idleProbeTicks = 0;
+        bool needRebind = false;
+
+        while (running_.load(std::memory_order_acquire) && !needRebind) {
+            UINT32 packetLen = 0;
+            HRESULT hrSize = cap->GetNextPacketSize(&packetLen);
+            if (FAILED(hrSize)) {
+                needRebind = true;
+                break;
+            }
+            if (packetLen == 0) {
+                Sleep(5);
+                if (++idleProbeTicks >= 160) {
+                    idleProbeTicks = 0;
+                    Microsoft::WRL::ComPtr<IMMDevice> curDev;
+                    if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, curDev.GetAddressOf()))) {
+                        std::wstring curId = GetMmDeviceIdString(curDev.Get());
+                        if (!curId.empty() && curId != activeDevId) {
+                            needRebind = true;
+                            break;
+                        }
                     }
-                    stereoBuf.push_back(sL);
-                    stereoBuf.push_back(sR);
+                }
+                continue;
+            }
+            idleProbeTicks = 0;
+            while (packetLen > 0 && running_.load(std::memory_order_acquire)) {
+                BYTE* data = nullptr;
+                UINT32 numFrames = 0;
+                DWORD flags = 0;
+                HRESULT hrBuf = cap->GetBuffer(&data, &numFrames, &flags, nullptr, nullptr);
+                if (FAILED(hrBuf)) {
+                    needRebind = true;
+                    break;
                 }
 
-                if (usingAac) {
-                    int totalFrames = static_cast<int>(stereoBuf.size() / 2);
-                    if (totalFrames > 0) {
-                        if (aacEnc.PushPcm(stereoBuf.data(), totalFrames, aacFrames)) {
-                            for (const auto& pkt : aacFrames) {
-                                if (callback_ && !pkt.empty()) {
-                                    callback_(pkt.data(), static_cast<int32_t>(pkt.size()), srcRate, 2, 1024, userCtx_);
+                bool silent = ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0) || !data;
+                if (!silent && numFrames > 0) {
+                    for (UINT32 f = 0; f < numFrames; ++f) {
+                        int16_t sL = 0, sR = 0;
+                        if (isFloat) {
+                            const float* fp = reinterpret_cast<const float*>(data) + static_cast<size_t>(f) * static_cast<size_t>(srcCh);
+                            float l = fp[0];
+                            float r = (srcCh >= 2) ? fp[1] : l;
+                            if (l > 1.0f) l = 1.0f; else if (l < -1.0f) l = -1.0f;
+                            if (r > 1.0f) r = 1.0f; else if (r < -1.0f) r = -1.0f;
+                            sL = static_cast<int16_t>(l * 32767.0f);
+                            sR = static_cast<int16_t>(r * 32767.0f);
+                        } else {
+                            const int16_t* sp = reinterpret_cast<const int16_t*>(data) + static_cast<size_t>(f) * static_cast<size_t>(srcCh);
+                            sL = sp[0];
+                            sR = (srcCh >= 2) ? sp[1] : sL;
+                        }
+                        stereoBuf.push_back(sL);
+                        stereoBuf.push_back(sR);
+                    }
+
+                    if (usingAac) {
+                        int totalFrames = static_cast<int>(stereoBuf.size() / 2);
+                        if (totalFrames > 0) {
+                            if (aacEnc.PushPcm(stereoBuf.data(), totalFrames, aacFrames)) {
+                                for (const auto& pkt : aacFrames) {
+                                    if (callback_ && !pkt.empty()) {
+                                        callback_(pkt.data(), static_cast<int32_t>(pkt.size()), srcRate, 2, 1024, userCtx_);
+                                    }
                                 }
                             }
+                            stereoBuf.clear();
                         }
-                        stereoBuf.clear();
-                    }
-                } else {
-                    while (static_cast<int>(stereoBuf.size() / 2) >= kChunkFrames) {
-                        ImaAdpcmCodec::EncodeStereo(stereoBuf.data(), kChunkFrames, adpcmBuf);
-                        if (callback_ && !adpcmBuf.empty()) {
-                            callback_(adpcmBuf.data(), static_cast<int32_t>(adpcmBuf.size()), srcRate, 2, kChunkFrames, userCtx_);
+                    } else {
+                        while (static_cast<int>(stereoBuf.size() / 2) >= kChunkFrames) {
+                            ImaAdpcmCodec::EncodeStereo(stereoBuf.data(), kChunkFrames, adpcmBuf);
+                            if (callback_ && !adpcmBuf.empty()) {
+                                callback_(adpcmBuf.data(), static_cast<int32_t>(adpcmBuf.size()), srcRate, 2, kChunkFrames, userCtx_);
+                            }
+                            stereoBuf.erase(stereoBuf.begin(), stereoBuf.begin() + static_cast<ptrdiff_t>(kChunkFrames * 2));
                         }
-                        stereoBuf.erase(stereoBuf.begin(), stereoBuf.begin() + static_cast<ptrdiff_t>(kChunkFrames * 2));
                     }
                 }
+                cap->ReleaseBuffer(numFrames);
+                if (FAILED(cap->GetNextPacketSize(&packetLen))) {
+                    needRebind = true;
+                    break;
+                }
             }
-            cap->ReleaseBuffer(numFrames);
-            if (FAILED(cap->GetNextPacketSize(&packetLen))) break;
+        }
+
+        aacEnc.Close();
+        client->Stop();
+        cap.Reset();
+        client.Reset();
+        dev.Reset();
+        en.Reset();
+        if (needRebind && running_.load(std::memory_order_acquire)) {
+            for (int w = 0; w < 3 && running_.load(std::memory_order_acquire); ++w) Sleep(50);
         }
     }
 
-    aacEnc.Close();
-    client->Stop();
     if (SUCCEEDED(hrCo)) CoUninitialize();
 }
 

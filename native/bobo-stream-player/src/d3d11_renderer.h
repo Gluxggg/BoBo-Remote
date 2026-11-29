@@ -42,6 +42,8 @@ public:
     bool PresentNv12CpuBuffer(const uint8_t* nv12Data, uint32_t width, uint32_t height, uint32_t stride,
                               uint32_t surfaceHeight, std::string& outError);
     bool PresentClearFrame(float r, float g, float b, std::string& outError);
+    bool IsDeviceRemoved() const;
+    bool RecoverDevice(std::string& outError);
 
     void SetVideoSourceDimensions(uint32_t videoW, uint32_t videoH);
     void SetAspectFit(bool fit);
@@ -78,6 +80,7 @@ private:
     mutable std::mutex mutex_;
     bool allowWarpFallback_ = true;
     bool hwVpFailedFallback_ = false;
+    bool allowTearing_ = false;
     HWND attachedHwnd_ = nullptr;
     std::atomic<LONG> cachedVpLeft_{ 0 };
     std::atomic<LONG> cachedVpTop_{ 0 };

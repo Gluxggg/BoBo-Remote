@@ -719,14 +719,33 @@ namespace DualRemote
                         try
                         {
                             hp = await BoBoStreamClient.ProbeHostAsync(
-                                best.Relay.Host, best.Relay.Port, BoBoIdentityStore.Default, 3000, CancellationToken.None);
+                                best.Relay.Host, best.Relay.Port, BoBoIdentityStore.Default, 3000, CancellationToken.None,
+                                session.PinnedHostNodeId, session.PinnedHostThumbprint);
                         }
                         catch { }
                         if (IsDisposed || session.IsDisposed || activeNativeStreamForm != session) return;
 
-                        bool hpOk = hp != null && hp.Reachable && hp.IsBoBoHost && hp.AllowIncoming;
+                        bool hpOk = hp != null && hp.Reachable && hp.IsBoBoHost && hp.AllowIncoming && !hp.IdentityConflict;
                         customRelayStore.RecordConnectOutcome(best.Relay.Id, hpOk);
                         if (!hpOk) return;
+
+                        string switchPrompt = "原中转「" + active.DisplayLabel + "」"
+                            + (!curSnap.Reachable ? "连接中断" : !curSnap.Accepting ? "进入维护" : "负载或延迟偏高")
+                            + "，正在验证切换至 " + best.Summary;
+                        bool switched = await session.SwitchEndpointAsync(
+                            best.Relay.Host,
+                            best.Relay.Port,
+                            best.UdpPort,
+                            best.Relay.Host,
+                            best.StunPort,
+                            switchPrompt);
+                        if (IsDisposed || session.IsDisposed || activeNativeStreamForm != session) return;
+                        if (!switched)
+                        {
+                            customRelayStore.RecordConnectOutcome(best.Relay.Id, false);
+                            SetStatus("备用中转验证出画未通过，已保持原线路运行。", Theme.PillTone.Warning);
+                            return;
+                        }
 
                         lastMigrationUtcTicks = DateTime.UtcNow.Ticks;
                         degradeStrikes = 0;
@@ -741,7 +760,9 @@ namespace DualRemote
                             customRelayStore.SelectionMode,
                             best.HasServerLoad,
                             best.ServerLoad,
-                            best.Accepting);
+                            best.Accepting,
+                            best.UdpPort,
+                            best.StunPort);
                         clientPairPort = best.Relay.Port;
                         clientPairHost = best.Relay.Host;
                         ShowConnectionRouteHint(route);
@@ -751,7 +772,6 @@ namespace DualRemote
                             + "，已动态切换至 " + best.Summary;
                         SetCustomRelayStatus(reason, Theme.Accent);
                         SetStatus(reason, Theme.PillTone.Info);
-                        await session.SwitchEndpointAsync(best.Relay.Host, best.Relay.Port, reason);
                     }
                     catch { }
                     finally { checking = false; }
@@ -1462,20 +1482,26 @@ namespace DualRemote
                 }
                 if (route.IsTailnet)
                 {
-                    SetStatus("正在检测 Tailscale 直连或中继路径…", Theme.PillTone.Info);
-                    try
+                    BoBoConnectionRoute asyncRoute = route;
+                    string tsTarget = route.RemoteAddress.ToString();
+                    Task _bgTailProbe = Task.Run(delegate
                     {
-                        string tsTarget = route.RemoteAddress.ToString();
-                        LinkProbeResult link = await Task.Run(delegate
+                        try
                         {
-                            return BoBoEmbeddedTailnet.Default.ShouldRouteHost(tsTarget)
+                            LinkProbeResult link = BoBoEmbeddedTailnet.Default.ShouldRouteHost(tsTarget)
                                 ? BoBoEmbeddedTailnet.Default.PingPeerSync(tsTarget, 2400)
                                 : Tailscale.Probe(tsTarget, 2400);
-                        });
-                        route.UpdateTailnetPath(link.LastPong);
-                    }
-                    catch { }
-                    if (IsDisposed || request != connectRequestGeneration) return;
+                            if (link == null || IsDisposed || !IsHandleCreated) return;
+                            BeginInvoke(new Action(delegate
+                            {
+                                if (IsDisposed || request != connectRequestGeneration) return;
+                                asyncRoute.UpdateTailnetPath(link.LastPong);
+                                if (ReferenceEquals(clientPairRoute, asyncRoute) || ReferenceEquals(activeConnectionRoute, asyncRoute))
+                                    ShowConnectionRouteHint(asyncRoute);
+                            }));
+                        }
+                        catch { }
+                    });
                 }
                 route.SetTargetPort(resolvedPort);
                 effectiveHost = route.RemoteAddress != null ? route.RemoteAddress.ToString() : cleanHost;

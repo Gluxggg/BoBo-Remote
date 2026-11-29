@@ -34,17 +34,36 @@ foreach ($path in (@($launcher) + @($packages.Values))) {
     }
 }
 
+function Invoke-SelfTestBinary {
+    param([string]$BinaryPath)
+
+    if ($BinaryPath -match '[^\x00-\x7F]') {
+        $tmpDir = Join-Path $env:TEMP ('bobo-selftest-' + [Guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+        try {
+            $tmpExe = Join-Path $tmpDir 'self-test.exe'
+            Copy-Item -LiteralPath $BinaryPath -Destination $tmpExe -Force
+            $proc = Start-Process -FilePath $tmpExe -ArgumentList '--self-test' -Wait -PassThru
+            return $proc.ExitCode
+        } finally {
+            Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+    $procDirect = Start-Process -FilePath $BinaryPath -ArgumentList '--self-test' -Wait -PassThru
+    return $procDirect.ExitCode
+}
+
 Write-Host '=== Running launcher and installer self-tests ==='
 foreach ($executable in @($launcher, $setup)) {
-    $process = Start-Process -FilePath $executable -ArgumentList '--self-test' -Wait -PassThru
-    Write-Host "$($executable) --self-test exit code: $($process.ExitCode)"
-    if ($process.ExitCode -ne 0) {
+    $exitCode = Invoke-SelfTestBinary -BinaryPath $executable
+    Write-Host "$($executable) --self-test exit code: $exitCode"
+    if ($exitCode -ne 0) {
         $logFile = Join-Path $env:TEMP '双端远程-self-test.log'
         if (Test-Path -LiteralPath $logFile) {
             Write-Host '=== Failed self-test entries ==='
             Get-Content -LiteralPath $logFile -Encoding UTF8 | Where-Object { $_ -match '\[失败\]|结果：' } | ForEach-Object { Write-Host $_ }
         }
-        throw "Self-test failed for $executable ($($process.ExitCode))"
+        throw "Self-test failed for $executable ($exitCode)"
     }
 }
 

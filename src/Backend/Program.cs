@@ -27,6 +27,7 @@ namespace DualRemote
         internal static int Main(string[] args)
         {
             bool selfTest = false;
+            bool smokeCheck = false;
             bool forceTour = false;
             bool applyUpdate = false;
             bool runAsService = false;
@@ -44,6 +45,10 @@ namespace DualRemote
                 if (string.Equals(arg, "--self-test", StringComparison.OrdinalIgnoreCase))
                 {
                     selfTest = true;
+                }
+                else if (string.Equals(arg, "--smoke-check", StringComparison.OrdinalIgnoreCase))
+                {
+                    smokeCheck = true;
                 }
                 else if (string.Equals(arg, "--apply-update", StringComparison.OrdinalIgnoreCase))
                 {
@@ -122,6 +127,21 @@ namespace DualRemote
                 bool ok = BoBoSystemService.UninstallService(out svcMsg);
                 try { Console.WriteLine(svcMsg); } catch { }
                 return ok ? 0 : 1;
+            }
+            if (smokeCheck)
+            {
+                try
+                {
+                    string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+                    if (string.IsNullOrEmpty(baseDir) || !Directory.Exists(baseDir)) return 10;
+                    string ver = AppUpdater.CurrentVersion;
+                    string code = BoBoIdentityStore.Default.DeviceCode;
+                    return string.IsNullOrEmpty(ver) || string.IsNullOrEmpty(code) ? 11 : 0;
+                }
+                catch
+                {
+                    return 12;
+                }
             }
             if (applyUpdate)
             {

@@ -665,7 +665,7 @@ namespace DualRemote
             int measShowKbps = m.MeasuredRecvKbps > 0 ? m.MeasuredRecvKbps : m.MeasuredSendKbps;
             string customSub = (m.EncoderBitrateKbps > 0 || measShowKbps > 0)
                 ? string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                    "设定 {0:F0}M · 编码生效 {1:F0}M · 实测 {2:F1}M Mbps",
+                    "设定 {0:F0}M · 编码生效 {1:F0}M · 实测 {2:F1} Mbps",
                     tgtShowKbps / 1000.0, encShowKbps / 1000.0, measShowKbps / 1000.0)
                 : "1 – 200 Mbps 自由拖动与快捷选择";
             items.Add(new CcMenuItem
@@ -693,8 +693,8 @@ namespace DualRemote
 
             items.Add(new CcMenuItem
             {
-                Text = "真彩增强 (H.265)",
-                Subtitle = "HEVC 编码 · 高保留锐利文字边缘",
+                Text = "高效画质 (H.265)",
+                Subtitle = "HEVC 4:2:0 编码 · 同码率更清晰省带宽",
                 RadioSelected = m.TrueColor,
                 OnClick = delegate { if (m.OnSelectTrueColor != null) m.OnSelectTrueColor(true); }
             });
