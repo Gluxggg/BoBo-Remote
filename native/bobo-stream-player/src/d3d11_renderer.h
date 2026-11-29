@@ -59,15 +59,26 @@ public:
 
 private:
     static RECT ComputeAspectFitRect(uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH);
+    void ResetResourcesLocked();
+    bool InitializeDeviceLocked(bool allowWarpFallback, std::string& outError, bool forceWarp);
+    bool AttachToHwndLocked(HWND targetHwnd, uint32_t width, uint32_t height, std::string& outError);
+    bool PresentNv12CpuBufferLocked(const uint8_t* nv12Data, uint32_t width, uint32_t height, uint32_t stride,
+                                    uint32_t surfaceHeight, std::string& outError);
     void UpdateCachedViewportRectLocked();
     bool EnsureVideoProcessorLocked(uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH, std::string& outError);
     bool PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t subresourceIndex,
                                   uint32_t visibleWidth, uint32_t visibleHeight, std::string& outError);
+    bool PresentNv12TextureViaSoftwareStagingLocked(ID3D11Texture2D* nv12Tex, uint32_t subresourceIndex,
+                                                    const D3D11_TEXTURE2D_DESC& srcDesc,
+                                                    uint32_t visW, uint32_t visH, std::string& outError);
     bool PresentNv12CpuSoftwareLocked(const uint8_t* yPlane, uint32_t yPitch,
                                       const uint8_t* uvPlane, uint32_t uvPitch,
                                       uint32_t visW, uint32_t visH, std::string& outError);
 
     mutable std::mutex mutex_;
+    bool allowWarpFallback_ = true;
+    bool hwVpFailedFallback_ = false;
+    HWND attachedHwnd_ = nullptr;
     std::atomic<LONG> cachedVpLeft_{ 0 };
     std::atomic<LONG> cachedVpTop_{ 0 };
     std::atomic<LONG> cachedVpRight_{ 0 };

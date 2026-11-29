@@ -38,5 +38,6 @@ namespace DualRemote
         internal string Codec = "H264";
         internal string Decoder = "D3D11VA";
         internal string Transport = "TCP+TLS";
+        internal bool BandwidthLimited;
     }
 }

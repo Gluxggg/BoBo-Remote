@@ -67,7 +67,7 @@ namespace DualRemote
         internal const string FullSetupAssetName = "BoBoRemote-Setup-x64.exe";
         internal const string Sha256SumsAssetName = "SHA256SUMS.txt";
         internal const string VersionResourceName = "DualRemote.app-version.txt";
-        internal const string FallbackVersion = "7.6.10";
+        internal const string FallbackVersion = "7.6.11";
 
         /// <summary>当前内嵌架构指纹；与发布流水线写入 SHA256SUMS.txt 的 # engines= 对齐。从 V5 升级至 V6 时强制走完整安装包以彻底清理旧外置引擎。</summary>
         internal const string CurrentEnginesStamp = "bobo-v6-allinone-inproc";
@@ -818,9 +818,13 @@ namespace DualRemote
                 string launchedExe = Path.Combine(fullTarget, "BoBo远程.exe");
 
                 // Migrate legacy service binary out of user install dir before copying into fullTarget
+                bool serviceUpgradeIncomplete = false;
                 if (svcInstalled && !svcSecure && File.Exists(sourceExe))
                 {
-                    TryRunElevatedServiceSwitch(sourceExe, "--upgrade-service --firewall-exe=\"" + launchedExe + "\"", 25000);
+                    if (!TryRunElevatedServiceSwitch(sourceExe, "--upgrade-service --firewall-exe=\"" + launchedExe + "\"", 25000))
+                    {
+                        serviceUpgradeIncomplete = true;
+                    }
                 }
 
                 CopyTreeWithRetry(fullSource, fullTarget);
@@ -831,9 +835,26 @@ namespace DualRemote
                     string upgReason;
                     if (svcInstalled && BoBoSystemService.NeedsServiceUpgradeOrMigration(out upgReason))
                     {
-                        TryRunElevatedServiceSwitch(launchedExe, "--upgrade-service", 25000);
+                        if (!TryRunElevatedServiceSwitch(launchedExe, "--upgrade-service", 25000))
+                        {
+                            serviceUpgradeIncomplete = true;
+                        }
                     }
-                    string launchArg = string.IsNullOrEmpty(version) ? "" : "--updated-version=" + version;
+                    if (svcInstalled)
+                    {
+                        bool postInst, postRun, postSec;
+                        string postExe, postVer;
+                        BoBoSystemService.InspectInstalledService(out postInst, out postRun, out postSec, out postExe, out postVer);
+                        string postReason;
+                        if (postInst && (!postRun || !postSec || BoBoSystemService.NeedsServiceUpgradeOrMigration(out postReason)))
+                        {
+                            serviceUpgradeIncomplete = true;
+                        }
+                    }
+                    var launchArgs = new List<string>(2);
+                    if (!string.IsNullOrEmpty(version)) launchArgs.Add("--updated-version=" + version);
+                    if (serviceUpgradeIncomplete) launchArgs.Add("--service-upgrade-incomplete");
+                    string launchArg = string.Join(" ", launchArgs.ToArray());
                     try
                     {
                         var psi = new ProcessStartInfo(launchedExe, launchArg)

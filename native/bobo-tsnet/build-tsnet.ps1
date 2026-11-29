@@ -55,16 +55,26 @@ try {
     }
 
     $exeBytes = [System.IO.File]::ReadAllBytes($exeOut)
-    $fs = [System.IO.File]::Create($gzOut)
+    $ms = New-Object System.IO.MemoryStream
     try {
-        $gz = New-Object System.IO.Compression.GZipStream($fs, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+        $gz = New-Object System.IO.Compression.GZipStream($ms, [System.IO.Compression.CompressionLevel]::Optimal, $true)
         try {
             $gz.Write($exeBytes, 0, $exeBytes.Length)
         } finally {
             $gz.Dispose()
         }
+        $gzBytes = $ms.ToArray()
     } finally {
-        $fs.Dispose()
+        $ms.Dispose()
+    }
+    for ($attempt = 1; $attempt -le 8; $attempt++) {
+        try {
+            [System.IO.File]::WriteAllBytes($gzOut, $gzBytes)
+            break
+        } catch [System.IO.IOException] {
+            if ($attempt -ge 8) { throw }
+            Start-Sleep -Milliseconds 250
+        }
     }
     $gzLen = (Get-Item -LiteralPath $gzOut).Length
     Write-Host "OK: BoBoTsNet.exe ($($exeBytes.Length) B) -> BoBoTsNet.exe.gz ($gzLen B)"

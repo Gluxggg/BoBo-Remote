@@ -20,8 +20,12 @@ namespace DualRemote
         internal double CpuPct;
         internal int ActiveSessions;
         internal int MaxSessions;
+        internal int ActiveUdpSessions;
+        internal int MaxUdpSessions;
         internal double BandwidthMbps;
+        internal double UdpBandwidthMbps;
         internal double MaxBandwidthMbps;
+        internal long UdpDroppedPackets;
         internal bool Accepting = true;
         internal string Region = "";
         internal int UdpPort;
@@ -86,6 +90,34 @@ namespace DualRemote
             out int udpPort,
             out int stunPort)
         {
+            int activeUdpSessions, maxUdpSessions;
+            double udpBwMbps;
+            long udpDroppedPackets;
+            return ParseHealthJson(
+                json, out ok, out accepting, out load, out cpuPct,
+                out activeSessions, out maxSessions, out bwMbps, out maxBwMbps,
+                out region, out udpPort, out stunPort,
+                out activeUdpSessions, out maxUdpSessions, out udpBwMbps, out udpDroppedPackets);
+        }
+
+        internal static bool ParseHealthJson(
+            string json,
+            out bool ok,
+            out bool accepting,
+            out double load,
+            out double cpuPct,
+            out int activeSessions,
+            out int maxSessions,
+            out double bwMbps,
+            out double maxBwMbps,
+            out string region,
+            out int udpPort,
+            out int stunPort,
+            out int activeUdpSessions,
+            out int maxUdpSessions,
+            out double udpBwMbps,
+            out long udpDroppedPackets)
+        {
             ok = false;
             accepting = true;
             load = 0.0;
@@ -97,6 +129,10 @@ namespace DualRemote
             region = "";
             udpPort = 0;
             stunPort = 0;
+            activeUdpSessions = 0;
+            maxUdpSessions = 0;
+            udpBwMbps = 0.0;
+            udpDroppedPackets = 0;
 
             if (string.IsNullOrWhiteSpace(json)) return false;
             try
@@ -115,6 +151,10 @@ namespace DualRemote
                 region = ReadString(dict, "region", "");
                 udpPort = Math.Max(0, Math.Min(65535, ReadInt(dict, "udpPort", 0)));
                 stunPort = Math.Max(0, Math.Min(65535, ReadInt(dict, "stunPort", 0)));
+                activeUdpSessions = Math.Max(0, ReadInt(dict, "activeUdpSessions", 0));
+                maxUdpSessions = Math.Max(0, ReadInt(dict, "maxUdpSessions", 0));
+                udpBwMbps = Math.Max(0.0, ReadDouble(dict, "udpBandwidthMbps", 0.0));
+                udpDroppedPackets = Math.Max(0L, ReadLong(dict, "udpDroppedPackets", 0L));
 
                 double rawLoad;
                 if (TryReadDouble(dict, "load", out rawLoad))
@@ -129,6 +169,8 @@ namespace DualRemote
                         derived = Math.Max(derived, cpuPct / 100.0);
                     if (maxSessions > 0)
                         derived = Math.Max(derived, (double)activeSessions / (double)maxSessions);
+                    if (maxUdpSessions > 0)
+                        derived = Math.Max(derived, (double)activeUdpSessions / (double)maxUdpSessions);
                     if (maxBwMbps > 0.0)
                         derived = Math.Max(derived, bwMbps / maxBwMbps);
                     load = Clamp01(derived);
@@ -166,16 +208,23 @@ namespace DualRemote
             if (mode == BoBoRelaySelectionMode.LowestLatency)
                 return rtt + drainPenalty + backoff;
 
-            double l = snap.HasServerLoad ? Clamp01(snap.ServerLoad) : 0.25;
+            double udpRatio = snap.MaxUdpSessions > 0
+                ? Clamp01((double)snap.ActiveUdpSessions / (double)snap.MaxUdpSessions)
+                : 0.0;
+            double l = snap.HasServerLoad ? Math.Max(Clamp01(snap.ServerLoad), udpRatio) : 0.25;
             double loadPenalty = (l * 60.0) + (l > 0.70 ? (l - 0.70) * 400.0 : 0.0);
+            double udpDropPenalty = snap.UdpDroppedPackets > 0
+                ? Math.Min(600.0, 40.0 + snap.UdpDroppedPackets * 5.0)
+                : 0.0;
             bool saturated = !snap.Accepting
                 || (snap.HasServerLoad && l >= 0.98)
-                || (snap.MaxSessions > 0 && snap.ActiveSessions >= snap.MaxSessions);
+                || (snap.MaxSessions > 0 && snap.ActiveSessions >= snap.MaxSessions)
+                || (snap.MaxUdpSessions > 0 && snap.ActiveUdpSessions >= snap.MaxUdpSessions);
             double saturationPenalty = saturated ? 2000.0 : 0.0;
             int w = relay != null ? Math.Max(1, Math.Min(100, relay.Weight)) : 100;
             double weightPenalty = (100 - w) * 0.5;
 
-            return rtt + loadPenalty + saturationPenalty + backoff + weightPenalty;
+            return rtt + loadPenalty + saturationPenalty + udpDropPenalty + backoff + weightPenalty;
         }
 
         internal static async Task<BoBoRelayProbeSnapshot> ProbeRelayWithTelemetryAsync(
@@ -207,18 +256,23 @@ namespace DualRemote
             snap.RttMs = tcpRes.Item2;
 
             bool ok, accepting;
-            double load, cpuPct, bwMbps, maxBwMbps;
-            int activeSessions, maxSessions, udpPort, stunPort;
+            double load, cpuPct, bwMbps, maxBwMbps, udpBwMbps;
+            int activeSessions, maxSessions, udpPort, stunPort, activeUdpSessions, maxUdpSessions;
+            long udpDroppedPackets;
             string region;
-            if (ParseHealthJson(healthJson, out ok, out accepting, out load, out cpuPct, out activeSessions, out maxSessions, out bwMbps, out maxBwMbps, out region, out udpPort, out stunPort))
+            if (ParseHealthJson(healthJson, out ok, out accepting, out load, out cpuPct, out activeSessions, out maxSessions, out bwMbps, out maxBwMbps, out region, out udpPort, out stunPort, out activeUdpSessions, out maxUdpSessions, out udpBwMbps, out udpDroppedPackets))
             {
                 snap.HasServerLoad = true;
                 snap.ServerLoad = load;
                 snap.CpuPct = cpuPct;
                 snap.ActiveSessions = activeSessions;
                 snap.MaxSessions = maxSessions;
+                snap.ActiveUdpSessions = activeUdpSessions;
+                snap.MaxUdpSessions = maxUdpSessions;
                 snap.BandwidthMbps = bwMbps;
+                snap.UdpBandwidthMbps = udpBwMbps;
                 snap.MaxBandwidthMbps = maxBwMbps;
+                snap.UdpDroppedPackets = udpDroppedPackets;
                 snap.Accepting = accepting;
                 snap.Region = region;
                 snap.UdpPort = udpPort;
@@ -271,7 +325,7 @@ namespace DualRemote
                     else
                         sb.Append(" · 负载 ").Append(pct.ToString(CultureInfo.InvariantCulture)).Append('%');
 
-                    if (snap.MaxSessions > 0 || snap.CpuPct > 0.5)
+                    if (snap.MaxSessions > 0 || snap.MaxUdpSessions > 0 || snap.UdpDroppedPackets > 0 || snap.CpuPct > 0.5)
                     {
                         sb.Append(" (");
                         bool needComma = false;
@@ -286,7 +340,22 @@ namespace DualRemote
                             sb.Append(snap.ActiveSessions.ToString(CultureInfo.InvariantCulture))
                               .Append('/')
                               .Append(snap.MaxSessions.ToString(CultureInfo.InvariantCulture))
-                              .Append(" 会话");
+                              .Append(" TCP");
+                            needComma = true;
+                        }
+                        if (snap.MaxUdpSessions > 0)
+                        {
+                            if (needComma) sb.Append(", ");
+                            sb.Append(snap.ActiveUdpSessions.ToString(CultureInfo.InvariantCulture))
+                              .Append('/')
+                              .Append(snap.MaxUdpSessions.ToString(CultureInfo.InvariantCulture))
+                              .Append(" UDP");
+                            needComma = true;
+                        }
+                        if (snap.UdpDroppedPackets > 0)
+                        {
+                            if (needComma) sb.Append(", ");
+                            sb.Append("丢弃 ").Append(snap.UdpDroppedPackets.ToString(CultureInfo.InvariantCulture));
                         }
                         sb.Append(')');
                     }
@@ -356,7 +425,9 @@ namespace DualRemote
             if (candidate == null || !candidate.Reachable || !candidate.Accepting) return false;
             if (current == null || !current.Reachable || !current.Accepting) return true;
 
-            bool highLoad = current.HasServerLoad && current.ServerLoad >= 0.85;
+            bool highLoad = current.HasServerLoad && (current.ServerLoad >= 0.85
+                || (current.MaxUdpSessions > 0 && current.ActiveUdpSessions >= current.MaxUdpSessions)
+                || current.UdpDroppedPackets > 0);
             bool highRtt = current.RttMs >= 130.0;
             if (!highLoad && !highRtt) return false;
 
@@ -416,6 +487,13 @@ namespace DualRemote
         {
             if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
             try { return Convert.ToInt32(d[key], CultureInfo.InvariantCulture); }
+            catch { return fallback; }
+        }
+
+        private static long ReadLong(IDictionary<string, object> d, string key, long fallback)
+        {
+            if (d == null || !d.ContainsKey(key) || d[key] == null) return fallback;
+            try { return Convert.ToInt64(d[key], CultureInfo.InvariantCulture); }
             catch { return fallback; }
         }
 

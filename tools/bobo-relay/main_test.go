@@ -216,7 +216,8 @@ func TestUdpRelayEchoAndHealthPorts(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	msg := []byte("BOBO-UDP-BLIND-RELAY-OK")
+	msg := make([]byte, 1024)
+	copy(msg, "BOBO-UDP-BLIND-RELAY-OK")
 	if _, err := client.Write(msg); err != nil {
 		t.Fatal(err)
 	}
@@ -226,9 +227,81 @@ func TestUdpRelayEchoAndHealthPorts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(buf[:n]) != string(msg) {
-		t.Fatalf("udp relay echo mismatch: got %q want %q", string(buf[:n]), string(msg))
+	if n != len(msg) || string(buf[:len("BOBO-UDP-BLIND-RELAY-OK")]) != "BOBO-UDP-BLIND-RELAY-OK" {
+		t.Fatalf("udp relay echo mismatch: got len=%d want len=%d", n, len(msg))
 	}
+	snapAfter := fetchHealth(t, srv.HealthAddr())
+	if snapAfter.ActiveUdpSessions != 1 || snapAfter.MaxUdpSessions <= 0 || snapAfter.UdpBandwidthMbps <= 0 {
+		t.Fatalf("expected activeUdpSessions=1, maxUdpSessions>0, udpBandwidthMbps>0, got %+v", snapAfter)
+	}
+}
+
+func TestUdpRelaySaturationAndDropTelemetry(t *testing.T) {
+	echoAddr, stopEcho := startEchoServer(t)
+	defer stopEcho()
+
+	udpEcho, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udpEcho.Close()
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			n, addr, rErr := udpEcho.ReadFromUDP(buf)
+			if rErr != nil {
+				return
+			}
+			_, _ = udpEcho.WriteToUDP(buf[:n], addr)
+		}
+	}()
+
+	srv := NewRelayServer(RelayConfig{
+		ListenAddr:       "127.0.0.1:0",
+		TargetAddr:       echoAddr,
+		UDPListenAddr:    "127.0.0.1:0",
+		UDPTargetAddr:    udpEcho.LocalAddr().String(),
+		HealthListenAddr: "127.0.0.1:0",
+		MaxSessions:      8,
+		MaxUdpSessions:   1,
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	c1, err := net.DialTimeout("udp", srv.UdpAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	if _, err := c1.Write([]byte("C1")); err != nil {
+		t.Fatal(err)
+	}
+	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	oneBuf := make([]byte, 16)
+	if _, err := c1.Read(oneBuf); err != nil {
+		t.Fatal(err)
+	}
+
+	c2, err := net.DialTimeout("udp", srv.UdpAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	if _, err := c2.Write([]byte("OVERFLOW")); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		snap := fetchHealth(t, srv.HealthAddr())
+		if snap.ActiveUdpSessions == 1 && snap.MaxUdpSessions == 1 && snap.UdpDroppedPackets >= 1 && !snap.Accepting && snap.Load >= 0.99 {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("expected UDP saturation & dropped packet telemetry, got %+v", fetchHealth(t, srv.HealthAddr()))
 }
 
 func TestStunBindingResponse(t *testing.T) {

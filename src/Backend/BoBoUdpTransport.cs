@@ -853,6 +853,43 @@ namespace DualRemote
             else pacerDrainMargin = 1.24;
         }
 
+        /// <summary>
+        /// 手动画质/固定码率反推线速总预算：保证经 ComputeWireBudgetAllocation 扣除 FEC 与加密头后，
+        /// 编码器得到的目标码率精确等于用户期望的 desiredEncoderKbps（如 49000 kbps）。
+        /// </summary>
+        internal static int ComputeWireBudgetForEncoderTarget(
+            int desiredEncoderKbps,
+            double recentLossPct,
+            bool nackEnabled,
+            double rttMs,
+            double jitterMs,
+            int burstLossStreak,
+            int cipherOverheadBytes)
+        {
+            int clampedEnc = Math.Max(450, Math.Min(MaxEncoderBitrateKbps, desiredEncoderKbps));
+            int activeGroupSize;
+            bool emitFec;
+            SelectFecParams(6, false, recentLossPct, nackEnabled, rttMs, jitterMs, burstLossStreak,
+                out activeGroupSize, out emitFec);
+            if (activeGroupSize < 1) activeGroupSize = 1;
+
+            double fecFactor = emitFec ? ((activeGroupSize + 1.0) / activeGroupSize) : 1.0;
+            double perPacketOverhead = ShardHeaderBytes + Math.Max(BoBoUdpCrypto.OverheadBytes, cipherOverheadBytes) + 48.0;
+            double headerFactor = ((DefaultSendShardPayloadBytes + perPacketOverhead) / DefaultSendShardPayloadBytes) * 1.015;
+            double rtxReserve = nackEnabled
+                ? Math.Min(0.10, 0.02 + Math.Max(0.0, recentLossPct) * 0.012)
+                : 0.015;
+            double audioAndCtrlReserve = 0.02;
+            double totalExpansion = fecFactor * headerFactor * (1.0 + rtxReserve + audioAndCtrlReserve);
+
+            int wire = Math.Max(600, Math.Min(MaxWireBudgetKbps, (int)Math.Ceiling(clampedEnc * totalExpansion)));
+            while (wire < MaxWireBudgetKbps && (int)Math.Floor(wire / totalExpansion) < clampedEnc)
+            {
+                wire++;
+            }
+            return wire;
+        }
+
         internal static List<byte[]> BuildVideoShards(
             uint frameId,
             uint timestampMs,
@@ -1940,6 +1977,7 @@ namespace DualRemote
         private long lastDecreaseTicks;
         private long lastIncreaseTicks;
         private long lowBitrateSinceTicks;
+        private int consecutiveManualBackpressures;
 
         internal static int ComputeTcpQueueLimit(int fps)
         {
@@ -1965,7 +2003,9 @@ namespace DualRemote
             else if (autoEnabled && !isLanLink)
             {
                 this.currentBitrateKbps = Math.Min(this.targetBitrateKbps, 6000);
-                this.currentFps = Math.Min(this.targetFps, 90);
+                this.currentFps = (this.targetFps > 90 && initialRttMs <= 85.0)
+                    ? this.targetFps
+                    : Math.Min(this.targetFps, 90);
             }
             else if (!autoEnabled && !isLanLink && initialRttMs >= 95.0)
             {
@@ -1992,6 +2032,7 @@ namespace DualRemote
         internal int CurrentBitrateKbps { get { lock (gate) { return currentBitrateKbps; } } }
         internal int CurrentFps { get { lock (gate) { return currentFps; } } }
         internal bool AutoEnabled { get { lock (gate) { return enabled; } } }
+        internal bool IsCongestionThrottled { get { lock (gate) { return !enabled && currentBitrateKbps < targetBitrateKbps; } } }
         internal double LatestJitterMs { get { lock (gate) { return Math.Max(rttJitterMs, clientJitterMs); } } }
         internal double CurrentBaselineRttMs { get { lock (gate) { return minRttMs; } } }
         internal BoBoCongestionSignal CurrentSignal { get { lock (gate) { return congestionSignal; } } }
@@ -2018,6 +2059,7 @@ namespace DualRemote
                 targetBitrateKbps = ClampBitrate(newTargetBitrateKbps);
                 targetFps = ClampFps(newTargetFps);
                 lowBitrateSinceTicks = 0;
+                consecutiveManualBackpressures = 0;
                 if (!enabled)
                 {
                     currentBitrateKbps = targetBitrateKbps;
@@ -2025,9 +2067,14 @@ namespace DualRemote
                     return;
                 }
                 int maxBitrate = isLanLink ? targetBitrateKbps : Math.Min(targetBitrateKbps, enablingAuto ? 18000 : 45000);
-                int maxFps = isLanLink ? targetFps : Math.Min(targetFps, 90);
+                bool linkHealthyForHighFps = (smoothedRttMs <= 0.0 || smoothedRttMs <= 85.0)
+                    && congestionSignal == BoBoCongestionSignal.Normal
+                    && smoothedLossPct < 1.5;
+                int maxFps = (isLanLink || (targetFps > 90 && linkHealthyForHighFps))
+                    ? targetFps
+                    : Math.Min(targetFps, 90);
                 currentBitrateKbps = Math.Min(currentBitrateKbps, maxBitrate);
-                currentFps = Math.Min(currentFps, maxFps);
+                currentFps = maxFps;
                 if (enablingAuto) lastIncreaseTicks = Stopwatch.GetTimestamp();
             }
         }
@@ -2050,11 +2097,12 @@ namespace DualRemote
                 consecutiveOveruseTicks = 0;
                 overuseStartTicks = 0;
                 lowBitrateSinceTicks = 0;
+                consecutiveManualBackpressures = 0;
                 lastDecreaseTicks = 0;
                 lastIncreaseTicks = Stopwatch.GetTimestamp();
                 congestionSignal = BoBoCongestionSignal.Normal;
 
-                int maxFps = isLanLink ? targetFps : Math.Min(targetFps, 90);
+                int maxFps = (isLanLink || targetFps > 90) ? targetFps : Math.Min(targetFps, 90);
                 currentFps = maxFps;
                 if (enabled)
                 {
@@ -2076,8 +2124,18 @@ namespace DualRemote
         {
             lock (gate)
             {
-                congestionSignal = BoBoCongestionSignal.Overuse;
                 long now = Stopwatch.GetTimestamp();
+                if (!enabled)
+                {
+                    consecutiveManualBackpressures++;
+                    if (consecutiveManualBackpressures < 3 && smoothedLossPct < 2.0)
+                    {
+                        newBitrateKbps = currentBitrateKbps;
+                        newFps = currentFps;
+                        return false;
+                    }
+                }
+                congestionSignal = BoBoCongestionSignal.Overuse;
                 double cooldownMs = enabled ? 600.0 : 850.0;
                 if (lastDecreaseTicks != 0 && ElapsedMs(lastDecreaseTicks, now) < cooldownMs)
                 {
@@ -2094,6 +2152,7 @@ namespace DualRemote
                     currentBitrateKbps = reduced;
                     lastDecreaseTicks = now;
                     lastIncreaseTicks = now;
+                    consecutiveManualBackpressures = 0;
                     if (enabled && currentBitrateKbps <= 2200 && currentFps > 30)
                     {
                         currentFps = 30;
@@ -2202,13 +2261,18 @@ namespace DualRemote
                 bool trendOveruse = consecutiveOveruseTicks >= 2 &&
                     (overuseStartTicks == 0 || ElapsedMs(overuseStartTicks, now) >= 180.0 || delayTrendMs >= overuseThresholdMs * 1.35);
 
-                if (lossPct >= 4.0 || queueDelayMs >= (enabled ? 110.0 : 95.0))
+                if (!enabled && lossPct < 1.5 && queueDelayMs < 40.0)
+                {
+                    consecutiveManualBackpressures = 0;
+                }
+
+                if (lossPct >= 4.0 || queueDelayMs >= (enabled ? 110.0 : 120.0))
                 {
                     congestionSignal = BoBoCongestionSignal.Overuse;
                 }
                 else if (enabled
                     ? (lossPct >= 1.5 || queueDelayMs >= 55.0 || trendOveruse)
-                    : (lossPct >= 2.0 || queueDelayMs >= 45.0 || (trendOveruse && queueDelayMs >= 26.0)))
+                    : (lossPct >= 3.0 || queueDelayMs >= 85.0))
                 {
                     congestionSignal = BoBoCongestionSignal.Overuse;
                 }
@@ -2224,7 +2288,7 @@ namespace DualRemote
                 }
 
                 bool changed = false;
-                if (lossPct >= 4.0 || queueDelayMs >= (enabled ? 110.0 : 95.0))
+                if (lossPct >= 4.0 || queueDelayMs >= (enabled ? 110.0 : 120.0))
                 {
                     if (lastDecreaseTicks == 0 || ElapsedMs(lastDecreaseTicks, now) >= (enabled ? 750.0 : 700.0))
                     {
@@ -2281,7 +2345,7 @@ namespace DualRemote
                 // Always prioritize high FPS ("保帧率、降码率"); only reduce FPS under sustained extreme bottleneck.
                 if (enabled)
                 {
-                    int maxFps = (isLanLink || (currentBitrateKbps >= 14000 && smoothedRttMs > 0.0 && smoothedRttMs <= 65.0))
+                    int maxFps = (isLanLink || targetFps > 90 || (currentBitrateKbps >= 14000 && smoothedRttMs > 0.0 && smoothedRttMs <= 85.0))
                         ? targetFps
                         : Math.Min(targetFps, 90);
                     if (currentBitrateKbps <= 2000)

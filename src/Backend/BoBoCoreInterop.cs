@@ -258,6 +258,12 @@ namespace DualRemote
         private delegate int FnHostSetFps(IntPtr handle, int fps);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void FnHostSetPreferHevc(IntPtr handle, int preferHevc);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnHostGetMonitorRefreshHz(int monitorIndex);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void FnHostSetCompositeCursor(IntPtr handle, int enable);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -291,6 +297,9 @@ namespace DualRemote
         private delegate int FnIsInputDesktopAccessible();
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnQuerySessionLockState();
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int FnSyncInputDesktop();
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -306,6 +315,16 @@ namespace DualRemote
             int clientHeight,
             out int outActualWidth,
             out int outActualHeight);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnHostApplySuperDisplayEx(
+            int monitorIndex,
+            int clientWidth,
+            int clientHeight,
+            int targetFps,
+            out int outActualWidth,
+            out int outActualHeight,
+            out int outActualHz);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void FnHostRestoreSuperDisplay();
@@ -436,6 +455,8 @@ namespace DualRemote
         private static FnHostReconfigure fnHostReconfigure;
         private static FnHostSetBitrate fnHostSetBitrate;
         private static FnHostSetFps fnHostSetFps;
+        private static FnHostSetPreferHevc fnHostSetPreferHevc;
+        private static FnHostGetMonitorRefreshHz fnHostGetMonitorRefreshHz;
         private static FnHostSetCompositeCursor fnHostSetCompositeCursor;
         private static FnHostGetCursorShape fnHostGetCursorShape;
         private static FnHostGetCursorInfo fnHostGetCursorInfo;
@@ -447,10 +468,12 @@ namespace DualRemote
         private static FnHostInjectInput fnHostInjectInput;
         private static FnHostInjectUnicodeText fnHostInjectUnicodeText;
         private static FnIsInputDesktopAccessible fnIsInputDesktopAccessible;
+        private static FnQuerySessionLockState fnQuerySessionLockState;
         private static FnSyncInputDesktop fnSyncInputDesktop;
         private static FnIsForegroundUipiBlocked fnIsForegroundUipiBlocked;
         private static FnHostSendSas fnHostSendSas;
         private static FnHostApplySuperDisplay fnHostApplySuperDisplay;
+        private static FnHostApplySuperDisplayEx fnHostApplySuperDisplayEx;
         private static FnHostRestoreSuperDisplay fnHostRestoreSuperDisplay;
         private static FnHostSetPrivacyInputBlock fnHostSetPrivacyInputBlock;
         private static FnHostIsPrivacyInputBlocked fnHostIsPrivacyInputBlocked;
@@ -545,6 +568,8 @@ namespace DualRemote
                     fnHostReconfigure = Bind<FnHostReconfigure>(mod, "BoBoHost_Reconfigure");
                     fnHostSetBitrate = TryBind<FnHostSetBitrate>(mod, "BoBoHost_SetBitrate");
                     fnHostSetFps = TryBind<FnHostSetFps>(mod, "BoBoHost_SetFps");
+                    fnHostSetPreferHevc = TryBind<FnHostSetPreferHevc>(mod, "BoBoHost_SetPreferHevc");
+                    fnHostGetMonitorRefreshHz = TryBind<FnHostGetMonitorRefreshHz>(mod, "BoBoHost_GetMonitorRefreshHz");
                     fnHostSetCompositeCursor = TryBind<FnHostSetCompositeCursor>(mod, "BoBoHost_SetCompositeCursor");
                     fnHostGetCursorShape = TryBind<FnHostGetCursorShape>(mod, "BoBoHost_GetCursorShape");
                     fnHostGetCursorInfo = TryBind<FnHostGetCursorInfo>(mod, "BoBoHost_GetCursorInfo");
@@ -556,10 +581,12 @@ namespace DualRemote
                     fnHostInjectInput = Bind<FnHostInjectInput>(mod, "BoBoHost_InjectInput");
                     fnHostInjectUnicodeText = Bind<FnHostInjectUnicodeText>(mod, "BoBoHost_InjectUnicodeText");
                     fnIsInputDesktopAccessible = TryBind<FnIsInputDesktopAccessible>(mod, "BoBoCore_IsInputDesktopAccessible");
+                    fnQuerySessionLockState = TryBind<FnQuerySessionLockState>(mod, "BoBoCore_QuerySessionLockState");
                     fnSyncInputDesktop = TryBind<FnSyncInputDesktop>(mod, "BoBoCore_SyncInputDesktop");
                     fnIsForegroundUipiBlocked = TryBind<FnIsForegroundUipiBlocked>(mod, "BoBoCore_IsForegroundUipiBlocked");
                     fnHostSendSas = TryBind<FnHostSendSas>(mod, "BoBoHost_SendSAS");
                     fnHostApplySuperDisplay = Bind<FnHostApplySuperDisplay>(mod, "BoBoHost_ApplySuperDisplay");
+                    fnHostApplySuperDisplayEx = TryBind<FnHostApplySuperDisplayEx>(mod, "BoBoHost_ApplySuperDisplayEx");
                     fnHostRestoreSuperDisplay = Bind<FnHostRestoreSuperDisplay>(mod, "BoBoHost_RestoreSuperDisplay");
                     fnHostSetPrivacyInputBlock = Bind<FnHostSetPrivacyInputBlock>(mod, "BoBoHost_SetPrivacyInputBlock");
                     fnHostIsPrivacyInputBlocked = Bind<FnHostIsPrivacyInputBlocked>(mod, "BoBoHost_IsPrivacyInputBlocked");
@@ -886,6 +913,25 @@ namespace DualRemote
             return fnIsInputDesktopAccessible() != 0;
         }
 
+        internal static int QuerySessionLockState()
+        {
+            string err;
+            if (!EnsureLoaded(out err) || fnQuerySessionLockState == null) return -1;
+            try { return fnQuerySessionLockState(); } catch { return -1; }
+        }
+
+        internal static bool IsCurrentSessionConfirmedLocked()
+        {
+            return QuerySessionLockState() == 1;
+        }
+
+        internal static int GetMonitorRefreshHz(int monitorIndex)
+        {
+            string err;
+            if (!EnsureLoaded(out err) || fnHostGetMonitorRefreshHz == null) return 0;
+            try { return fnHostGetMonitorRefreshHz(monitorIndex); } catch { return 0; }
+        }
+
         internal static bool SyncInputDesktop()
         {
             string err;
@@ -914,6 +960,29 @@ namespace DualRemote
             string err;
             if (!EnsureLoaded(out err) || fnHostApplySuperDisplay == null) return false;
             return fnHostApplySuperDisplay(monitorIndex, clientWidth, clientHeight, out actualWidth, out actualHeight) != 0;
+        }
+
+        internal static bool ApplySuperDisplayEx(
+            int monitorIndex,
+            int clientWidth,
+            int clientHeight,
+            int targetFps,
+            out int actualWidth,
+            out int actualHeight,
+            out int actualHz)
+        {
+            actualWidth = 0;
+            actualHeight = 0;
+            actualHz = 0;
+            string err;
+            if (!EnsureLoaded(out err)) return false;
+            if (fnHostApplySuperDisplayEx != null)
+            {
+                return fnHostApplySuperDisplayEx(monitorIndex, clientWidth, clientHeight, targetFps, out actualWidth, out actualHeight, out actualHz) != 0;
+            }
+            bool ok = ApplySuperDisplay(monitorIndex, clientWidth, clientHeight, out actualWidth, out actualHeight);
+            actualHz = GetMonitorRefreshHz(monitorIndex);
+            return ok;
         }
 
         internal static void RestoreSuperDisplay()
@@ -1157,6 +1226,15 @@ namespace DualRemote
                 {
                     if (handle == IntPtr.Zero || fnHostSetFps == null) return false;
                     return fnHostSetFps(handle, fps) != 0;
+                }
+            }
+
+            internal void SetPreferHevc(bool preferHevc)
+            {
+                lock (gate)
+                {
+                    if (handle != IntPtr.Zero && fnHostSetPreferHevc != null)
+                        fnHostSetPreferHevc(handle, preferHevc ? 1 : 0);
                 }
             }
 

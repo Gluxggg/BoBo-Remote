@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <windowsx.h>
 #include <mmsystem.h>
+#include <wtsapi32.h>
 
 #include <algorithm>
 #include <atomic>
@@ -53,6 +54,7 @@ struct BoBoHostSession {
         bool forceKey = false;
         bool compositeCursor = true;
         bool preferHevc = false;
+        bool warmupOnly = false;
         int32_t bitrateKbps = 14000;
         int32_t fps = 60;
         int32_t monitorIndex = 0;
@@ -70,6 +72,7 @@ struct BoBoHostSession {
     std::atomic<bool> encoderAllowZeroCopy{ true };
     std::atomic<bool> encoderResetRequested{ false };
     std::atomic<int64_t> sentFrameCount{ 0 };
+    std::atomic<int64_t> encodedWarmupCount{ 0 };
     std::atomic<int64_t> lastEncodedMs{ -2000 };
 
     std::mutex cfgMutex;
@@ -132,13 +135,11 @@ struct BoBoHostSession {
         std::vector<uint8_t> h264Buf;
         uint32_t encW = 0, encH = 0, encFps = 0;
         int32_t encMon = -1;
-        int32_t encBps = 0, appliedMftBps = 0;
+        int32_t encBps = 0;
         uint32_t hostRefreshHz = 0;
         int32_t lastReqFpsRaw = 0;
-        auto vfrWinStart = std::chrono::steady_clock::now();
-        int vfrFrameCount = 0;
-        double vfrBoost = 1.0;
         bool encOpen = false;
+        bool lastAttemptedHevc = false;
         int consecutiveEncodeFailures = 0;
 
         while (true) {
@@ -204,32 +205,31 @@ struct BoBoHostSession {
                 if (reqEncFps > capHz) reqEncFps = capHz;
             }
 
+            bool wantHevc = work.preferHevc && IsMfHevcEncodeSupported();
             bool needZeroCopy = (!work.compositeCursor && work.zeroCopyDev != nullptr && work.gpuTex != nullptr);
             bool zeroCopyMismatch = encOpen &&
                 ((needZeroCopy && !encoder.IsD3D11ZeroCopy() && encoderAllowZeroCopy.load(std::memory_order_acquire)) ||
                  (!needZeroCopy && encoder.IsD3D11ZeroCopy()));
+            bool codecMismatch = encOpen && (wantHevc != lastAttemptedHevc);
             if (!encOpen || encW != work.width || encH != work.height || encFps != reqEncFps ||
-                work.monitorIndex != encMon || zeroCopyMismatch ||
+                work.monitorIndex != encMon || zeroCopyMismatch || codecMismatch ||
                 encoderResetRequested.exchange(false)) {
                 encoder.Close();
                 encOpen = false;
                 std::string encOpenErr;
                 ID3D11Device* zcDev = (!work.compositeCursor) ? work.zeroCopyDev.Get() : nullptr;
                 int32_t clampedReqBps = (work.bitrateKbps >= 500 && work.bitrateKbps <= kMaxHostBitrateKbps) ? work.bitrateKbps : 14000;
+                lastAttemptedHevc = wantHevc;
                 if (encoder.Open(work.width, work.height,
                                  reqEncFps,
                                  static_cast<uint32_t>(clampedReqBps),
-                                 encOpenErr, zcDev, work.preferHevc, true)) {
+                                 encOpenErr, zcDev, wantHevc, true)) {
                     encOpen = true;
                     encW = work.width;
                     encH = work.height;
                     encFps = reqEncFps;
                     encMon = work.monitorIndex;
                     encBps = clampedReqBps;
-                    appliedMftBps = clampedReqBps;
-                    vfrWinStart = std::chrono::steady_clock::now();
-                    vfrFrameCount = 0;
-                    vfrBoost = 1.0;
                     consecutiveEncodeFailures = 0;
                     activeVideoCodec.store(encoder.IsHevc() ? kVideoCodecHevc : kVideoCodecH264, std::memory_order_release);
                     actualEncoderBitrateKbps.store(static_cast<int32_t>(encoder.BitrateKbps()), std::memory_order_release);
@@ -245,13 +245,10 @@ struct BoBoHostSession {
                 }
             } else {
                 int32_t baseBps = (work.bitrateKbps >= 500 && work.bitrateKbps <= kMaxHostBitrateKbps) ? work.bitrateKbps : encBps;
-                int32_t effBps = static_cast<int32_t>(std::min<double>(static_cast<double>(kMaxHostBitrateKbps), static_cast<double>(baseBps) * vfrBoost));
-                if (effBps < 500) effBps = 500;
-                if (baseBps != encBps || std::abs(effBps - appliedMftBps) >= std::max(200, appliedMftBps / 12)) {
-                    encoder.UpdateBitrateLive(static_cast<uint32_t>(effBps));
+                if (baseBps != encBps) {
+                    encoder.UpdateBitrateLive(static_cast<uint32_t>(baseBps));
                     actualEncoderBitrateKbps.store(static_cast<int32_t>(encoder.BitrateKbps()), std::memory_order_release);
                     encBps = baseBps;
-                    appliedMftBps = effBps;
                 }
             }
 
@@ -278,22 +275,11 @@ struct BoBoHostSession {
 
             if (encOk) {
                 consecutiveEncodeFailures = 0;
-                ++vfrFrameCount;
-                auto vfrNow = std::chrono::steady_clock::now();
-                double vfrElapsedSec = std::chrono::duration<double>(vfrNow - vfrWinStart).count();
-                if (vfrElapsedSec >= 0.40 || vfrFrameCount >= 24) {
-                    if (encFps >= 90 && vfrFrameCount >= 6 && vfrElapsedSec >= 0.12) {
-                        double measuredFps = static_cast<double>(vfrFrameCount) / vfrElapsedSec;
-                        if (measuredFps >= 14.0 && measuredFps < static_cast<double>(encFps) * 0.82) {
-                            vfrBoost = std::min(1.75, static_cast<double>(encFps) / measuredFps);
-                        } else {
-                            vfrBoost = 1.0;
-                        }
-                    } else {
-                        vfrBoost = 1.0;
-                    }
-                    vfrWinStart = vfrNow;
-                    vfrFrameCount = 0;
+                if (work.warmupOnly) {
+                    // Keep synthetic warmup frames local so client reconnect never treats a dummy blank frame as live video.
+                    encodedWarmupCount.fetch_add(1, std::memory_order_release);
+                    keyframePending.store(true, std::memory_order_release);
+                    continue;
                 }
                 if (!h264Buf.empty() && onVideo) {
                     auto nowClock = std::chrono::steady_clock::now();
@@ -336,7 +322,22 @@ struct BoBoHostSession {
         bool curCompositeCursor = true;
         bool initialized = false;
         uint64_t curCapDeviceGen = 0;
-        int64_t frameIndex = 0;
+        int warmupFramesGenerated = 0;
+        constexpr DWORD kCreateWaitableTimerHighRes = 0x00000002u;
+        HANDLE hiResTimer = CreateWaitableTimerExW(nullptr, nullptr, kCreateWaitableTimerHighRes, TIMER_ALL_ACCESS);
+        auto sleepPreciseUs = [&](int64_t waitMicroseconds) {
+            if (waitMicroseconds <= 0 || !running.load(std::memory_order_acquire)) return;
+            if (hiResTimer != nullptr) {
+                LARGE_INTEGER due = {};
+                due.QuadPart = -(waitMicroseconds * 10LL);
+                if (SetWaitableTimer(hiResTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                    WaitForSingleObject(hiResTimer, static_cast<DWORD>((waitMicroseconds / 1000LL) + 20LL));
+                    return;
+                }
+            }
+            DWORD ms = static_cast<DWORD>(waitMicroseconds / 1000LL);
+            if (ms > 0) Sleep(ms);
+        };
 
         auto pauseEncodeAndDrain = [&]() {
             std::unique_lock<std::mutex> lk(frameMutex);
@@ -432,6 +433,7 @@ struct BoBoHostSession {
                     if (capOk) {
                         initialized = true;
                         curCapDeviceGen = capturer.DeviceGeneration();
+                        warmupFramesGenerated = 0;
                         sentFrameCount.store(0, std::memory_order_release);
                         encoderAllowZeroCopy.store(true, std::memory_order_release);
                         keyframePending.store(true, std::memory_order_release);
@@ -468,13 +470,15 @@ struct BoBoHostSession {
             auto frameStart = std::chrono::steady_clock::now();
             int64_t periodUs = 1000000LL / (curFps > 0 ? curFps : 60);
             if (periodUs < 6944LL) periodUs = 6944LL;
-            int capWaitMs = static_cast<int>(periodUs / 1000LL);
-            if (capWaitMs < 4) capWaitMs = 4;
+            int capWaitMs = (curFps >= 90 && capturer.UsingDxgi() && hasEmittedAnyRealFrame)
+                ? 1
+                : static_cast<int>(periodUs / 1000LL);
+            if (curFps < 90 && capWaitMs < 4) capWaitMs = 4;
 
             bool forceKey = keyframePending.exchange(false, std::memory_order_acq_rel);
             int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(frameStart - startClock).count();
-            bool needKeepalive = (nowMs - lastEncodedMs.load(std::memory_order_acquire) >= 1000);
-            bool warmup = (sentFrameCount.load(std::memory_order_acquire) < 3);
+            bool needKeepalive = hasEmittedAnyRealFrame && (nowMs - lastEncodedMs.load(std::memory_order_acquire) >= 1000);
+            bool warmup = hasEmittedAnyRealFrame && (sentFrameCount.load(std::memory_order_acquire) < 3);
             bool forceProduce = forceKey || warmup || needKeepalive;
 
             int chosenSlot = 0;
@@ -517,18 +521,23 @@ struct BoBoHostSession {
             }
 
             if (capOk && !changed && !forceProduce) {
-                auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - frameStart).count();
-                int sleepIdleMs = static_cast<int>((periodUs - elapsedUs) / 1000LL);
-                if (sleepIdleMs > 1 && running.load(std::memory_order_acquire)) {
-                    Sleep(static_cast<DWORD>(sleepIdleMs));
+                if (curFps >= 90 && hasEmittedAnyRealFrame) {
+                    sleepPreciseUs(1000LL);
+                } else {
+                    auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - frameStart).count();
+                    int64_t sleepIdleUs = periodUs - elapsedUs;
+                    if (sleepIdleUs > 1500LL && running.load(std::memory_order_acquire)) {
+                        sleepPreciseUs(sleepIdleUs);
+                    }
                 }
                 nextDeadline = std::chrono::steady_clock::now();
                 continue;
             }
 
+            bool isWarmupDummy = false;
             if (!hasGpuFrame && !hasCpuFrame && !hasEmittedAnyRealFrame &&
-                sentFrameCount.load(std::memory_order_acquire) == 0 && frameIndex < 8) {
+                sentFrameCount.load(std::memory_order_acquire) == 0 && warmupFramesGenerated < 2) {
                 uint32_t fw = capturer.OutputWidth();
                 uint32_t fh = capturer.OutputHeight();
                 if (fw >= 320 && fh >= 240) {
@@ -537,6 +546,8 @@ struct BoBoHostSession {
                     std::memset(nv12Buf.data(), 24, yBytes);
                     std::memset(nv12Buf.data() + yBytes, 128, yBytes / 2);
                     hasCpuFrame = true;
+                    isWarmupDummy = true;
+                    ++warmupFramesGenerated;
                 }
             }
             if (!hasGpuFrame && !hasCpuFrame) {
@@ -568,6 +579,7 @@ struct BoBoHostSession {
                     staged.forceKey = forceKey || inheritedKey;
                     staged.compositeCursor = curCompositeCursor;
                     staged.preferHevc = reqHevcNow;
+                    staged.warmupOnly = isWarmupDummy;
                     staged.bitrateKbps = curBps;
                     staged.fps = curFps;
                     staged.monitorIndex = curMon;
@@ -575,7 +587,6 @@ struct BoBoHostSession {
                     stagedGpuSlot = staged.gpuSlot;
                 }
                 frameCv.notify_one();
-                ++frameIndex;
             }
 
             nextDeadline += std::chrono::microseconds(periodUs);
@@ -585,11 +596,8 @@ struct BoBoHostSession {
                 nextDeadline = nowPaced;
             } else if (nextDeadline > nowPaced) {
                 auto waitUs = std::chrono::duration_cast<std::chrono::microseconds>(nextDeadline - nowPaced).count();
-                if (waitUs > 1800) {
-                    DWORD coarseMs = static_cast<DWORD>((waitUs - 1200) / 1000);
-                    if (coarseMs > 0 && running.load(std::memory_order_acquire)) {
-                        Sleep(coarseMs);
-                    }
+                if (waitUs > 1500) {
+                    sleepPreciseUs(waitUs - 400);
                 }
                 while (running.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < nextDeadline) {
                     YieldProcessor();
@@ -597,6 +605,10 @@ struct BoBoHostSession {
             }
         }
 
+        if (hiResTimer != nullptr) {
+            CloseHandle(hiResTimer);
+            hiResTimer = nullptr;
+        }
         capturer.Shutdown();
         ResetThreadDesktopHandle();
         SetThreadExecutionState(ES_CONTINUOUS);
@@ -1984,6 +1996,7 @@ static bool HasFillerNal(const uint8_t* data, size_t len, bool isHevc) {
 
 void BoBoClientSession::RunDecodeLoop() {
     HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    auto lastPresentClock = std::chrono::steady_clock::time_point{};
     while (alive.load(std::memory_order_acquire)) {
         QueuedH264Frame item;
         double qWaitMs = 0.0;
@@ -2042,11 +2055,23 @@ void BoBoClientSession::RunDecodeLoop() {
             f = DecodedFrame{};
         }
 
-        // If more frames are already queued behind us (jitter catch-up), skip Present() so GPU decode drains backlog at ~3000 FPS
+        // If more frames are already queued behind us (jitter catch-up), skip Present() to drain backlog,
+        // but cap consecutive skip duration at ~33ms so live display continues updating at >=30 FPS under sustained load.
         bool skipPresent = moreQueued;
         if (skipPresent) {
             std::lock_guard<std::mutex> lk(queueMutex);
             skipPresent = !decodeQueue.Empty();
+        }
+        if (skipPresent) {
+            if (lastPresentClock == std::chrono::steady_clock::time_point{}) {
+                skipPresent = false;
+            } else {
+                double sinceLastPresentMs = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - lastPresentClock).count();
+                if (sinceLastPresentMs >= 33.0) {
+                    skipPresent = false;
+                }
+            }
         }
 
         int presented = 0;
@@ -2067,6 +2092,7 @@ void BoBoClientSession::RunDecodeLoop() {
             auto tRen1 = std::chrono::steady_clock::now();
             if (ok) {
                 presented = 1;
+                lastPresentClock = tRen1;
                 renMs = std::chrono::duration<double, std::milli>(tRen1 - tRen0).count();
             }
         }
@@ -2557,12 +2583,69 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
             Sleep(20);
         }
         BoBoHost_Destroy(h);
-        check("Decoupled capture+encode 90Hz session & clean teardown",
-              h != nullptr && cbFrames.load() >= 1 && firstIsKey.load(),
-              "frames=" + std::to_string(cbFrames.load()));
+
+        // Verify explicitly that a warmupOnly frame warms up MFT encode loop WITHOUT firing onVideo or consuming sentFrameCount.
+        std::atomic<int> warmupCbCount{ 0 };
+        bool warmupSuppressedOk = false;
+        {
+            BoBoHostSession ws;
+            ws.monitorIndex = 0;
+            ws.targetWidth = 640;
+            ws.targetHeight = 360;
+            ws.fps = 30;
+            ws.bitrateKbps = 2000;
+            ws.compositeCursor.store(true, std::memory_order_release);
+            ws.onVideo = [](const uint8_t*, int32_t, int32_t, int32_t, int32_t, uint32_t, void* user) {
+                if (user) static_cast<std::atomic<int>*>(user)->fetch_add(1, std::memory_order_relaxed);
+            };
+            ws.userCtx = &warmupCbCount;
+            ws.running.store(true, std::memory_order_release);
+            std::thread encTh([&ws]() { ws.RunEncodeLoop(); });
+            {
+                std::lock_guard<std::mutex> lk(ws.frameMutex);
+                ws.staged.pending = true;
+                ws.staged.width = 640;
+                ws.staged.height = 360;
+                ws.staged.cpuNv12.assign(640u * 360u * 3u / 2u, 128);
+                std::memset(ws.staged.cpuNv12.data(), 24, 640u * 360u);
+                ws.staged.sampleTimeHns = 100000LL;
+                ws.staged.forceKey = true;
+                ws.staged.compositeCursor = true;
+                ws.staged.warmupOnly = true;
+                ws.staged.bitrateKbps = 2000;
+                ws.staged.fps = 30;
+                ws.staged.monitorIndex = 0;
+            }
+            ws.keyframePending.store(false, std::memory_order_release);
+            ws.frameCv.notify_one();
+            for (int w = 0; w < 60 && ws.encodedWarmupCount.load(std::memory_order_acquire) == 0; ++w) {
+                Sleep(20);
+            }
+            warmupSuppressedOk = (ws.encodedWarmupCount.load(std::memory_order_acquire) == 1) &&
+                                 (warmupCbCount.load(std::memory_order_relaxed) == 0) &&
+                                 (ws.sentFrameCount.load(std::memory_order_acquire) == 0) &&
+                                 ws.keyframePending.load(std::memory_order_acquire);
+            ws.running.store(false, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> lk(ws.frameMutex);
+                ws.encodeStop = true;
+            }
+            ws.frameCv.notify_all();
+            if (encTh.joinable()) encTh.join();
+        }
+
+        bool inputDesktopAvail = (BoBoCore_IsInputDesktopAccessible() != 0);
+        bool hostCheckOk = warmupSuppressedOk &&
+            (inputDesktopAvail ? (h != nullptr && cbFrames.load() >= 1 && firstIsKey.load())
+                               : (h != nullptr && cbFrames.load() == 0));
+        check("Decoupled capture+encode 90Hz session (no warmup frame leak) & clean teardown",
+              hostCheckOk,
+              "inputDesk=" + std::to_string(inputDesktopAvail ? 1 : 0) +
+                  " frames=" + std::to_string(cbFrames.load()) +
+                  " warmupSuppressed=" + std::to_string(warmupSuppressedOk ? 1 : 0));
     }
 
-    // 10. Winlogon/Input desktop sync probe & UIPI foreground query
+    // 10. Winlogon/Input desktop sync probe, WTS session lock query & UIPI foreground query
     {
         std::atomic<int> syncRc{ 0 };
         std::thread desktopProbe([&]() {
@@ -2572,10 +2655,13 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
         });
         desktopProbe.join();
         int32_t acc = BoBoCore_IsInputDesktopAccessible();
+        int32_t lockSt = BoBoCore_QuerySessionLockState();
         int32_t uipi = BoBoCore_IsForegroundUipiBlocked();
-        check("Input desktop sync & UIPI probe",
-              (acc == 0 || acc == 1) && (uipi == 0 || uipi == 1) && (syncRc.load() == 0 || syncRc.load() == 1),
-              "acc=" + std::to_string(acc) + " sync=" + std::to_string(syncRc.load()) + " uipi=" + std::to_string(uipi));
+        check("Input desktop sync, WTS session lock state & UIPI probe",
+              (acc == 0 || acc == 1) && (lockSt == -1 || lockSt == 0 || lockSt == 1) &&
+                  (uipi == 0 || uipi == 1) && (syncRc.load() == 0 || syncRc.load() == 1),
+              "acc=" + std::to_string(acc) + " lockSt=" + std::to_string(lockSt) +
+                  " sync=" + std::to_string(syncRc.load()) + " uipi=" + std::to_string(uipi));
     }
 
     // 11. Keyboard L/R modifier resolution, VK_PROCESSKEY recovery, lock-key no-op & release-all tracking
@@ -2844,6 +2930,13 @@ BOBO_API int32_t __stdcall BoBoHost_Reconfigure(
         if (fps > 0) session->fps = fps;
         if (bitrateKbps > 0) session->bitrateKbps = bitrateKbps;
     }
+    if (fps >= 15 && fps <= 144) {
+        session->liveFpsTarget.store(fps, std::memory_order_release);
+    }
+    if (bitrateKbps >= 500 && bitrateKbps <= kMaxHostBitrateKbps) {
+        session->liveBitratePending.store(bitrateKbps, std::memory_order_release);
+        session->actualEncoderBitrateKbps.store(bitrateKbps, std::memory_order_release);
+    }
     InvalidateHostMonitorCache();
     session->reconfigPending.store(true);
     session->keyframePending.store(true);
@@ -2858,6 +2951,7 @@ BOBO_API int32_t __stdcall BoBoHost_SetBitrate(void* handle, int32_t bitrateKbps
         session->bitrateKbps = bitrateKbps;
     }
     session->liveBitratePending.store(bitrateKbps, std::memory_order_release);
+    session->actualEncoderBitrateKbps.store(bitrateKbps, std::memory_order_release);
     return 1;
 }
 
@@ -2870,6 +2964,21 @@ BOBO_API int32_t __stdcall BoBoHost_SetFps(void* handle, int32_t fps) {
     }
     session->liveFpsTarget.store(fps, std::memory_order_release);
     return 1;
+}
+
+BOBO_API void __stdcall BoBoHost_SetPreferHevc(void* handle, int32_t preferHevc) {
+    auto* session = static_cast<BoBoHostSession*>(handle);
+    if (!session) return;
+    {
+        std::lock_guard<std::mutex> lk(session->cfgMutex);
+        session->preferHevcVideo = (preferHevc != 0);
+    }
+    session->reconfigPending.store(true, std::memory_order_release);
+    session->keyframePending.store(true, std::memory_order_release);
+}
+
+BOBO_API int32_t __stdcall BoBoHost_GetMonitorRefreshHz(int32_t monitorIndex) {
+    return static_cast<int32_t>(BoBoHostSession::QueryMonitorRefreshHz(monitorIndex));
 }
 
 BOBO_API void __stdcall BoBoHost_SetCompositeCursor(void* handle, int32_t enable) {
@@ -3275,6 +3384,60 @@ BOBO_API int32_t __stdcall BoBoCore_IsInputDesktopAccessible(void) {
     return 1;
 }
 
+BOBO_API int32_t __stdcall BoBoCore_QuerySessionLockState(void) {
+    DWORD sessionId = 0;
+    if (!ProcessIdToSessionId(GetCurrentProcessId(), &sessionId)) {
+        return -1;
+    }
+    LPWSTR ppBuffer = nullptr;
+    DWORD bytesReturned = 0;
+    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sessionId, WTSSessionInfoEx, &ppBuffer, &bytesReturned) ||
+        !ppBuffer || bytesReturned < sizeof(WTSINFOEXW)) {
+        if (ppBuffer) WTSFreeMemory(ppBuffer);
+        return -1;
+    }
+    const auto* infoEx = reinterpret_cast<const WTSINFOEXW*>(ppBuffer);
+    if (infoEx->Level != 1) {
+        WTSFreeMemory(ppBuffer);
+        return -1;
+    }
+    LONG sessionFlags = infoEx->Data.WTSInfoExLevel1.SessionFlags;
+    WTSFreeMemory(ppBuffer);
+
+    if (sessionFlags == static_cast<LONG>(WTS_SESSIONSTATE_UNKNOWN)) {
+        return -1;
+    }
+
+    struct BoBoRtlOsVersionInfo {
+        ULONG dwOSVersionInfoSize;
+        ULONG dwMajorVersion;
+        ULONG dwMinorVersion;
+        ULONG dwBuildNumber;
+        ULONG dwPlatformId;
+        WCHAR szCSDVersion[128];
+    };
+    using FnRtlGetVersion = LONG(WINAPI*)(BoBoRtlOsVersionInfo*);
+    BoBoRtlOsVersionInfo osv = {};
+    osv.dwOSVersionInfoSize = sizeof(osv);
+    bool isWin8OrLater = true;
+    HMODULE hNtDll = GetModuleHandleW(L"ntdll.dll");
+    if (hNtDll) {
+        auto fnRtlGetVersion = reinterpret_cast<FnRtlGetVersion>(GetProcAddress(hNtDll, "RtlGetVersion"));
+        if (fnRtlGetVersion && fnRtlGetVersion(&osv) == 0) {
+            isWin8OrLater = (osv.dwMajorVersion > 6) || (osv.dwMajorVersion == 6 && osv.dwMinorVersion >= 2);
+        }
+    }
+    if (isWin8OrLater) {
+        if (sessionFlags == WTS_SESSIONSTATE_LOCK) return 1;
+        if (sessionFlags == WTS_SESSIONSTATE_UNLOCK) return 0;
+    } else {
+        // Windows 7 / Server 2008 R2 has inverted WTS_SESSIONSTATE_LOCK/UNLOCK values.
+        if (sessionFlags == WTS_SESSIONSTATE_UNLOCK) return 1;
+        if (sessionFlags == WTS_SESSIONSTATE_LOCK) return 0;
+    }
+    return -1;
+}
+
 BOBO_API int32_t __stdcall BoBoCore_SyncInputDesktop(void) {
     SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
     return SyncThreadToInputDesktop(nullptr) ? 1 : 0;
@@ -3342,14 +3505,17 @@ static bool RestoreSuperDisplayLocked() {
     return true;
 }
 
-BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplay(
+BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplayEx(
     int32_t monitorIndex,
     int32_t targetWidth,
     int32_t targetHeight,
+    int32_t targetFps,
     int32_t* outActualWidth,
-    int32_t* outActualHeight) {
+    int32_t* outActualHeight,
+    int32_t* outActualHz) {
     if (outActualWidth) *outActualWidth = 0;
     if (outActualHeight) *outActualHeight = 0;
+    if (outActualHz) *outActualHz = 0;
     if (targetWidth < 640 || targetHeight < 480) return 0;
 
     std::lock_guard<std::mutex> lk(g_superDispMutex);
@@ -3363,6 +3529,7 @@ BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplay(
     const auto report = [&](const DEVMODEW& mode) {
         if (outActualWidth) *outActualWidth = static_cast<int32_t>(mode.dmPelsWidth);
         if (outActualHeight) *outActualHeight = static_cast<int32_t>(mode.dmPelsHeight);
+        if (outActualHz) *outActualHz = static_cast<int32_t>(mode.dmDisplayFrequency);
         return mode.dmPelsWidth == static_cast<DWORD>(targetWidth) &&
                mode.dmPelsHeight == static_cast<DWORD>(targetHeight) ? 1 : 0;
     };
@@ -3371,13 +3538,18 @@ BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplay(
             static_cast<uint64_t>(mode.dmPelsWidth) * targetHeight ==
             static_cast<uint64_t>(mode.dmPelsHeight) * targetWidth;
     };
-    if (report(curMode)) return 1;
+    bool wantHighRefreshSwitch = (targetFps >= 90) && (curMode.dmDisplayFrequency < static_cast<DWORD>(targetFps));
+    if (curMode.dmPelsWidth == static_cast<DWORD>(targetWidth) &&
+        curMode.dmPelsHeight == static_cast<DWORD>(targetHeight) &&
+        !wantHighRefreshSwitch) {
+        return report(curMode);
+    }
     const bool currentMatchesAspect = sameAspect(curMode);
 
     bool found = false;
     DEVMODEW bestMode = {};
     uint64_t bestDistance = UINT64_MAX;
-    int bestRefreshDelta = INT_MAX;
+    int bestRefreshRank = INT_MAX;
     for (DWORD modeNum = 0; ; ++modeNum) {
         DEVMODEW mode = {};
         mode.dmSize = sizeof(mode);
@@ -3390,13 +3562,26 @@ BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplay(
         uint64_t distance = static_cast<uint64_t>(std::llabs(static_cast<int64_t>(mode.dmPelsWidth) - targetWidth)) +
                             static_cast<uint64_t>(std::llabs(static_cast<int64_t>(mode.dmPelsHeight) - targetHeight));
         if (currentMatchesAspect && distance != 0) continue;
-        int refreshDelta = std::abs(static_cast<int>(mode.dmDisplayFrequency) - static_cast<int>(curMode.dmDisplayFrequency));
-        if (found && (distance > bestDistance || (distance == bestDistance && refreshDelta >= bestRefreshDelta))) continue;
+
+        int refreshRank;
+        if (targetFps >= 90) {
+            int hz = static_cast<int>(mode.dmDisplayFrequency);
+            if (hz >= targetFps) {
+                refreshRank = hz - targetFps;
+            } else {
+                // Prefer highest available refresh below targetFps
+                refreshRank = 10000 + (targetFps - hz);
+            }
+        } else {
+            refreshRank = std::abs(static_cast<int>(mode.dmDisplayFrequency) - static_cast<int>(curMode.dmDisplayFrequency));
+        }
+
+        if (found && (distance > bestDistance || (distance == bestDistance && refreshRank >= bestRefreshRank))) continue;
         mode.dmFields &= DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
         if (ChangeDisplaySettingsExW(devName.c_str(), &mode, nullptr, CDS_TEST, nullptr) != DISP_CHANGE_SUCCESSFUL) continue;
         found = true;
         bestDistance = distance;
-        bestRefreshDelta = refreshDelta;
+        bestRefreshRank = refreshRank;
         bestMode = mode;
     }
 
@@ -3404,6 +3589,12 @@ BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplay(
         if (g_superDispApplied && !currentMatchesAspect && RestoreSuperDisplayLocked()) {
             ReadCurrentDesktopMode(devName, curMode);
         }
+        return report(curMode);
+    }
+
+    if (bestMode.dmPelsWidth == curMode.dmPelsWidth &&
+        bestMode.dmPelsHeight == curMode.dmPelsHeight &&
+        bestMode.dmDisplayFrequency == curMode.dmDisplayFrequency) {
         return report(curMode);
     }
 
@@ -3421,6 +3612,15 @@ BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplay(
         if (!ReadCurrentDesktopMode(devName, curMode)) return 0;
     }
     return report(curMode);
+}
+
+BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplay(
+    int32_t monitorIndex,
+    int32_t targetWidth,
+    int32_t targetHeight,
+    int32_t* outActualWidth,
+    int32_t* outActualHeight) {
+    return BoBoHost_ApplySuperDisplayEx(monitorIndex, targetWidth, targetHeight, 0, outActualWidth, outActualHeight, nullptr);
 }
 
 BOBO_API void __stdcall BoBoHost_RestoreSuperDisplay() {

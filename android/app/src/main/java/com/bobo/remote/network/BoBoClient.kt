@@ -77,6 +77,17 @@ class BoBoStreamClient(private val identity: BoBoIdentityStore) {
         fun onPrivacyStateChanged(active: Boolean) {}
         fun onSuperDisplayStateChanged(active: Boolean, nativeMatch: Boolean, width: Int, height: Int) {}
         fun onReconfigured(width: Int, height: Int, fps: Int) {}
+        fun onReconfigureResult(
+            ok: Boolean,
+            monitorIndex: Int,
+            width: Int,
+            height: Int,
+            fps: Int,
+            bitrateKbps: Int,
+            message: String?
+        ) {
+            if (ok && width > 0 && height > 0) onReconfigured(width, height, fps)
+        }
         fun onHostCursorCompositedChanged(composited: Boolean) {}
         fun onError(code: String, message: String)
         fun onDisconnected(reason: String)
@@ -279,12 +290,18 @@ class BoBoStreamClient(private val identity: BoBoIdentityStore) {
                                     listener.onHostCursorCompositedChanged(comp)
                                 }
                                 "RECONFIGURED" -> {
+                                    val ok = msg.optBoolean("ok", true)
                                     val mons = BoBoProtocol.parseMonitors(msg)
-                                    if (mons.isNotEmpty()) remoteMonitors = mons
+                                    if (ok && mons.isNotEmpty()) remoteMonitors = mons
+                                    val mon = msg.optInt("monitorIndex", 0)
                                     val w = msg.optInt("width", 0)
                                     val h = msg.optInt("height", 0)
                                     val fps = msg.optInt("fps", 60)
-                                    if (w > 0 && h > 0) listener.onReconfigured(w, h, fps)
+                                    val bps = msg.optInt("bitrateKbps", 0)
+                                    val errRaw = if (msg.isNull("error")) "" else msg.optString("error", "")
+                                    val noticeRaw = if (msg.isNull("notice")) "" else msg.optString("notice", "")
+                                    val message = (if (ok) noticeRaw else errRaw).takeIf { it.isNotBlank() }
+                                    listener.onReconfigureResult(ok, mon, w, h, fps, bps, message)
                                 }
                                 "SUPER_DISPLAY_STATE" -> {
                                     listener.onSuperDisplayStateChanged(

@@ -127,6 +127,9 @@ namespace DualRemote
         internal Action OnRemoteRegionScreenshot;
         internal Action OnLockRemoteScreen;
         internal Action OnRestoreMainWindow;
+        internal Action OnSendFilesToRemote;
+        internal Action OnPullFilesFromRemote;
+        internal Action OnOpenReceivedFilesFolder;
 
         internal Action<bool> OnToggleNetworkStats;
         internal Action<bool> OnToggleHideFloatBallInFullscreen;
@@ -209,7 +212,10 @@ namespace DualRemote
         Home,
         Lock,
         Mic,
-        Activity
+        Activity,
+        Folder,
+        Send,
+        Download
     }
 
     internal sealed class CcMenuItem
@@ -461,6 +467,14 @@ namespace DualRemote
                 SubmenuBuilder = delegate { return BuildPeripheralSubmenu(m, session); }
             });
 
+            // 7b. 文件传输（会话内双向发/取文件）
+            list.Add(new CcMenuItem
+            {
+                Icon = CcIcon.Folder,
+                Text = "文件传输",
+                SubmenuBuilder = delegate { return BuildFileTransferSubmenu(m); }
+            });
+
             // 8. 工具
             list.Add(new CcMenuItem
             {
@@ -581,46 +595,6 @@ namespace DualRemote
 
             items.Add(new CcMenuItem { IsSeparator = true });
 
-            int[] scales = new[] { 100, 125, 150, 175, 200 };
-            foreach (int pct in scales)
-            {
-                int captured = pct;
-                string suffix = (captured == 100 && lw <= 1920) || (captured == 150 && lw >= 2560 && lw < 2800) || (captured == 200 && lw >= 2800)
-                    ? " (推荐)"
-                    : "";
-                items.Add(new CcMenuItem
-                {
-                    Text = "缩放 " + captured + "%" + suffix,
-                    RadioSelected = m.DisplayScalePercent == captured,
-                    OnClick = delegate
-                    {
-                        if (m.OnSelectDisplayScale != null) m.OnSelectDisplayScale(captured);
-                    }
-                });
-            }
-            items.Add(new CcMenuItem
-            {
-                Text = "其他缩放",
-                RadioSelected = m.DisplayScalePercent > 200,
-                SubmenuBuilder = delegate
-                {
-                    var moreScales = new List<CcMenuItem>();
-                    foreach (int s in new[] { 225, 250, 300 })
-                    {
-                        int cap = s;
-                        moreScales.Add(new CcMenuItem
-                        {
-                            Text = "缩放 " + cap + "%",
-                            RadioSelected = m.DisplayScalePercent == cap,
-                            OnClick = delegate { if (m.OnSelectDisplayScale != null) m.OnSelectDisplayScale(cap); }
-                        });
-                    }
-                    return moreScales;
-                }
-            });
-
-            items.Add(new CcMenuItem { IsSeparator = true });
-
             items.Add(new CcMenuItem
             {
                 Icon = CcIcon.SuperScreen,
@@ -719,24 +693,17 @@ namespace DualRemote
 
             items.Add(new CcMenuItem
             {
-                Text = "真彩",
+                Text = "真彩增强 (H.265)",
+                Subtitle = "HEVC 编码 · 高保留锐利文字边缘",
                 RadioSelected = m.TrueColor,
                 OnClick = delegate { if (m.OnSelectTrueColor != null) m.OnSelectTrueColor(true); }
             });
             items.Add(new CcMenuItem
             {
-                Text = "常规色彩",
+                Text = "标准兼容 (H.264)",
+                Subtitle = "AVC 编码 · 广泛硬件兼容",
                 RadioSelected = !m.TrueColor,
                 OnClick = delegate { if (m.OnSelectTrueColor != null) m.OnSelectTrueColor(false); }
-            });
-
-            items.Add(new CcMenuItem { IsSeparator = true });
-
-            items.Add(new CcMenuItem
-            {
-                Text = "HDR",
-                CheckSelected = m.HdrEnabled,
-                OnClick = delegate { if (m.OnToggleHdr != null) m.OnToggleHdr(!m.HdrEnabled); }
             });
 
             items.Add(new CcMenuItem { IsSeparator = true });
@@ -948,6 +915,33 @@ namespace DualRemote
                 OnClick = delegate { if (m.OnToggleMic != null) m.OnToggleMic(); }
             });
 
+            return items;
+        }
+
+        private static List<CcMenuItem> BuildFileTransferSubmenu(StreamControlCenterModel m)
+        {
+            var items = new List<CcMenuItem>();
+            items.Add(new CcMenuItem
+            {
+                Icon = CcIcon.Send,
+                Text = "发送文件到被控端",
+                Subtitle = "支持多选文件或直接拖入串流窗口（断点续传 + SHA-256 校验）",
+                OnClick = delegate { if (m.OnSendFilesToRemote != null) m.OnSendFilesToRemote(); }
+            });
+            items.Add(new CcMenuItem
+            {
+                Icon = CcIcon.Download,
+                Text = "从被控端取回文件",
+                Subtitle = "浏览远端磁盘与常用目录并批量下载至本机（下载\\BoBoRemote）",
+                OnClick = delegate { if (m.OnPullFilesFromRemote != null) m.OnPullFilesFromRemote(); }
+            });
+            items.Add(new CcMenuItem { IsSeparator = true });
+            items.Add(new CcMenuItem
+            {
+                Icon = CcIcon.Folder,
+                Text = "打开本机接收文件夹",
+                OnClick = delegate { if (m.OnOpenReceivedFilesFolder != null) m.OnOpenReceivedFilesFolder(); }
+            });
             return items;
         }
 
@@ -2008,6 +2002,9 @@ namespace DualRemote
                 case CcIcon.Lock: return Theme.Glyph.Lock;
                 case CcIcon.Mic: return Theme.Glyph.Mic;
                 case CcIcon.Activity: return Theme.Glyph.Activity;
+                case CcIcon.Folder: return Theme.Glyph.Folder;
+                case CcIcon.Send: return Theme.Glyph.Send;
+                case CcIcon.Download: return Theme.Glyph.CloudDownload;
                 default: return Theme.Glyph.None;
             }
         }

@@ -28,11 +28,14 @@ namespace DualRemote
         {
             try
             {
+                if (BoBoCoreInterop.IsCurrentSessionConfirmedLocked()) return true;
                 if (LockWorkStation()) return true;
-                if (!BoBoCoreInterop.IsInputDesktopAccessible()) return true;
+                if (BoBoCoreInterop.IsCurrentSessionConfirmedLocked()) return true;
                 System.Threading.Thread.Sleep(25);
                 if (LockWorkStation()) return true;
-                if (!BoBoCoreInterop.IsInputDesktopAccessible()) return true;
+                if (BoBoCoreInterop.IsCurrentSessionConfirmedLocked()) return true;
+                // Do NOT treat inaccessible UAC secure desktop as locked or kill the user session during UAC.
+                if (!BoBoCoreInterop.IsInputDesktopAccessible()) return false;
                 return WTSDisconnectSession(IntPtr.Zero, -1, false);
             }
             catch { return false; }

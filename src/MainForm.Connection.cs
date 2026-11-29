@@ -923,13 +923,33 @@ namespace DualRemote
             out System.Collections.Generic.List<string> alternateEndpoints,
             out string error)
         {
+            string unusedNodeId;
+            string unusedThumb;
+            return ResolveBoBoTargetEndpoint(
+                rawInput, sourcePeer, out cleanHost, out port, out alternateEndpoints,
+                out error, out unusedNodeId, out unusedThumb);
+        }
+
+        internal bool ResolveBoBoTargetEndpoint(
+            string rawInput,
+            TsPeer sourcePeer,
+            out string cleanHost,
+            out int port,
+            out System.Collections.Generic.List<string> alternateEndpoints,
+            out string error,
+            out string expectedNodeId,
+            out string expectedThumbprint)
+        {
             cleanHost = null;
             port = BoBoProtocol.DefaultTcpPort;
             alternateEndpoints = new System.Collections.Generic.List<string>();
             error = null;
+            expectedNodeId = "";
+            expectedThumbprint = "";
 
             string raw = (rawInput ?? "").Trim();
             BoBoAuthorizedPeer saved = null;
+            bool pinByIdentity = false;
 
             if (sourcePeer != null && !string.IsNullOrWhiteSpace(sourcePeer.Ip))
             {
@@ -944,8 +964,16 @@ namespace DualRemote
                 }
                 if (!string.IsNullOrEmpty(sourcePeer.NodeId))
                     saved = BoBoIdentityStore.Default.FindPeerByNodeId(sourcePeer.NodeId);
-                if (saved == null && !string.IsNullOrEmpty(cleanHost))
+                else if (!string.IsNullOrEmpty(cleanHost))
                     saved = BoBoIdentityStore.Default.FindPeerByAddress(cleanHost);
+
+                expectedNodeId = !string.IsNullOrEmpty(sourcePeer.NodeId)
+                    ? sourcePeer.NodeId
+                    : (saved != null ? (saved.NodeId ?? "") : "");
+                expectedThumbprint = !string.IsNullOrEmpty(sourcePeer.CertThumbprint)
+                    ? sourcePeer.CertThumbprint
+                    : (saved != null ? (saved.CertThumbprint ?? "") : "");
+                pinByIdentity = !string.IsNullOrEmpty(expectedNodeId) || !string.IsNullOrEmpty(expectedThumbprint);
             }
 
             if (string.IsNullOrEmpty(cleanHost))
@@ -969,6 +997,12 @@ namespace DualRemote
                         }
                     }
                     saved = BoBoIdentityStore.Default.FindPeerByCodeOrHost(raw);
+                    if (saved != null)
+                    {
+                        expectedNodeId = saved.NodeId ?? "";
+                        expectedThumbprint = saved.CertThumbprint ?? "";
+                        pinByIdentity = !string.IsNullOrEmpty(expectedNodeId) || !string.IsNullOrEmpty(expectedThumbprint);
+                    }
                     if (string.IsNullOrEmpty(cleanHost) && saved != null && !string.IsNullOrWhiteSpace(saved.LastHost))
                     {
                         cleanHost = saved.LastHost.Trim();
@@ -1015,7 +1049,7 @@ namespace DualRemote
                         AddUniqueEndpoint(alternateEndpoints, epHost, epPort, primaryEp);
                 }
             }
-            if (saved != null)
+            if (saved != null && pinByIdentity)
             {
                 if (!string.IsNullOrWhiteSpace(saved.LastHost))
                     AddUniqueEndpoint(alternateEndpoints, saved.LastHost, saved.LastPort, primaryEp);
@@ -1060,10 +1094,13 @@ namespace DualRemote
             string cleanHost = null;
             int targetPort = BoBoProtocol.DefaultTcpPort;
             var alternateEndpoints = new System.Collections.Generic.List<string>();
+            string resolvedExpectedNodeId = "";
+            string resolvedExpectedThumbprint = "";
             if (!directToRelayOnly)
             {
                 string error;
-                if (!ResolveBoBoTargetEndpoint(rawTrimmed, sourcePeer, out cleanHost, out targetPort, out alternateEndpoints, out error))
+                if (!ResolveBoBoTargetEndpoint(rawTrimmed, sourcePeer, out cleanHost, out targetPort, out alternateEndpoints,
+                    out error, out resolvedExpectedNodeId, out resolvedExpectedThumbprint))
                 {
                     SetStatus(error, Theme.PillTone.Warning);
                     streamHost.Focus();
@@ -1123,8 +1160,8 @@ namespace DualRemote
             clientPairPort = directToRelayOnly ? activeRelay.Port : targetPort;
             clientPairDisplayInput = directToRelayOnly ? activeRelay.EndpointText : Engines.FormatHostPort(cleanHost, targetPort);
             clientPairHostName = string.IsNullOrEmpty(hostName) && directToRelayOnly ? activeRelay.Name : (hostName ?? "");
-            clientPairNodeId = (!directToRelayOnly && sourcePeer != null) ? (sourcePeer.NodeId ?? "") : "";
-            clientPairThumbprint = (!directToRelayOnly && sourcePeer != null) ? (sourcePeer.CertThumbprint ?? "") : "";
+            clientPairNodeId = directToRelayOnly ? "" : (resolvedExpectedNodeId ?? "");
+            clientPairThumbprint = directToRelayOnly ? "" : (resolvedExpectedThumbprint ?? "");
             clientPairAlternateEndpoints = directToRelayOnly
                 ? new System.Collections.Generic.List<string>()
                 : new System.Collections.Generic.List<string>(alternateEndpoints);
@@ -1146,7 +1183,8 @@ namespace DualRemote
                 try
                 {
                     probe = await BoBoStreamClient.ProbeHostAsync(
-                        cleanHost, targetPort, BoBoIdentityStore.Default, initialProbeTimeoutMs, CancellationToken.None);
+                        cleanHost, targetPort, BoBoIdentityStore.Default, initialProbeTimeoutMs, CancellationToken.None,
+                        clientPairNodeId, clientPairThumbprint);
                 }
                 catch (Exception ex)
                 {
@@ -1154,7 +1192,7 @@ namespace DualRemote
                 }
                 if (IsDisposed || request != connectRequestGeneration) return;
 
-                if ((!probe.Reachable || !probe.IsBoBoHost) && probe.TransientFailure)
+                if ((!probe.Reachable || !probe.IsBoBoHost) && !probe.IdentityConflict && probe.TransientFailure)
                 {
                     SetStatus("首次连接正在唤醒跨网加密通道，正在自动重试（" + targetLabel + "）…", Theme.PillTone.Info);
                     if (Tailscale.IsTailnetAddress(cleanHost))
@@ -1169,7 +1207,8 @@ namespace DualRemote
                     try
                     {
                         probe = await BoBoStreamClient.ProbeHostAsync(
-                            cleanHost, targetPort, BoBoIdentityStore.Default, initialProbeTimeoutMs, CancellationToken.None);
+                            cleanHost, targetPort, BoBoIdentityStore.Default, initialProbeTimeoutMs, CancellationToken.None,
+                            clientPairNodeId, clientPairThumbprint);
                     }
                     catch (Exception ex)
                     {
@@ -1189,19 +1228,25 @@ namespace DualRemote
                             continue;
                         if (!MatchesRoutePreference(preference, altHost))
                             continue;
-                        SetStatus("主地址未响应，正在尝试备选地址 " + Engines.FormatHostPort(altHost, altPort) + "…", Theme.PillTone.Info);
+                        SetStatus("主地址未响应或身份不匹配，正在尝试备选地址 " + Engines.FormatHostPort(altHost, altPort) + "…", Theme.PillTone.Info);
                         int altTimeoutMs = Tailscale.IsTailnetAddress(altHost) ? 7000 : 3500;
                         BoBoHostProbeResult altProbe;
                         try
                         {
                             altProbe = await BoBoStreamClient.ProbeHostAsync(
-                                altHost, altPort, BoBoIdentityStore.Default, altTimeoutMs, CancellationToken.None);
+                                altHost, altPort, BoBoIdentityStore.Default, altTimeoutMs, CancellationToken.None,
+                                clientPairNodeId, clientPairThumbprint);
                         }
                         catch (Exception ex)
                         {
                             altProbe = new BoBoHostProbeResult { Error = ex.Message };
                         }
                         if (IsDisposed || request != connectRequestGeneration) return;
+                        if (altProbe.IdentityConflict)
+                        {
+                            SetStatus("备选地址 " + Engines.FormatHostPort(altHost, altPort) + " 响应了另一台设备，已跳过…", Theme.PillTone.Warning);
+                            continue;
+                        }
                         if (altProbe.Reachable && altProbe.IsBoBoHost)
                         {
                             AddUniqueEndpoint(clientPairAlternateEndpoints, cleanHost, targetPort, alternateEndpoints[altIdx]);
@@ -1280,7 +1325,8 @@ namespace DualRemote
                     try
                     {
                         candProbe = await BoBoStreamClient.ProbeHostAsync(
-                            cand.Relay.Host, cand.Relay.Port, BoBoIdentityStore.Default, 4500, CancellationToken.None);
+                            cand.Relay.Host, cand.Relay.Port, BoBoIdentityStore.Default, 4500, CancellationToken.None,
+                            clientPairNodeId, clientPairThumbprint);
                     }
                     catch (Exception ex)
                     {
@@ -1348,9 +1394,10 @@ namespace DualRemote
 
             if (!string.IsNullOrEmpty(probe.HostName))
                 clientPairHostName = probe.HostName;
-            if (!string.IsNullOrEmpty(probe.HostNodeId))
+            // Keep pinned device identity locked so probe results on a reassigned IP never overwrite the target device.
+            if (string.IsNullOrEmpty(clientPairNodeId) && !string.IsNullOrEmpty(probe.HostNodeId))
                 clientPairNodeId = probe.HostNodeId;
-            if (!string.IsNullOrEmpty(probe.HostThumbprint))
+            if (string.IsNullOrEmpty(clientPairThumbprint) && !string.IsNullOrEmpty(probe.HostThumbprint))
                 clientPairThumbprint = probe.HostThumbprint;
 
             BoBoConnectionRoute route;
@@ -1513,7 +1560,8 @@ namespace DualRemote
                 try
                 {
                     res = await BoBoStreamClient.PairWithPinAsync(
-                        host, port, pin, BoBoIdentityStore.Default, cancellation.Token);
+                        host, port, pin, BoBoIdentityStore.Default, cancellation.Token,
+                        clientPairNodeId, clientPairThumbprint);
                 }
                 catch (OperationCanceledException)
                 {

@@ -4,6 +4,8 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -125,6 +127,18 @@ class StreamActivity : ComponentActivity() {
     private val monitors = mutableStateOf<List<BoBoMonitorDescriptor>>(emptyList())
     private val monitorIndex = mutableIntStateOf(0)
     private var quality = Quality(1920, 1080, 60, 12000)
+    private var confirmedQuality = quality
+    private var confirmedMonitorIndex = 0
+    private var pendingReconfigure = false
+    private val reconfigureHandler = Handler(Looper.getMainLooper())
+    private val reconfigureTimeoutRunnable = Runnable {
+        if (!closing && !isFinishing && !isDestroyed && pendingReconfigure) {
+            pendingReconfigure = false
+            quality = confirmedQuality
+            monitorIndex.intValue = confirmedMonitorIndex
+            Toast.makeText(this@StreamActivity, "远端未确认画质或屏幕切换，已恢复原档位", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     private val pressedKeys = LinkedHashMap<Int, WindowsVkMapper.MappedVk>()
     private val mouseButtons = LinkedHashSet<Int>()
@@ -257,6 +271,8 @@ class StreamActivity : ComponentActivity() {
                     this@StreamActivity.monitors.value = monitors
                     monitorIndex.intValue = monitors.firstOrNull { it.index == options.monitorIndex }?.index
                         ?: monitors.firstOrNull { it.isPrimary }?.index ?: options.monitorIndex
+                    confirmedMonitorIndex = monitorIndex.intValue
+                    confirmedQuality = quality
                     connected.value = true
                     if (remotePlatform == BoBoProtocol.PLATFORM_ANDROID || remotePlatform == BoBoProtocol.PLATFORM_IOS) {
                         touchpad.value = false
@@ -282,9 +298,42 @@ class StreamActivity : ComponentActivity() {
                 superDisplay.value = active
                 updateDimensions(width, height)
             }
-            override fun onReconfigured(width: Int, height: Int, fps: Int) = onActiveUi {
-                monitors.value = streamClient.remoteMonitors
-                updateDimensions(width, height)
+            override fun onReconfigureResult(
+                ok: Boolean,
+                monitorIdx: Int,
+                width: Int,
+                height: Int,
+                fps: Int,
+                bitrateKbps: Int,
+                message: String?
+            ) = onActiveUi {
+                reconfigureHandler.removeCallbacks(reconfigureTimeoutRunnable)
+                pendingReconfigure = false
+                if (!ok) {
+                    quality = confirmedQuality
+                    monitorIndex.intValue = confirmedMonitorIndex
+                    Toast.makeText(
+                        this@StreamActivity,
+                        message?.takeIf { it.isNotBlank() } ?: "画质或屏幕切换失败，已保持当前参数",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@onActiveUi
+                }
+                val latestMonitors = streamClient.remoteMonitors
+                if (latestMonitors.isNotEmpty()) monitors.value = latestMonitors
+                monitorIndex.intValue = monitorIdx
+                confirmedMonitorIndex = monitorIdx
+                quality = Quality(
+                    width = if (width > 0) width else quality.width,
+                    height = if (height > 0) height else quality.height,
+                    fps = if (fps > 0) fps else quality.fps,
+                    bitrate = if (bitrateKbps > 0) bitrateKbps else quality.bitrate
+                )
+                confirmedQuality = quality
+                if (width > 0 && height > 0) updateDimensions(width, height)
+                if (!message.isNullOrBlank()) {
+                    Toast.makeText(this@StreamActivity, message, Toast.LENGTH_SHORT).show()
+                }
             }
             override fun onError(code: String, message: String) = onActiveUi {
                 Toast.makeText(this@StreamActivity, message, Toast.LENGTH_LONG).show()
@@ -311,6 +360,9 @@ class StreamActivity : ComponentActivity() {
     private fun reconfigure(selected: Int) {
         if (!connected.value) return
         releaseRemoteInput()
+        pendingReconfigure = true
+        reconfigureHandler.removeCallbacks(reconfigureTimeoutRunnable)
+        reconfigureHandler.postDelayed(reconfigureTimeoutRunnable, 5000L)
         monitorIndex.intValue = selected
         streamClient.sendReconfigure(selected, quality.width, quality.height, quality.fps, quality.bitrate)
     }
@@ -507,6 +559,8 @@ class StreamActivity : ComponentActivity() {
 
     private fun closeSession() {
         releaseRemoteInput()
+        reconfigureHandler.removeCallbacks(reconfigureTimeoutRunnable)
+        pendingReconfigure = false
         closing = true
         if (::streamClient.isInitialized) streamClient.disconnect()
         finish()
@@ -514,6 +568,8 @@ class StreamActivity : ComponentActivity() {
 
     override fun onDestroy() {
         releaseRemoteInput()
+        reconfigureHandler.removeCallbacks(reconfigureTimeoutRunnable)
+        pendingReconfigure = false
         if (!closing && ::streamClient.isInitialized) streamClient.disconnect()
         closing = true
         videoDecoder.release()

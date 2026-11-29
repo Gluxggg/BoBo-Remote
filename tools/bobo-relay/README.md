@@ -4,7 +4,7 @@
 
 - **TCP + UDP 端到端盲转发**：TCP `:49810` 与 UDP `:49811` 仅做字节流与数据报盲转发，TLS 1.2 + RSA-2048 TOFU + AES/ChaCha UDP 会话密钥仍严格端到端位于主被控端，中转 VPS 无法解密任何画面、声音与键鼠事件。
 - **内置 RFC 5389 STUN 探测服务**：默认监听 `:49812` UDP（`XOR-MAPPED-ADDRESS`），协助校园网/移动热点等双 NAT 环境获取公网映射端口，配合打洞竞速实现高帧率直连。
-- **内置实时负载接口**：在 `/bobo-relay/health`（默认监听 TCP `:49811`，与 UDP `:49811` 协议隔离无冲突）实时上报系统 CPU、活跃并发会话数、带宽吞吐 Mbps、`udpPort`、`stunPort` 与综合负载 `load`（`0.0 ~ 1.0`），供 BoBo 客户端按 **RTT + 负载** 进行多节点智能优选、熔断退避与过载迁移。
+- **内置实时负载接口**：在 `/bobo-relay/health`（默认监听 TCP `:49811`，与 UDP `:49811` 协议隔离无冲突）实时上报系统 CPU、TCP 活跃会话数 `activeSessions` / `maxSessions`、UDP 媒体转发占用的 `activeUdpSessions` / `maxUdpSessions` / `udpBandwidthMbps` / `udpDroppedPackets`、总带宽吞吐 `bandwidthMbps`、`udpPort`、`stunPort` 与综合负载 `load`（`0.0 ~ 1.0`），供 BoBo 客户端按 **RTT + 负载 + 媒体拥塞状态** 进行多节点智能优选、熔断退避与过载迁移。
 
 ## 一键编译运行
 

@@ -1176,6 +1176,8 @@ namespace DualRemote
         private const byte OpEnumerateMonitors = 15;
         private const byte OpSetRestoreAudioOnStop = 16;
         private const byte OpGetActualBitrate = 17;
+        private const byte OpApplySuperDisplayEx = 18;
+        private const byte OpGetMonitorRefreshHz = 19;
 
         private const byte OpVideoFrame = 100;
         private const byte OpAudioFrame = 101;
@@ -1185,6 +1187,7 @@ namespace DualRemote
         private const byte OpSuperDisplayReply = 106;
         private const byte OpMonitorsReply = 107;
         private const byte OpBitrateReply = 108;
+        private const byte OpRefreshHzReply = 109;
 
         private static bool WritePipeMessage(Stream stream, object writeLock, byte op, byte[] payload)
         {
@@ -1574,10 +1577,15 @@ namespace DualRemote
                             int h = ReadInt32LE(payload, 8);
                             int fps = ReadInt32LE(payload, 12);
                             int bitrate = ReadInt32LE(payload, 16);
+                            byte hevcMode = payload.Length >= 21 ? payload[20] : (byte)0;
                             bool ok = false;
                             lock (hostGate)
                             {
-                                ok = activeHostHandle != null && activeHostHandle.Reconfigure(monIdx, w, h, fps, bitrate);
+                                if (activeHostHandle != null)
+                                {
+                                    if (hevcMode != 0) activeHostHandle.SetPreferHevc(hevcMode == 2);
+                                    ok = activeHostHandle.Reconfigure(monIdx, w, h, fps, bitrate);
+                                }
                             }
                             WritePipeMessage(pipe, writeLock, OpAck, new byte[] { ok ? (byte)1 : (byte)0 });
                         }
@@ -1673,6 +1681,29 @@ namespace DualRemote
                             WriteInt32LE(rep, 1, aw);
                             WriteInt32LE(rep, 5, ah);
                             WritePipeMessage(pipe, writeLock, OpSuperDisplayReply, rep);
+                        }
+                        else if (op == OpApplySuperDisplayEx && payload != null && payload.Length >= 16)
+                        {
+                            int monIdx = ReadInt32LE(payload, 0);
+                            int cw = ReadInt32LE(payload, 4);
+                            int ch = ReadInt32LE(payload, 8);
+                            int targetFps = ReadInt32LE(payload, 12);
+                            int aw, ah, ahz;
+                            bool ok = BoBoCoreInterop.ApplySuperDisplayEx(monIdx, cw, ch, targetFps, out aw, out ah, out ahz);
+                            byte[] rep = new byte[13];
+                            rep[0] = ok ? (byte)1 : (byte)0;
+                            WriteInt32LE(rep, 1, aw);
+                            WriteInt32LE(rep, 5, ah);
+                            WriteInt32LE(rep, 9, ahz);
+                            WritePipeMessage(pipe, writeLock, OpSuperDisplayReply, rep);
+                        }
+                        else if (op == OpGetMonitorRefreshHz && payload != null && payload.Length >= 4)
+                        {
+                            int monIdx = ReadInt32LE(payload, 0);
+                            int hz = BoBoCoreInterop.GetMonitorRefreshHz(monIdx);
+                            byte[] rep = new byte[4];
+                            WriteInt32LE(rep, 0, hz);
+                            WritePipeMessage(pipe, writeLock, OpRefreshHzReply, rep);
                         }
                         else if (op == OpRestoreSuperDisplay)
                         {
@@ -2140,14 +2171,15 @@ namespace DualRemote
                 audioHandler = null;
             }
 
-            internal bool Reconfigure(int monitorIndex, int width, int height, int fps, int bitrateKbps)
+            internal bool Reconfigure(int monitorIndex, int width, int height, int fps, int bitrateKbps, bool? preferHevc = null)
             {
-                byte[] req = new byte[20];
+                byte[] req = new byte[21];
                 WriteInt32LE(req, 0, monitorIndex);
                 WriteInt32LE(req, 4, width);
                 WriteInt32LE(req, 8, height);
                 WriteInt32LE(req, 12, fps);
                 WriteInt32LE(req, 16, bitrateKbps);
+                req[20] = preferHevc.HasValue ? (preferHevc.Value ? (byte)2 : (byte)1) : (byte)0;
                 byte[] rep = SendRpc(OpReconfigure, req, OpAck, RpcTimeoutMs);
                 return rep != null && rep.Length >= 1 && rep[0] != 0;
             }
@@ -2218,8 +2250,31 @@ namespace DualRemote
 
             internal bool ApplySuperDisplay(int monitorIndex, int clientW, int clientH, out int actualW, out int actualH)
             {
+                int unusedHz;
+                return ApplySuperDisplay(monitorIndex, clientW, clientH, 0, out actualW, out actualH, out unusedHz);
+            }
+
+            internal bool ApplySuperDisplay(int monitorIndex, int clientW, int clientH, int targetFps, out int actualW, out int actualH, out int actualHz)
+            {
                 actualW = 0;
                 actualH = 0;
+                actualHz = 0;
+                if (targetFps >= 90)
+                {
+                    byte[] reqEx = new byte[16];
+                    WriteInt32LE(reqEx, 0, monitorIndex);
+                    WriteInt32LE(reqEx, 4, clientW);
+                    WriteInt32LE(reqEx, 8, clientH);
+                    WriteInt32LE(reqEx, 12, targetFps);
+                    byte[] repEx = SendRpc(OpApplySuperDisplayEx, reqEx, OpSuperDisplayReply, RpcTimeoutMs);
+                    if (repEx != null && repEx.Length >= 9)
+                    {
+                        actualW = ReadInt32LE(repEx, 1);
+                        actualH = ReadInt32LE(repEx, 5);
+                        if (repEx.Length >= 13) actualHz = ReadInt32LE(repEx, 9);
+                        return repEx[0] != 0;
+                    }
+                }
                 byte[] req = new byte[12];
                 WriteInt32LE(req, 0, monitorIndex);
                 WriteInt32LE(req, 4, clientW);
@@ -2229,6 +2284,15 @@ namespace DualRemote
                 actualW = ReadInt32LE(rep, 1);
                 actualH = ReadInt32LE(rep, 5);
                 return rep[0] != 0;
+            }
+
+            internal int GetMonitorRefreshHz(int monitorIndex)
+            {
+                byte[] req = new byte[4];
+                WriteInt32LE(req, 0, monitorIndex);
+                byte[] rep = SendRpc(OpGetMonitorRefreshHz, req, OpRefreshHzReply, 800);
+                if (rep != null && rep.Length >= 4) return ReadInt32LE(rep, 0);
+                return 0;
             }
 
             internal void RestoreSuperDisplay()
@@ -2783,7 +2847,7 @@ namespace DualRemote
                 return true;
             }
 
-            internal bool Reconfigure(int monitorIndex, int width, int height, int fps, int bitrateKbps)
+            internal bool Reconfigure(int monitorIndex, int width, int height, int fps, int bitrateKbps, bool? preferHevc = null)
             {
                 if (disposed) return false;
                 lock (gate)
@@ -2794,6 +2858,7 @@ namespace DualRemote
                     cfgHeight = height;
                     cfgFps = fps;
                     cfgBitrateKbps = bitrateKbps;
+                    if (preferHevc.HasValue) cfgPreferHevc = preferHevc.Value;
                 }
 
                 DesktopHelperClient hc = helperClient;
@@ -2807,10 +2872,11 @@ namespace DualRemote
 
                 if (hc != null && hc.IsConnected)
                 {
-                    return hc.Reconfigure(monitorIndex, width, height, fps, bitrateKbps);
+                    return hc.Reconfigure(monitorIndex, width, height, fps, bitrateKbps, preferHevc);
                 }
                 if (lh != null)
                 {
+                    if (preferHevc.HasValue) lh.SetPreferHevc(preferHevc.Value);
                     return lh.Reconfigure(monitorIndex, width, height, fps, bitrateKbps);
                 }
                 return false;
@@ -2958,19 +3024,36 @@ namespace DualRemote
 
             internal bool ApplySuperDisplay(int monitorIndex, int clientW, int clientH, out int actualW, out int actualH)
             {
+                int unusedHz;
+                return ApplySuperDisplay(monitorIndex, clientW, clientH, 0, out actualW, out actualH, out unusedHz);
+            }
+
+            internal bool ApplySuperDisplay(int monitorIndex, int clientW, int clientH, int targetFps, out int actualW, out int actualH, out int actualHz)
+            {
                 DesktopHelperClient hc = helperClient;
                 if (hc != null && hc.IsConnected)
                 {
-                    return hc.ApplySuperDisplay(monitorIndex, clientW, clientH, out actualW, out actualH);
+                    return hc.ApplySuperDisplay(monitorIndex, clientW, clientH, targetFps, out actualW, out actualH, out actualHz);
                 }
                 using (DesktopHelperClient temp = TryConnectHelper(false))
                 {
                     if (temp != null && temp.IsConnected)
                     {
-                        return temp.ApplySuperDisplay(monitorIndex, clientW, clientH, out actualW, out actualH);
+                        return temp.ApplySuperDisplay(monitorIndex, clientW, clientH, targetFps, out actualW, out actualH, out actualHz);
                     }
                 }
-                return BoBoCoreInterop.ApplySuperDisplay(monitorIndex, clientW, clientH, out actualW, out actualH);
+                return BoBoCoreInterop.ApplySuperDisplayEx(monitorIndex, clientW, clientH, targetFps, out actualW, out actualH, out actualHz);
+            }
+
+            internal int GetMonitorRefreshHz(int monitorIndex)
+            {
+                DesktopHelperClient hc = helperClient;
+                if (hc != null && hc.IsConnected)
+                {
+                    int hz = hc.GetMonitorRefreshHz(monitorIndex);
+                    if (hz > 0) return hz;
+                }
+                return BoBoCoreInterop.GetMonitorRefreshHz(monitorIndex);
             }
 
             internal void RestoreSuperDisplay()

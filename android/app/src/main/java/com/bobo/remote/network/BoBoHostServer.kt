@@ -169,6 +169,7 @@ class BoBoHostServer(
         val curMons = listOf(BoBoMonitorDescriptor(0, "Android Screen (${width}x${height})", width, height, true))
         val msg = JSONObject().apply {
             put("type", "RECONFIGURED")
+            put("ok", true)
             put("monitorIndex", 0)
             put("width", width)
             put("height", height)

@@ -34,6 +34,7 @@ namespace DualRemote
             bool installService = false;
             bool upgradeService = false;
             bool uninstallService = false;
+            bool serviceUpgradeIncomplete = false;
             int helperSessionId = -1;
             string updatedVersion = null;
             string firewallExe = null;
@@ -80,6 +81,10 @@ namespace DualRemote
                 else if (arg != null && arg.StartsWith("--updated-version=", StringComparison.OrdinalIgnoreCase))
                 {
                     updatedVersion = arg.Substring(18).Trim().Trim('"');
+                }
+                else if (string.Equals(arg, "--service-upgrade-incomplete", StringComparison.OrdinalIgnoreCase))
+                {
+                    serviceUpgradeIncomplete = true;
                 }
                 else if (string.Equals(arg, "--tour", StringComparison.OrdinalIgnoreCase)
                     || string.Equals(arg, "--reset-tour", StringComparison.OrdinalIgnoreCase))
@@ -201,7 +206,7 @@ namespace DualRemote
             };
             try
             {
-                Application.Run(new MainForm(forceTour, updatedVersion));
+                Application.Run(new MainForm(forceTour, updatedVersion, serviceUpgradeIncomplete));
                 return 0;
             }
             catch (Exception ex)

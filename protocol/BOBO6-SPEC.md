@@ -118,7 +118,7 @@ Host → Client:
   "deviceCode": "987654321",
   "deviceName": "Workstation",
   "certThumbprint": "<64-hex>",
-  "version": "7.6.10",
+  "version": "7.6.11",
   "allowIncoming": true,
   "authorized": true,
   "tcpPort": 49810,
@@ -150,11 +150,11 @@ Host → Client:
 
 | 消息 `type` | 方向 | 关键字段 |
 |---|---|---|
-| `START_STREAM` | C → H | `monitorIndex`, `width`, `height`, `fps`, `bitrateKbps`, `muteHost`, `requestPrivacy`, `superDisplay`, `clientWidth`, `clientHeight`（V6.3–v7.6.10 可选：`autoBitrate`, `freeMouse`, `lockOnDisconnect`, `restoreHostAudio`, `udpTransport`, `udpCipher`, `udpCiphers`, `udpInterleavedFec`, `udpNack`, `audioCodecs`, `preferHevc`, `videoCodecs`, `stunHost`, `stunPort`, `nativeLocalCursor`, `initialRttMs`, `udpCandidates`） |
-| `STREAM_STARTED` | H → C | `width`, `height`, `fps`, `bitrateKbps`, `monitorIndex`, `superDisplayActive`, `superDisplayNativeMatch`, `monitors`, `platform`, `hostControlMode`, `hostCursorComposited`（V6.3–v7.6.10 可选：`udpPort`, `tsnetUdpPort`, `targetBitrateKbps`, `encoderBitrateKbps`, `udpSendBufBytes`, `udpRecvBufBytes`, `udpSessionId`, `udpKey`, `udpCipher`, `udpNack`, `audioCodec`, `videoCodec`, `lockServiceActive`, `udpCandidates`） |
-| `BITRATE_STATS` | H → C | `v7.6.10+`：约 1s 上报一次 `targetBitrateKbps`、`encoderBitrateKbps`（编码器 `ICodecAPI` 实际回读值）、`actualSendKbps` 与 OS 回读的 `udpSendBufBytes` / `udpRecvBufBytes` |
+| `START_STREAM` | C → H | `monitorIndex`, `width`, `height`, `fps`, `bitrateKbps`, `muteHost`, `requestPrivacy`, `superDisplay`, `clientWidth`, `clientHeight`（V6.3–v7.6.11 可选：`autoBitrate`, `freeMouse`, `lockOnDisconnect`, `restoreHostAudio`, `udpTransport`, `udpCipher`, `udpCiphers`, `udpInterleavedFec`, `udpNack`, `audioCodecs`, `preferHevc`, `videoCodecs`, `stunHost`, `stunPort`, `nativeLocalCursor`, `initialRttMs`, `udpCandidates`） |
+| `STREAM_STARTED` | H → C | `width`, `height`, `fps`, `bitrateKbps`, `monitorIndex`, `superDisplayActive`, `superDisplayNativeMatch`, `monitors`, `platform`, `hostControlMode`, `hostCursorComposited`（V6.3–v7.6.11 可选：`udpPort`, `tsnetUdpPort`, `targetBitrateKbps`, `encoderBitrateKbps`, `udpSendBufBytes`, `udpRecvBufBytes`, `udpSessionId`, `udpKey`, `udpCipher`, `udpNack`, `audioCodec`, `videoCodec`, `lockServiceActive`, `udpCandidates`） |
+| `BITRATE_STATS` | H → C | `v7.6.10+`：约 1s 上报一次 `targetBitrateKbps`、`encoderBitrateKbps`（编码器 `ICodecAPI` 实际回读值）、`actualSendKbps` 与 OS 回读的 `udpSendBufBytes` / `udpRecvBufBytes`；`v7.6.11+` 新增 `bandwidthLimited` |
 | `UDP_CANDIDATES` | 双向 | `v7.4.0+`：`candidates` 数组（`kind`: `lan`/`ipv6`/`direct4`/`srflx`/`relay`/`tsnet`, `host`, `port`, `priority`；`v7.5.0+` 新增 `"sym": true`；`v7.6.0+` 新增有符号 `"delta"` 指示统一对称 NAT 端口步长预测与并行 NAT-PMP/UPnP IGD 外部端口租约），经已认证 TLS 通道交换并用 SSRF 白名单校验 |
-| `RECONFIGURE` / `RECONFIGURED` | C ↔ H | `monitorIndex`, `width`, `height`, `fps`, `bitrateKbps`（Windows `v7.6.2+` 强制 `16×8` 编码尺寸对齐以消除硬编右/底边绿边）；`v7.6.1+` `RECONFIGURED`（及 `SUPER_DISPLAY_STATE`）携带 `ok` 与失败原因 `error`（并支持失败回滚），Helper 重连后自动重建采集与关键帧 |
+| `RECONFIGURE` / `RECONFIGURED` | C ↔ H | `monitorIndex`, `width`, `height`, `fps`, `bitrateKbps`（Windows `v7.6.2+` 强制 `16×8` 编码尺寸对齐以消除硬编右/底边绿边）；`v7.6.11+` 支持 `preserveNativeResolution`、`preferHevc`，回执携带 `ok`、`error`、`notice`、`hostDisplayHz`、`targetBitrateKbps`、`encoderBitrateKbps`、`videoCodec`，失败或超时时保持当前画面与参数（并由被控端回滚逻辑目标） |
 | `SET_SUPER_DISPLAY` / `SUPER_DISPLAY_STATE` | C ↔ H | `enable`/`active`, `nativeMatch`, `clientWidth`/`width`, `clientHeight`/`height` |
 | `SET_CURSOR_MODE` / `CURSOR_MODE_STATE` | C ↔ H | `composite` / `hostCursorComposited` |
 | `REQUEST_KEYFRAME` | C → H | 无 |
@@ -167,7 +167,8 @@ Host → Client:
 | `HOST_NOTICE` | H → C | `v7.6.0+`：`code`（如 `"LOCK_SERVICE_NEEDED"`）, `message`。当宿主未安装 `BoBoRemoteService` 且进入 `Winlogon`/UAC 安全桌面时节流提示控制端 |
 | `CLIPBOARD_TEXT` | C → H | `text`, `injectUnicode` |
 | `PING` / `PONG` | C ↔ H | `ts`（回传相同数值） |
-| `FILE_OFFER` → `FILE_ACCEPT` → `0x05 FileChunk*` → `FILE_DONE` → `FILE_ACK` | C ↔ H | `transferId` (16B ASCII), `fileName`, `totalBytes` (`<= 2 GiB`), `sha256` (必填 64-hex), `ok`, `savedPath`, `error` |
+| `FILE_OFFER` → `FILE_ACCEPT` → `0x05 FileChunk*` → `FILE_DONE` → `FILE_ACK` | C ↔ H | `transferId` (16B ASCII), `fileName`, `totalBytes` (`<= 2 GiB`), `sha256` (必填 64-hex), `ok`, `savedPath`, `error`；`v7.6.11+` `FILE_ACCEPT` 新增 `resumeOffset` 与 `alreadyCompleted` 支持断线续传与 20 分钟幂等去重 |
+| `FILE_LIST_REQ` → `FILE_LIST_RESP` · `FILE_PULL_REQ` → `FILE_PULL_OFFER` → `0x05 FileChunk*` → `FILE_PULL_DONE` | C ↔ H | `v7.6.11+`：会话内双向浏览与从被控端拉取文件。`FILE_LIST_REQ{path}` / `FILE_LIST_RESP{ok, currentPath, parentPath, entries[]}`；`FILE_PULL_REQ{transferId, path, resumeOffset, knownSha256}` / `FILE_PULL_OFFER{ok, transferId, fileName, totalBytes, sha256, resumeOffset}` / `FILE_PULL_DONE{ok, transferId, totalBytes, sha256}`；拒绝重解析点及 `node.pfx`/`authorized-peers.dpapi` 等受保护状态目录 |
 | `DISCONNECT` | 双向 | 优雅断开（`v7.6.8+` `C → H` 可选携带 `lockOnDisconnect`、`restoreHostAudio`；`v7.6.10+` 保证在取消连接令牌前通过 `BypassCancellation` 入队冲洗并 `Shutdown(Send)`） |
 | `ERROR` | H → C | `code`, `message`。Android 和 Apple 被控端在有活动串流时可返回 `HOST_BUSY`，采集未就绪时可返回 `CAPTURE_NOT_READY`。 |
 

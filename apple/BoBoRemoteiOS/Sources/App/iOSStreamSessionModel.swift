@@ -278,19 +278,46 @@ public final class iOSStreamSessionModel: ObservableObject, BoBoStreamClientDele
         }
     }
 
-    nonisolated public func streamClientDidReconfigure(monitorIndex: Int, width: Int, height: Int, fps: Int) {
+    nonisolated public func streamClientDidReconfigureResult(
+        ok: Bool,
+        monitorIndex: Int,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateKbps: Int,
+        message: String?
+    ) {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.finished else { return }
             self.reconfigureTimeout?.cancel()
             self.reconfigureTimeout = nil
-            if let pendingQuality = self.pendingQuality { self.quality = pendingQuality }
-            self.pendingQuality = nil
             self.configurationPending = false
-            self.configurationNotice = nil
+            guard ok else {
+                self.pendingQuality = nil
+                self.configurationNotice = (message?.isEmpty == false) ? message : "画质或屏幕切换失败，已保持当前参数"
+                return
+            }
+            let monChanged = monitorIndex != self.monitorIndex
+            let curW = Int(self.videoSize.width.rounded())
+            let curH = Int(self.videoSize.height.rounded())
+            let sizeChanged = width > 0 && height > 0 && curW > 0 && curH > 0 && (width != curW || height != curH)
+            let latestMonitors = self.client.remoteMonitors
+            if !latestMonitors.isEmpty { self.monitors = latestMonitors }
+            let base = self.pendingQuality ?? self.quality
+            self.quality = Quality(
+                width: width > 0 ? width : base.width,
+                height: height > 0 ? height : base.height,
+                fps: fps > 0 ? fps : base.fps,
+                bitrateKbps: bitrateKbps > 0 ? bitrateKbps : base.bitrateKbps
+            )
+            self.pendingQuality = nil
+            self.configurationNotice = message
             self.monitorIndex = monitorIndex
-            self.negotiatedFps = fps
-            self.resetRendering(removeImage: true)
-            self.requestKeyframe()
+            if fps > 0 { self.negotiatedFps = fps }
+            if monChanged || sizeChanged {
+                self.resetRendering(removeImage: true)
+                self.requestKeyframe()
+            }
         }
     }
 

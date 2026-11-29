@@ -568,9 +568,26 @@ void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrate
     v.ulVal = static_cast<ULONG>(vbvBytes);
     api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
-    // Best-effort MaxQP ceiling prevents severe desktop text/UI blur during brief motion spikes.
-    v.ulVal = (bitrateKbps >= 60000) ? 32u : ((bitrateKbps >= 20000) ? 36u : ((bitrateKbps >= 12000) ? 39u : 44u));
+    // Align MaxQP ceiling & QualityVsSpeed with quality tiers so Original/Ultra presets produce visibly sharper text.
+    uint32_t maxQp = 42u;
+    uint32_t qvs = 35u;
+    if (bitrateKbps >= 45000u) {
+        maxQp = 24u;
+        qvs = (bitrateKbps <= 100000u) ? 75u : 45u;
+    } else if (bitrateKbps >= 28000u) {
+        maxQp = 27u;
+        qvs = 70u;
+    } else if (bitrateKbps >= 16000u) {
+        maxQp = 32u;
+        qvs = 55u;
+    } else if (bitrateKbps >= 8000u) {
+        maxQp = 36u;
+        qvs = 45u;
+    }
+    v.ulVal = maxQp;
     api->SetValue(&CODECAPI_AVEncVideoMaxQP, &v);
+    v.ulVal = qvs;
+    api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
 
     bitrateKbps_ = TryReadBackMeanBitrateKbps(api, bitrateKbps);
 }
@@ -605,10 +622,6 @@ void MfH264Encoder::ApplyCodecApiLowLatency(ICodecAPI* api, uint32_t fps, uint32
     v.vt = VT_UI4;
     v.ulVal = 1; // Single reference frame minimizes encoder pipeline delay
     api->SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v);
-
-    v.vt = VT_UI4;
-    v.ulVal = (bitrateKbps >= 14000 && bitrateKbps <= 100000) ? 50u : 35u; // Keep encoder throughput headroom >100 Mbps
-    api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
 
     v.vt = VT_UI4;
     v.ulVal = fps * 10u; // 10s GOP (on-demand PLI handles instant recovery without periodic IDR spikes)

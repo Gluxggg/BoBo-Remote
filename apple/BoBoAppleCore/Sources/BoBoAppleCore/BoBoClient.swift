@@ -60,6 +60,15 @@ public protocol BoBoStreamClientDelegate: AnyObject, Sendable {
     func streamClientDidUpdateSuperDisplay(active: Bool, nativeMatch: Bool, width: Int, height: Int)
     func streamClientDidUpdateCursorMode(hostCursorComposited: Bool)
     func streamClientDidReconfigure(monitorIndex: Int, width: Int, height: Int, fps: Int)
+    func streamClientDidReconfigureResult(
+        ok: Bool,
+        monitorIndex: Int,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateKbps: Int,
+        message: String?
+    )
     func streamClientDidFail(code: String, message: String)
     func streamClientDidDisconnect(reason: String)
 }
@@ -70,6 +79,19 @@ public extension BoBoStreamClientDelegate {
     func streamClientDidUpdateSuperDisplay(active: Bool, nativeMatch: Bool, width: Int, height: Int) {}
     func streamClientDidUpdateCursorMode(hostCursorComposited: Bool) {}
     func streamClientDidReconfigure(monitorIndex: Int, width: Int, height: Int, fps: Int) {}
+    func streamClientDidReconfigureResult(
+        ok: Bool,
+        monitorIndex: Int,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateKbps: Int,
+        message: String?
+    ) {
+        if ok {
+            streamClientDidReconfigure(monitorIndex: monitorIndex, width: width, height: height, fps: fps)
+        }
+    }
 }
 
 /// BoBo V6.2 Apple 全原生主控客户端（macOS / iOS 共享）。
@@ -323,15 +345,24 @@ public final class BoBoStreamClient: @unchecked Sendable {
                                 delegate?.streamClientDidUpdateCursorMode(hostCursorComposited: cursor.boolValue)
                             }
                         case "RECONFIGURED":
+                            let ok = (msg["ok"] as? NSNumber)?.boolValue ?? true
                             let monitors = BoBoProtocol.parseMonitors(from: msg)
-                            if !monitors.isEmpty {
+                            if ok, !monitors.isEmpty {
                                 self.lock.withLock { self._remoteMonitors = monitors }
                             }
                             let mon = (msg["monitorIndex"] as? NSNumber)?.intValue ?? 0
                             let w = (msg["width"] as? NSNumber)?.intValue ?? 0
                             let h = (msg["height"] as? NSNumber)?.intValue ?? 0
                             let fps = (msg["fps"] as? NSNumber)?.intValue ?? 0
-                            delegate?.streamClientDidReconfigure(monitorIndex: mon, width: w, height: h, fps: fps)
+                            let bps = (msg["bitrateKbps"] as? NSNumber)?.intValue ?? 0
+                            let errRaw = (msg["error"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let noticeRaw = (msg["notice"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let text = ok ? noticeRaw : errRaw
+                            let message = (text?.isEmpty == false) ? text : nil
+                            delegate?.streamClientDidReconfigureResult(
+                                ok: ok, monitorIndex: mon, width: w, height: h,
+                                fps: fps, bitrateKbps: bps, message: message
+                            )
                         case "SUPER_DISPLAY_STATE":
                             delegate?.streamClientDidUpdateSuperDisplay(
                                 active: (msg["active"] as? NSNumber)?.boolValue ?? false,

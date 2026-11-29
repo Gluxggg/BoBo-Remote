@@ -209,17 +209,45 @@ public final class MacStreamSessionModel: ObservableObject, BoBoStreamClientDele
         DispatchQueue.main.async { [weak self] in self?.superDisplayActive = active }
     }
 
-    nonisolated public func streamClientDidReconfigure(monitorIndex: Int, width: Int, height: Int, fps: Int) {
+    nonisolated public func streamClientDidReconfigureResult(
+        ok: Bool,
+        monitorIndex: Int,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateKbps: Int,
+        message: String?
+    ) {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.finished else { return }
             self.reconfigureTimeout?.cancel()
-            self.activeMonitorIndex = monitorIndex
-            self.receivedFPS = fps
-            if let requested = self.requestedQuality { self.quality = requested }
-            self.requestedQuality = nil
+            self.reconfigureTimeout = nil
             self.reconfiguring = false
-            self.reconfigureNotice = nil
-            self.recoverVideo()
+            guard ok else {
+                self.requestedQuality = nil
+                self.reconfigureNotice = (message?.isEmpty == false) ? message : "画质或屏幕切换失败，已保持当前参数"
+                return
+            }
+            let monChanged = monitorIndex != self.activeMonitorIndex
+            let curW = Int(self.videoSize.width.rounded())
+            let curH = Int(self.videoSize.height.rounded())
+            let sizeChanged = width > 0 && height > 0 && curW > 0 && curH > 0 && (width != curW || height != curH)
+            let latestMonitors = self.client.remoteMonitors
+            if !latestMonitors.isEmpty { self.monitors = latestMonitors }
+            self.activeMonitorIndex = monitorIndex
+            if fps > 0 { self.receivedFPS = fps }
+            let base = self.requestedQuality ?? self.quality
+            self.quality = MacStreamQuality(
+                width: width > 0 ? width : base.width,
+                height: height > 0 ? height : base.height,
+                fps: fps > 0 ? fps : base.fps,
+                bitrateKbps: bitrateKbps > 0 ? bitrateKbps : base.bitrateKbps
+            )
+            self.requestedQuality = nil
+            self.reconfigureNotice = message
+            if monChanged || sizeChanged {
+                self.recoverVideo()
+            }
         }
     }
 

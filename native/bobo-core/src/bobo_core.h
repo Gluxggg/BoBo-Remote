@@ -171,6 +171,8 @@ BOBO_API int32_t __stdcall BoBoHost_Reconfigure(
 
 BOBO_API int32_t __stdcall BoBoHost_SetBitrate(void* handle, int32_t bitrateKbps);
 BOBO_API int32_t __stdcall BoBoHost_SetFps(void* handle, int32_t fps);
+BOBO_API void __stdcall BoBoHost_SetPreferHevc(void* handle, int32_t preferHevc);
+BOBO_API int32_t __stdcall BoBoHost_GetMonitorRefreshHz(int32_t monitorIndex);
 BOBO_API void __stdcall BoBoHost_SetCompositeCursor(void* handle, int32_t enable);
 BOBO_API int32_t __stdcall BoBoHost_GetCursorShape(int32_t monitorIndex);
 // Returns the logical shape ID and, when available, its desktop bitmap size in pixels.
@@ -185,6 +187,7 @@ BOBO_API void __stdcall BoBoHost_Destroy(void* handle);
 BOBO_API void __stdcall BoBoHost_InjectInput(int32_t monitorIndex, const BoBoInputPacket* pkt);
 BOBO_API void __stdcall BoBoHost_InjectUnicodeText(const wchar_t* text, int32_t length);
 BOBO_API int32_t __stdcall BoBoCore_IsInputDesktopAccessible(void);
+BOBO_API int32_t __stdcall BoBoCore_QuerySessionLockState(void);
 BOBO_API int32_t __stdcall BoBoCore_SyncInputDesktop(void);
 BOBO_API int32_t __stdcall BoBoCore_IsForegroundUipiBlocked(void);
 BOBO_API int32_t __stdcall BoBoHost_SendSAS(void);
@@ -196,6 +199,14 @@ BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplay(
     int32_t clientHeight,
     int32_t* outActualWidth,
     int32_t* outActualHeight);
+BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplayEx(
+    int32_t monitorIndex,
+    int32_t clientWidth,
+    int32_t clientHeight,
+    int32_t targetFps,
+    int32_t* outActualWidth,
+    int32_t* outActualHeight,
+    int32_t* outActualHz);
 BOBO_API void __stdcall BoBoHost_RestoreSuperDisplay(void);
 
 // ---- Host Hardware Physical Input Blocker (Privacy Shield: blocks local mouse/kb, allows tagged remote SendInput & Ctrl+Alt+Shift+P) ----

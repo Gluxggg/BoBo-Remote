@@ -40,6 +40,7 @@ namespace DualRemote
         internal IPAddress ConnectedAddress;
         internal IPAddress LocalAddress;
         internal bool TransientFailure;
+        internal bool IdentityConflict;
         internal string Error = "";
     }
 
@@ -70,6 +71,21 @@ namespace DualRemote
         internal int CustomStunPort = 0;
         internal string ExpectedHostNodeId = "";
         internal string ExpectedHostThumbprint = "";
+        internal bool PreserveNativeResolution = false;
+    }
+
+    internal sealed class BoBoReconfigureResult
+    {
+        internal bool Ok;
+        internal int MonitorIndex;
+        internal int Width;
+        internal int Height;
+        internal int Fps;
+        internal int BitrateKbps;
+        internal int HostDisplayHz;
+        internal string VideoCodec;
+        internal string Error;
+        internal string Notice;
     }
 
     internal sealed class BoBoDisplayState
@@ -160,6 +176,7 @@ namespace DualRemote
         private string connectedHostNodeId = "";
         private string connectedHostThumbprint = "";
         private long videoFramesReceived;
+        private volatile bool hostBandwidthLimited;
         private List<BoBoMonitorDescriptor> remoteMonitors = new List<BoBoMonitorDescriptor>();
 
         private sealed class UdpProbeCandidate
@@ -223,6 +240,7 @@ namespace DualRemote
         internal event Action<bool, bool> DisconnectPolicyConfirmed;
         internal event Action<double> RttUpdated;
         internal event Action<int, int> LiveBitrateUpdated;
+        internal event Action<BoBoReconfigureResult> ReconfigureCompleted;
         internal event Action<byte[], bool, int, int> RawVideoFrameReceived;
 
         internal bool SuperDisplayActive { get; private set; }
@@ -283,6 +301,7 @@ namespace DualRemote
         internal int TargetBitrateKbps { get { return targetBitrateKbps > 0 ? targetBitrateKbps : activeBitrateKbps; } }
         internal int EncoderBitrateKbps { get { return encoderBitrateKbps > 0 ? encoderBitrateKbps : ActiveBitrateKbps; } }
         internal int HostMeasuredSendKbps { get { return Volatile.Read(ref hostMeasuredSendKbps); } }
+        internal bool HostBandwidthLimited { get { return hostBandwidthLimited; } }
         internal int HostUdpSendBufBytes { get { return Volatile.Read(ref hostUdpSendBufBytes); } }
         internal int HostUdpRecvBufBytes { get { return Volatile.Read(ref hostUdpRecvBufBytes); } }
         internal int ClientUdpSendBufBytes { get { return Volatile.Read(ref clientUdpSendBufBytes); } }
@@ -416,12 +435,24 @@ namespace DualRemote
             return peer != null && !BoBoIdentityStore.FixedTimeEqualsHex(peer.CertThumbprint, serverThumb);
         }
 
-        internal static async Task<BoBoHostProbeResult> ProbeHostAsync(
+        internal static Task<BoBoHostProbeResult> ProbeHostAsync(
             string host,
             int port,
             BoBoIdentityStore identityStore,
             int timeoutMs,
             CancellationToken ct)
+        {
+            return ProbeHostAsync(host, port, identityStore, timeoutMs, ct, null, null);
+        }
+
+        internal static async Task<BoBoHostProbeResult> ProbeHostAsync(
+            string host,
+            int port,
+            BoBoIdentityStore identityStore,
+            int timeoutMs,
+            CancellationToken ct,
+            string expectedNodeId,
+            string expectedThumbprint)
         {
             var res = new BoBoHostProbeResult { Host = host ?? "", Port = port > 0 ? port : BoBoProtocol.DefaultTcpPort };
             BoBoIdentityStore id = identityStore ?? BoBoIdentityStore.Default;
@@ -484,6 +515,16 @@ namespace DualRemote
                                 return res;
                             }
                             res.HostNodeId = BoBoProtocol.GetStr(ack, "nodeId", "");
+                            if ((!string.IsNullOrEmpty(expectedNodeId) &&
+                                 !string.Equals(res.HostNodeId, expectedNodeId, StringComparison.OrdinalIgnoreCase)) ||
+                                (!string.IsNullOrEmpty(expectedThumbprint) &&
+                                 !BoBoIdentityStore.FixedTimeEqualsHex(serverThumb, expectedThumbprint)))
+                            {
+                                res.IsBoBoHost = false;
+                                res.IdentityConflict = true;
+                                res.Error = "目标地址当前响应的设备身份与所选设备不符，已跳过该地址。";
+                                return res;
+                            }
                             if (HasPinMismatch(id, res.HostNodeId, serverThumb))
                             {
                                 res.Error = PinMismatchMessage;
@@ -591,12 +632,24 @@ namespace DualRemote
             }
         }
 
-        internal static async Task<Tuple<bool, string, string>> PairWithPinAsync(
+        internal static Task<Tuple<bool, string, string>> PairWithPinAsync(
             string host,
             int port,
             string fourDigitPin,
             BoBoIdentityStore identityStore,
             CancellationToken ct)
+        {
+            return PairWithPinAsync(host, port, fourDigitPin, identityStore, ct, null, null);
+        }
+
+        internal static async Task<Tuple<bool, string, string>> PairWithPinAsync(
+            string host,
+            int port,
+            string fourDigitPin,
+            BoBoIdentityStore identityStore,
+            CancellationToken ct,
+            string expectedNodeId,
+            string expectedThumbprint)
         {
             BoBoIdentityStore id = identityStore ?? BoBoIdentityStore.Default;
             id.EnsureLoaded();
@@ -639,6 +692,13 @@ namespace DualRemote
                             string hostName = BoBoProtocol.GetStr(ack, "deviceName", host);
                             if (string.IsNullOrEmpty(serverThumb))
                                 return Tuple.Create(false, hostName, "未能从 TLS 握手提取对方真实证书指纹。");
+                            if ((!string.IsNullOrEmpty(expectedNodeId) &&
+                                 !string.Equals(hostNodeId, expectedNodeId, StringComparison.OrdinalIgnoreCase)) ||
+                                (!string.IsNullOrEmpty(expectedThumbprint) &&
+                                 !BoBoIdentityStore.FixedTimeEqualsHex(serverThumb, expectedThumbprint)))
+                            {
+                                return Tuple.Create(false, hostName, "目标地址响应的设备身份与所选配对设备不一致，已拒绝配对。");
+                            }
                             if (HasPinMismatch(id, hostNodeId, serverThumb))
                                 return Tuple.Create(false, hostName, PinMismatchMessage);
                             string hostThumb = serverThumb;
@@ -692,7 +752,7 @@ namespace DualRemote
             }
         }
 
-        internal static async Task<BoBoFileTransferProgress> SendFileAsync(
+        internal static Task<BoBoFileTransferProgress> SendFileAsync(
             string host,
             int port,
             string localFilePath,
@@ -700,9 +760,27 @@ namespace DualRemote
             Action<BoBoFileTransferProgress> onProgress,
             CancellationToken ct)
         {
+            return SendFileAsync(host, port, localFilePath, identityStore, onProgress, ct, null, null, null);
+        }
+
+        internal static async Task<BoBoFileTransferProgress> SendFileAsync(
+            string host,
+            int port,
+            string localFilePath,
+            BoBoIdentityStore identityStore,
+            Action<BoBoFileTransferProgress> onProgress,
+            CancellationToken ct,
+            string expectedNodeId,
+            string expectedThumbprint,
+            string transferId)
+        {
+            string effectiveTid = !string.IsNullOrWhiteSpace(transferId)
+                ? transferId.Trim()
+                : Guid.NewGuid().ToString("N").Substring(0, 16);
+            if (effectiveTid.Length > 16) effectiveTid = effectiveTid.Substring(0, 16);
             var prog = new BoBoFileTransferProgress
             {
-                TransferId = Guid.NewGuid().ToString("N").Substring(0, 16),
+                TransferId = effectiveTid,
                 FileName = Path.GetFileName(localFilePath ?? "")
             };
             if (string.IsNullOrEmpty(localFilePath) || !File.Exists(localFilePath))
@@ -751,13 +829,28 @@ namespace DualRemote
                             if (!ackFrame.HasValue || ackFrame.Value.Type != BoBoPacketType.ControlJson) { prog.Error = "握手失败。"; return prog; }
                             var ack = BoBoProtocol.ParseJsonPayload(ackFrame.Value.Payload);
                             if (BoBoProtocol.GetStr(ack, "type", "") != "HELLO_ACK" ||
-                                BoBoProtocol.GetStr(ack, "protocol", "") != BoBoProtocol.ProtocolMagic ||
-                                !BoBoProtocol.GetBool(ack, "authorized", false))
+                                BoBoProtocol.GetStr(ack, "protocol", "") != BoBoProtocol.ProtocolMagic)
+                            {
+                                prog.Error = "目标主机未返回有效的 BoBo V6 握手响应。";
+                                return prog;
+                            }
+                            string hostNodeId = BoBoProtocol.GetStr(ack, "nodeId", "");
+                            prog.RemoteNodeId = hostNodeId;
+                            prog.RemoteThumbprint = serverThumb;
+                            if ((!string.IsNullOrEmpty(expectedNodeId) &&
+                                 !string.Equals(hostNodeId, expectedNodeId, StringComparison.OrdinalIgnoreCase)) ||
+                                (!string.IsNullOrEmpty(expectedThumbprint) &&
+                                 !BoBoIdentityStore.FixedTimeEqualsHex(serverThumb, expectedThumbprint)))
+                            {
+                                prog.IdentityConflict = true;
+                                prog.Error = "目标地址当前的设备证书指纹与所选接收设备不一致，已中止发送。";
+                                return prog;
+                            }
+                            if (!BoBoProtocol.GetBool(ack, "authorized", false))
                             {
                                 prog.Error = "尚未与该设备完成 BoBo 配对授权，请先配对后再传文件。";
                                 return prog;
                             }
-                            string hostNodeId = BoBoProtocol.GetStr(ack, "nodeId", "");
                             if (string.IsNullOrEmpty(serverThumb) || !id.IsPeerAuthorized(hostNodeId, serverThumb))
                             {
                                 prog.Error = "目标主机 TLS 证书指纹未通过本地信任钉扎校验，已中止文件发送。";
@@ -800,13 +893,31 @@ namespace DualRemote
                                 return prog;
                             }
 
+                            if (BoBoProtocol.GetBool(acc, "alreadyCompleted", false))
+                            {
+                                prog.Resumed = true;
+                                prog.BytesTransferred = prog.TotalBytes;
+                                prog.Completed = true;
+                                prog.SavedPath = BoBoProtocol.GetStr(acc, "savedPath", "");
+                                if (onProgress != null) { try { onProgress(prog); } catch { } }
+                                return prog;
+                            }
+
                             // Disable handshake timer once FILE_ACCEPT succeeded; large files stream under caller's ct
                             hsCts.CancelAfter(Timeout.Infinite);
 
+                            long resumeOffset = Math.Max(0L, Math.Min(prog.TotalBytes, BoBoProtocol.GetLong(acc, "resumeOffset", 0L)));
+                            long offset = resumeOffset;
+                            if (resumeOffset > 0)
+                            {
+                                prog.Resumed = true;
+                                prog.BytesTransferred = resumeOffset;
+                                if (onProgress != null) { try { onProgress(prog); } catch { } }
+                            }
                             byte[] chunkBuf = new byte[65536];
-                            long offset = 0;
                             using (var fs = new FileStream(localFilePath, FileMode.Open, FileAccess.Read, FileShare.Read))
                             {
+                                if (resumeOffset > 0) fs.Seek(resumeOffset, SeekOrigin.Begin);
                                 int n;
                                 while ((n = await fs.ReadAsync(chunkBuf, 0, chunkBuf.Length, ct).ConfigureAwait(false)) > 0)
                                 {
@@ -856,6 +967,712 @@ namespace DualRemote
                 prog.Error = "文件传输失败：" + ex.Message;
             }
             return prog;
+        }
+
+        private sealed class ClientPullRecord
+        {
+            internal readonly object Sync = new object();
+            internal string TempFilePath = "";
+            internal long TotalBytes;
+            internal string ExpectedSha256 = "";
+            internal long UpdatedUtcTicks;
+        }
+
+        private static readonly ConcurrentDictionary<string, ClientPullRecord> pullTransferRecords =
+            new ConcurrentDictionary<string, ClientPullRecord>(StringComparer.Ordinal);
+
+        private static void PruneExpiredPullTransferRecords()
+        {
+            long cutoff = DateTime.UtcNow.Ticks - TimeSpan.FromMinutes(20).Ticks;
+            foreach (KeyValuePair<string, ClientPullRecord> kv in pullTransferRecords)
+            {
+                ClientPullRecord rec = kv.Value;
+                if (rec == null) continue;
+                bool expired;
+                string tmp = "";
+                lock (rec.Sync)
+                {
+                    expired = rec.UpdatedUtcTicks < cutoff;
+                    if (expired) { tmp = rec.TempFilePath; rec.TempFilePath = ""; }
+                }
+                if (expired)
+                {
+                    ClientPullRecord removed;
+                    pullTransferRecords.TryRemove(kv.Key, out removed);
+                    if (!string.IsNullOrEmpty(tmp) && File.Exists(tmp)) { try { File.Delete(tmp); } catch { } }
+                }
+            }
+        }
+
+        internal static string GetDefaultReceiveDirectory()
+        {
+            return Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                "Downloads", "BoBoRemote");
+        }
+
+        internal static async Task<BoBoFileTransferProgress> SendFileWithFailoverAsync(
+            string primaryHost,
+            int primaryPort,
+            List<string> alternateEndpoints,
+            string localFilePath,
+            BoBoIdentityStore identityStore,
+            Action<BoBoFileTransferProgress> onProgress,
+            CancellationToken ct,
+            string expectedNodeId,
+            string expectedThumbprint,
+            string transferId)
+        {
+            string effectiveTid = !string.IsNullOrWhiteSpace(transferId)
+                ? transferId.Trim()
+                : Guid.NewGuid().ToString("N").Substring(0, 16);
+            if (effectiveTid.Length > 16) effectiveTid = effectiveTid.Substring(0, 16);
+            string curNodeId = expectedNodeId;
+            string curThumb = expectedThumbprint;
+
+            BoBoFileTransferProgress res = await SendFileAsync(
+                primaryHost, primaryPort, localFilePath, identityStore, onProgress, ct,
+                curNodeId, curThumb, effectiveTid).ConfigureAwait(false);
+            if (res.Completed) return res;
+            if (!res.IdentityConflict)
+            {
+                if (string.IsNullOrEmpty(curNodeId) && !string.IsNullOrEmpty(res.RemoteNodeId))
+                    curNodeId = res.RemoteNodeId;
+                if (string.IsNullOrEmpty(curThumb) && !string.IsNullOrEmpty(res.RemoteThumbprint))
+                    curThumb = res.RemoteThumbprint;
+            }
+            if (alternateEndpoints != null && alternateEndpoints.Count > 0)
+            {
+                for (int i = 0; i < alternateEndpoints.Count; i++)
+                {
+                    if (ct.IsCancellationRequested) break;
+                    string altHost;
+                    int altPort;
+                    string altErr;
+                    if (!Engines.TryNormalizeHostAndPort(alternateEndpoints[i], BoBoProtocol.DefaultTcpPort, out altHost, out altPort, out altErr))
+                        continue;
+                    BoBoFileTransferProgress altRes = await SendFileAsync(
+                        altHost, altPort, localFilePath, identityStore, onProgress, ct,
+                        curNodeId, curThumb, effectiveTid).ConfigureAwait(false);
+                    if (!altRes.IdentityConflict)
+                    {
+                        if (string.IsNullOrEmpty(curNodeId) && !string.IsNullOrEmpty(altRes.RemoteNodeId))
+                            curNodeId = altRes.RemoteNodeId;
+                        if (string.IsNullOrEmpty(curThumb) && !string.IsNullOrEmpty(altRes.RemoteThumbprint))
+                            curThumb = altRes.RemoteThumbprint;
+                    }
+                    if (altRes.IdentityConflict)
+                    {
+                        res = altRes;
+                        continue;
+                    }
+                    if (altRes.Completed) return altRes;
+                    res = altRes;
+                }
+            }
+            return res;
+        }
+
+        internal static async Task<BoBoRemoteDirListing> ListRemoteDirectoryAsync(
+            string host,
+            int port,
+            string remotePath,
+            BoBoIdentityStore identityStore,
+            CancellationToken ct,
+            string expectedNodeId,
+            string expectedThumbprint)
+        {
+            var listing = new BoBoRemoteDirListing();
+            BoBoIdentityStore id = identityStore ?? BoBoIdentityStore.Default;
+            id.EnsureLoaded();
+            int targetPort = port > 0 ? port : BoBoProtocol.DefaultTcpPort;
+
+            try
+            {
+                using (var client = new TcpClient())
+                {
+                    BoBoHostServer.DisableSocketInheritance(client.Client);
+                    client.NoDelay = true;
+                    using (var hsCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    using (hsCts.Token.Register(delegate { try { client.Close(); } catch { } }))
+                    {
+                        try
+                        {
+                            hsCts.CancelAfter(12000);
+                            await ConnectWithCancelAsync(client, host, targetPort, hsCts.Token).ConfigureAwait(false);
+                            string serverThumb = "";
+                            using (var sslStream = new SslStream(client.GetStream(), false,
+                                delegate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errs)
+                                {
+                                    if (cert != null) serverThumb = BoBoIdentityStore.ComputeCertSha256Hex(cert.GetRawCertData());
+                                    return cert != null;
+                                }))
+                            {
+                                await sslStream.AuthenticateAsClientAsync("BoBoRemote-V6-Node", null, SslProtocols.Tls12, false).ConfigureAwait(false);
+                                await SendHelloAsync(sslStream, id, hsCts.Token).ConfigureAwait(false);
+                                BoBoFrame? ackFrame = await BoBoProtocol.ReadOneFrameAsync(sslStream, hsCts.Token, BoBoProtocol.MaxPreAuthPayloadBytes).ConfigureAwait(false);
+                                if (!ackFrame.HasValue || ackFrame.Value.Type != BoBoPacketType.ControlJson)
+                                {
+                                    listing.Error = "握手失败。";
+                                    return listing;
+                                }
+                                var ack = BoBoProtocol.ParseJsonPayload(ackFrame.Value.Payload);
+                                if (BoBoProtocol.GetStr(ack, "type", "") != "HELLO_ACK" ||
+                                    BoBoProtocol.GetStr(ack, "protocol", "") != BoBoProtocol.ProtocolMagic)
+                                {
+                                    listing.Error = "目标主机未返回有效的 BoBo V6 握手响应。";
+                                    return listing;
+                                }
+                                string hostNodeId = BoBoProtocol.GetStr(ack, "nodeId", "");
+                                listing.RemoteNodeId = hostNodeId;
+                                listing.RemoteThumbprint = serverThumb;
+                                if ((!string.IsNullOrEmpty(expectedNodeId) &&
+                                     !string.Equals(hostNodeId, expectedNodeId, StringComparison.OrdinalIgnoreCase)) ||
+                                    (!string.IsNullOrEmpty(expectedThumbprint) &&
+                                     !BoBoIdentityStore.FixedTimeEqualsHex(serverThumb, expectedThumbprint)))
+                                {
+                                    listing.IdentityConflict = true;
+                                    listing.Error = "目标地址当前的设备证书指纹与所选设备不一致，已拒绝浏览目录。";
+                                    return listing;
+                                }
+                                if (!BoBoProtocol.GetBool(ack, "authorized", false) ||
+                                    string.IsNullOrEmpty(serverThumb) ||
+                                    !id.IsPeerAuthorized(hostNodeId, serverThumb))
+                                {
+                                    listing.Error = "尚未与该设备完成 BoBo 配对授权，无法浏览远端目录。";
+                                    return listing;
+                                }
+                                if (BoBoProtocol.GetBool(ack, "authChallenge", false))
+                                {
+                                    string nonce = BoBoProtocol.GetStr(ack, "nonce", "");
+                                    var proofMsg = new Dictionary<string, object>();
+                                    proofMsg["type"] = "AUTH_PROOF";
+                                    proofMsg["signature"] = id.SignAuthChallenge(nonce, serverThumb);
+                                    proofMsg["clientCertDer"] = id.CertDerBase64;
+                                    await BoBoProtocol.WriteJsonAsync(sslStream, proofMsg, hsCts.Token).ConfigureAwait(false);
+                                    BoBoFrame? authFrame = await BoBoProtocol.ReadOneFrameAsync(sslStream, hsCts.Token, BoBoProtocol.MaxPreAuthPayloadBytes).ConfigureAwait(false);
+                                    var authRes = authFrame.HasValue && authFrame.Value.Type == BoBoPacketType.ControlJson
+                                        ? BoBoProtocol.ParseJsonPayload(authFrame.Value.Payload) : null;
+                                    if (BoBoProtocol.GetStr(authRes, "type", "") != "AUTH_RESULT" || !BoBoProtocol.GetBool(authRes, "ok", false))
+                                    {
+                                        listing.Error = BoBoProtocol.GetStr(authRes, "error", "双向密钥身份校验失败。");
+                                        return listing;
+                                    }
+                                }
+
+                                var req = new Dictionary<string, object>();
+                                req["type"] = "FILE_LIST_REQ";
+                                req["path"] = remotePath ?? "";
+                                await BoBoProtocol.WriteJsonAsync(sslStream, req, hsCts.Token).ConfigureAwait(false);
+
+                                BoBoFrame? respFrame = await BoBoProtocol.ReadOneFrameAsync(sslStream, hsCts.Token, BoBoProtocol.MaxControlPayloadBytes).ConfigureAwait(false);
+                                if (!respFrame.HasValue || respFrame.Value.Type != BoBoPacketType.ControlJson)
+                                {
+                                    listing.Error = "未收到远端目录响应。";
+                                    return listing;
+                                }
+                                var resp = BoBoProtocol.ParseJsonPayload(respFrame.Value.Payload);
+                                if (BoBoProtocol.GetStr(resp, "type", "") != "FILE_LIST_RESP")
+                                {
+                                    listing.Error = BoBoProtocol.GetStr(resp, "error", BoBoProtocol.GetStr(resp, "message", "读取远端目录失败。"));
+                                    return listing;
+                                }
+                                listing.Ok = BoBoProtocol.GetBool(resp, "ok", false);
+                                listing.CurrentPath = BoBoProtocol.GetStr(resp, "currentPath", "");
+                                listing.ParentPath = BoBoProtocol.GetStr(resp, "parentPath", "");
+                                listing.Error = BoBoProtocol.GetStr(resp, "error", "");
+                                object rawEntries;
+                                if (resp != null && resp.TryGetValue("entries", out rawEntries) && rawEntries is System.Collections.IEnumerable && !(rawEntries is string))
+                                {
+                                    foreach (object item in (System.Collections.IEnumerable)rawEntries)
+                                    {
+                                        var d = item as Dictionary<string, object>;
+                                        if (d == null) continue;
+                                        listing.Entries.Add(new BoBoRemoteDirEntry
+                                        {
+                                            Name = BoBoProtocol.GetStr(d, "name", ""),
+                                            FullPath = BoBoProtocol.GetStr(d, "fullPath", ""),
+                                            IsDirectory = BoBoProtocol.GetBool(d, "isDirectory", false),
+                                            SizeBytes = BoBoProtocol.GetLong(d, "sizeBytes", 0L),
+                                            LastWriteUtcTicks = BoBoProtocol.GetLong(d, "lastWriteUtcTicks", 0L)
+                                        });
+                                    }
+                                }
+                                return listing;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            bool callerCanceled;
+                            bool transient;
+                            string msg;
+                            ClassifyHandshakeException(ex, hsCts.Token, ct, targetPort, "对方 BoBo远程", out callerCanceled, out transient, out msg);
+                            listing.Error = callerCanceled ? "已取消浏览远端目录。" : msg;
+                            return listing;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                listing.Error = "读取远端目录失败：" + ex.Message;
+                return listing;
+            }
+        }
+
+        internal static async Task<BoBoRemoteDirListing> ListRemoteDirectoryWithFailoverAsync(
+            string primaryHost,
+            int primaryPort,
+            List<string> alternateEndpoints,
+            string remotePath,
+            BoBoIdentityStore identityStore,
+            CancellationToken ct,
+            string expectedNodeId,
+            string expectedThumbprint)
+        {
+            string curNodeId = expectedNodeId;
+            string curThumb = expectedThumbprint;
+            BoBoRemoteDirListing res = await ListRemoteDirectoryAsync(
+                primaryHost, primaryPort, remotePath, identityStore, ct, curNodeId, curThumb).ConfigureAwait(false);
+            if (res.Ok) return res;
+            if (!res.IdentityConflict)
+            {
+                if (string.IsNullOrEmpty(curNodeId) && !string.IsNullOrEmpty(res.RemoteNodeId))
+                    curNodeId = res.RemoteNodeId;
+                if (string.IsNullOrEmpty(curThumb) && !string.IsNullOrEmpty(res.RemoteThumbprint))
+                    curThumb = res.RemoteThumbprint;
+            }
+            if (alternateEndpoints != null && alternateEndpoints.Count > 0)
+            {
+                for (int i = 0; i < alternateEndpoints.Count; i++)
+                {
+                    if (ct.IsCancellationRequested) break;
+                    string altHost;
+                    int altPort;
+                    string altErr;
+                    if (!Engines.TryNormalizeHostAndPort(alternateEndpoints[i], BoBoProtocol.DefaultTcpPort, out altHost, out altPort, out altErr))
+                        continue;
+                    BoBoRemoteDirListing altRes = await ListRemoteDirectoryAsync(
+                        altHost, altPort, remotePath, identityStore, ct, curNodeId, curThumb).ConfigureAwait(false);
+                    if (!altRes.IdentityConflict)
+                    {
+                        if (string.IsNullOrEmpty(curNodeId) && !string.IsNullOrEmpty(altRes.RemoteNodeId))
+                            curNodeId = altRes.RemoteNodeId;
+                        if (string.IsNullOrEmpty(curThumb) && !string.IsNullOrEmpty(altRes.RemoteThumbprint))
+                            curThumb = altRes.RemoteThumbprint;
+                    }
+                    if (altRes.IdentityConflict)
+                    {
+                        res = altRes;
+                        continue;
+                    }
+                    if (altRes.Ok) return altRes;
+                    res = altRes;
+                }
+            }
+            return res;
+        }
+
+        internal static async Task<BoBoFileTransferProgress> PullFileAsync(
+            string host,
+            int port,
+            string remoteFilePath,
+            string localSaveDir,
+            BoBoIdentityStore identityStore,
+            Action<BoBoFileTransferProgress> onProgress,
+            CancellationToken ct,
+            string expectedNodeId,
+            string expectedThumbprint,
+            string transferId)
+        {
+            string effectiveTid = !string.IsNullOrWhiteSpace(transferId)
+                ? transferId.Trim()
+                : Guid.NewGuid().ToString("N").Substring(0, 16);
+            if (effectiveTid.Length > 16) effectiveTid = effectiveTid.Substring(0, 16);
+            var prog = new BoBoFileTransferProgress
+            {
+                TransferId = effectiveTid,
+                FileName = BoBoProtocol.SanitizeReceivedFileName(Path.GetFileName(remoteFilePath ?? ""))
+            };
+            if (string.IsNullOrWhiteSpace(remoteFilePath))
+            {
+                prog.Error = "未指定远端文件路径。";
+                return prog;
+            }
+
+            string saveDir = string.IsNullOrWhiteSpace(localSaveDir) ? GetDefaultReceiveDirectory() : localSaveDir;
+            Directory.CreateDirectory(saveDir);
+            BoBoIdentityStore id = identityStore ?? BoBoIdentityStore.Default;
+            id.EnsureLoaded();
+            int targetPort = port > 0 ? port : BoBoProtocol.DefaultTcpPort;
+            PruneExpiredPullTransferRecords();
+
+            FileStream outStream = null;
+            string tmpPartPath = "";
+            string pullKey = (expectedNodeId ?? host ?? "") + "|" + effectiveTid + "|" + remoteFilePath;
+            ClientPullRecord pullRec = null;
+            bool completedCleanly = false;
+            try
+            {
+                long existingResumeOffset = 0;
+                string knownSha = "";
+                if (pullTransferRecords.TryGetValue(pullKey, out pullRec) && pullRec != null)
+                {
+                    lock (pullRec.Sync)
+                    {
+                        if (!string.IsNullOrEmpty(pullRec.TempFilePath) && File.Exists(pullRec.TempFilePath))
+                        {
+                            long len = new FileInfo(pullRec.TempFilePath).Length;
+                            if (len > 0 && (pullRec.TotalBytes <= 0 || len <= pullRec.TotalBytes))
+                            {
+                                tmpPartPath = pullRec.TempFilePath;
+                                existingResumeOffset = len;
+                                knownSha = pullRec.ExpectedSha256 ?? "";
+                                pullRec.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
+                            }
+                        }
+                    }
+                }
+
+                using (var client = new TcpClient())
+                {
+                    BoBoHostServer.DisableSocketInheritance(client.Client);
+                    client.NoDelay = true;
+                    using (var hsCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                    using (hsCts.Token.Register(delegate { try { client.Close(); } catch { } }))
+                    {
+                        try
+                        {
+                            hsCts.CancelAfter(15000);
+                            await ConnectWithCancelAsync(client, host, targetPort, hsCts.Token).ConfigureAwait(false);
+                            string serverThumb = "";
+                            using (var sslStream = new SslStream(client.GetStream(), false,
+                                delegate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errs)
+                                {
+                                    if (cert != null) serverThumb = BoBoIdentityStore.ComputeCertSha256Hex(cert.GetRawCertData());
+                                    return cert != null;
+                                }))
+                            {
+                                await sslStream.AuthenticateAsClientAsync("BoBoRemote-V6-Node", null, SslProtocols.Tls12, false).ConfigureAwait(false);
+                                await SendHelloAsync(sslStream, id, hsCts.Token).ConfigureAwait(false);
+                                BoBoFrame? ackFrame = await BoBoProtocol.ReadOneFrameAsync(sslStream, hsCts.Token, BoBoProtocol.MaxPreAuthPayloadBytes).ConfigureAwait(false);
+                                if (!ackFrame.HasValue || ackFrame.Value.Type != BoBoPacketType.ControlJson) { prog.Error = "握手失败。"; return prog; }
+                                var ack = BoBoProtocol.ParseJsonPayload(ackFrame.Value.Payload);
+                                if (BoBoProtocol.GetStr(ack, "type", "") != "HELLO_ACK" ||
+                                    BoBoProtocol.GetStr(ack, "protocol", "") != BoBoProtocol.ProtocolMagic)
+                                {
+                                    prog.Error = "目标主机未返回有效的 BoBo V6 握手响应。";
+                                    return prog;
+                                }
+                                string hostNodeId = BoBoProtocol.GetStr(ack, "nodeId", "");
+                                prog.RemoteNodeId = hostNodeId;
+                                prog.RemoteThumbprint = serverThumb;
+                                if ((!string.IsNullOrEmpty(expectedNodeId) &&
+                                     !string.Equals(hostNodeId, expectedNodeId, StringComparison.OrdinalIgnoreCase)) ||
+                                    (!string.IsNullOrEmpty(expectedThumbprint) &&
+                                     !BoBoIdentityStore.FixedTimeEqualsHex(serverThumb, expectedThumbprint)))
+                                {
+                                    prog.IdentityConflict = true;
+                                    prog.Error = "目标地址当前的设备证书指纹与所选设备不一致，已中止取回。";
+                                    return prog;
+                                }
+                                if (!BoBoProtocol.GetBool(ack, "authorized", false) ||
+                                    string.IsNullOrEmpty(serverThumb) ||
+                                    !id.IsPeerAuthorized(hostNodeId, serverThumb))
+                                {
+                                    prog.Error = "尚未与该设备完成 BoBo 配对授权，无法取回文件。";
+                                    return prog;
+                                }
+                                if (BoBoProtocol.GetBool(ack, "authChallenge", false))
+                                {
+                                    string nonce = BoBoProtocol.GetStr(ack, "nonce", "");
+                                    var proofMsg = new Dictionary<string, object>();
+                                    proofMsg["type"] = "AUTH_PROOF";
+                                    proofMsg["signature"] = id.SignAuthChallenge(nonce, serverThumb);
+                                    proofMsg["clientCertDer"] = id.CertDerBase64;
+                                    await BoBoProtocol.WriteJsonAsync(sslStream, proofMsg, hsCts.Token).ConfigureAwait(false);
+                                    BoBoFrame? authFrame = await BoBoProtocol.ReadOneFrameAsync(sslStream, hsCts.Token, BoBoProtocol.MaxPreAuthPayloadBytes).ConfigureAwait(false);
+                                    var authRes = authFrame.HasValue && authFrame.Value.Type == BoBoPacketType.ControlJson
+                                        ? BoBoProtocol.ParseJsonPayload(authFrame.Value.Payload) : null;
+                                    if (BoBoProtocol.GetStr(authRes, "type", "") != "AUTH_RESULT" || !BoBoProtocol.GetBool(authRes, "ok", false))
+                                    {
+                                        prog.Error = BoBoProtocol.GetStr(authRes, "error", "双向密钥身份校验失败。");
+                                        return prog;
+                                    }
+                                }
+
+                                string canonicalPullKey = (hostNodeId ?? "") + "|" + effectiveTid + "|" + remoteFilePath;
+                                if (!string.Equals(canonicalPullKey, pullKey, StringComparison.Ordinal))
+                                {
+                                    pullKey = canonicalPullKey;
+                                    ClientPullRecord canonRec;
+                                    if (existingResumeOffset == 0 && pullTransferRecords.TryGetValue(pullKey, out canonRec) && canonRec != null)
+                                    {
+                                        lock (canonRec.Sync)
+                                        {
+                                            if (!string.IsNullOrEmpty(canonRec.TempFilePath) && File.Exists(canonRec.TempFilePath))
+                                            {
+                                                long len = new FileInfo(canonRec.TempFilePath).Length;
+                                                if (len > 0 && (canonRec.TotalBytes <= 0 || len <= canonRec.TotalBytes))
+                                                {
+                                                    tmpPartPath = canonRec.TempFilePath;
+                                                    existingResumeOffset = len;
+                                                    knownSha = canonRec.ExpectedSha256 ?? "";
+                                                    pullRec = canonRec;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                var pullReq = new Dictionary<string, object>();
+                                pullReq["type"] = "FILE_PULL_REQ";
+                                pullReq["transferId"] = effectiveTid;
+                                pullReq["path"] = remoteFilePath;
+                                if (existingResumeOffset > 0)
+                                {
+                                    pullReq["resumeOffset"] = existingResumeOffset;
+                                    if (!string.IsNullOrEmpty(knownSha)) pullReq["knownSha256"] = knownSha;
+                                }
+                                await BoBoProtocol.WriteJsonAsync(sslStream, pullReq, hsCts.Token).ConfigureAwait(false);
+
+                                BoBoFrame? offerFrame = await BoBoProtocol.ReadOneFrameAsync(sslStream, hsCts.Token, BoBoProtocol.MaxControlPayloadBytes).ConfigureAwait(false);
+                                if (!offerFrame.HasValue || offerFrame.Value.Type != BoBoPacketType.ControlJson)
+                                {
+                                    prog.Error = "远端未响应文件取回请求。";
+                                    return prog;
+                                }
+                                var offerObj = BoBoProtocol.ParseJsonPayload(offerFrame.Value.Payload);
+                                if (BoBoProtocol.GetStr(offerObj, "type", "") != "FILE_PULL_OFFER" ||
+                                    !BoBoProtocol.GetBool(offerObj, "ok", false))
+                                {
+                                    prog.Error = BoBoProtocol.GetStr(offerObj, "error", "远端拒绝传出该文件。");
+                                    return prog;
+                                }
+
+                                string sanitizedName = BoBoProtocol.SanitizeReceivedFileName(BoBoProtocol.GetStr(offerObj, "fileName", prog.FileName));
+                                long totalBytes = BoBoProtocol.GetLong(offerObj, "totalBytes", -1);
+                                string offerSha = BoBoProtocol.GetStr(offerObj, "sha256", "").Trim();
+                                long acceptedResume = Math.Max(0L, Math.Min(totalBytes, BoBoProtocol.GetLong(offerObj, "resumeOffset", 0L)));
+                                if (totalBytes < 0 || totalBytes > BoBoProtocol.MaxFileTransferBytes || !BoBoProtocol.IsValidHexSha256(offerSha))
+                                {
+                                    prog.Error = "远端返回的文件元数据无效。";
+                                    return prog;
+                                }
+                                prog.FileName = sanitizedName;
+                                prog.TotalBytes = totalBytes;
+
+                                hsCts.CancelAfter(Timeout.Infinite);
+
+                                if (acceptedResume > 0 && !string.IsNullOrEmpty(tmpPartPath) && File.Exists(tmpPartPath))
+                                {
+                                    outStream = new FileStream(tmpPartPath, FileMode.Open, FileAccess.Write, FileShare.None);
+                                    outStream.Seek(acceptedResume, SeekOrigin.Begin);
+                                    prog.Resumed = true;
+                                    prog.BytesTransferred = acceptedResume;
+                                    if (onProgress != null) { try { onProgress(prog); } catch { } }
+                                }
+                                else
+                                {
+                                    if (!string.IsNullOrEmpty(tmpPartPath) && File.Exists(tmpPartPath))
+                                    {
+                                        try { File.Delete(tmpPartPath); } catch { }
+                                    }
+                                    tmpPartPath = Path.Combine(saveDir, ".bobo-pull-" + Guid.NewGuid().ToString("N") + ".part");
+                                    outStream = new FileStream(tmpPartPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                                }
+
+                                pullRec = new ClientPullRecord
+                                {
+                                    TempFilePath = tmpPartPath,
+                                    TotalBytes = totalBytes,
+                                    ExpectedSha256 = offerSha,
+                                    UpdatedUtcTicks = DateTime.UtcNow.Ticks
+                                };
+                                pullTransferRecords[pullKey] = pullRec;
+
+                                long currentOffset = acceptedResume;
+                                using (ct.Register(delegate { try { client.Close(); } catch { } }))
+                                {
+                                    while (true)
+                                    {
+                                        BoBoFrame? f = await BoBoProtocol.ReadOneFrameAsync(sslStream, ct, BoBoProtocol.MaxControlPayloadBytes).ConfigureAwait(false);
+                                        if (!f.HasValue)
+                                        {
+                                            prog.Error = "接收远端文件过程中连接中断。";
+                                            return prog;
+                                        }
+                                        if (f.Value.Type == BoBoPacketType.FileChunk)
+                                        {
+                                            string chunkTid;
+                                            long chunkOffset;
+                                            byte[] chunkData;
+                                            if (!BoBoProtocol.ParseFileChunkPayload(f.Value.Payload, out chunkTid, out chunkOffset, out chunkData) ||
+                                                !string.Equals(chunkTid, effectiveTid, StringComparison.Ordinal) ||
+                                                chunkOffset != currentOffset ||
+                                                chunkOffset + chunkData.Length > totalBytes)
+                                            {
+                                                prog.Error = "接收到的文件分片校验异常。";
+                                                return prog;
+                                            }
+                                            if (chunkData.Length > 0)
+                                            {
+                                                await outStream.WriteAsync(chunkData, 0, chunkData.Length, ct).ConfigureAwait(false);
+                                                currentOffset += chunkData.Length;
+                                                prog.BytesTransferred = currentOffset;
+                                                if (pullRec != null) { lock (pullRec.Sync) { pullRec.UpdatedUtcTicks = DateTime.UtcNow.Ticks; } }
+                                                if (onProgress != null) { try { onProgress(prog); } catch { } }
+                                            }
+                                            continue;
+                                        }
+                                        if (f.Value.Type == BoBoPacketType.ControlJson)
+                                        {
+                                            var fin = BoBoProtocol.ParseJsonPayload(f.Value.Payload);
+                                            if (BoBoProtocol.GetStr(fin, "type", "") == "FILE_PULL_DONE")
+                                            {
+                                                if (!BoBoProtocol.GetBool(fin, "ok", false))
+                                                {
+                                                    prog.Error = BoBoProtocol.GetStr(fin, "error", "远端发送文件中止。");
+                                                    return prog;
+                                                }
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+
+                                outStream.Flush();
+                                outStream.Dispose();
+                                outStream = null;
+
+                                long finalLen = File.Exists(tmpPartPath) ? new FileInfo(tmpPartPath).Length : -1;
+                                string actualSha = finalLen == totalBytes ? BoBoHostServer.ComputeFileSha256Hex(tmpPartPath) : "";
+                                if (finalLen != totalBytes || !BoBoIdentityStore.FixedTimeEqualsHex(actualSha, offerSha))
+                                {
+                                    try { if (File.Exists(tmpPartPath)) File.Delete(tmpPartPath); } catch { }
+                                    tmpPartPath = "";
+                                    ClientPullRecord badRec;
+                                    pullTransferRecords.TryRemove(pullKey, out badRec);
+                                    prog.Error = finalLen != totalBytes
+                                        ? "取回文件字节数与远端声明不一致，已丢弃。"
+                                        : "取回文件 SHA-256 校验失败，已丢弃。";
+                                    return prog;
+                                }
+
+                                string finalPath = BoBoHostServer.AllocateUniqueFilePath(saveDir, sanitizedName);
+                                File.Move(tmpPartPath, finalPath);
+                                tmpPartPath = "";
+                                ClientPullRecord doneRec;
+                                pullTransferRecords.TryRemove(pullKey, out doneRec);
+                                completedCleanly = true;
+                                prog.Completed = true;
+                                prog.SavedPath = finalPath;
+                                if (onProgress != null) { try { onProgress(prog); } catch { } }
+                                return prog;
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            bool callerCanceled;
+                            bool transient;
+                            string msg;
+                            ClassifyHandshakeException(ex, hsCts.Token, ct, targetPort, "对方 BoBo远程", out callerCanceled, out transient, out msg);
+                            prog.Error = callerCanceled ? "已取消取回文件。" : msg;
+                            return prog;
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                prog.Error = "取回文件失败：" + ex.Message;
+                return prog;
+            }
+            finally
+            {
+                if (outStream != null)
+                {
+                    try { outStream.Flush(); outStream.Dispose(); } catch { }
+                    outStream = null;
+                }
+                if (!completedCleanly && !string.IsNullOrEmpty(tmpPartPath) && File.Exists(tmpPartPath))
+                {
+                    try
+                    {
+                        long partialLen = new FileInfo(tmpPartPath).Length;
+                        if (partialLen <= 0 || (prog.TotalBytes > 0 && partialLen >= prog.TotalBytes))
+                        {
+                            File.Delete(tmpPartPath);
+                            ClientPullRecord stale;
+                            pullTransferRecords.TryRemove(pullKey, out stale);
+                        }
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        internal static async Task<BoBoFileTransferProgress> PullFileWithFailoverAsync(
+            string primaryHost,
+            int primaryPort,
+            List<string> alternateEndpoints,
+            string remoteFilePath,
+            string localSaveDir,
+            BoBoIdentityStore identityStore,
+            Action<BoBoFileTransferProgress> onProgress,
+            CancellationToken ct,
+            string expectedNodeId,
+            string expectedThumbprint,
+            string transferId)
+        {
+            string effectiveTid = !string.IsNullOrWhiteSpace(transferId)
+                ? transferId.Trim()
+                : Guid.NewGuid().ToString("N").Substring(0, 16);
+            if (effectiveTid.Length > 16) effectiveTid = effectiveTid.Substring(0, 16);
+            string curNodeId = expectedNodeId;
+            string curThumb = expectedThumbprint;
+
+            BoBoFileTransferProgress res = await PullFileAsync(
+                primaryHost, primaryPort, remoteFilePath, localSaveDir, identityStore, onProgress, ct,
+                curNodeId, curThumb, effectiveTid).ConfigureAwait(false);
+            if (res.Completed) return res;
+            if (!res.IdentityConflict)
+            {
+                if (string.IsNullOrEmpty(curNodeId) && !string.IsNullOrEmpty(res.RemoteNodeId))
+                    curNodeId = res.RemoteNodeId;
+                if (string.IsNullOrEmpty(curThumb) && !string.IsNullOrEmpty(res.RemoteThumbprint))
+                    curThumb = res.RemoteThumbprint;
+            }
+            if (alternateEndpoints != null && alternateEndpoints.Count > 0)
+            {
+                for (int i = 0; i < alternateEndpoints.Count; i++)
+                {
+                    if (ct.IsCancellationRequested) break;
+                    string altHost;
+                    int altPort;
+                    string altErr;
+                    if (!Engines.TryNormalizeHostAndPort(alternateEndpoints[i], BoBoProtocol.DefaultTcpPort, out altHost, out altPort, out altErr))
+                        continue;
+                    BoBoFileTransferProgress altRes = await PullFileAsync(
+                        altHost, altPort, remoteFilePath, localSaveDir, identityStore, onProgress, ct,
+                        curNodeId, curThumb, effectiveTid).ConfigureAwait(false);
+                    if (!altRes.IdentityConflict)
+                    {
+                        if (string.IsNullOrEmpty(curNodeId) && !string.IsNullOrEmpty(altRes.RemoteNodeId))
+                            curNodeId = altRes.RemoteNodeId;
+                        if (string.IsNullOrEmpty(curThumb) && !string.IsNullOrEmpty(altRes.RemoteThumbprint))
+                            curThumb = altRes.RemoteThumbprint;
+                    }
+                    if (altRes.IdentityConflict)
+                    {
+                        res = altRes;
+                        continue;
+                    }
+                    if (altRes.Completed) return altRes;
+                    res = altRes;
+                }
+            }
+            return res;
         }
 
         internal async Task<Tuple<bool, string, string>> ConnectAndStartStreamAsync(
@@ -1016,6 +1833,7 @@ namespace DualRemote
                     activeBitrateKbps = options.BitrateKbps;
                     targetBitrateKbps = options.BitrateKbps;
                     encoderBitrateKbps = 0;
+                    hostBandwidthLimited = false;
                     Volatile.Write(ref hostMeasuredSendKbps, 0);
                     lastRestoreHostAudio = options.RestoreHostAudio;
                     var startReq = new Dictionary<string, object>();
@@ -1032,6 +1850,7 @@ namespace DualRemote
                     startReq["restoreHostAudio"] = options.RestoreHostAudio;
                     startReq["requestPrivacy"] = options.RequestPrivacy;
                     startReq["superDisplay"] = options.SuperDisplay && SupportsSuperDisplayViewport;
+                    startReq["preserveNativeResolution"] = options.PreserveNativeResolution;
                     startReq["clientWidth"] = options.ClientWidth;
                     startReq["clientHeight"] = options.ClientHeight;
                     if (SupportsSuperDisplayViewport)
@@ -1242,13 +2061,39 @@ namespace DualRemote
                         }
                         else if (t == "RECONFIGURED")
                         {
+                            bool ok = BoBoProtocol.GetBool(msg, "ok", true);
                             int actualBps = BoBoProtocol.GetInt(msg, "bitrateKbps", activeBitrateKbps);
                             if (actualBps > 0) activeBitrateKbps = actualBps;
                             int tgtBps = BoBoProtocol.GetInt(msg, "targetBitrateKbps", actualBps);
                             if (tgtBps > 0) targetBitrateKbps = tgtBps;
                             int encBps = BoBoProtocol.GetInt(msg, "encoderBitrateKbps", 0);
                             if (encBps > 0) encoderBitrateKbps = encBps;
-                            PublishDisplayState(msg, false, false);
+                            string vCodecStr = BoBoProtocol.GetStr(msg, "videoCodec", "");
+                            if (ok && !string.IsNullOrEmpty(vCodecStr))
+                            {
+                                activeVideoCodecId = string.Equals(vCodecStr, "hevc", StringComparison.OrdinalIgnoreCase)
+                                    ? BoBoCoreInterop.VideoCodecHevc
+                                    : BoBoCoreInterop.VideoCodecH264;
+                            }
+                            if (ok) PublishDisplayState(msg, false, false);
+                            Action<BoBoReconfigureResult> recEv = ReconfigureCompleted;
+                            if (recEv != null)
+                            {
+                                var recRes = new BoBoReconfigureResult
+                                {
+                                    Ok = ok,
+                                    MonitorIndex = BoBoProtocol.GetInt(msg, "monitorIndex", 0),
+                                    Width = BoBoProtocol.GetInt(msg, "width", 0),
+                                    Height = BoBoProtocol.GetInt(msg, "height", 0),
+                                    Fps = BoBoProtocol.GetInt(msg, "fps", 0),
+                                    BitrateKbps = actualBps > 0 ? actualBps : tgtBps,
+                                    HostDisplayHz = BoBoProtocol.GetInt(msg, "hostDisplayHz", 0),
+                                    VideoCodec = vCodecStr,
+                                    Error = BoBoProtocol.GetStr(msg, "error", ""),
+                                    Notice = BoBoProtocol.GetStr(msg, "notice", "")
+                                };
+                                try { recEv(recRes); } catch { }
+                            }
                         }
                         else if (t == "UDP_CANDIDATES")
                         {
@@ -1283,6 +2128,7 @@ namespace DualRemote
                             int sndKbps = BoBoProtocol.GetInt(msg, "actualSendKbps", -1);
                             int hSndBuf = BoBoProtocol.GetInt(msg, "udpSendBufBytes", 0);
                             int hRcvBuf = BoBoProtocol.GetInt(msg, "udpRecvBufBytes", 0);
+                            hostBandwidthLimited = BoBoProtocol.GetBool(msg, "bandwidthLimited", false);
                             if (tgtBps > 0) targetBitrateKbps = tgtBps;
                             if (encBps > 0) encoderBitrateKbps = encBps;
                             if (sndKbps >= 0) Volatile.Write(ref hostMeasuredSendKbps, sndKbps);
@@ -2563,7 +3409,15 @@ namespace DualRemote
             SendInputPacket(BoBoProtocol.BuildMobileNavInput(navAction));
         }
 
-        internal void SendReconfigure(int monitorIndex, int width, int height, int fps, int bitrateKbps, bool autoBitrate = true)
+        internal void SendReconfigure(
+            int monitorIndex,
+            int width,
+            int height,
+            int fps,
+            int bitrateKbps,
+            bool autoBitrate = true,
+            bool? preferHevc = null,
+            bool preserveNativeResolution = false)
         {
             activeBitrateKbps = bitrateKbps;
             var cmd = new Dictionary<string, object>();
@@ -2574,6 +3428,11 @@ namespace DualRemote
             cmd["fps"] = fps;
             cmd["bitrateKbps"] = bitrateKbps;
             cmd["autoBitrate"] = autoBitrate;
+            cmd["preserveNativeResolution"] = preserveNativeResolution;
+            if (preferHevc.HasValue)
+            {
+                cmd["preferHevc"] = preferHevc.Value && BoBoCoreInterop.IsHevcDecodeSupported();
+            }
             SendJsonFireAndForget(cmd);
         }
 

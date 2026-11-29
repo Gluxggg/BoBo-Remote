@@ -23,6 +23,10 @@ static std::string FormatHr(const char* label, HRESULT hr) {
 
 D3D11Renderer::~D3D11Renderer() {
     std::lock_guard<std::mutex> lock(mutex_);
+    ResetResourcesLocked();
+}
+
+void D3D11Renderer::ResetResourcesLocked() {
     lastFrameNv12_.Reset();
     lastFrameCpuBgra_.clear();
     swBgraTex_.Reset();
@@ -35,6 +39,23 @@ D3D11Renderer::~D3D11Renderer() {
     videoDevice_.Reset();
     context_.Reset();
     device_.Reset();
+    caps_ = GpuCapabilities{};
+    vpSrcW_ = 0;
+    vpSrcH_ = 0;
+    vpDstW_ = 0;
+    vpDstH_ = 0;
+    gpuCopyW_ = 0;
+    gpuCopyH_ = 0;
+    cpuUploadW_ = 0;
+    cpuUploadH_ = 0;
+    swBgraW_ = 0;
+    swBgraH_ = 0;
+    lastFrameTexW_ = 0;
+    lastFrameTexH_ = 0;
+    lastFrameVisW_ = 0;
+    lastFrameVisH_ = 0;
+    hasLastFrame_ = false;
+    hwVpFailedFallback_ = false;
 }
 
 static void ConvertNv12Bt709StudioToBgra(
@@ -124,34 +145,12 @@ RECT D3D11Renderer::GetVideoViewportRect() const {
 
 bool D3D11Renderer::InitializeDevice(bool allowWarpFallback, std::string& outError, bool forceWarp) {
     std::lock_guard<std::mutex> lock(mutex_);
-    lastFrameNv12_.Reset();
-    lastFrameCpuBgra_.clear();
-    swBgraTex_.Reset();
-    cpuUploadNv12_.Reset();
-    gpuCopyNv12_.Reset();
-    videoProcessor_.Reset();
-    vpEnum_.Reset();
-    swapChain_.Reset();
-    videoContext_.Reset();
-    videoDevice_.Reset();
-    context_.Reset();
-    device_.Reset();
-    caps_ = GpuCapabilities{};
-    vpSrcW_ = 0;
-    vpSrcH_ = 0;
-    vpDstW_ = 0;
-    vpDstH_ = 0;
-    gpuCopyW_ = 0;
-    gpuCopyH_ = 0;
-    cpuUploadW_ = 0;
-    cpuUploadH_ = 0;
-    swBgraW_ = 0;
-    swBgraH_ = 0;
-    lastFrameTexW_ = 0;
-    lastFrameTexH_ = 0;
-    lastFrameVisW_ = 0;
-    lastFrameVisH_ = 0;
-    hasLastFrame_ = false;
+    allowWarpFallback_ = allowWarpFallback;
+    return InitializeDeviceLocked(allowWarpFallback, outError, forceWarp);
+}
+
+bool D3D11Renderer::InitializeDeviceLocked(bool allowWarpFallback, std::string& outError, bool forceWarp) {
+    ResetResourcesLocked();
 
     const D3D_FEATURE_LEVEL levels[] = {
         D3D_FEATURE_LEVEL_11_1,
@@ -234,6 +233,11 @@ bool D3D11Renderer::InitializeDevice(bool allowWarpFallback, std::string& outErr
 
 bool D3D11Renderer::AttachToHwnd(HWND targetHwnd, uint32_t width, uint32_t height, std::string& outError) {
     std::lock_guard<std::mutex> lock(mutex_);
+    attachedHwnd_ = targetHwnd;
+    return AttachToHwndLocked(targetHwnd, width, height, outError);
+}
+
+bool D3D11Renderer::AttachToHwndLocked(HWND targetHwnd, uint32_t width, uint32_t height, std::string& outError) {
     if (!device_) {
         outError = "D3D11 device not initialized";
         return false;
@@ -536,38 +540,14 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
     }
 
     std::string vpErr;
-    const bool vpReady = videoDevice_ && videoContext_ &&
+    const bool vpReady = !hwVpFailedFallback_ && videoDevice_ && videoContext_ &&
                          EnsureVideoProcessorLocked(srcDesc.Width, srcDesc.Height, swapW_, swapH_, vpErr);
     if (!vpReady) {
-        D3D11_TEXTURE2D_DESC stDesc = {};
-        stDesc.Width = srcDesc.Width;
-        stDesc.Height = srcDesc.Height;
-        stDesc.MipLevels = 1;
-        stDesc.ArraySize = 1;
-        stDesc.Format = DXGI_FORMAT_NV12;
-        stDesc.SampleDesc.Count = 1;
-        stDesc.Usage = D3D11_USAGE_STAGING;
-        stDesc.BindFlags = 0;
-        stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-
-        Microsoft::WRL::ComPtr<ID3D11Texture2D> nvStaging;
-        HRESULT hrSt = device_->CreateTexture2D(&stDesc, nullptr, nvStaging.GetAddressOf());
-        if (FAILED(hrSt) || !nvStaging) {
-            outError = vpErr.empty() ? FormatHr("CreateTexture2D NV12 staging fallback failed", hrSt) : vpErr;
+        if (!PresentNv12TextureViaSoftwareStagingLocked(nv12Tex, subresourceIndex, srcDesc, visW, visH, outError)) {
+            if (outError.empty() && !vpErr.empty()) outError = vpErr;
             return false;
         }
-        context_->CopySubresourceRegion(nvStaging.Get(), 0, 0, 0, 0, nv12Tex, subresourceIndex, nullptr);
-        D3D11_MAPPED_SUBRESOURCE mapped = {};
-        hrSt = context_->Map(nvStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
-        if (FAILED(hrSt)) {
-            outError = FormatHr("Map NV12 staging fallback failed", hrSt);
-            return false;
-        }
-        const uint8_t* yPlane = static_cast<const uint8_t*>(mapped.pData);
-        const uint8_t* uvPlane = yPlane + static_cast<size_t>(mapped.RowPitch) * srcDesc.Height;
-        bool okSw = PresentNv12CpuSoftwareLocked(yPlane, mapped.RowPitch, uvPlane, mapped.RowPitch, visW, visH, outError);
-        context_->Unmap(nvStaging.Get(), 0);
-        return okSw;
+        return true;
     }
 
     RECT srcRect = { 0, 0, static_cast<LONG>(visW), static_cast<LONG>(visH) };
@@ -592,6 +572,22 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
     videoContext_->VideoProcessorSetStreamSourceRect(videoProcessor_.Get(), 0, TRUE, &srcRect);
     videoContext_->VideoProcessorSetStreamDestRect(videoProcessor_.Get(), 0, TRUE, &dstRect);
     videoContext_->VideoProcessorSetOutputTargetRect(videoProcessor_.Get(), TRUE, &targetRect);
+
+    auto trySoftwareFallbackOnVpFailure = [&](const char* stage, HRESULT failHr) -> bool {
+        if (SUCCEEDED(device_->GetDeviceRemovedReason())) {
+            hwVpFailedFallback_ = true;
+            videoProcessor_.Reset();
+            vpEnum_.Reset();
+            std::string swErr;
+            if (PresentNv12TextureViaSoftwareStagingLocked(nv12Tex, subresourceIndex, srcDesc, visW, visH, swErr)) {
+                return true;
+            }
+            outError = swErr.empty() ? FormatHr(stage, failHr) : swErr;
+            return false;
+        }
+        outError = FormatHr(stage, failHr);
+        return false;
+    };
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
     HRESULT hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf()));
@@ -635,21 +631,27 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
             inDesc.Texture2D.ArraySlice = 0;
             hr = videoDevice_->CreateVideoProcessorInputView(gpuCopyNv12_.Get(), vpEnum_.Get(), &inDesc, inView.GetAddressOf());
         }
-        if (FAILED(hr)) { outError = FormatHr("CreateVideoProcessorInputView failed", hr); return false; }
+        if (FAILED(hr)) {
+            return trySoftwareFallbackOnVpFailure("CreateVideoProcessorInputView failed", hr);
+        }
     }
 
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc = {};
     outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> outView;
     hr = videoDevice_->CreateVideoProcessorOutputView(backBuffer.Get(), vpEnum_.Get(), &outDesc, outView.GetAddressOf());
-    if (FAILED(hr)) { outError = FormatHr("CreateVideoProcessorOutputView failed", hr); return false; }
+    if (FAILED(hr)) {
+        return trySoftwareFallbackOnVpFailure("CreateVideoProcessorOutputView failed", hr);
+    }
 
     D3D11_VIDEO_PROCESSOR_STREAM stream = {};
     stream.Enable = TRUE;
     stream.pInputSurface = inView.Get();
 
     hr = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), outView.Get(), 0, 1, &stream);
-    if (FAILED(hr)) { outError = FormatHr("VideoProcessorBlt failed", hr); return false; }
+    if (FAILED(hr)) {
+        return trySoftwareFallbackOnVpFailure("VideoProcessorBlt failed", hr);
+    }
 
     hr = swapChain_->Present(0, 0);
     if (FAILED(hr)) { outError = FormatHr("Present failed", hr); return false; }
@@ -690,6 +692,40 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
         hasLastFrame_ = true;
     }
     return true;
+}
+
+bool D3D11Renderer::PresentNv12TextureViaSoftwareStagingLocked(
+    ID3D11Texture2D* nv12Tex, uint32_t subresourceIndex,
+    const D3D11_TEXTURE2D_DESC& srcDesc, uint32_t visW, uint32_t visH, std::string& outError) {
+    D3D11_TEXTURE2D_DESC stDesc = {};
+    stDesc.Width = srcDesc.Width;
+    stDesc.Height = srcDesc.Height;
+    stDesc.MipLevels = 1;
+    stDesc.ArraySize = 1;
+    stDesc.Format = DXGI_FORMAT_NV12;
+    stDesc.SampleDesc.Count = 1;
+    stDesc.Usage = D3D11_USAGE_STAGING;
+    stDesc.BindFlags = 0;
+    stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> nvStaging;
+    HRESULT hrSt = device_->CreateTexture2D(&stDesc, nullptr, nvStaging.GetAddressOf());
+    if (FAILED(hrSt) || !nvStaging) {
+        outError = FormatHr("CreateTexture2D NV12 staging fallback failed", hrSt);
+        return false;
+    }
+    context_->CopySubresourceRegion(nvStaging.Get(), 0, 0, 0, 0, nv12Tex, subresourceIndex, nullptr);
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    hrSt = context_->Map(nvStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hrSt)) {
+        outError = FormatHr("Map NV12 staging fallback failed", hrSt);
+        return false;
+    }
+    const uint8_t* yPlane = static_cast<const uint8_t*>(mapped.pData);
+    const uint8_t* uvPlane = yPlane + static_cast<size_t>(mapped.RowPitch) * srcDesc.Height;
+    bool okSw = PresentNv12CpuSoftwareLocked(yPlane, mapped.RowPitch, uvPlane, mapped.RowPitch, visW, visH, outError);
+    context_->Unmap(nvStaging.Get(), 0);
+    return okSw;
 }
 
 static void ConvertNv12Bt709StudioToBgra(
@@ -892,6 +928,33 @@ bool D3D11Renderer::PresentNv12CpuBuffer(const uint8_t* nv12Data, uint32_t width
 bool D3D11Renderer::PresentNv12CpuBuffer(const uint8_t* nv12Data, uint32_t width, uint32_t height, uint32_t stride,
                                          uint32_t surfaceHeight, std::string& outError) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (PresentNv12CpuBufferLocked(nv12Data, width, height, stride, surfaceHeight, outError)) {
+        return true;
+    }
+
+    if (device_ && FAILED(device_->GetDeviceRemovedReason()) && attachedHwnd_ && IsWindow(attachedHwnd_)) {
+        const uint32_t prevSwapW = swapW_;
+        const uint32_t prevSwapH = swapH_;
+        const bool wasSw = caps_.isSoftwareWarp;
+        std::string recErr;
+        if (!wasSw &&
+            InitializeDeviceLocked(allowWarpFallback_, recErr, false) &&
+            AttachToHwndLocked(attachedHwnd_, prevSwapW, prevSwapH, recErr) &&
+            PresentNv12CpuBufferLocked(nv12Data, width, height, stride, surfaceHeight, recErr)) {
+            return true;
+        }
+        if (allowWarpFallback_ &&
+            InitializeDeviceLocked(true, recErr, true) &&
+            AttachToHwndLocked(attachedHwnd_, prevSwapW, prevSwapH, recErr) &&
+            PresentNv12CpuBufferLocked(nv12Data, width, height, stride, surfaceHeight, recErr)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool D3D11Renderer::PresentNv12CpuBufferLocked(const uint8_t* nv12Data, uint32_t width, uint32_t height, uint32_t stride,
+                                               uint32_t surfaceHeight, std::string& outError) {
     if (!device_ || !context_ || !nv12Data || width == 0 || height == 0) {
         outError = "Invalid CPU NV12 buffer";
         return false;
@@ -899,7 +962,7 @@ bool D3D11Renderer::PresentNv12CpuBuffer(const uint8_t* nv12Data, uint32_t width
 
     uint32_t srcStride = stride >= width ? stride : width;
     uint32_t planeH = (surfaceHeight >= height) ? surfaceHeight : height;
-    if (!videoDevice_ || !videoContext_ || !caps_.supportsNv12ToBgra) {
+    if (hwVpFailedFallback_ || !videoDevice_ || !videoContext_ || !caps_.supportsNv12ToBgra) {
         const uint8_t* srcUv = nv12Data + static_cast<size_t>(srcStride) * planeH;
         return PresentNv12CpuSoftwareLocked(nv12Data, srcStride, srcUv, srcStride, width, height, outError);
     }

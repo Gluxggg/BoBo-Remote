@@ -22,24 +22,28 @@ import (
 )
 
 const (
-	relayVersion    = "7.6.10"
+	relayVersion    = "7.6.11"
 	stunMagicCookie = uint32(0x2112A442)
 )
 
 type HealthSnapshot struct {
-	OK               bool    `json:"ok"`
-	Accepting        bool    `json:"accepting"`
-	Load             float64 `json:"load"`
-	CPUPct           float64 `json:"cpuPct"`
-	ActiveSessions   int64   `json:"activeSessions"`
-	MaxSessions      int     `json:"maxSessions"`
-	BandwidthMbps    float64 `json:"bandwidthMbps"`
-	MaxBandwidthMbps float64 `json:"maxBandwidthMbps"`
-	Region           string  `json:"region"`
-	UDPPort          int     `json:"udpPort,omitempty"`
-	STUNPort         int     `json:"stunPort,omitempty"`
-	UptimeSeconds    int64   `json:"uptimeSeconds"`
-	Version          string  `json:"version"`
+	OK                bool    `json:"ok"`
+	Accepting         bool    `json:"accepting"`
+	Load              float64 `json:"load"`
+	CPUPct            float64 `json:"cpuPct"`
+	ActiveSessions    int64   `json:"activeSessions"`
+	MaxSessions       int     `json:"maxSessions"`
+	ActiveUdpSessions int64   `json:"activeUdpSessions"`
+	MaxUdpSessions    int     `json:"maxUdpSessions,omitempty"`
+	BandwidthMbps     float64 `json:"bandwidthMbps"`
+	UdpBandwidthMbps  float64 `json:"udpBandwidthMbps"`
+	MaxBandwidthMbps  float64 `json:"maxBandwidthMbps"`
+	UdpDroppedPackets int64   `json:"udpDroppedPackets"`
+	Region            string  `json:"region"`
+	UDPPort           int     `json:"udpPort,omitempty"`
+	STUNPort          int     `json:"stunPort,omitempty"`
+	UptimeSeconds     int64   `json:"uptimeSeconds"`
+	Version           string  `json:"version"`
 }
 
 type RelayConfig struct {
@@ -50,6 +54,7 @@ type RelayConfig struct {
 	STUNListenAddr   string
 	HealthListenAddr string
 	MaxSessions      int
+	MaxUdpSessions   int
 	MaxBandwidthMbps float64
 	Region           string
 	DialTimeout      time.Duration
@@ -57,16 +62,22 @@ type RelayConfig struct {
 }
 
 type RelayServer struct {
-	cfg       RelayConfig
-	startedAt time.Time
-	accepting atomic.Bool
-	active    atomic.Int64
+	cfg                RelayConfig
+	startedAt          time.Time
+	accepting          atomic.Bool
+	active             atomic.Int64
+	udpActive          atomic.Int64
+	udpMaxSessions     atomic.Int64
+	udpDroppedPackets  atomic.Int64
 
-	bytesThisWindow atomic.Int64
-	bwMu            sync.Mutex
-	bwSamples       [5]uint64
-	bwSampleIdx     int
-	bwMbps          float64
+	bytesThisWindow    atomic.Int64
+	udpBytesThisWindow atomic.Int64
+	bwMu               sync.Mutex
+	bwSamples          [5]uint64
+	bwSampleIdx        int
+	bwMbps             float64
+	udpBwSamples       [5]uint64
+	udpBwMbps          float64
 
 	cpu       cpuSampler
 	ln        net.Listener
@@ -144,8 +155,10 @@ func (s *RelayServer) Start() error {
 			}
 			s.udpConn = uc
 			s.udpPort = uc.LocalAddr().(*net.UDPAddr).Port
+			maxUdpClients := s.resolvedMaxUdpClients()
+			s.udpMaxSessions.Store(int64(maxUdpClients))
 			s.wg.Add(1)
-			go s.serveUdpRelay(uc, udpTgt)
+			go s.serveUdpRelay(uc, udpTgt, maxUdpClients)
 		}
 	}
 
@@ -337,18 +350,38 @@ func (s *RelayServer) bandwidthTicker() {
 			if bytes < 0 {
 				bytes = 0
 			}
+			udpBytes := s.udpBytesThisWindow.Swap(0)
+			if udpBytes < 0 {
+				udpBytes = 0
+			}
 			s.bwMu.Lock()
 			s.bwSamples[s.bwSampleIdx] = uint64(bytes)
+			s.udpBwSamples[s.bwSampleIdx] = uint64(udpBytes)
 			s.bwSampleIdx = (s.bwSampleIdx + 1) % len(s.bwSamples)
 			var total uint64
-			for _, b := range s.bwSamples {
-				total += b
+			var udpTotal uint64
+			for i := range s.bwSamples {
+				total += s.bwSamples[i]
+				udpTotal += s.udpBwSamples[i]
 			}
 			avgBytesPerSec := float64(total) / float64(len(s.bwSamples))
 			s.bwMbps = (avgBytesPerSec * 8.0) / 1_000_000.0
+			avgUdpBytesPerSec := float64(udpTotal) / float64(len(s.udpBwSamples))
+			s.udpBwMbps = (avgUdpBytesPerSec * 8.0) / 1_000_000.0
 			s.bwMu.Unlock()
 		}
 	}
+}
+
+func (s *RelayServer) resolvedMaxUdpClients() int {
+	if s.cfg.MaxUdpSessions > 0 {
+		return s.cfg.MaxUdpSessions
+	}
+	maxUdpClients := 128
+	if s.cfg.MaxSessions > 0 && s.cfg.MaxSessions*2 > maxUdpClients {
+		maxUdpClients = s.cfg.MaxSessions * 2
+	}
+	return maxUdpClients
 }
 
 func (s *RelayServer) currentBandwidthMbps() float64 {
@@ -362,6 +395,19 @@ func (s *RelayServer) currentBandwidthMbps() float64 {
 		}
 	}
 	return math.Round(v*100.0) / 100.0
+}
+
+func (s *RelayServer) currentUdpBandwidthMbps() float64 {
+	s.bwMu.Lock()
+	v := s.udpBwMbps
+	s.bwMu.Unlock()
+	if v < 0.001 {
+		pending := s.udpBytesThisWindow.Load()
+		if pending > 0 {
+			v = (float64(pending) * 8.0) / 1_000_000.0
+		}
+	}
+	return math.Round(v*1000.0) / 1000.0
 }
 
 func computeNormalizedLoad(active int64, maxSessions int, cpuPct float64, bwMbps float64, maxBwMbps float64) float64 {
@@ -392,24 +438,42 @@ func computeNormalizedLoad(active int64, maxSessions int, cpuPct float64, bwMbps
 
 func (s *RelayServer) Snapshot() HealthSnapshot {
 	active := s.active.Load()
+	udpActive := s.udpActive.Load()
+	maxUdp := int(s.udpMaxSessions.Load())
 	cpuPct := math.Round(s.cpu.Sample()*10.0) / 10.0
 	bwMbps := s.currentBandwidthMbps()
+	udpBwMbps := s.currentUdpBandwidthMbps()
+	udpDrops := s.udpDroppedPackets.Load()
 	load := computeNormalizedLoad(active, s.cfg.MaxSessions, cpuPct, bwMbps, s.cfg.MaxBandwidthMbps)
-	acceptingNow := s.accepting.Load() && (s.cfg.MaxSessions <= 0 || active < int64(s.cfg.MaxSessions))
+	if maxUdp > 0 {
+		if udpRatio := float64(udpActive) / float64(maxUdp); udpRatio > load {
+			if udpRatio > 1 {
+				udpRatio = 1
+			}
+			load = math.Round(udpRatio*1000.0) / 1000.0
+		}
+	}
+	acceptingNow := s.accepting.Load() &&
+		(s.cfg.MaxSessions <= 0 || active < int64(s.cfg.MaxSessions)) &&
+		(maxUdp <= 0 || udpActive < int64(maxUdp))
 	return HealthSnapshot{
-		OK:               true,
-		Accepting:        acceptingNow,
-		Load:             load,
-		CPUPct:           cpuPct,
-		ActiveSessions:   active,
-		MaxSessions:      s.cfg.MaxSessions,
-		BandwidthMbps:    bwMbps,
-		MaxBandwidthMbps: s.cfg.MaxBandwidthMbps,
-		Region:           s.cfg.Region,
-		UDPPort:          s.udpPort,
-		STUNPort:         s.stunPort,
-		UptimeSeconds:    int64(time.Since(s.startedAt).Seconds()),
-		Version:          relayVersion,
+		OK:                true,
+		Accepting:         acceptingNow,
+		Load:              load,
+		CPUPct:            cpuPct,
+		ActiveSessions:    active,
+		MaxSessions:       s.cfg.MaxSessions,
+		ActiveUdpSessions: udpActive,
+		MaxUdpSessions:    maxUdp,
+		BandwidthMbps:     bwMbps,
+		UdpBandwidthMbps:  udpBwMbps,
+		MaxBandwidthMbps:  s.cfg.MaxBandwidthMbps,
+		UdpDroppedPackets: udpDrops,
+		Region:            s.cfg.Region,
+		UDPPort:           s.udpPort,
+		STUNPort:          s.stunPort,
+		UptimeSeconds:     int64(time.Since(s.startedAt).Seconds()),
+		Version:           relayVersion,
 	}
 }
 
@@ -527,14 +591,10 @@ func (c *udpRelayClient) close() {
 	})
 }
 
-func (s *RelayServer) serveUdpRelay(uc *net.UDPConn, target *net.UDPAddr) {
+func (s *RelayServer) serveUdpRelay(uc *net.UDPConn, target *net.UDPAddr, maxUdpClients int) {
 	defer s.wg.Done()
 	var mu sync.Mutex
 	clients := make(map[string]*udpRelayClient)
-	maxUdpClients := 128
-	if s.cfg.MaxSessions > 0 && s.cfg.MaxSessions*2 > maxUdpClients {
-		maxUdpClients = s.cfg.MaxSessions * 2
-	}
 
 	reapStop := make(chan struct{})
 	defer func() {
@@ -544,6 +604,7 @@ func (s *RelayServer) serveUdpRelay(uc *net.UDPConn, target *net.UDPAddr) {
 			c.close()
 			delete(clients, k)
 		}
+		s.udpActive.Store(0)
 		mu.Unlock()
 	}()
 
@@ -565,6 +626,7 @@ func (s *RelayServer) serveUdpRelay(uc *net.UDPConn, target *net.UDPAddr) {
 						delete(clients, k)
 					}
 				}
+				s.udpActive.Store(int64(len(clients)))
 				mu.Unlock()
 			}
 		}
@@ -588,6 +650,7 @@ func (s *RelayServer) serveUdpRelay(uc *net.UDPConn, target *net.UDPAddr) {
 			continue
 		}
 		s.bytesThisWindow.Add(int64(n))
+		s.udpBytesThisWindow.Add(int64(n))
 		key := clientAddr.String()
 		nowUnix := time.Now().Unix()
 
@@ -596,11 +659,13 @@ func (s *RelayServer) serveUdpRelay(uc *net.UDPConn, target *net.UDPAddr) {
 		if cl == nil {
 			if len(clients) >= maxUdpClients {
 				mu.Unlock()
+				s.udpDroppedPackets.Add(1)
 				continue
 			}
 			upConn, dErr := net.DialUDP("udp", nil, target)
 			if dErr != nil {
 				mu.Unlock()
+				s.udpDroppedPackets.Add(1)
 				continue
 			}
 			cl = &udpRelayClient{
@@ -609,6 +674,7 @@ func (s *RelayServer) serveUdpRelay(uc *net.UDPConn, target *net.UDPAddr) {
 			}
 			cl.lastUnix.Store(nowUnix)
 			clients[key] = cl
+			s.udpActive.Store(int64(len(clients)))
 			mu.Unlock()
 
 			s.wg.Add(1)
@@ -619,6 +685,7 @@ func (s *RelayServer) serveUdpRelay(uc *net.UDPConn, target *net.UDPAddr) {
 					mu.Lock()
 					if clients[k] == ent {
 						delete(clients, k)
+						s.udpActive.Store(int64(len(clients)))
 					}
 					mu.Unlock()
 				}()
@@ -631,7 +698,9 @@ func (s *RelayServer) serveUdpRelay(uc *net.UDPConn, target *net.UDPAddr) {
 					if rn > 0 {
 						ent.lastUnix.Store(time.Now().Unix())
 						s.bytesThisWindow.Add(int64(rn))
+						s.udpBytesThisWindow.Add(int64(rn))
 						if _, wErr := uc.WriteToUDP(rbuf[:rn], ent.clientAddr); wErr != nil {
+							s.udpDroppedPackets.Add(1)
 							return
 						}
 					}
@@ -641,7 +710,9 @@ func (s *RelayServer) serveUdpRelay(uc *net.UDPConn, target *net.UDPAddr) {
 			cl.lastUnix.Store(nowUnix)
 			mu.Unlock()
 		}
-		_, _ = cl.upConn.Write(buf[:n])
+		if _, wErr := cl.upConn.Write(buf[:n]); wErr != nil {
+			s.udpDroppedPackets.Add(1)
+		}
 	}
 }
 

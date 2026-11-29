@@ -76,8 +76,33 @@ namespace DualRemote
         internal long BytesTransferred;
         internal long TotalBytes;
         internal bool Completed;
+        internal bool IdentityConflict;
+        internal bool Resumed;
+        internal string RemoteNodeId = "";
+        internal string RemoteThumbprint = "";
         internal string SavedPath = "";
         internal string Error = "";
+    }
+
+    internal sealed class BoBoRemoteDirEntry
+    {
+        internal string Name = "";
+        internal string FullPath = "";
+        internal bool IsDirectory;
+        internal long SizeBytes;
+        internal long LastWriteUtcTicks;
+    }
+
+    internal sealed class BoBoRemoteDirListing
+    {
+        internal bool Ok;
+        internal bool IdentityConflict;
+        internal string RemoteNodeId = "";
+        internal string RemoteThumbprint = "";
+        internal string CurrentPath = "";
+        internal string ParentPath = "";
+        internal string Error = "";
+        internal List<BoBoRemoteDirEntry> Entries = new List<BoBoRemoteDirEntry>();
     }
 
     internal struct BoBoFrame

@@ -1,0 +1,491 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using Theme = DualRemote.RemoteTheme;
+
+namespace DualRemote
+{
+    /// <summary>
+    /// 远控会话内双向文件浏览器：通过已认证 TLS 1.2 + 身份钉扎链路浏览被控端目录，
+    /// 支持多选文件批量拉取、断点续传、SHA-256 校验与一键打开本机接收文件夹。
+    /// </summary>
+    internal sealed class RemoteFileBrowserDialog : Form
+    {
+        private readonly string primaryHost;
+        private readonly int primaryPort;
+        private readonly List<string> alternateEndpoints;
+        private readonly BoBoIdentityStore identityStore;
+        private string pinnedNodeId;
+        private string pinnedThumbprint;
+
+        private readonly TextBox pathBox;
+        private readonly Button rootBtn;
+        private readonly Button upBtn;
+        private readonly Button refreshBtn;
+        private readonly ListView listView;
+        private readonly Label statusLabel;
+        private readonly Button pullBtn;
+        private readonly Button openLocalBtn;
+        private readonly Button closeBtn;
+
+        private string currentPath = "";
+        private string parentPath = "";
+        private bool busy;
+        private CancellationTokenSource activeCts;
+        private readonly List<BoBoRemoteDirEntry> currentEntries = new List<BoBoRemoteDirEntry>();
+
+        internal Action<string> OnNotifyStreamHost;
+
+        internal RemoteFileBrowserDialog(
+            string hostDisplayName,
+            string primaryHost,
+            int primaryPort,
+            List<string> alternateEndpoints,
+            string pinnedNodeId,
+            string pinnedThumbprint,
+            BoBoIdentityStore identityStore,
+            Icon appIcon)
+        {
+            this.primaryHost = primaryHost ?? "";
+            this.primaryPort = primaryPort > 0 ? primaryPort : BoBoProtocol.DefaultTcpPort;
+            this.alternateEndpoints = alternateEndpoints != null ? new List<string>(alternateEndpoints) : new List<string>();
+            this.pinnedNodeId = pinnedNodeId ?? "";
+            this.pinnedThumbprint = pinnedThumbprint ?? "";
+            this.identityStore = identityStore ?? BoBoIdentityStore.Default;
+
+            float dpi = Theme.GetDpiScale(this);
+            Text = "从被控端取回文件 — " + (string.IsNullOrEmpty(hostDisplayName) ? this.primaryHost : hostDisplayName);
+            if (appIcon != null) Icon = appIcon;
+            StartPosition = FormStartPosition.CenterParent;
+            MinimumSize = new Size((int)Math.Round(660 * dpi), (int)Math.Round(460 * dpi));
+            ClientSize = new Size((int)Math.Round(760 * dpi), (int)Math.Round(540 * dpi));
+            BackColor = Theme.Workspace;
+            ForeColor = Theme.Ink;
+            Font = Theme.GetFont(Theme.TextSize.Body);
+
+            var rootLayout = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = 3,
+                Padding = new Padding((int)Math.Round(14 * dpi)),
+                BackColor = Theme.Workspace
+            };
+            rootLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            rootLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100f));
+            rootLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+
+            var navBar = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                ColumnCount = 4,
+                RowCount = 1,
+                AutoSize = true,
+                Margin = new Padding(0, 0, 0, (int)Math.Round(10 * dpi)),
+                BackColor = Theme.Workspace
+            };
+            navBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            navBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            navBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            navBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            int btnH = Math.Max(30, (int)Math.Round(32 * dpi));
+            rootBtn = Theme.Action("根目录", Theme.ButtonStyle.Secondary, Theme.Glyph.Desktop);
+            rootBtn.AutoSize = true;
+            rootBtn.MinimumSize = new Size(0, btnH);
+            rootBtn.Margin = new Padding(0, 0, (int)Math.Round(6 * dpi), 0);
+            rootBtn.Click += async delegate { await LoadDirectoryAsync(""); };
+
+            upBtn = Theme.Action("上级", Theme.ButtonStyle.Secondary, Theme.Glyph.ChevronUp);
+            upBtn.AutoSize = true;
+            upBtn.MinimumSize = new Size(0, btnH);
+            upBtn.Margin = new Padding(0, 0, (int)Math.Round(8 * dpi), 0);
+            upBtn.Enabled = false;
+            upBtn.Click += async delegate { await LoadDirectoryAsync(parentPath); };
+
+            pathBox = new TextBox
+            {
+                Dock = DockStyle.Fill,
+                Font = Theme.GetFont(Theme.TextSize.Body),
+                BackColor = Theme.Paper,
+                ForeColor = Theme.Ink,
+                BorderStyle = BorderStyle.FixedSingle,
+                Margin = new Padding(0, (int)Math.Round(3 * dpi), (int)Math.Round(8 * dpi), (int)Math.Round(3 * dpi))
+            };
+            pathBox.KeyDown += async delegate(object s, KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    await LoadDirectoryAsync(pathBox.Text.Trim());
+                }
+            };
+
+            refreshBtn = Theme.Action("刷新", Theme.ButtonStyle.Secondary, Theme.Glyph.Refresh);
+            refreshBtn.AutoSize = true;
+            refreshBtn.MinimumSize = new Size(0, btnH);
+            refreshBtn.Click += async delegate { await LoadDirectoryAsync(currentPath); };
+
+            navBar.Controls.Add(rootBtn, 0, 0);
+            navBar.Controls.Add(upBtn, 1, 0);
+            navBar.Controls.Add(pathBox, 2, 0);
+            navBar.Controls.Add(refreshBtn, 3, 0);
+            rootLayout.Controls.Add(navBar, 0, 0);
+
+            listView = new ListView
+            {
+                Dock = DockStyle.Fill,
+                View = View.Details,
+                FullRowSelect = true,
+                MultiSelect = true,
+                HideSelection = false,
+                GridLines = true,
+                BackColor = Theme.Paper,
+                ForeColor = Theme.Ink,
+                Font = Theme.GetFont(Theme.TextSize.Body),
+                BorderStyle = BorderStyle.FixedSingle
+            };
+            listView.Columns.Add("名称", (int)Math.Round(360 * dpi));
+            listView.Columns.Add("类型", (int)Math.Round(90 * dpi));
+            listView.Columns.Add("大小", (int)Math.Round(110 * dpi), HorizontalAlignment.Right);
+            listView.Columns.Add("修改时间", (int)Math.Round(150 * dpi));
+            listView.SelectedIndexChanged += delegate { RefreshSelectionUi(); };
+            listView.DoubleClick += async delegate
+            {
+                if (busy || listView.SelectedItems.Count == 0) return;
+                var entry = listView.SelectedItems[0].Tag as BoBoRemoteDirEntry;
+                if (entry == null) return;
+                if (entry.IsDirectory)
+                {
+                    await LoadDirectoryAsync(entry.FullPath);
+                }
+                else
+                {
+                    await PullSelectedFilesAsync();
+                }
+            };
+            rootLayout.Controls.Add(listView, 0, 1);
+
+            var bottomBar = new TableLayoutPanel
+            {
+                Dock = DockStyle.Bottom,
+                ColumnCount = 2,
+                RowCount = 1,
+                AutoSize = true,
+                Margin = new Padding(0, (int)Math.Round(10 * dpi), 0, 0),
+                BackColor = Theme.Workspace
+            };
+            bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100f));
+            bottomBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+
+            statusLabel = Theme.Text("正在连接被控端目录…", Theme.TextSize.Small, Theme.Muted);
+            statusLabel.Padding = new Padding(0, 0, (int)Math.Round(10 * dpi), 0);
+
+            var btnFlow = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                WrapContents = false,
+                FlowDirection = FlowDirection.RightToLeft,
+                BackColor = Color.Transparent,
+                Margin = Padding.Empty
+            };
+
+            closeBtn = Theme.Action("关闭", Theme.ButtonStyle.Secondary, Theme.Glyph.Close);
+            closeBtn.AutoSize = true;
+            closeBtn.MinimumSize = new Size(0, btnH);
+            closeBtn.Click += delegate { Close(); };
+
+            pullBtn = Theme.Action("取回到本机", Theme.ButtonStyle.Primary, Theme.Glyph.CloudDownload);
+            pullBtn.AutoSize = true;
+            pullBtn.MinimumSize = new Size(0, btnH);
+            pullBtn.Margin = new Padding(0, 0, (int)Math.Round(8 * dpi), 0);
+            pullBtn.Enabled = false;
+            pullBtn.Click += async delegate { await PullSelectedFilesAsync(); };
+
+            openLocalBtn = Theme.Action("打开本机接收夹", Theme.ButtonStyle.Secondary, Theme.Glyph.Folder);
+            openLocalBtn.AutoSize = true;
+            openLocalBtn.MinimumSize = new Size(0, btnH);
+            openLocalBtn.Margin = new Padding(0, 0, (int)Math.Round(8 * dpi), 0);
+            openLocalBtn.Click += delegate
+            {
+                try
+                {
+                    string recvDir = BoBoStreamClient.GetDefaultReceiveDirectory();
+                    Directory.CreateDirectory(recvDir);
+                    using (Process p = Process.Start(new ProcessStartInfo { FileName = recvDir, UseShellExecute = true })) { }
+                }
+                catch { }
+            };
+
+            btnFlow.Controls.Add(closeBtn);
+            btnFlow.Controls.Add(pullBtn);
+            btnFlow.Controls.Add(openLocalBtn);
+
+            bottomBar.Controls.Add(statusLabel, 0, 0);
+            bottomBar.Controls.Add(btnFlow, 1, 0);
+            rootLayout.Controls.Add(bottomBar, 0, 2);
+
+            Controls.Add(rootLayout);
+
+            Shown += async delegate { await LoadDirectoryAsync(""); };
+            FormClosing += delegate
+            {
+                CancelActiveOp();
+            };
+        }
+
+        private void CancelActiveOp()
+        {
+            CancellationTokenSource cts = activeCts;
+            activeCts = null;
+            if (cts != null)
+            {
+                try { cts.Cancel(); } catch { }
+                try { cts.Dispose(); } catch { }
+            }
+        }
+
+        private void SetBusyState(bool isBusy)
+        {
+            busy = isBusy;
+            rootBtn.Enabled = !isBusy;
+            upBtn.Enabled = !isBusy && !string.IsNullOrEmpty(currentPath);
+            refreshBtn.Enabled = !isBusy;
+            pathBox.ReadOnly = isBusy;
+            RefreshSelectionUi();
+        }
+
+        private void RefreshSelectionUi()
+        {
+            if (busy)
+            {
+                pullBtn.Enabled = false;
+                return;
+            }
+            int fileCount = 0;
+            foreach (ListViewItem item in listView.SelectedItems)
+            {
+                var entry = item.Tag as BoBoRemoteDirEntry;
+                if (entry != null && !entry.IsDirectory) fileCount++;
+            }
+            pullBtn.Enabled = fileCount > 0;
+            pullBtn.Text = fileCount > 1 ? ("取回 " + fileCount + " 个文件") : "取回到本机";
+        }
+
+        private static string FormatByteSize(long bytes)
+        {
+            if (bytes < 0) return "-";
+            if (bytes < 1024) return bytes.ToString(CultureInfo.InvariantCulture) + " B";
+            if (bytes < 1024L * 1024L) return (bytes / 1024.0).ToString("F1", CultureInfo.InvariantCulture) + " KB";
+            if (bytes < 1024L * 1024L * 1024L) return (bytes / (1024.0 * 1024.0)).ToString("F1", CultureInfo.InvariantCulture) + " MB";
+            return (bytes / (1024.0 * 1024.0 * 1024.0)).ToString("F2", CultureInfo.InvariantCulture) + " GB";
+        }
+
+        private async Task LoadDirectoryAsync(string targetPath)
+        {
+            if (IsDisposed || busy) return;
+            CancelActiveOp();
+            var cts = new CancellationTokenSource();
+            activeCts = cts;
+            SetBusyState(true);
+            statusLabel.ForeColor = Theme.Muted;
+            statusLabel.Text = string.IsNullOrEmpty(targetPath) ? "正在获取被控端常用目录与磁盘列表…" : ("正在读取 " + targetPath + "…");
+
+            try
+            {
+                BoBoRemoteDirListing listing = await BoBoStreamClient.ListRemoteDirectoryWithFailoverAsync(
+                    primaryHost, primaryPort, alternateEndpoints, targetPath ?? "",
+                    identityStore, cts.Token, pinnedNodeId, pinnedThumbprint);
+                if (IsDisposed || cts.IsCancellationRequested) return;
+
+                if (!listing.IdentityConflict)
+                {
+                    if (string.IsNullOrEmpty(pinnedNodeId) && !string.IsNullOrEmpty(listing.RemoteNodeId))
+                        pinnedNodeId = listing.RemoteNodeId;
+                    if (string.IsNullOrEmpty(pinnedThumbprint) && !string.IsNullOrEmpty(listing.RemoteThumbprint))
+                        pinnedThumbprint = listing.RemoteThumbprint;
+                }
+
+                if (!listing.Ok)
+                {
+                    statusLabel.ForeColor = Theme.Alert;
+                    statusLabel.Text = string.IsNullOrEmpty(listing.Error) ? "读取远端目录失败。" : listing.Error;
+                    return;
+                }
+
+                currentPath = listing.CurrentPath ?? "";
+                parentPath = listing.ParentPath ?? "";
+                pathBox.Text = currentPath;
+                currentEntries.Clear();
+                if (listing.Entries != null) currentEntries.AddRange(listing.Entries);
+
+                listView.BeginUpdate();
+                try
+                {
+                    listView.Items.Clear();
+                    for (int i = 0; i < currentEntries.Count; i++)
+                    {
+                        BoBoRemoteDirEntry e = currentEntries[i];
+                        var item = new ListViewItem(e.Name ?? "");
+                        item.SubItems.Add(e.IsDirectory ? "文件夹" : "文件");
+                        item.SubItems.Add(e.IsDirectory ? "-" : FormatByteSize(e.SizeBytes));
+                        string tsText = e.LastWriteUtcTicks > 0
+                            ? new DateTime(e.LastWriteUtcTicks, DateTimeKind.Utc).ToLocalTime().ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)
+                            : "-";
+                        item.SubItems.Add(tsText);
+                        item.Tag = e;
+                        listView.Items.Add(item);
+                    }
+                }
+                finally
+                {
+                    listView.EndUpdate();
+                }
+
+                statusLabel.ForeColor = Theme.Muted;
+                statusLabel.Text = string.IsNullOrEmpty(currentPath)
+                    ? "请选择磁盘或常用目录；双击文件夹进入，多选文件后点击「取回到本机」（支持断点续传）。"
+                    : ("当前目录共 " + currentEntries.Count + " 项 · 可多选文件批量取回至「下载\\BoBoRemote」");
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed)
+                {
+                    statusLabel.ForeColor = Theme.Alert;
+                    statusLabel.Text = "读取目录异常：" + ex.Message;
+                }
+            }
+            finally
+            {
+                if (!IsDisposed) SetBusyState(false);
+            }
+        }
+
+        private async Task PullSelectedFilesAsync()
+        {
+            if (IsDisposed || busy) return;
+            var targets = new List<BoBoRemoteDirEntry>();
+            foreach (ListViewItem item in listView.SelectedItems)
+            {
+                var e = item.Tag as BoBoRemoteDirEntry;
+                if (e != null && !e.IsDirectory && !string.IsNullOrWhiteSpace(e.FullPath))
+                    targets.Add(e);
+            }
+            if (targets.Count == 0) return;
+
+            CancelActiveOp();
+            var cts = new CancellationTokenSource();
+            activeCts = cts;
+            SetBusyState(true);
+
+            string localSaveDir = BoBoStreamClient.GetDefaultReceiveDirectory();
+            int okCount = 0;
+            string lastErr = "";
+            string lastSavedPath = "";
+
+            try
+            {
+                for (int i = 0; i < targets.Count; i++)
+                {
+                    if (IsDisposed || cts.IsCancellationRequested) break;
+                    BoBoRemoteDirEntry entry = targets[i];
+                    int indexShown = i + 1;
+                    int totalShown = targets.Count;
+                    string tid = Guid.NewGuid().ToString("N").Substring(0, 16);
+
+                    statusLabel.ForeColor = Theme.Accent;
+                    statusLabel.Text = "正在取回 (" + indexShown + "/" + totalShown + ") " + entry.Name + "…";
+
+                    BoBoFileTransferProgress res = await BoBoStreamClient.PullFileWithFailoverAsync(
+                        primaryHost,
+                        primaryPort,
+                        alternateEndpoints,
+                        entry.FullPath,
+                        localSaveDir,
+                        identityStore,
+                        delegate(BoBoFileTransferProgress p)
+                        {
+                            if (IsDisposed || !IsHandleCreated) return;
+                            try
+                            {
+                                BeginInvoke(new Action(delegate
+                                {
+                                    if (IsDisposed) return;
+                                    int pct = p.TotalBytes > 0 ? (int)Math.Min(100, (p.BytesTransferred * 100L) / p.TotalBytes) : 100;
+                                    string rTag = p.Resumed ? "续传 " : "";
+                                    statusLabel.Text = "正在" + rTag + "取回 (" + indexShown + "/" + totalShown + ") " + p.FileName + " · " + pct + "%";
+                                }));
+                            }
+                            catch { }
+                        },
+                        cts.Token,
+                        pinnedNodeId,
+                        pinnedThumbprint,
+                        tid);
+
+                    if (IsDisposed) return;
+                    if (!res.IdentityConflict)
+                    {
+                        if (string.IsNullOrEmpty(pinnedNodeId) && !string.IsNullOrEmpty(res.RemoteNodeId))
+                            pinnedNodeId = res.RemoteNodeId;
+                        if (string.IsNullOrEmpty(pinnedThumbprint) && !string.IsNullOrEmpty(res.RemoteThumbprint))
+                            pinnedThumbprint = res.RemoteThumbprint;
+                    }
+                    if (res.Completed)
+                    {
+                        okCount++;
+                        lastSavedPath = res.SavedPath;
+                    }
+                    else
+                    {
+                        lastErr = string.IsNullOrEmpty(res.Error) ? ("取回 " + entry.Name + " 失败。") : res.Error;
+                        if (res.IdentityConflict) break;
+                    }
+                }
+
+                if (!IsDisposed)
+                {
+                    if (okCount == targets.Count)
+                    {
+                        string msg = okCount == 1
+                            ? ("已安全取回并校验 SHA-256：" + lastSavedPath)
+                            : ("已批量取回 " + okCount + " 个文件至「下载\\BoBoRemote」");
+                        statusLabel.ForeColor = Theme.Success;
+                        statusLabel.Text = msg;
+                        if (OnNotifyStreamHost != null) { try { OnNotifyStreamHost(msg); } catch { } }
+                    }
+                    else if (okCount > 0)
+                    {
+                        string msg = "已完成 " + okCount + "/" + targets.Count + " 个文件取回（部分失败：" + lastErr + "）";
+                        statusLabel.ForeColor = Theme.Warning;
+                        statusLabel.Text = msg;
+                        if (OnNotifyStreamHost != null) { try { OnNotifyStreamHost(msg); } catch { } }
+                    }
+                    else
+                    {
+                        statusLabel.ForeColor = Theme.Alert;
+                        statusLabel.Text = string.IsNullOrEmpty(lastErr) ? "文件取回未完成。" : lastErr;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed)
+                {
+                    statusLabel.ForeColor = Theme.Alert;
+                    statusLabel.Text = "文件取回异常：" + ex.Message;
+                }
+            }
+            finally
+            {
+                if (!IsDisposed) SetBusyState(false);
+            }
+        }
+    }
+}

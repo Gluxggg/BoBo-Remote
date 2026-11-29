@@ -259,7 +259,7 @@ public final class BoBoHostServer: @unchecked Sendable {
     public func notifyStreamReconfigured(monitorIndex: Int, width: Int, height: Int, fps: Int, bitrateKbps: Int) {
         let monitors = delegate?.hostMonitors() ?? []
         sendStreamNotification([
-            "type": "RECONFIGURED", "monitorIndex": monitorIndex, "width": width, "height": height,
+            "type": "RECONFIGURED", "ok": true, "monitorIndex": monitorIndex, "width": width, "height": height,
             "fps": fps, "bitrateKbps": bitrateKbps, "monitors": BoBoProtocol.serializeMonitors(monitors)
         ])
     }

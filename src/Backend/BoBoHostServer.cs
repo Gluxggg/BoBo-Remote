@@ -71,8 +71,80 @@ namespace DualRemote
 
         private readonly ConcurrentDictionary<uint, HostUdpSession> udpSessions =
             new ConcurrentDictionary<uint, HostUdpSession>();
+        private readonly ConcurrentDictionary<string, FileTransferRecord> fileTransferRecords =
+            new ConcurrentDictionary<string, FileTransferRecord>(StringComparer.Ordinal);
         private readonly BoBoNatTraversal.StunProbeSession hostStunSession =
             new BoBoNatTraversal.StunProbeSession();
+
+        private sealed class FileTransferRecord
+        {
+            internal readonly object Sync = new object();
+            internal string Key = "";
+            internal string FileName = "";
+            internal long TotalBytes;
+            internal string ExpectedSha256 = "";
+            internal string TempFilePath = "";
+            internal bool Completed;
+            internal string SavedPath = "";
+            internal long UpdatedUtcTicks;
+        }
+
+        private void PruneExpiredFileTransferRecords()
+        {
+            long cutoffTicks = DateTime.UtcNow.Ticks - TimeSpan.FromMinutes(20).Ticks;
+            foreach (KeyValuePair<string, FileTransferRecord> kv in fileTransferRecords)
+            {
+                FileTransferRecord rec = kv.Value;
+                if (rec == null) continue;
+                bool expired;
+                string staleTmp = "";
+                lock (rec.Sync)
+                {
+                    expired = rec.UpdatedUtcTicks < cutoffTicks;
+                    if (expired)
+                    {
+                        staleTmp = rec.TempFilePath;
+                        rec.TempFilePath = "";
+                    }
+                }
+                if (expired)
+                {
+                    FileTransferRecord removed;
+                    fileTransferRecords.TryRemove(kv.Key, out removed);
+                    if (!string.IsNullOrEmpty(staleTmp) && File.Exists(staleTmp))
+                    {
+                        try { File.Delete(staleTmp); } catch { }
+                    }
+                }
+            }
+            while (fileTransferRecords.Count > 64)
+            {
+                string oldestKey = null;
+                long oldestTicks = long.MaxValue;
+                foreach (KeyValuePair<string, FileTransferRecord> kv in fileTransferRecords)
+                {
+                    if (kv.Value == null) continue;
+                    long ticks;
+                    lock (kv.Value.Sync) { ticks = kv.Value.UpdatedUtcTicks; }
+                    if (ticks < oldestTicks)
+                    {
+                        oldestTicks = ticks;
+                        oldestKey = kv.Key;
+                    }
+                }
+                if (oldestKey == null) break;
+                FileTransferRecord removed;
+                if (fileTransferRecords.TryRemove(oldestKey, out removed) && removed != null)
+                {
+                    string tmp;
+                    lock (removed.Sync) { tmp = removed.TempFilePath; removed.TempFilePath = ""; }
+                    if (!string.IsNullOrEmpty(tmp) && File.Exists(tmp))
+                    {
+                        try { File.Delete(tmp); } catch { }
+                    }
+                }
+            }
+        }
 
         private readonly List<ActiveClientConnection> activeConnections = new List<ActiveClientConnection>();
         private readonly object streamOwnerGate = new object();
@@ -769,6 +841,8 @@ namespace DualRemote
             int appliedFps = 0;
             int appliedWireBps = 0;
             int lastReportedCapKbps = -1;
+            bool clientAcceptsHevc = false;
+            bool useHevc = false;
             var display = new SessionDisplay();
             int lastRecoveryKeyTick = 0;
             string clientNodeId = "";
@@ -782,6 +856,7 @@ namespace DualRemote
             string activeFileExpectedSha = "";
             long activeFileTotalBytes = 0;
             FileStream activeFileStream = null;
+            FileTransferRecord activeFileRecord = null;
             int videoQueueDepth = 0;
             int audioQueueDepth = 0;
             int waitingForRecoveryKeyframe = 0;
@@ -898,6 +973,7 @@ namespace DualRemote
                                 brStat["actualSendKbps"] = measuredSendKbps;
                                 brStat["udpSendBufBytes"] = actualUdpSendBufBytes;
                                 brStat["udpRecvBufBytes"] = actualUdpRecvBufBytes;
+                                brStat["bandwidthLimited"] = (abrController != null && abrController.IsCongestionThrottled);
                                 conn.SendJsonHighPriorityFireAndForget(brStat);
                             }
                         }
@@ -1134,7 +1210,7 @@ namespace DualRemote
                             bool reqAutoBitrate = BoBoProtocol.GetBool(msg, "autoBitrate", true);
                             bool reqPreferHevc = BoBoProtocol.GetBool(msg, "preferHevc", false);
                             List<string> reqVideoCodecs = BoBoProtocol.ParseStringList(msg, "videoCodecs");
-                            bool clientAcceptsHevc = false;
+                            clientAcceptsHevc = false;
                             for (int vc = 0; vc < reqVideoCodecs.Count; vc++)
                             {
                                 if (string.Equals(reqVideoCodecs[vc], "hevc", StringComparison.OrdinalIgnoreCase))
@@ -1143,7 +1219,7 @@ namespace DualRemote
                                     break;
                                 }
                             }
-                            bool useHevc = reqPreferHevc && clientAcceptsHevc && BoBoCoreInterop.IsHevcEncodeSupported();
+                            useHevc = reqPreferHevc && clientAcceptsHevc && BoBoCoreInterop.IsHevcEncodeSupported();
                             string customStunHost = BoBoProtocol.GetStr(msg, "stunHost", "");
                             int customStunPort = BoBoProtocol.GetInt(msg, "stunPort", 0);
 
@@ -1189,7 +1265,7 @@ namespace DualRemote
                                 display.ViewportProtocol = BoBoProtocol.GetInt(msg, "superDisplayVersion", 0) >= BoBoDisplayState.Version;
                                 display.SetRequestedStream(reqW, reqH);
                                 display.ReadRequest(msg, "superDisplay");
-                                display.UpdateDesktop(activeMonitorIndex, currentMonitors, nativeHost);
+                                display.UpdateDesktop(activeMonitorIndex, currentMonitors, nativeHost, reqFps);
                                 display.GetStreamSize(reqAutoBitrate ? wanPixelBudget : long.MaxValue, out reqW, out reqH);
                             }
                             reqMon = activeMonitorIndex;
@@ -1266,7 +1342,7 @@ namespace DualRemote
                                         int nextBps, nextFps;
                                         bool changed = abr.OnTelemetry(rttMs, lossPct, jitterMs, Stopwatch.GetTimestamp(), out nextBps, out nextFps);
                                         int effEnc = nextBps;
-                                        if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abr, nextBps), abr.CurrentSignal, out effEnc);
+                                        if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abr, curU, nextBps), abr.CurrentSignal, out effEnc);
                                         if (changed)
                                         {
                                             Volatile.Write(ref appliedWireBps, nextBps);
@@ -1302,7 +1378,7 @@ namespace DualRemote
                                             int pBps, pFps;
                                             bool pChanged = abr.OnDirectPathPromoted(out pBps, out pFps);
                                             int effEnc = pBps;
-                                            if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abr, pBps), abr.CurrentSignal, out effEnc);
+                                            if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abr, curU, pBps), abr.CurrentSignal, out effEnc);
                                             if (pChanged)
                                             {
                                                 Volatile.Write(ref appliedWireBps, pBps);
@@ -1314,7 +1390,7 @@ namespace DualRemote
                                             }
                                         }
                                     });
-                                uSess.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, startBps), abrController.CurrentSignal, out startEncBps);
+                                uSess.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, uSess, startBps), abrController.CurrentSignal, out startEncBps);
                                 lastReportedCapKbps = startEncBps;
                                 activeUdpSession = uSess;
                                 udpSessions[udpSid] = uSess;
@@ -1595,6 +1671,7 @@ namespace DualRemote
                                 int prevFps = appliedFps;
                                 int prevWireBps = appliedWireBps;
                                 bool prevAuto = abrController.AutoEnabled;
+                                bool prevPreserveNative = display.PreserveNativeResolution;
 
                                 int reqMon = BoBoProtocol.GetInt(msg, "monitorIndex", activeMonitorIndex);
                                 int reqW = BoBoProtocol.GetInt(msg, "width", display.RequestedWidth);
@@ -1602,6 +1679,26 @@ namespace DualRemote
                                 int reqFps = BoBoProtocol.GetInt(msg, "fps", abrController.CurrentFps);
                                 int reqBps = BoBoProtocol.GetInt(msg, "bitrateKbps", abrController.CurrentBitrateKbps);
                                 bool reqAuto = BoBoProtocol.GetBool(msg, "autoBitrate", abrController.AutoEnabled);
+                                if (msg.ContainsKey("preserveNativeResolution"))
+                                {
+                                    display.PreserveNativeResolution = BoBoProtocol.GetBool(msg, "preserveNativeResolution", false);
+                                }
+                                bool? targetHevc = null;
+                                string noticeText = "";
+                                if (msg.ContainsKey("preferHevc"))
+                                {
+                                    bool reqHevc = BoBoProtocol.GetBool(msg, "preferHevc", useHevc);
+                                    if (reqHevc && (!clientAcceptsHevc || !BoBoCoreInterop.IsHevcEncodeSupported()))
+                                    {
+                                        targetHevc = false;
+                                        noticeText = "当前设备或主控不支持硬件 HEVC 编码，已保持 H.264。";
+                                    }
+                                    else
+                                    {
+                                        targetHevc = reqHevc;
+                                    }
+                                }
+
                                 abrController.UpdateTarget(reqAuto, reqBps, reqFps);
                                 reqBps = abrController.CurrentBitrateKbps;
                                 reqFps = abrController.CurrentFps;
@@ -1615,15 +1712,30 @@ namespace DualRemote
                                     nativeHost.RestoreSuperDisplay();
                                     currentMonitors = nativeHost.EnumerateMonitors();
                                     reqMon = FindMonitorIndex(currentMonitors, reqMon);
-                                    display.UpdateDesktop(reqMon, currentMonitors, nativeHost);
+                                    display.UpdateDesktop(reqMon, currentMonitors, nativeHost, reqFps);
+                                }
+                                else if (display.Active && reqFps != appliedFps)
+                                {
+                                    display.UpdateDesktop(reqMon, currentMonitors, nativeHost, reqFps);
                                 }
                                 Volatile.Write(ref activeMonitorIndex, reqMon);
                                 display.GetStreamSize(reqAuto ? wanPixelBudget : long.MaxValue, out reqW, out reqH);
 
+                                int hostHz = nativeHost.GetMonitorRefreshHz(reqMon);
+                                int effFps = (hostHz >= 30 && reqFps > Math.Max(60, hostHz)) ? Math.Max(60, hostHz) : reqFps;
+                                if (effFps != reqFps)
+                                {
+                                    string fpsMsg = "被控端显示器物理刷新率为 " + hostHz + "Hz，当前最高按 " + effFps + " 帧输出";
+                                    noticeText = string.IsNullOrEmpty(noticeText) ? fpsMsg : (noticeText + " · " + fpsMsg);
+                                    abrController.UpdateTarget(reqAuto, reqBps, effFps);
+                                    reqBps = abrController.CurrentBitrateKbps;
+                                    reqFps = abrController.CurrentFps;
+                                }
+
                                 int effEncBps = reqBps;
                                 HostUdpSession curU = activeUdpSession;
-                                if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, reqBps), abrController.CurrentSignal, out effEncBps);
-                                bool reconfigOk = nativeHost.Reconfigure(reqMon, reqW, reqH, reqFps, effEncBps);
+                                if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, curU, reqBps), abrController.CurrentSignal, out effEncBps);
+                                bool reconfigOk = nativeHost.Reconfigure(reqMon, reqW, reqH, reqFps, effEncBps, targetHevc);
                                 if (reconfigOk)
                                 {
                                     appliedMon = reqMon;
@@ -1632,16 +1744,19 @@ namespace DualRemote
                                     appliedFps = reqFps;
                                     appliedWireBps = reqBps;
                                     lastReportedCapKbps = effEncBps;
+                                    if (targetHevc.HasValue) useHevc = targetHevc.Value;
                                     ackCfg["ok"] = true;
+                                    if (!string.IsNullOrEmpty(noticeText)) ackCfg["notice"] = noticeText;
                                 }
                                 else
                                 {
                                     // Roll back logical target so client state stays honest when reconfigure times out or fails
                                     Volatile.Write(ref activeMonitorIndex, prevMon);
                                     abrController.UpdateTarget(prevAuto, prevWireBps, prevFps);
+                                    display.PreserveNativeResolution = prevPreserveNative;
                                     display.SetRequestedStream(prevW, prevH);
                                     int revertEnc = prevWireBps;
-                                    if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, prevWireBps), abrController.CurrentSignal, out revertEnc);
+                                    if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, curU, prevWireBps), abrController.CurrentSignal, out revertEnc);
                                     reqMon = prevMon;
                                     reqW = prevW;
                                     reqH = prevH;
@@ -1656,10 +1771,12 @@ namespace DualRemote
                                 ackCfg["width"] = reqW;
                                 ackCfg["height"] = reqH;
                                 ackCfg["fps"] = reqFps;
+                                if (hostHz > 0) ackCfg["hostDisplayHz"] = hostHz;
                                 ackCfg["bitrateKbps"] = reqBps;
                                 ackCfg["targetBitrateKbps"] = reqBps;
                                 int actualEnc = nativeHost.ActualBitrateKbps;
                                 ackCfg["encoderBitrateKbps"] = actualEnc > 0 ? actualEnc : lastReportedCapKbps;
+                                ackCfg["videoCodec"] = (nativeHost.VideoCodec == BoBoCoreInterop.VideoCodecHevc) ? "hevc" : "h264";
                                 ackCfg["superDisplayActive"] = display.Active;
                                 ackCfg["superDisplayNativeMatch"] = display.NativeMatch;
                                 display.WriteViewportState(ackCfg);
@@ -1696,7 +1813,7 @@ namespace DualRemote
                                 bool changed = abrController.OnTelemetry(rttMs, lossPct, out nextBps, out nextFps);
                                 int effEnc = nextBps;
                                 HostUdpSession curU = activeUdpSession;
-                                if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, nextBps), abrController.CurrentSignal, out effEnc);
+                                if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, curU, nextBps), abrController.CurrentSignal, out effEnc);
                                 if (changed)
                                 {
                                     Volatile.Write(ref appliedWireBps, nextBps);
@@ -1742,11 +1859,11 @@ namespace DualRemote
                             {
                                 if (!object.ReferenceEquals(activeStreamConn, conn) || ct.IsCancellationRequested) break;
                                 display.ReadRequest(msg, "enable");
-                                display.UpdateDesktop(activeMonitorIndex, nativeHost.EnumerateMonitors(), nativeHost);
+                                display.UpdateDesktop(activeMonitorIndex, nativeHost.EnumerateMonitors(), nativeHost, abrController.CurrentFps);
                                 int streamW, streamH;
                                 display.GetStreamSize(abrController.AutoEnabled ? wanPixelBudget : long.MaxValue, out streamW, out streamH);
                                 int effEnc = abrController.CurrentBitrateKbps;
-                                if (activeUdpSession != null) activeUdpSession.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, abrController.CurrentBitrateKbps), abrController.CurrentSignal, out effEnc);
+                                if (activeUdpSession != null) activeUdpSession.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, activeUdpSession, abrController.CurrentBitrateKbps), abrController.CurrentSignal, out effEnc);
                                 bool sdReconfigOk = nativeHost.Reconfigure(activeMonitorIndex, streamW, streamH, abrController.CurrentFps, effEnc);
                                 if (sdReconfigOk)
                                 {
@@ -1910,12 +2027,17 @@ namespace DualRemote
 
                         if (msgType == "FILE_OFFER")
                         {
-                            if (activeFileStream != null) { try { activeFileStream.Dispose(); } catch { } activeFileStream = null; }
-                            if (!string.IsNullOrEmpty(activeFileTmpPath) && File.Exists(activeFileTmpPath))
+                            if (activeFileStream != null)
+                            {
+                                try { activeFileStream.Flush(); activeFileStream.Dispose(); } catch { }
+                                activeFileStream = null;
+                            }
+                            if (activeFileRecord == null && !string.IsNullOrEmpty(activeFileTmpPath) && File.Exists(activeFileTmpPath))
                             {
                                 try { File.Delete(activeFileTmpPath); } catch { }
                             }
                             activeFileTmpPath = "";
+                            activeFileRecord = null;
 
                             string tid = BoBoProtocol.GetStr(msg, "transferId", "").Trim();
                             long offerTotalBytes = BoBoProtocol.GetLong(msg, "totalBytes", -1);
@@ -1928,8 +2050,76 @@ namespace DualRemote
                                 continue;
                             }
 
+                            PruneExpiredFileTransferRecords();
+                            string sanitizedName = BoBoProtocol.SanitizeReceivedFileName(BoBoProtocol.GetStr(msg, "fileName", "received.bin"));
+                            string recordKey = (clientNodeId ?? "") + "|" + tid;
+                            FileTransferRecord existingRec;
+                            if (fileTransferRecords.TryGetValue(recordKey, out existingRec) && existingRec != null)
+                            {
+                                bool matchesOffer;
+                                bool alreadyDone = false;
+                                string doneSavedPath = "";
+                                string doneSha = "";
+                                string resumeTmpPath = "";
+                                lock (existingRec.Sync)
+                                {
+                                    matchesOffer = existingRec.TotalBytes == offerTotalBytes &&
+                                                   BoBoIdentityStore.FixedTimeEqualsHex(existingRec.ExpectedSha256, offerSha);
+                                    if (matchesOffer)
+                                    {
+                                        existingRec.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
+                                        alreadyDone = existingRec.Completed;
+                                        doneSavedPath = existingRec.SavedPath;
+                                        doneSha = existingRec.ExpectedSha256;
+                                        resumeTmpPath = existingRec.TempFilePath;
+                                    }
+                                }
+                                if (matchesOffer && alreadyDone)
+                                {
+                                    var dupAccept = new Dictionary<string, object>();
+                                    dupAccept["type"] = "FILE_ACCEPT";
+                                    dupAccept["transferId"] = tid;
+                                    dupAccept["alreadyCompleted"] = true;
+                                    dupAccept["resumeOffset"] = offerTotalBytes;
+                                    dupAccept["savedPath"] = doneSavedPath;
+                                    dupAccept["sha256"] = doneSha;
+                                    await conn.SendJsonSafeAsync(dupAccept, ct).ConfigureAwait(false);
+                                    continue;
+                                }
+                                if (matchesOffer && !string.IsNullOrEmpty(resumeTmpPath) && File.Exists(resumeTmpPath))
+                                {
+                                    long existingLen = 0;
+                                    try { existingLen = new FileInfo(resumeTmpPath).Length; } catch { existingLen = 0; }
+                                    if (existingLen > 0 && existingLen <= offerTotalBytes)
+                                    {
+                                        try
+                                        {
+                                            activeFileId = tid;
+                                            activeFileName = sanitizedName;
+                                            activeFileTotalBytes = offerTotalBytes;
+                                            activeFileExpectedSha = offerSha;
+                                            activeFileTmpPath = resumeTmpPath;
+                                            activeFileRecord = existingRec;
+                                            activeFileStream = new FileStream(activeFileTmpPath, FileMode.Open, FileAccess.Write, FileShare.None);
+                                            activeFileStream.Seek(existingLen, SeekOrigin.Begin);
+
+                                            var resAccept = new Dictionary<string, object>();
+                                            resAccept["type"] = "FILE_ACCEPT";
+                                            resAccept["transferId"] = activeFileId;
+                                            resAccept["resumeOffset"] = existingLen;
+                                            await conn.SendJsonSafeAsync(resAccept, ct).ConfigureAwait(false);
+                                            continue;
+                                        }
+                                        catch
+                                        {
+                                            if (activeFileStream != null) { try { activeFileStream.Dispose(); } catch { } activeFileStream = null; }
+                                        }
+                                    }
+                                }
+                            }
+
                             activeFileId = tid;
-                            activeFileName = BoBoProtocol.SanitizeReceivedFileName(BoBoProtocol.GetStr(msg, "fileName", "received.bin"));
+                            activeFileName = sanitizedName;
                             activeFileTotalBytes = offerTotalBytes;
                             activeFileExpectedSha = offerSha;
 
@@ -1945,10 +2135,22 @@ namespace DualRemote
                             }
                             activeFileTmpPath = Path.Combine(recvDir, ".bobo-" + Guid.NewGuid().ToString("N") + ".part");
                             activeFileStream = new FileStream(activeFileTmpPath, FileMode.Create, FileAccess.Write, FileShare.None);
+                            var newRec = new FileTransferRecord
+                            {
+                                Key = recordKey,
+                                FileName = activeFileName,
+                                TotalBytes = activeFileTotalBytes,
+                                ExpectedSha256 = activeFileExpectedSha,
+                                TempFilePath = activeFileTmpPath,
+                                UpdatedUtcTicks = DateTime.UtcNow.Ticks
+                            };
+                            fileTransferRecords[recordKey] = newRec;
+                            activeFileRecord = newRec;
 
                             var accept = new Dictionary<string, object>();
                             accept["type"] = "FILE_ACCEPT";
                             accept["transferId"] = activeFileId;
+                            accept["resumeOffset"] = 0L;
                             await conn.SendJsonSafeAsync(accept, ct).ConfigureAwait(false);
                             continue;
                         }
@@ -1976,6 +2178,16 @@ namespace DualRemote
                                     string finalPath = AllocateUniqueFilePath(recvDir, activeFileName);
                                     File.Move(activeFileTmpPath, finalPath);
                                     activeFileTmpPath = "";
+                                    if (activeFileRecord != null)
+                                    {
+                                        lock (activeFileRecord.Sync)
+                                        {
+                                            activeFileRecord.Completed = true;
+                                            activeFileRecord.SavedPath = finalPath;
+                                            activeFileRecord.TempFilePath = "";
+                                            activeFileRecord.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
+                                        }
+                                    }
                                     fAck["ok"] = true;
                                     fAck["savedPath"] = finalPath;
                                     fAck["sha256"] = actualSha;
@@ -1986,6 +2198,12 @@ namespace DualRemote
                                 {
                                     try { File.Delete(activeFileTmpPath); } catch { }
                                     activeFileTmpPath = "";
+                                    if (activeFileRecord != null)
+                                    {
+                                        FileTransferRecord unused;
+                                        fileTransferRecords.TryRemove(activeFileRecord.Key, out unused);
+                                        activeFileRecord = null;
+                                    }
                                     fAck["ok"] = false;
                                     fAck["error"] = actualLen != activeFileTotalBytes
                                         ? "文件接收字节数与声明不一致，已丢弃。"
@@ -1998,6 +2216,24 @@ namespace DualRemote
                                 fAck["error"] = "未找到对应的文件接收上下文。";
                             }
                             await conn.SendJsonSafeAsync(fAck, ct).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        if (msgType == "FILE_LIST_REQ")
+                        {
+                            string reqPath = BoBoProtocol.GetStr(msg, "path", "").Trim();
+                            Dictionary<string, object> listResp = BuildFileListResponse(reqPath);
+                            await conn.SendJsonSafeAsync(listResp, ct).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        if (msgType == "FILE_PULL_REQ")
+                        {
+                            string tid = BoBoProtocol.GetStr(msg, "transferId", "").Trim();
+                            string reqPath = BoBoProtocol.GetStr(msg, "path", "").Trim();
+                            long reqResumeOffset = Math.Max(0L, BoBoProtocol.GetLong(msg, "resumeOffset", 0L));
+                            string reqKnownSha = BoBoProtocol.GetStr(msg, "knownSha256", "").Trim();
+                            await HandleFilePullRequestAsync(conn, tid, reqPath, reqResumeOffset, reqKnownSha, ct).ConfigureAwait(false);
                             continue;
                         }
 
@@ -2029,10 +2265,28 @@ namespace DualRemote
                     udpSessions.TryRemove(activeUdpSession.SessionId, out rmU);
                     activeUdpSession.Dispose();
                 }
-                if (activeFileStream != null) { try { activeFileStream.Dispose(); } catch { } }
+                if (activeFileStream != null) { try { activeFileStream.Flush(); activeFileStream.Dispose(); } catch { } }
                 if (!string.IsNullOrEmpty(activeFileTmpPath) && File.Exists(activeFileTmpPath))
                 {
-                    try { File.Delete(activeFileTmpPath); } catch { }
+                    bool keepForResume = false;
+                    if (activeFileRecord != null)
+                    {
+                        lock (activeFileRecord.Sync)
+                        {
+                            long curLen = 0;
+                            try { curLen = new FileInfo(activeFileTmpPath).Length; } catch { curLen = 0; }
+                            if (!activeFileRecord.Completed && curLen > 0 && curLen < activeFileTotalBytes)
+                            {
+                                activeFileRecord.TempFilePath = activeFileTmpPath;
+                                activeFileRecord.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
+                                keepForResume = true;
+                            }
+                        }
+                    }
+                    if (!keepForResume)
+                    {
+                        try { File.Delete(activeFileTmpPath); } catch { }
+                    }
                 }
                 bool notifyStopped = false;
                 lock (streamOwnerGate)
@@ -2062,11 +2316,13 @@ namespace DualRemote
             }
         }
 
-        private static int ResolveRequestedWireBudgetKbps(BoBoAdaptiveBitrateController abr, int reqBps)
+        private static int ResolveRequestedWireBudgetKbps(BoBoAdaptiveBitrateController abr, HostUdpSession udpSess, int reqBps)
         {
-            if (abr != null && !abr.AutoEnabled && reqBps > 80000)
+            if (abr != null && !abr.AutoEnabled)
             {
-                return Math.Min(BoBoUdpFec.MaxWireBudgetKbps, (int)Math.Round(reqBps * 1.24));
+                if (udpSess != null) return udpSess.ResolveWireBudgetForEncoderTarget(reqBps);
+                return BoBoUdpFec.ComputeWireBudgetForEncoderTarget(
+                    reqBps, 0.0, false, 0.0, 0.0, 0, BoBoUdpCrypto.GcmOverheadBytes);
             }
             return reqBps;
         }
@@ -2080,10 +2336,10 @@ namespace DualRemote
             return conn.SendJsonSafeAsync(err, ct);
         }
 
-        private static string ComputeFileSha256Hex(string path)
+        internal static string ComputeFileSha256Hex(string path)
         {
             using (SHA256 sha = SHA256.Create())
-            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {
                 byte[] hash = sha.ComputeHash(fs);
                 StringBuilder sb = new StringBuilder(64);
@@ -2092,7 +2348,7 @@ namespace DualRemote
             }
         }
 
-        private static string AllocateUniqueFilePath(string dir, string fileName)
+        internal static string AllocateUniqueFilePath(string dir, string fileName)
         {
             string target = Path.Combine(dir, fileName);
             if (!File.Exists(target)) return target;
@@ -2106,6 +2362,338 @@ namespace DualRemote
             return Path.Combine(dir, stem + "_" + DateTime.Now.ToString("HHmmss", CultureInfo.InvariantCulture) + ext);
         }
 
+        private bool IsProtectedBoBoStatePath(string candidatePath)
+        {
+            if (string.IsNullOrWhiteSpace(candidatePath)) return true;
+            try
+            {
+                string fullCand = Path.GetFullPath(candidatePath).TrimEnd('\\', '/');
+                string[] protectedRoots = new string[]
+                {
+                    identity != null ? identity.StoreDirectory : "",
+                    RecentStore.DirPath,
+                    BoBoSystemService.GetProtectedRootDirectory()
+                };
+                for (int i = 0; i < protectedRoots.Length; i++)
+                {
+                    if (string.IsNullOrWhiteSpace(protectedRoots[i])) continue;
+                    string normRoot = Path.GetFullPath(protectedRoots[i]).TrimEnd('\\', '/');
+                    if (string.Equals(fullCand, normRoot, StringComparison.OrdinalIgnoreCase) ||
+                        fullCand.StartsWith(normRoot + "\\", StringComparison.OrdinalIgnoreCase) ||
+                        fullCand.StartsWith(normRoot + "/", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private static bool IsReparsePointPath(string fullPath)
+        {
+            try
+            {
+                FileAttributes attr = File.GetAttributes(fullPath);
+                return (attr & FileAttributes.ReparsePoint) != 0;
+            }
+            catch
+            {
+                return true;
+            }
+        }
+
+        private Dictionary<string, object> BuildFileListResponse(string rawPath)
+        {
+            var resp = new Dictionary<string, object>();
+            resp["type"] = "FILE_LIST_RESP";
+            if (!allowIncomingControl)
+            {
+                resp["ok"] = false;
+                resp["error"] = "对方当前已关闭「允许本机被控」，无法浏览文件。";
+                return resp;
+            }
+
+            var entries = new List<Dictionary<string, object>>();
+            if (string.IsNullOrWhiteSpace(rawPath))
+            {
+                resp["ok"] = true;
+                resp["currentPath"] = "";
+                resp["parentPath"] = "";
+
+                var seenRoots = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                string desktopDir = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+                string downloadsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+                string docsDir = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                string[] quickNames = new string[] { "桌面", "下载", "文档" };
+                string[] quickPaths = new string[] { desktopDir, downloadsDir, docsDir };
+                for (int i = 0; i < quickPaths.Length; i++)
+                {
+                    string qp = quickPaths[i];
+                    if (string.IsNullOrWhiteSpace(qp) || !Directory.Exists(qp) || IsProtectedBoBoStatePath(qp)) continue;
+                    string norm = Path.GetFullPath(qp);
+                    if (!seenRoots.Add(norm)) continue;
+                    entries.Add(new Dictionary<string, object>
+                    {
+                        { "name", quickNames[i] + " (" + norm + ")" },
+                        { "fullPath", norm },
+                        { "isDirectory", true },
+                        { "sizeBytes", 0L },
+                        { "lastWriteUtcTicks", 0L }
+                    });
+                }
+
+                try
+                {
+                    DriveInfo[] drives = DriveInfo.GetDrives();
+                    for (int i = 0; i < drives.Length; i++)
+                    {
+                        DriveInfo d = drives[i];
+                        if (d == null || !d.IsReady) continue;
+                        string dp = d.RootDirectory.FullName;
+                        if (!seenRoots.Add(dp)) continue;
+                        string label = string.IsNullOrWhiteSpace(d.VolumeLabel) ? dp : (dp + " (" + d.VolumeLabel + ")");
+                        entries.Add(new Dictionary<string, object>
+                        {
+                            { "name", label },
+                            { "fullPath", dp },
+                            { "isDirectory", true },
+                            { "sizeBytes", d.TotalSize },
+                            { "lastWriteUtcTicks", 0L }
+                        });
+                    }
+                }
+                catch { }
+                resp["entries"] = entries.ToArray();
+                return resp;
+            }
+
+            try
+            {
+                string fullDir = Path.GetFullPath(rawPath);
+                if (IsProtectedBoBoStatePath(fullDir))
+                {
+                    resp["ok"] = false;
+                    resp["error"] = "受保护的 BoBo 密钥或配置目录禁止远程读取。";
+                    return resp;
+                }
+                if (!Directory.Exists(fullDir) || IsReparsePointPath(fullDir))
+                {
+                    resp["ok"] = false;
+                    resp["error"] = "目标目录不存在或不可访问：" + rawPath;
+                    return resp;
+                }
+
+                var di = new DirectoryInfo(fullDir);
+                DirectoryInfo parent = di.Parent;
+                resp["ok"] = true;
+                resp["currentPath"] = di.FullName;
+                resp["parentPath"] = parent != null ? parent.FullName : "";
+
+                var subDirs = new List<DirectoryInfo>();
+                try
+                {
+                    foreach (DirectoryInfo sub in di.EnumerateDirectories())
+                    {
+                        if ((sub.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                        if (IsProtectedBoBoStatePath(sub.FullName)) continue;
+                        subDirs.Add(sub);
+                        if (subDirs.Count >= 250) break;
+                    }
+                }
+                catch { }
+                subDirs.Sort(delegate(DirectoryInfo a, DirectoryInfo b)
+                {
+                    return StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
+                });
+                for (int i = 0; i < subDirs.Count; i++)
+                {
+                    DirectoryInfo sub = subDirs[i];
+                    entries.Add(new Dictionary<string, object>
+                    {
+                        { "name", sub.Name },
+                        { "fullPath", sub.FullName },
+                        { "isDirectory", true },
+                        { "sizeBytes", 0L },
+                        { "lastWriteUtcTicks", sub.LastWriteTimeUtc.Ticks }
+                    });
+                }
+
+                var files = new List<FileInfo>();
+                try
+                {
+                    foreach (FileInfo f in di.EnumerateFiles())
+                    {
+                        if ((f.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                        if (IsProtectedBoBoStatePath(f.FullName)) continue;
+                        files.Add(f);
+                        if (files.Count >= 350) break;
+                    }
+                }
+                catch { }
+                files.Sort(delegate(FileInfo a, FileInfo b)
+                {
+                    return StringComparer.OrdinalIgnoreCase.Compare(a.Name, b.Name);
+                });
+                for (int i = 0; i < files.Count; i++)
+                {
+                    FileInfo f = files[i];
+                    entries.Add(new Dictionary<string, object>
+                    {
+                        { "name", f.Name },
+                        { "fullPath", f.FullName },
+                        { "isDirectory", false },
+                        { "sizeBytes", f.Length },
+                        { "lastWriteUtcTicks", f.LastWriteTimeUtc.Ticks }
+                    });
+                }
+                resp["entries"] = entries.ToArray();
+            }
+            catch (Exception ex)
+            {
+                resp["ok"] = false;
+                resp["error"] = "读取目录失败：" + ex.Message;
+            }
+            return resp;
+        }
+
+        private async Task HandleFilePullRequestAsync(
+            ActiveClientConnection conn,
+            string tid,
+            string rawPath,
+            long reqResumeOffset,
+            string reqKnownSha,
+            CancellationToken ct)
+        {
+            var offer = new Dictionary<string, object>();
+            offer["type"] = "FILE_PULL_OFFER";
+            offer["transferId"] = tid;
+            if (!allowIncomingControl)
+            {
+                offer["ok"] = false;
+                offer["error"] = "对方当前已关闭「允许本机被控」，拒绝传出文件。";
+                await conn.SendJsonSafeAsync(offer, ct).ConfigureAwait(false);
+                return;
+            }
+            if (string.IsNullOrEmpty(tid) || tid.Length > 16 || string.IsNullOrWhiteSpace(rawPath))
+            {
+                offer["ok"] = false;
+                offer["error"] = "取回文件参数无效。";
+                await conn.SendJsonSafeAsync(offer, ct).ConfigureAwait(false);
+                return;
+            }
+
+            string fullPath = "";
+            bool badPath = false;
+            try { fullPath = Path.GetFullPath(rawPath); }
+            catch { badPath = true; }
+            if (badPath || string.IsNullOrEmpty(fullPath))
+            {
+                offer["ok"] = false;
+                offer["error"] = "文件路径无效。";
+                await conn.SendJsonSafeAsync(offer, ct).ConfigureAwait(false);
+                return;
+            }
+
+            if (IsProtectedBoBoStatePath(fullPath))
+            {
+                offer["ok"] = false;
+                offer["error"] = "受保护的 BoBo 密钥或配置目录禁止远程读取。";
+                await conn.SendJsonSafeAsync(offer, ct).ConfigureAwait(false);
+                return;
+            }
+            if (!File.Exists(fullPath) || IsReparsePointPath(fullPath))
+            {
+                offer["ok"] = false;
+                offer["error"] = "远端目标文件不存在或不可读取。";
+                await conn.SendJsonSafeAsync(offer, ct).ConfigureAwait(false);
+                return;
+            }
+
+            bool offerSent = false;
+            string pullErr = null;
+            try
+            {
+                using (var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    long totalBytes = fs.Length;
+                    if (totalBytes < 0 || totalBytes > BoBoProtocol.MaxFileTransferBytes)
+                    {
+                        offer["ok"] = false;
+                        offer["error"] = "单文件大小超出 2 GiB 上限。";
+                        await conn.SendJsonSafeAsync(offer, ct).ConfigureAwait(false);
+                        return;
+                    }
+
+                    string shaHex;
+                    using (var sha = SHA256.Create())
+                    {
+                        byte[] hash = sha.ComputeHash(fs);
+                        var sb = new StringBuilder(64);
+                        for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
+                        shaHex = sb.ToString();
+                    }
+                    long effOffset = (reqResumeOffset > 0 && reqResumeOffset <= totalBytes &&
+                        (string.IsNullOrEmpty(reqKnownSha) || BoBoIdentityStore.FixedTimeEqualsHex(reqKnownSha, shaHex)))
+                        ? reqResumeOffset
+                        : 0L;
+
+                    offer["ok"] = true;
+                    offer["fileName"] = BoBoProtocol.SanitizeReceivedFileName(Path.GetFileName(fullPath));
+                    offer["totalBytes"] = totalBytes;
+                    offer["sha256"] = shaHex;
+                    offer["resumeOffset"] = effOffset;
+                    await conn.SendJsonSafeAsync(offer, ct).ConfigureAwait(false);
+                    offerSent = true;
+
+                    fs.Seek(effOffset, SeekOrigin.Begin);
+                    long offset = effOffset;
+                    byte[] buf = new byte[65536];
+                    int n;
+                    while ((n = await fs.ReadAsync(buf, 0, buf.Length, ct).ConfigureAwait(false)) > 0)
+                    {
+                        byte[] chunkPayload = BoBoProtocol.BuildFileChunkPayload(tid, offset, buf, n);
+                        bool sent = await conn.SendFrameSafeAsync(BoBoPacketType.FileChunk, 0, chunkPayload, ct).ConfigureAwait(false);
+                        if (!sent) return;
+                        offset += n;
+                    }
+
+                    var done = new Dictionary<string, object>();
+                    done["type"] = "FILE_PULL_DONE";
+                    done["ok"] = true;
+                    done["transferId"] = tid;
+                    done["totalBytes"] = totalBytes;
+                    done["sha256"] = shaHex;
+                    await conn.SendJsonSafeAsync(done, ct).ConfigureAwait(false);
+                }
+            }
+            catch (Exception ex)
+            {
+                pullErr = "读取远端文件失败：" + ex.Message;
+            }
+            if (!string.IsNullOrEmpty(pullErr))
+            {
+                if (!offerSent)
+                {
+                    offer["ok"] = false;
+                    offer["error"] = pullErr;
+                    await conn.SendJsonSafeAsync(offer, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    var errDone = new Dictionary<string, object>();
+                    errDone["type"] = "FILE_PULL_DONE";
+                    errDone["ok"] = false;
+                    errDone["transferId"] = tid;
+                    errDone["error"] = pullErr;
+                    await conn.SendJsonSafeAsync(errDone, ct).ConfigureAwait(false);
+                }
+            }
+        }
+
         private static int FindMonitorIndex(List<BoBoMonitorDescriptor> monitors, int index)
         {
             return index >= 0 && index < monitors.Count ? index : 0;
@@ -2116,6 +2704,7 @@ namespace DualRemote
             internal bool ViewportProtocol;
             internal bool Active;
             internal bool NativeMatch;
+            internal bool PreserveNativeResolution;
             internal int DesktopWidth;
             internal int DesktopHeight;
             internal int RequestedWidth = 1920;
@@ -2140,11 +2729,15 @@ namespace DualRemote
                 viewportHeight = BoBoProtocol.GetInt(message, "clientHeight", 0);
                 fullscreen = !ViewportProtocol || BoBoProtocol.GetBool(message, "fullscreen", false);
                 requestId = BoBoProtocol.GetInt(message, "displayRequestId", 0);
+                if (message.ContainsKey("preserveNativeResolution"))
+                {
+                    PreserveNativeResolution = BoBoProtocol.GetBool(message, "preserveNativeResolution", false);
+                }
                 Active = BoBoProtocol.GetBool(message, enableField, false) &&
                     viewportWidth >= 320 && viewportWidth <= 16384 && viewportHeight >= 240 && viewportHeight <= 16384;
             }
 
-            internal void UpdateDesktop(int index, List<BoBoMonitorDescriptor> monitors, BoBoSystemService.BoBoSecureDesktopBridge bridge)
+            internal void UpdateDesktop(int index, List<BoBoMonitorDescriptor> monitors, BoBoSystemService.BoBoSecureDesktopBridge bridge, int targetFps = 0)
             {
                 if (!Active || !fullscreen)
                 {
@@ -2162,8 +2755,9 @@ namespace DualRemote
                 DesktopHeight = 0;
                 if (Active && fullscreen && viewportWidth >= 640 && viewportHeight >= 480)
                 {
-                    if (bridge != null) bridge.ApplySuperDisplay(index, viewportWidth, viewportHeight, out DesktopWidth, out DesktopHeight);
-                    else BoBoCoreInterop.ApplySuperDisplay(index, viewportWidth, viewportHeight, out DesktopWidth, out DesktopHeight);
+                    int actualHz;
+                    if (bridge != null) bridge.ApplySuperDisplay(index, viewportWidth, viewportHeight, targetFps, out DesktopWidth, out DesktopHeight, out actualHz);
+                    else BoBoCoreInterop.ApplySuperDisplayEx(index, viewportWidth, viewportHeight, targetFps, out DesktopWidth, out DesktopHeight, out actualHz);
                 }
                 if (DesktopWidth <= 0 || DesktopHeight <= 0)
                 {
@@ -2182,6 +2776,13 @@ namespace DualRemote
             {
                 width = RequestedWidth;
                 height = RequestedHeight;
+                if (PreserveNativeResolution && DesktopWidth > 0 && DesktopHeight > 0)
+                {
+                    int natBoundsW = Math.Max(DesktopWidth, RequestedWidth);
+                    int natBoundsH = Math.Max(DesktopHeight, RequestedHeight);
+                    FitDesktopStream(DesktopWidth, DesktopHeight, natBoundsW, natBoundsH, wanBudget, out width, out height);
+                    return;
+                }
                 if ((Active || ViewportProtocol) && DesktopWidth > 0 && DesktopHeight > 0)
                 {
                     long profilePixels = (long)Math.Min(RequestedWidth, 3840) * Math.Min(RequestedHeight, 3840);
@@ -2421,6 +3022,18 @@ namespace DualRemote
                     BoBoNatTraversal.RouterPortMappingLease cur = Interlocked.Exchange(ref routerLease, null);
                     if (cur != null) { try { cur.Dispose(); } catch { } }
                 }
+            }
+
+            internal int ResolveWireBudgetForEncoderTarget(int desiredEncoderKbps)
+            {
+                return BoBoUdpFec.ComputeWireBudgetForEncoderTarget(
+                    desiredEncoderKbps,
+                    Volatile.Read(ref recentLossPct),
+                    nackEnabled,
+                    Volatile.Read(ref recentRttMs),
+                    Volatile.Read(ref recentJitterMs),
+                    Volatile.Read(ref burstLossStreak),
+                    crypto.ActiveOverheadBytes);
             }
 
             internal int ApplyWireBudget(int totalWireBudgetKbps, BoBoCongestionSignal signal, out int effectiveEncoderKbps)
@@ -3042,6 +3655,27 @@ namespace DualRemote
                     FlagsOrTs = 0,
                     Payload = bytes
                 }, true);
+            }
+
+            internal Task<bool> SendFrameSafeAsync(BoBoPacketType type, uint flagsOrTs, byte[] payload, CancellationToken ct)
+            {
+                if (ssl == null || disposed || connCts.IsCancellationRequested)
+                    return Task.FromResult(false);
+
+                var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var item = new PendingWrite
+                {
+                    Type = type,
+                    FlagsOrTs = flagsOrTs,
+                    Payload = payload ?? new byte[0],
+                    Completion = tcs
+                };
+                if (ct.CanBeCanceled)
+                {
+                    item.CancelReg = ct.Register(delegate { tcs.TrySetCanceled(); });
+                }
+                EnqueueWrite(item, false);
+                return tcs.Task;
             }
 
             internal void SendFrameFireAndForget(BoBoPacketType type, uint flagsOrTs, byte[] payload, bool highPriority, Action onDone)
