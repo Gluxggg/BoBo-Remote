@@ -2628,20 +2628,45 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
                 0, L"BoBoSelfTestHiddenRender", L"", WS_POPUP,
                 0, 0, 640, 360, nullptr, nullptr, wc.hInstance, nullptr);
             if (tmpHwnd) {
-                D3D11Renderer snapRen;
                 std::string rErr;
-                if (snapRen.InitializeDevice(true, rErr) && snapRen.AttachToHwnd(tmpHwnd, 640, 360, rErr)) {
-                    if (snapRen.PresentNv12CpuBuffer(nv12.data(), 640, 360, 640, rErr)) {
+                bool hwOrDefaultOk = false;
+                {
+                    D3D11Renderer snapRen;
+                    hwOrDefaultOk = snapRen.InitializeDevice(true, rErr) &&
+                                    snapRen.AttachToHwnd(tmpHwnd, 640, 360, rErr) &&
+                                    snapRen.PresentNv12CpuBuffer(nv12.data(), 640, 360, 640, rErr);
+                    if (hwOrDefaultOk) {
                         std::vector<uint8_t> bgra;
                         uint32_t outW = 0, outH = 0;
-                        snapOk = snapRen.CaptureLastFrameBgra(bgra, outW, outH, rErr) &&
-                                 outW == 640 && outH == 360 && bgra.size() == 640u * 360u * 4u &&
-                                 bgra[3] == 0xFFu;
-                        snapDetail = snapOk ? "640x360-BGRA" : rErr;
-                    } else {
-                        snapOk = false;
-                        snapDetail = rErr;
+                        hwOrDefaultOk = snapRen.CaptureLastFrameBgra(bgra, outW, outH, rErr) &&
+                                        outW == 640 && outH == 360 && bgra.size() == 640u * 360u * 4u &&
+                                        bgra[3] == 0xFFu;
                     }
+                }
+
+                std::string wErr;
+                bool warpOk = false;
+                {
+                    D3D11Renderer warpRen;
+                    warpOk = warpRen.InitializeDevice(true, wErr, true) &&
+                             warpRen.AttachToHwnd(tmpHwnd, 640, 360, wErr) &&
+                             warpRen.PresentNv12CpuBuffer(nv12.data(), 640, 360, 640, wErr);
+                    if (warpOk) {
+                        std::vector<uint8_t> warpBgra;
+                        uint32_t warpW = 0, warpH = 0;
+                        warpOk = warpRen.CaptureLastFrameBgra(warpBgra, warpW, warpH, wErr) &&
+                                 warpW == 640 && warpH == 360 && warpBgra.size() == 640u * 360u * 4u &&
+                                 warpBgra[3] == 0xFFu;
+                    }
+                }
+
+                snapOk = hwOrDefaultOk && warpOk;
+                if (snapOk) {
+                    snapDetail = "640x360-BGRA+WARP";
+                } else if (!hwOrDefaultOk) {
+                    snapDetail = "default:" + rErr;
+                } else {
+                    snapDetail = "warp:" + wErr;
                 }
                 DestroyWindow(tmpHwnd);
             }

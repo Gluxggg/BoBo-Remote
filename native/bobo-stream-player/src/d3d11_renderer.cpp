@@ -24,6 +24,8 @@ static std::string FormatHr(const char* label, HRESULT hr) {
 D3D11Renderer::~D3D11Renderer() {
     std::lock_guard<std::mutex> lock(mutex_);
     lastFrameNv12_.Reset();
+    lastFrameCpuBgra_.clear();
+    swBgraTex_.Reset();
     cpuUploadNv12_.Reset();
     gpuCopyNv12_.Reset();
     videoProcessor_.Reset();
@@ -34,6 +36,12 @@ D3D11Renderer::~D3D11Renderer() {
     context_.Reset();
     device_.Reset();
 }
+
+static void ConvertNv12Bt709StudioToBgra(
+    const uint8_t* yPlane, uint32_t yPitch,
+    const uint8_t* uvPlane, uint32_t uvPitch,
+    uint32_t w, uint32_t h,
+    std::vector<uint8_t>& outBgra);
 
 RECT D3D11Renderer::ComputeAspectFitRect(uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH) {
     RECT r = { 0, 0, static_cast<LONG>(dstW), static_cast<LONG>(dstH) };
@@ -114,8 +122,37 @@ RECT D3D11Renderer::GetVideoViewportRect() const {
     return r;
 }
 
-bool D3D11Renderer::InitializeDevice(bool allowWarpFallback, std::string& outError) {
+bool D3D11Renderer::InitializeDevice(bool allowWarpFallback, std::string& outError, bool forceWarp) {
     std::lock_guard<std::mutex> lock(mutex_);
+    lastFrameNv12_.Reset();
+    lastFrameCpuBgra_.clear();
+    swBgraTex_.Reset();
+    cpuUploadNv12_.Reset();
+    gpuCopyNv12_.Reset();
+    videoProcessor_.Reset();
+    vpEnum_.Reset();
+    swapChain_.Reset();
+    videoContext_.Reset();
+    videoDevice_.Reset();
+    context_.Reset();
+    device_.Reset();
+    caps_ = GpuCapabilities{};
+    vpSrcW_ = 0;
+    vpSrcH_ = 0;
+    vpDstW_ = 0;
+    vpDstH_ = 0;
+    gpuCopyW_ = 0;
+    gpuCopyH_ = 0;
+    cpuUploadW_ = 0;
+    cpuUploadH_ = 0;
+    swBgraW_ = 0;
+    swBgraH_ = 0;
+    lastFrameTexW_ = 0;
+    lastFrameTexH_ = 0;
+    lastFrameVisW_ = 0;
+    lastFrameVisH_ = 0;
+    hasLastFrame_ = false;
+
     const D3D_FEATURE_LEVEL levels[] = {
         D3D_FEATURE_LEVEL_11_1,
         D3D_FEATURE_LEVEL_11_0,
@@ -123,22 +160,25 @@ bool D3D11Renderer::InitializeDevice(bool allowWarpFallback, std::string& outErr
         D3D_FEATURE_LEVEL_10_0
     };
 
-    UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
-    HRESULT hr = D3D11CreateDevice(
-        nullptr,
-        D3D_DRIVER_TYPE_HARDWARE,
-        nullptr,
-        flags,
-        levels,
-        static_cast<UINT>(sizeof(levels) / sizeof(levels[0])),
-        D3D11_SDK_VERSION,
-        device_.ReleaseAndGetAddressOf(),
-        &caps_.featureLevel,
-        context_.ReleaseAndGetAddressOf());
+    HRESULT hr = E_FAIL;
+    if (!forceWarp) {
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        hr = D3D11CreateDevice(
+            nullptr,
+            D3D_DRIVER_TYPE_HARDWARE,
+            nullptr,
+            flags,
+            levels,
+            static_cast<UINT>(sizeof(levels) / sizeof(levels[0])),
+            D3D11_SDK_VERSION,
+            device_.ReleaseAndGetAddressOf(),
+            &caps_.featureLevel,
+            context_.ReleaseAndGetAddressOf());
+    }
 
-    if (FAILED(hr) && allowWarpFallback) {
+    if (FAILED(hr) && (allowWarpFallback || forceWarp)) {
         caps_.isSoftwareWarp = true;
-        flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+        UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
         hr = D3D11CreateDevice(
             nullptr,
             D3D_DRIVER_TYPE_WARP,
@@ -181,7 +221,7 @@ bool D3D11Renderer::InitializeDevice(bool allowWarpFallback, std::string& outErr
         }
     }
 
-    if (SUCCEEDED(device_.As(&videoDevice_)) && SUCCEEDED(context_.As(&videoContext_))) {
+    if (!forceWarp && SUCCEEDED(device_.As(&videoDevice_)) && SUCCEEDED(context_.As(&videoContext_))) {
         caps_.hasVideoDevice = true;
         std::string vpErr;
         if (EnsureVideoProcessorLocked(1920, 1080, 1920, 1080, vpErr)) {
@@ -342,9 +382,145 @@ bool D3D11Renderer::PresentNv12Texture(ID3D11Texture2D* nv12Tex, uint32_t subres
     return PresentNv12TextureLocked(nv12Tex, subresourceIndex, visibleWidth, visibleHeight, outError);
 }
 
+bool D3D11Renderer::PresentNv12CpuSoftwareLocked(const uint8_t* yPlane, uint32_t yPitch,
+                                                 const uint8_t* uvPlane, uint32_t uvPitch,
+                                                 uint32_t visW, uint32_t visH, std::string& outError) {
+    if (!device_ || !context_ || !swapChain_ || !yPlane || !uvPlane || visW == 0 || visH == 0 || swapW_ == 0 || swapH_ == 0) {
+        outError = "Software NV12 presentation not ready";
+        return false;
+    }
+
+    if (videoW_ != visW || videoH_ != visH) {
+        videoW_ = visW;
+        videoH_ = visH;
+        UpdateCachedViewportRectLocked();
+    }
+
+    ConvertNv12Bt709StudioToBgra(yPlane, yPitch, uvPlane, uvPitch, visW, visH, lastFrameCpuBgra_);
+    lastFrameNv12_.Reset();
+    lastFrameTexW_ = 0;
+    lastFrameTexH_ = 0;
+    lastFrameVisW_ = visW;
+    lastFrameVisH_ = visH;
+    hasLastFrame_ = true;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
+    HRESULT hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf()));
+    if (FAILED(hr)) {
+        outError = FormatHr("GetBuffer failed", hr);
+        return false;
+    }
+
+    if (!swBgraTex_ || swBgraW_ != swapW_ || swBgraH_ != swapH_) {
+        swBgraTex_.Reset();
+        swBgraW_ = 0;
+        swBgraH_ = 0;
+        D3D11_TEXTURE2D_DESC sd = {};
+        sd.Width = swapW_;
+        sd.Height = swapH_;
+        sd.MipLevels = 1;
+        sd.ArraySize = 1;
+        sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_STAGING;
+        sd.BindFlags = 0;
+        sd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        hr = device_->CreateTexture2D(&sd, nullptr, swBgraTex_.GetAddressOf());
+        if (FAILED(hr) || !swBgraTex_) {
+            outError = FormatHr("CreateTexture2D software BGRA staging failed", hr);
+            return false;
+        }
+        swBgraW_ = swapW_;
+        swBgraH_ = swapH_;
+    }
+
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    hr = context_->Map(swBgraTex_.Get(), 0, D3D11_MAP_WRITE, 0, &mapped);
+    if (FAILED(hr)) {
+        outError = FormatHr("Map software BGRA staging failed", hr);
+        return false;
+    }
+
+    RECT srcRect = { 0, 0, static_cast<LONG>(visW), static_cast<LONG>(visH) };
+    RECT dstRect = {};
+    if (scaleMode_ == 2) {
+        dstRect = { 0, 0, static_cast<LONG>(swapW_), static_cast<LONG>(swapH_) };
+    } else if (scaleMode_ == 1) {
+        dstRect = ComputeAspectFitRect(visW, visH, swapW_, swapH_);
+    } else {
+        LONG drawW = static_cast<LONG>(visW < swapW_ ? visW : swapW_);
+        LONG drawH = static_cast<LONG>(visH < swapH_ ? visH : swapH_);
+        LONG srcX = (static_cast<LONG>(visW) - drawW) / 2;
+        LONG srcY = (static_cast<LONG>(visH) - drawH) / 2;
+        LONG dstX = (static_cast<LONG>(swapW_) - drawW) / 2;
+        LONG dstY = (static_cast<LONG>(swapH_) - drawH) / 2;
+        srcRect = { srcX, srcY, srcX + drawW, srcY + drawH };
+        dstRect = { dstX, dstY, dstX + drawW, dstY + drawH };
+    }
+
+    const uint32_t dstLeft = dstRect.left > 0 ? static_cast<uint32_t>(dstRect.left) : 0u;
+    const uint32_t dstTop = dstRect.top > 0 ? static_cast<uint32_t>(dstRect.top) : 0u;
+    const uint32_t dstRight = (dstRect.right > 0 && static_cast<uint32_t>(dstRect.right) <= swapW_)
+        ? static_cast<uint32_t>(dstRect.right) : swapW_;
+    const uint32_t dstBottom = (dstRect.bottom > 0 && static_cast<uint32_t>(dstRect.bottom) <= swapH_)
+        ? static_cast<uint32_t>(dstRect.bottom) : swapH_;
+    const uint32_t dstDrawW = dstRight > dstLeft ? (dstRight - dstLeft) : 0u;
+    const uint32_t dstDrawH = dstBottom > dstTop ? (dstBottom - dstTop) : 0u;
+
+    const uint32_t srcLeft = srcRect.left > 0 ? static_cast<uint32_t>(srcRect.left) : 0u;
+    const uint32_t srcTop = srcRect.top > 0 ? static_cast<uint32_t>(srcRect.top) : 0u;
+    const uint32_t srcRight = (srcRect.right > 0 && static_cast<uint32_t>(srcRect.right) <= visW)
+        ? static_cast<uint32_t>(srcRect.right) : visW;
+    const uint32_t srcBottom = (srcRect.bottom > 0 && static_cast<uint32_t>(srcRect.bottom) <= visH)
+        ? static_cast<uint32_t>(srcRect.bottom) : visH;
+    const uint32_t srcDrawW = srcRight > srcLeft ? (srcRight - srcLeft) : visW;
+    const uint32_t srcDrawH = srcBottom > srcTop ? (srcBottom - srcTop) : visH;
+
+    const bool fullCover = (dstLeft == 0u && dstTop == 0u && dstRight == swapW_ && dstBottom == swapH_);
+    const uint32_t bgPixel = 0xFF0A0F17u; // BGRA: {23, 15, 10, 255}
+    uint8_t* dstBase = static_cast<uint8_t*>(mapped.pData);
+    const uint32_t* srcBase = reinterpret_cast<const uint32_t*>(lastFrameCpuBgra_.data());
+
+    if (!fullCover) {
+        for (uint32_t y = 0; y < swapH_; ++y) {
+            uint32_t* row = reinterpret_cast<uint32_t*>(dstBase + static_cast<size_t>(y) * mapped.RowPitch);
+            for (uint32_t x = 0; x < swapW_; ++x) {
+                row[x] = bgPixel;
+            }
+        }
+    }
+
+    if (dstDrawW > 0 && dstDrawH > 0) {
+        for (uint32_t dy = 0; dy < dstDrawH; ++dy) {
+            uint32_t sy = srcTop + static_cast<uint32_t>((static_cast<uint64_t>(dy) * srcDrawH) / dstDrawH);
+            if (sy >= visH) sy = visH - 1u;
+            const uint32_t* srcRow = srcBase + static_cast<size_t>(sy) * visW;
+            uint32_t* dstRow = reinterpret_cast<uint32_t*>(dstBase + static_cast<size_t>(dstTop + dy) * mapped.RowPitch);
+            if (srcDrawW == dstDrawW) {
+                std::memcpy(dstRow + dstLeft, srcRow + srcLeft, static_cast<size_t>(dstDrawW) * 4u);
+            } else {
+                for (uint32_t dx = 0; dx < dstDrawW; ++dx) {
+                    uint32_t sx = srcLeft + static_cast<uint32_t>((static_cast<uint64_t>(dx) * srcDrawW) / dstDrawW);
+                    if (sx >= visW) sx = visW - 1u;
+                    dstRow[dstLeft + dx] = srcRow[sx];
+                }
+            }
+        }
+    }
+
+    context_->Unmap(swBgraTex_.Get(), 0);
+    context_->CopyResource(backBuffer.Get(), swBgraTex_.Get());
+    hr = swapChain_->Present(0, 0);
+    if (FAILED(hr)) {
+        outError = FormatHr("Present failed", hr);
+        return false;
+    }
+    return true;
+}
+
 bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t subresourceIndex,
                                              uint32_t visibleWidth, uint32_t visibleHeight, std::string& outError) {
-    if (!swapChain_ || !nv12Tex || !videoDevice_ || !videoContext_) {
+    if (!swapChain_ || !nv12Tex || !device_ || !context_) {
         outError = "Renderer not ready for NV12 presentation";
         return false;
     }
@@ -359,8 +535,39 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
         UpdateCachedViewportRectLocked();
     }
 
-    if (!EnsureVideoProcessorLocked(srcDesc.Width, srcDesc.Height, swapW_, swapH_, outError)) {
-        return false;
+    std::string vpErr;
+    const bool vpReady = videoDevice_ && videoContext_ &&
+                         EnsureVideoProcessorLocked(srcDesc.Width, srcDesc.Height, swapW_, swapH_, vpErr);
+    if (!vpReady) {
+        D3D11_TEXTURE2D_DESC stDesc = {};
+        stDesc.Width = srcDesc.Width;
+        stDesc.Height = srcDesc.Height;
+        stDesc.MipLevels = 1;
+        stDesc.ArraySize = 1;
+        stDesc.Format = DXGI_FORMAT_NV12;
+        stDesc.SampleDesc.Count = 1;
+        stDesc.Usage = D3D11_USAGE_STAGING;
+        stDesc.BindFlags = 0;
+        stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> nvStaging;
+        HRESULT hrSt = device_->CreateTexture2D(&stDesc, nullptr, nvStaging.GetAddressOf());
+        if (FAILED(hrSt) || !nvStaging) {
+            outError = vpErr.empty() ? FormatHr("CreateTexture2D NV12 staging fallback failed", hrSt) : vpErr;
+            return false;
+        }
+        context_->CopySubresourceRegion(nvStaging.Get(), 0, 0, 0, 0, nv12Tex, subresourceIndex, nullptr);
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        hrSt = context_->Map(nvStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+        if (FAILED(hrSt)) {
+            outError = FormatHr("Map NV12 staging fallback failed", hrSt);
+            return false;
+        }
+        const uint8_t* yPlane = static_cast<const uint8_t*>(mapped.pData);
+        const uint8_t* uvPlane = yPlane + static_cast<size_t>(mapped.RowPitch) * srcDesc.Height;
+        bool okSw = PresentNv12CpuSoftwareLocked(yPlane, mapped.RowPitch, uvPlane, mapped.RowPitch, visW, visH, outError);
+        context_->Unmap(nvStaging.Get(), 0);
+        return okSw;
     }
 
     RECT srcRect = { 0, 0, static_cast<LONG>(visW), static_cast<LONG>(visH) };
@@ -477,6 +684,7 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
     }
     if (lastFrameNv12_) {
         context_->CopySubresourceRegion(lastFrameNv12_.Get(), 0, 0, 0, 0, nv12Tex, subresourceIndex, nullptr);
+        lastFrameCpuBgra_.clear();
         lastFrameVisW_ = visW;
         lastFrameVisH_ = visH;
         hasLastFrame_ = true;
@@ -535,13 +743,23 @@ bool D3D11Renderer::CaptureLastFrameBgra(std::vector<uint8_t>& outBgra, uint32_t
     outW = 0;
     outH = 0;
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!device_ || !context_ || !hasLastFrame_ || !lastFrameNv12_ || lastFrameVisW_ == 0 || lastFrameVisH_ == 0) {
+    if (!device_ || !context_ || !hasLastFrame_ || lastFrameVisW_ == 0 || lastFrameVisH_ == 0) {
         outError = "No decoded remote frame available";
         return false;
     }
 
     const uint32_t w = lastFrameVisW_;
     const uint32_t h = lastFrameVisH_;
+    if (!lastFrameNv12_) {
+        if (lastFrameCpuBgra_.size() == static_cast<size_t>(w) * static_cast<size_t>(h) * 4u) {
+            outBgra = lastFrameCpuBgra_;
+            outW = w;
+            outH = h;
+            return true;
+        }
+        outError = "No decoded remote frame available";
+        return false;
+    }
 
     // Path A: Exact GPU VideoProcessor NV12 -> BGRA blit at native remote resolution (preserves full sharpness, zero overlay)
     if (videoDevice_ && videoContext_) {
@@ -679,6 +897,13 @@ bool D3D11Renderer::PresentNv12CpuBuffer(const uint8_t* nv12Data, uint32_t width
         return false;
     }
 
+    uint32_t srcStride = stride >= width ? stride : width;
+    uint32_t planeH = (surfaceHeight >= height) ? surfaceHeight : height;
+    if (!videoDevice_ || !videoContext_ || !caps_.supportsNv12ToBgra) {
+        const uint8_t* srcUv = nv12Data + static_cast<size_t>(srcStride) * planeH;
+        return PresentNv12CpuSoftwareLocked(nv12Data, srcStride, srcUv, srcStride, width, height, outError);
+    }
+
     uint32_t alignedW = (width + 1u) & ~1u;
     uint32_t alignedH = (height + 1u) & ~1u;
     if (!cpuUploadNv12_ || cpuUploadW_ != alignedW || cpuUploadH_ != alignedH) {
@@ -709,8 +934,6 @@ bool D3D11Renderer::PresentNv12CpuBuffer(const uint8_t* nv12Data, uint32_t width
     HRESULT hr = context_->Map(cpuUploadNv12_.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
     if (FAILED(hr)) { outError = FormatHr("Map NV12 upload failed", hr); return false; }
 
-    uint32_t srcStride = stride >= width ? stride : width;
-    uint32_t planeH = (surfaceHeight >= height) ? surfaceHeight : height;
     uint8_t* dst = static_cast<uint8_t*>(mapped.pData);
     for (uint32_t row = 0; row < height; ++row) {
         std::memcpy(dst + static_cast<size_t>(row) * mapped.RowPitch, nv12Data + static_cast<size_t>(row) * srcStride, width);

@@ -31,7 +31,7 @@ public:
     D3D11Renderer() = default;
     ~D3D11Renderer();
 
-    bool InitializeDevice(bool allowWarpFallback, std::string& outError);
+    bool InitializeDevice(bool allowWarpFallback, std::string& outError, bool forceWarp = false);
     bool AttachToHwnd(HWND targetHwnd, uint32_t width, uint32_t height, std::string& outError);
     bool ResizeSwapChain(uint32_t width, uint32_t height, std::string& outError);
     bool EnsureVideoProcessor(uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH, std::string& outError);
@@ -63,6 +63,9 @@ private:
     bool EnsureVideoProcessorLocked(uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH, std::string& outError);
     bool PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t subresourceIndex,
                                   uint32_t visibleWidth, uint32_t visibleHeight, std::string& outError);
+    bool PresentNv12CpuSoftwareLocked(const uint8_t* yPlane, uint32_t yPitch,
+                                      const uint8_t* uvPlane, uint32_t uvPitch,
+                                      uint32_t visW, uint32_t visH, std::string& outError);
 
     mutable std::mutex mutex_;
     std::atomic<LONG> cachedVpLeft_{ 0 };
@@ -83,7 +86,11 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> cpuUploadNv12_;
     uint32_t cpuUploadW_ = 0;
     uint32_t cpuUploadH_ = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> swBgraTex_;
+    uint32_t swBgraW_ = 0;
+    uint32_t swBgraH_ = 0;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> lastFrameNv12_;
+    std::vector<uint8_t> lastFrameCpuBgra_;
     uint32_t lastFrameTexW_ = 0;
     uint32_t lastFrameTexH_ = 0;
     uint32_t lastFrameVisW_ = 0;
