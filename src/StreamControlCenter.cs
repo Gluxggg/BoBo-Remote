@@ -52,6 +52,7 @@ namespace DualRemote
         internal ControlResolutionMode ResolutionMode = ControlResolutionMode.FollowHost;
 
         internal int BitrateKbps = 14000;
+        internal int CustomBitrateKbps = 50000;
         internal bool AutoBitrate = true;
         internal ControlQualityTier QualityTier = ControlQualityTier.Auto;
         internal int Fps = 60;
@@ -77,7 +78,7 @@ namespace DualRemote
         internal bool AutoRemotePrivacyOnConnect = false;
         internal bool LocalPrivacyActive = false;
 
-        internal bool SendSystemShortcuts = false;
+        internal bool SendSystemShortcuts = true;
         internal ControlMouseMode MouseMode = ControlMouseMode.Free;
         internal bool MicEnabled = false;
 
@@ -119,6 +120,8 @@ namespace DualRemote
         internal Action<int[]> OnSendRemoteKeys;
         internal Action OnSendClipboardText;
         internal Action OnCaptureScreenshot;
+        internal Action OnRemoteRegionScreenshot;
+        internal Action OnLockRemoteScreen;
         internal Action OnRestoreMainWindow;
 
         internal Action<bool> OnToggleNetworkStats;
@@ -165,7 +168,7 @@ namespace DualRemote
         internal static ControlQualityTier InferQualityTier(bool autoBitrate, int bitrateKbps, int width, int height, int fps)
         {
             if (autoBitrate) return ControlQualityTier.Auto;
-            if (bitrateKbps == ComputeTierBitrateKbps(ControlQualityTier.Original, width, height, fps) || bitrateKbps >= 28000)
+            if (bitrateKbps == ComputeTierBitrateKbps(ControlQualityTier.Original, width, height, fps))
                 return ControlQualityTier.Original;
             if (bitrateKbps == ComputeTierBitrateKbps(ControlQualityTier.UltraHd, width, height, fps) || bitrateKbps == 14000)
                 return ControlQualityTier.UltraHd;
@@ -221,6 +224,7 @@ namespace DualRemote
         internal Action OnClick;
         internal Func<List<CcMenuItem>> SubmenuBuilder;
         internal bool IsVolumeSliderSubmenu;
+        internal bool IsBitrateSliderSubmenu;
     }
 
     /// <summary>
@@ -281,18 +285,22 @@ namespace DualRemote
         {
             if (closed) return;
             CloseFromLevel(parentLevel + 1);
-            if (item == null || (!item.IsVolumeSliderSubmenu && item.SubmenuBuilder == null)) return;
+            if (item == null || (!item.IsVolumeSliderSubmenu && !item.IsBitrateSliderSubmenu && item.SubmenuBuilder == null)) return;
 
             UuMenuPopupForm sub;
             if (item.IsVolumeSliderSubmenu)
             {
-                sub = new UuMenuPopupForm(this, parentLevel + 1, null, true, model);
+                sub = new UuMenuPopupForm(this, parentLevel + 1, null, true, false, model);
+            }
+            else if (item.IsBitrateSliderSubmenu)
+            {
+                sub = new UuMenuPopupForm(this, parentLevel + 1, null, false, true, model);
             }
             else
             {
                 List<CcMenuItem> items = item.SubmenuBuilder();
                 if (items == null || items.Count == 0) return;
-                sub = new UuMenuPopupForm(this, parentLevel + 1, items, false, model);
+                sub = new UuMenuPopupForm(this, parentLevel + 1, items, false, false, model);
             }
 
             Screen scr = Screen.FromRectangle(itemScreenRect);
@@ -390,10 +398,13 @@ namespace DualRemote
             list.Add(new CcMenuItem { IsSeparator = true });
 
             // 3. 画质
+            int activeMbps = Math.Max(1, (int)Math.Round(m.BitrateKbps / 1000.0));
+            string qualityTag = m.AutoBitrate ? "自动" : ((m.QualityTier == ControlQualityTier.Custom ? "自定义 " : "") + activeMbps + "M");
             list.Add(new CcMenuItem
             {
                 Icon = CcIcon.Quality,
                 Text = "画质",
+                Shortcut = qualityTag,
                 SubmenuBuilder = delegate { return BuildQualitySubmenu(m); }
             });
 
@@ -652,30 +663,14 @@ namespace DualRemote
                     else if (m.OnSelectBitrate != null) m.OnSelectBitrate(hdKbps, false);
                 }
             });
+            int curCustomMbps = Math.Max(1, Math.Min(200, (int)Math.Round(
+                (activeTier == ControlQualityTier.Custom ? m.BitrateKbps : (m.CustomBitrateKbps > 0 ? m.CustomBitrateKbps : 50000)) / 1000.0)));
             items.Add(new CcMenuItem
             {
-                Text = "自定义",
+                Text = activeTier == ControlQualityTier.Custom ? ("自定义码率 (" + curCustomMbps + "M)") : "自定义码率",
+                Subtitle = "1 – 200 Mbps 自由拖动与快捷选择",
                 RadioSelected = !m.AutoBitrate && activeTier == ControlQualityTier.Custom,
-                SubmenuBuilder = delegate
-                {
-                    var custom = new List<CcMenuItem>();
-                    int[] rates = new[] { 80000, 65000, 50000, 36000, 22000, 18000, 12000, 6000, 4000 };
-                    foreach (int kbps in rates)
-                    {
-                        int cap = kbps;
-                        custom.Add(new CcMenuItem
-                        {
-                            Text = (cap / 1000) + " Mbps" + (cap >= 36000 ? " (高刷原画)" : (cap <= 6000 ? " (弱网抗卡顿)" : "")),
-                            RadioSelected = !m.AutoBitrate && activeTier == ControlQualityTier.Custom && m.BitrateKbps == cap,
-                            OnClick = delegate
-                            {
-                                if (m.OnSelectQualityTier != null) m.OnSelectQualityTier(ControlQualityTier.Custom, cap);
-                                else if (m.OnSelectBitrate != null) m.OnSelectBitrate(cap, false);
-                            }
-                        });
-                    }
-                    return custom;
-                }
+                IsBitrateSliderSubmenu = true
             });
 
             items.Add(new CcMenuItem { IsSeparator = true });
@@ -955,9 +950,24 @@ namespace DualRemote
                 Icon = CcIcon.Lock,
                 Text = "立即锁定被控端屏幕",
                 Shortcut = "Win+L",
-                OnClick = delegate { if (m.OnSendRemoteKeys != null) m.OnSendRemoteKeys(new[] { 0x11, 0x12, 0x10, 0x78 }); }
+                OnClick = delegate
+                {
+                    if (m.OnLockRemoteScreen != null) m.OnLockRemoteScreen();
+                    else if (m.OnSendRemoteKeys != null) m.OnSendRemoteKeys(new[] { 0x5B, 0x4C });
+                }
             });
             items.Add(new CcMenuItem { IsSeparator = true });
+            items.Add(new CcMenuItem
+            {
+                Icon = CcIcon.Screenshot,
+                Text = "远端区域截图",
+                Shortcut = "Win+Shift+S",
+                OnClick = delegate
+                {
+                    if (m.OnRemoteRegionScreenshot != null) m.OnRemoteRegionScreenshot();
+                    else if (m.OnSendRemoteKeys != null) m.OnSendRemoteKeys(new[] { 0x5B, 0xA0, 0x53 });
+                }
+            });
             items.Add(new CcMenuItem
             {
                 Icon = CcIcon.Clipboard,
@@ -967,7 +977,7 @@ namespace DualRemote
             items.Add(new CcMenuItem
             {
                 Icon = CcIcon.Screenshot,
-                Text = "截屏保存当前画面",
+                Text = "截屏保存当前画面（存至本机）",
                 OnClick = delegate { if (m.OnCaptureScreenshot != null) m.OnCaptureScreenshot(); }
             });
             items.Add(new CcMenuItem { IsSeparator = true });
@@ -1018,7 +1028,7 @@ namespace DualRemote
                 dlg.StartPosition = FormStartPosition.CenterScreen;
                 dlg.TopMost = true;
                 dlg.BackColor = Theme.Paper;
-                dlg.ClientSize = new Size(460, 360);
+                dlg.ClientSize = new Size(490, 418);
                 dlg.Font = new Font("Microsoft YaHei UI", 9.5f);
 
                 var layout = new TableLayoutPanel
@@ -1026,7 +1036,7 @@ namespace DualRemote
                     Dock = DockStyle.Fill,
                     Padding = new Padding(22, 18, 22, 18),
                     ColumnCount = 2,
-                    RowCount = 10
+                    RowCount = 12
                 };
                 layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55f));
                 layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45f));
@@ -1050,8 +1060,10 @@ namespace DualRemote
                     { "切换小窗置顶模式", "Ctrl + Alt + U" },
                     { "全屏状态隐藏 / 显示悬浮球", "Ctrl + Alt + G" },
                     { "切换下一个远程屏幕", "Ctrl + Alt + →" },
+                    { "开关三行性能监测浮层 (OSD)", "Ctrl + Alt + Shift + S" },
                     { "强制释放鼠标并展开控制中心", "Ctrl + Alt + Shift + B" },
                     { "立即断开并退出远控", "Ctrl + Alt + Shift + Q" },
+                    { "转发远端截屏与系统热键", "Win+Shift+S / PrtScn / Ctrl+Alt+A" },
                     { "开启 / 退出本机防窥壁纸", "Ctrl + Alt + Shift + P" }
                 };
 
@@ -1157,6 +1169,7 @@ namespace DualRemote
         internal readonly int Level;
         private readonly List<CcMenuItem> items;
         private readonly bool volumeSliderMode;
+        private readonly bool bitrateSliderMode;
         private readonly StreamControlCenterModel model;
         private readonly float dpiScale;
 
@@ -1174,19 +1187,30 @@ namespace DualRemote
         private Rectangle speakerRect;
         private Rectangle sliderTrackRect;
         private readonly UiTransition volumePosition;
+        private readonly UiTransition bitratePosition;
         private readonly UiTransition sliderEmphasis;
         private readonly UiTransition speakerHoverTransition;
+        private static readonly int[] BitratePresetsMbps = new[] { 20, 50, 80, 120, 160, 200 };
+        private readonly Rectangle[] presetRects = new Rectangle[6];
+        private int hoveredPresetIndex = -1;
+        private int pendingCustomMbps = 50;
         private bool speakerHovered;
         private bool draggingSlider;
         private int sliderDragOffset;
         private int lastNonZeroVolume = 80;
 
         internal UuMenuPopupForm(UuControlCenterSession session, int level, List<CcMenuItem> items, bool volumeSliderMode, StreamControlCenterModel model)
+            : this(session, level, items, volumeSliderMode, false, model)
+        {
+        }
+
+        internal UuMenuPopupForm(UuControlCenterSession session, int level, List<CcMenuItem> items, bool volumeSliderMode, bool bitrateSliderMode, StreamControlCenterModel model)
         {
             this.session = session;
             this.Level = level;
             this.items = items ?? new List<CcMenuItem>();
             this.volumeSliderMode = volumeSliderMode;
+            this.bitrateSliderMode = bitrateSliderMode;
             this.model = model ?? new StreamControlCenterModel();
             entranceOpacity = new UiTransition(this, 1f, delegate
             {
@@ -1201,6 +1225,15 @@ namespace DualRemote
                 volumePosition = new UiTransition(this, EffectiveVolume / 100f);
                 sliderEmphasis = new UiTransition(this);
                 speakerHoverTransition = new UiTransition(this);
+            }
+            else if (bitrateSliderMode)
+            {
+                int srcKbps = !this.model.AutoBitrate && this.model.QualityTier == ControlQualityTier.Custom && this.model.BitrateKbps > 0
+                    ? this.model.BitrateKbps
+                    : (this.model.CustomBitrateKbps > 0 ? this.model.CustomBitrateKbps : Math.Max(20000, this.model.BitrateKbps));
+                pendingCustomMbps = Math.Max(1, Math.Min(200, (int)Math.Round(srcKbps / 1000.0)));
+                bitratePosition = new UiTransition(this, (pendingCustomMbps - 1) / 199f);
+                sliderEmphasis = new UiTransition(this);
             }
 
             dpiScale = ResolveScale();
@@ -1218,10 +1251,10 @@ namespace DualRemote
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
-            if (UiTransition.AreAnimationsEnabled() && Left > -2000 && Top > -2000)
+            if (Level == 0 && UiTransition.AreAnimationsEnabled() && Left > -2000 && Top > -2000)
             {
-                Opacity = 0.08;
-                entranceOpacity.RestartFrom(0.08f, 1f, 115, UiEase.EaseOutQuint);
+                Opacity = 0.86;
+                entranceOpacity.RestartFrom(0.86f, 1f, 55, UiEase.EaseOutQuint);
             }
             else
             {
@@ -1310,6 +1343,19 @@ namespace DualRemote
                 sliderTrackRect = new Rectangle(S(96), S(24), S(164), S(6));
                 return;
             }
+            if (bitrateSliderMode)
+            {
+                Size = new Size(S(344), S(104));
+                sliderTrackRect = new Rectangle(S(18), S(47), S(308), S(6));
+                int gap = S(6);
+                int left = S(16);
+                int chipW = (Width - left * 2 - gap * 5) / 6;
+                for (int i = 0; i < BitratePresetsMbps.Length; i++)
+                {
+                    presetRects[i] = new Rectangle(left + i * (chipW + gap), S(68), chipW, S(24));
+                }
+                return;
+            }
 
             int padY = S(8);
             int padX = S(6);
@@ -1373,8 +1419,10 @@ namespace DualRemote
 
         private int TextRightReserve(CcMenuItem item, int index)
         {
-            if (shortcutWidths[index] > 0) return S(12) + shortcutWidths[index] + S(10);
-            return item.SubmenuBuilder != null || item.IsVolumeSliderSubmenu ? S(26) : S(12);
+            bool hasSub = item.SubmenuBuilder != null || item.IsVolumeSliderSubmenu || item.IsBitrateSliderSubmenu;
+            if (shortcutWidths[index] > 0)
+                return S(12) + shortcutWidths[index] + (hasSub ? S(24) : S(10));
+            return hasSub ? S(26) : S(12);
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
@@ -1386,6 +1434,12 @@ namespace DualRemote
                 UpdateSliderHover(e.Location);
                 return;
             }
+            if (bitrateSliderMode)
+            {
+                if (draggingSlider) UpdatePendingBitrateFromX(e.X - sliderDragOffset, false);
+                UpdateBitrateSliderHover(e.Location);
+                return;
+            }
 
             int hit = HitTest(e.Location);
             if (hit != hoveredIndex)
@@ -1395,7 +1449,7 @@ namespace DualRemote
                 if (hit >= 0 && hit < items.Count)
                 {
                     CcMenuItem it = items[hit];
-                    if (it.IsVolumeSliderSubmenu || it.SubmenuBuilder != null)
+                    if (it.IsVolumeSliderSubmenu || it.IsBitrateSliderSubmenu || it.SubmenuBuilder != null)
                     {
                         if (session != null && openSubmenuIndex != hit)
                         {
@@ -1422,6 +1476,8 @@ namespace DualRemote
             base.OnMouseLeave(e);
             if (volumeSliderMode)
                 UpdateSliderHover(new Point(-1, -1));
+            else if (bitrateSliderMode)
+                UpdateBitrateSliderHover(new Point(-1, -1));
             else if (openSubmenuIndex < 0)
             {
                 hoveredIndex = -1;
@@ -1484,13 +1540,35 @@ namespace DualRemote
                 }
                 return;
             }
+            if (bitrateSliderMode)
+            {
+                for (int i = 0; i < presetRects.Length; i++)
+                {
+                    if (presetRects[i].Contains(e.Location))
+                    {
+                        CommitCustomBitrate(BitratePresetsMbps[i], true);
+                        return;
+                    }
+                }
+                if (IsOverSlider(e.Location))
+                {
+                    bool thumbHit = Math.Abs(e.X - SliderThumbX(bitratePosition.Value)) <= S(10);
+                    if (thumbHit) bitratePosition.MoveTo(bitratePosition.Value, 0);
+                    sliderDragOffset = thumbHit ? e.X - SliderThumbX(bitratePosition.Value) : 0;
+                    draggingSlider = true;
+                    Capture = true;
+                    UpdateBitrateSliderHover(e.Location);
+                    if (!thumbHit) UpdatePendingBitrateFromX(e.X, true);
+                }
+                return;
+            }
 
             int hit = HitTest(e.Location);
             if (hit < 0 || hit >= items.Count) return;
             CcMenuItem it = items[hit];
             if (it.IsSeparator || it.IsHeader || !it.Enabled) return;
 
-            if (it.IsVolumeSliderSubmenu || it.SubmenuBuilder != null)
+            if (it.IsVolumeSliderSubmenu || it.IsBitrateSliderSubmenu || it.SubmenuBuilder != null)
             {
                 if (session != null)
                 {
@@ -1514,7 +1592,25 @@ namespace DualRemote
             if (!draggingSlider || e.Button != MouseButtons.Left) return;
             draggingSlider = false;
             Capture = false;
-            UpdateSliderHover(e.Location);
+            if (bitrateSliderMode)
+            {
+                UpdateBitrateSliderHover(e.Location);
+                CommitCustomBitrate(pendingCustomMbps, true);
+            }
+            else
+            {
+                UpdateSliderHover(e.Location);
+            }
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            if (bitrateSliderMode)
+            {
+                int delta = e.Delta >= 0 ? 5 : -5;
+                CommitCustomBitrate(pendingCustomMbps + delta, true);
+            }
         }
 
         protected override void OnMouseCaptureChanged(EventArgs e)
@@ -1522,7 +1618,16 @@ namespace DualRemote
             base.OnMouseCaptureChanged(e);
             if (!draggingSlider || Capture) return;
             draggingSlider = false;
-            UpdateSliderHover(IsHandleCreated ? PointToClient(Cursor.Position) : new Point(-1, -1));
+            Point pt = IsHandleCreated ? PointToClient(Cursor.Position) : new Point(-1, -1);
+            if (bitrateSliderMode)
+            {
+                UpdateBitrateSliderHover(pt);
+                CommitCustomBitrate(pendingCustomMbps, true);
+            }
+            else
+            {
+                UpdateSliderHover(pt);
+            }
         }
 
         private bool IsOverSlider(Point p)
@@ -1541,6 +1646,23 @@ namespace DualRemote
                 speakerHovered = spHot;
                 speakerHoverTransition.AnimateTo(spHot ? 1f : 0f, 110, UiEase.EaseOutExpo);
             }
+        }
+
+        private void UpdateBitrateSliderHover(Point point)
+        {
+            bool sliderHot = draggingSlider || IsOverSlider(point);
+            int presetHit = -1;
+            if (!draggingSlider)
+            {
+                for (int i = 0; i < presetRects.Length; i++)
+                {
+                    if (presetRects[i].Contains(point)) { presetHit = i; break; }
+                }
+            }
+            hoveredPresetIndex = presetHit;
+            Cursor = (sliderHot || presetHit >= 0) ? Cursors.Hand : Cursors.Default;
+            sliderEmphasis.MoveTo(sliderHot ? 1f : 0f, 115);
+            Invalidate();
         }
 
         private int EffectiveVolume
@@ -1572,6 +1694,30 @@ namespace DualRemote
             Invalidate();
         }
 
+        private void UpdatePendingBitrateFromX(int x, bool animate)
+        {
+            float ratio = Math.Max(0f, Math.Min(1f, (float)(x - sliderTrackRect.Left) / Math.Max(1, sliderTrackRect.Width)));
+            int mbps = 1 + (int)Math.Round(ratio * 199f);
+            pendingCustomMbps = Math.Max(1, Math.Min(200, mbps));
+            if (bitratePosition != null) bitratePosition.MoveTo((pendingCustomMbps - 1) / 199f, animate ? 110 : 0);
+            Invalidate();
+        }
+
+        private void CommitCustomBitrate(int mbps, bool animate)
+        {
+            int clampedMbps = Math.Max(1, Math.Min(200, mbps));
+            pendingCustomMbps = clampedMbps;
+            if (bitratePosition != null) bitratePosition.MoveTo((clampedMbps - 1) / 199f, animate ? 130 : 0);
+            int kbps = clampedMbps * 1000;
+            model.QualityTier = ControlQualityTier.Custom;
+            model.AutoBitrate = false;
+            model.BitrateKbps = kbps;
+            model.CustomBitrateKbps = kbps;
+            if (model.OnSelectQualityTier != null) model.OnSelectQualityTier(ControlQualityTier.Custom, kbps);
+            else if (model.OnSelectBitrate != null) model.OnSelectBitrate(kbps, false);
+            Invalidate();
+        }
+
         private int HitTest(Point pt)
         {
             for (int i = 0; i < itemRects.Length; i++)
@@ -1594,6 +1740,11 @@ namespace DualRemote
             if (volumeSliderMode)
             {
                 PaintVolumeSlider(g);
+                return;
+            }
+            if (bitrateSliderMode)
+            {
+                PaintBitrateSlider(g);
                 return;
             }
 
@@ -1664,13 +1815,15 @@ namespace DualRemote
                     TextRenderer.DrawText(g, item.Subtitle, smallFont, subtitle, Theme.Muted, SubtitleText);
                 }
 
+                bool hasSub = item.SubmenuBuilder != null || item.IsVolumeSliderSubmenu || item.IsBitrateSliderSubmenu;
                 if (shortcutWidths[i] > 0)
                 {
                     int width = shortcutWidths[i];
-                    var shortcut = new Rectangle(row.Right - S(12) - width, row.Top, width, titleHeight);
+                    int rightEdge = hasSub ? (row.Right - S(26)) : (row.Right - S(12));
+                    var shortcut = new Rectangle(rightEdge - width, row.Top, width, titleHeight);
                     TextRenderer.DrawText(g, item.Shortcut, smallFont, shortcut, Theme.Muted, MenuText | TextFormatFlags.Right);
                 }
-                else if (item.SubmenuBuilder != null || item.IsVolumeSliderSubmenu)
+                if (hasSub)
                 {
                     int chevronSize = S(13);
                     var chevron = new RectangleF(row.Right - S(14) - chevronSize / 2f,
@@ -1726,6 +1879,60 @@ namespace DualRemote
                 var thumb = new RectangleF(thumbX - radius, thumbY - radius, radius * 2f, radius * 2f);
                 g.FillEllipse(fill, thumb);
                 g.DrawEllipse(ring, thumb);
+            }
+        }
+
+        private void PaintBitrateSlider(Graphics g)
+        {
+            int iconSize = S(16);
+            var iconRect = new RectangleF(S(16), S(14), iconSize, iconSize);
+            Theme.DrawGlyph(g, Theme.Glyph.Sliders, iconRect, Theme.Accent);
+            TextRenderer.DrawText(g, "自定义码率", Theme.GetFont(Theme.TextSize.Label),
+                new Rectangle(S(38), S(8), S(168), S(28)), Theme.Ink, MenuText);
+
+            var badgeRect = new Rectangle(Width - S(94), S(11), S(78), S(22));
+            Theme.Surface(g, badgeRect, S(6), Theme.AccentLight, Theme.AccentBorder, 1f);
+            TextRenderer.DrawText(g, pendingCustomMbps + " Mbps", Theme.GetFont(Theme.TextSize.LabelBold),
+                badgeRect, Theme.Accent, SingleLineText | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+
+            Theme.Surface(g, sliderTrackRect, sliderTrackRect.Height / 2f, Theme.StrokeStrong, Color.Transparent);
+            int thumbX = SliderThumbX(bitratePosition != null ? bitratePosition.Value : 0f);
+            int fillWidth = thumbX - sliderTrackRect.Left;
+            if (fillWidth > 0)
+            {
+                var fill = new Rectangle(sliderTrackRect.Left, sliderTrackRect.Top, fillWidth, sliderTrackRect.Height);
+                Theme.Surface(g, fill, fill.Height / 2f, Theme.Accent, Color.Transparent);
+            }
+
+            float thumbY = sliderTrackRect.Top + sliderTrackRect.Height / 2f;
+            float emphasis = sliderEmphasis != null ? sliderEmphasis.Value : 0f;
+            float radius = (7.2f + emphasis * 0.8f) * dpiScale;
+            if (emphasis > 0f)
+            {
+                float halo = radius + 2.6f * dpiScale;
+                using (var brush = new SolidBrush(Color.FromArgb((int)Math.Round(42f * emphasis), Theme.Accent)))
+                    g.FillEllipse(brush, thumbX - halo, thumbY - halo, halo * 2f, halo * 2f);
+            }
+            using (var fill = new SolidBrush(Theme.Paper))
+            using (var ring = new Pen(draggingSlider ? Theme.AccentPressed : Theme.Accent, 1.7f * dpiScale))
+            {
+                var thumb = new RectangleF(thumbX - radius, thumbY - radius, radius * 2f, radius * 2f);
+                g.FillEllipse(fill, thumb);
+                g.DrawEllipse(ring, thumb);
+            }
+
+            Font chipFont = Theme.GetFont(Theme.TextSize.Small);
+            for (int i = 0; i < BitratePresetsMbps.Length && i < presetRects.Length; i++)
+            {
+                int mbps = BitratePresetsMbps[i];
+                bool selected = pendingCustomMbps == mbps;
+                bool hot = hoveredPresetIndex == i;
+                Color bg = selected ? Theme.AccentLight : (hot ? Theme.SurfaceSubtle : Theme.Paper);
+                Color border = selected ? Theme.AccentBorder : Theme.Stroke;
+                Color fg = selected ? Theme.Accent : Theme.BodyInk;
+                Theme.Surface(g, presetRects[i], S(6), bg, border, 1f);
+                TextRenderer.DrawText(g, mbps + "M", chipFont, presetRects[i], fg,
+                    SingleLineText | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
         }
 

@@ -100,7 +100,9 @@ namespace DualRemote
         private int trackedPid;
         private bool freeMouseGuardEnabled = true;
         private bool hotkeyRegistered;
+        private bool sessionConnected;
         private bool hiddenAtEdge;
+        private bool wasEdgeHiddenOnMouseDown;
         private bool hovered;
         private bool pressed;
         private bool userHiddenBySetting;
@@ -128,6 +130,7 @@ namespace DualRemote
         private readonly Timer edgeHideTimer = new Timer();
         private readonly Timer processWatchTimer = new Timer();
         private readonly Timer freeMouseTimer = new Timer();
+        private readonly Timer proximityTimer = new Timer();
 
         internal StreamToolbarOverlay(
             int streamPid,
@@ -167,11 +170,12 @@ namespace DualRemote
             Cursor = Cursors.Hand;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
 
-            edgeHideTimer.Interval = 2200;
+            edgeHideTimer.Interval = 1800;
             edgeHideTimer.Tick += delegate
             {
                 edgeHideTimer.Stop();
-                if (!menuOpen && !dragging && !Bounds.Contains(Cursor.Position))
+                edgeHideTimer.Interval = 1800;
+                if (sessionConnected && !menuOpen && !dragging && !Bounds.Contains(Cursor.Position))
                 {
                     SetEdgeHidden(true);
                 }
@@ -204,6 +208,28 @@ namespace DualRemote
 
             freeMouseTimer.Interval = 180;
             freeMouseTimer.Tick += delegate { EnforceFreeMouseIfNeeded(); };
+
+            proximityTimer.Interval = 50;
+            proximityTimer.Tick += delegate
+            {
+                if (IsDisposed || !Visible || userHiddenBySetting || dragging || menuOpen) return;
+                Point cur = Cursor.Position;
+                if (hiddenAtEdge)
+                {
+                    float s = Theme.GetDpiScale(this);
+                    Rectangle wakeRect = Rectangle.Inflate(Bounds, (int)Math.Round(18 * s), (int)Math.Round(12 * s));
+                    if (wakeRect.Contains(cur))
+                    {
+                        Engines.ReleaseCursorClip();
+                        SetEdgeHidden(false);
+                        edgeHideTimer.Stop();
+                    }
+                }
+                else if (sessionConnected && !Bounds.Contains(cur) && !edgeHideTimer.Enabled)
+                {
+                    edgeHideTimer.Start();
+                }
+            };
 
             quickRightMenu.Font = Theme.GetFont(Theme.TextSize.Body);
             quickRightMenu.ShowImageMargin = false;
@@ -286,7 +312,8 @@ namespace DualRemote
         internal void StartWatching()
         {
             if (IsDisposed) return;
-            ApplyDockedGeometry();
+            hiddenAtEdge = false;
+            ApplyDockedGeometry(false);
             if (!Visible && !userHiddenBySetting)
             {
                 if (ownerStreamForm != null && !ownerStreamForm.IsDisposed && ownerStreamForm.IsHandleCreated)
@@ -296,9 +323,35 @@ namespace DualRemote
             }
             if (Visible) EnsureTopMostNoActivate();
             edgeHideTimer.Stop();
-            edgeHideTimer.Start();
+            if (sessionConnected) edgeHideTimer.Start();
             processWatchTimer.Start();
             freeMouseTimer.Start();
+            proximityTimer.Start();
+        }
+
+        internal void NotifyStreamConnected()
+        {
+            sessionConnected = true;
+            if (IsDisposed) return;
+            freeMouseGuardEnabled = getFreeMouseActive == null || getFreeMouseActive();
+            hiddenAtEdge = false;
+            ApplyDockedGeometry(false);
+            if (!Visible && !userHiddenBySetting)
+            {
+                if (ownerStreamForm != null && !ownerStreamForm.IsDisposed && ownerStreamForm.IsHandleCreated)
+                    Show(ownerStreamForm);
+                else
+                    Show();
+            }
+            if (Visible)
+            {
+                EnsureTopMostNoActivate();
+                Invalidate();
+            }
+            edgeHideTimer.Stop();
+            edgeHideTimer.Interval = 3200;
+            edgeHideTimer.Start();
+            proximityTimer.Start();
         }
 
         internal void UpdateSession(int newPid)
@@ -311,6 +364,7 @@ namespace DualRemote
             Invalidate();
             processWatchTimer.Start();
             freeMouseTimer.Start();
+            proximityTimer.Start();
         }
 
         internal void PauseWatchingForRestart()
@@ -400,6 +454,7 @@ namespace DualRemote
             edgeHideTimer.Stop();
             processWatchTimer.Stop();
             freeMouseTimer.Stop();
+            proximityTimer.Stop();
             Engines.ReleaseCursorClip();
             if (!IsDisposed)
             {
@@ -413,10 +468,12 @@ namespace DualRemote
             edgeHideTimer.Stop();
             processWatchTimer.Stop();
             freeMouseTimer.Stop();
+            proximityTimer.Stop();
             Engines.ReleaseCursorClip();
             edgeHideTimer.Dispose();
             processWatchTimer.Dispose();
             freeMouseTimer.Dispose();
+            proximityTimer.Dispose();
             quickRightMenu.Dispose();
             if (Region != null)
             {
@@ -431,7 +488,7 @@ namespace DualRemote
             }
         }
 
-        private void EnsureTopMostNoActivate()
+        internal void EnsureTopMostNoActivate()
         {
             if (IsDisposed || !IsHandleCreated) return;
             try { SetWindowPos(Handle, HwndTopMost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate); }
@@ -603,7 +660,7 @@ namespace DualRemote
                 animTargetBounds = r;
                 animStartOpacity = Opacity;
                 animTargetOpacity = nextOpacity;
-                dockAnim.RestartFrom(0f, 1f, 185, UiEase.EaseOutQuint);
+                dockAnim.RestartFrom(0f, 1f, 115, UiEase.EaseOutQuint);
                 return;
             }
             dockAnim.SnapTo(1f);
@@ -818,6 +875,7 @@ namespace DualRemote
             dockAnim.SnapTo(1f);
             dragging = true;
             dragMoved = false;
+            wasEdgeHiddenOnMouseDown = hiddenAtEdge;
             pressed = true;
             pressTransition.AnimateTo(1f, 55, UiEase.EaseOutQuint);
             dragStartCursor = Cursor.Position;
@@ -837,7 +895,9 @@ namespace DualRemote
             Point cur = Cursor.Position;
             int dx = cur.X - dragStartCursor.X;
             int dy = cur.Y - dragStartCursor.Y;
-            if (!dragMoved && (Math.Abs(dx) >= 5 || Math.Abs(dy) >= 5))
+            float s = Theme.GetDpiScale(this);
+            int threshold = Math.Max(7, (int)Math.Round((wasEdgeHiddenOnMouseDown ? 12 : 8) * s));
+            if (!dragMoved && (Math.Abs(dx) >= threshold || Math.Abs(dy) >= threshold))
             {
                 dragMoved = true;
                 CloseControlCenter();
@@ -862,6 +922,7 @@ namespace DualRemote
             bool moved = dragMoved;
             dragging = false;
             dragMoved = false;
+            wasEdgeHiddenOnMouseDown = false;
             Capture = false;
 
             if (moved)
@@ -889,6 +950,7 @@ namespace DualRemote
             {
                 dragging = false;
                 dragMoved = false;
+                wasEdgeHiddenOnMouseDown = false;
                 edgeHideTimer.Stop();
                 edgeHideTimer.Start();
             }

@@ -13,6 +13,9 @@ namespace DualRemote
     /// </summary>
     internal static class SelfTest
     {
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
         private static int _failures;
         private static StringBuilder _report;
 
@@ -643,6 +646,7 @@ namespace DualRemote
             RunV761SecurityAndTransportIsolationSelfTests();
             RunV762LockScreenAndSecuritySelfTests();
             RunHighRefreshUltraQualitySelfTests();
+            RunV768BitrateShortcutAndDisconnectSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -2494,7 +2498,7 @@ namespace DualRemote
 
             // 3. 225ms high-RTT P-frame multi-shard loss NACK recovery & 36-frame cache without awaitingKeyframe wipe
             bool cacheConstOk = BoBoUdpRetransmitCache.MaxCachedFrames == 36 &&
-                BoBoUdpRetransmitCache.MaxCachedBytes == 4 * 1024 * 1024;
+                BoBoUdpRetransmitCache.MaxCachedBytes >= 4 * 1024 * 1024;
             var cache = new BoBoUdpRetransmitCache();
             var asm = new BoBoUdpVideoAssembler { NackEnabled = true };
             var ready = new List<BoBoReassembledVideoFrame>();
@@ -3044,6 +3048,113 @@ namespace DualRemote
             Check("80 Mbps 高刷原画线速总预算分流：编码目标 >=55 Mbps 且 Pacer 排水留足余量",
                 enc80 >= 55000 && wire80 == 75000 && grp80 == 8 && estOut80 <= wire80 * margin80,
                 "enc=" + enc80 + " wire=" + wire80 + " grp=" + grp80 + " estOut=" + Math.Round(estOut80, 0));
+        }
+
+        private static void RunV768BitrateShortcutAndDisconnectSelfTests()
+        {
+            Log("");
+            Log("—— 200M 自定义码率、远控截图快捷键与 Win10/Win11 下拉滚轮/三态断开自检 ——");
+
+            // 1. 200 Mbps pipeline & custom tier inference
+            var abr200 = new BoBoAdaptiveBitrateController(false, 200000, 144, 4.0, true);
+            int enc200, wire200, grp200;
+            double margin200;
+            BoBoUdpFec.ComputeWireBudgetAllocation(
+                250000, 0.0, true, 10.0, 2.0, 0,
+                BoBoUdpCrypto.GcmOverheadBytes, BoBoCongestionSignal.Normal,
+                out enc200, out wire200, out margin200, out grp200);
+            bool inferOk = StreamControlCenterModel.InferQualityTier(false, 120000, 2560, 1440, 144) == ControlQualityTier.Custom
+                && StreamControlCenterModel.InferQualityTier(false, 200000, 2560, 1440, 144) == ControlQualityTier.Custom;
+            Check("200 Mbps 自定义码率引擎与传输预算上限解锁：ABR/FEC/重传缓存全链路就绪",
+                abr200.CurrentBitrateKbps == 200000
+                && enc200 >= 150000 && enc200 <= BoBoUdpFec.MaxEncoderBitrateKbps
+                && wire200 == 250000
+                && BoBoUdpRetransmitCache.MaxCachedBytes >= 12 * 1024 * 1024
+                && inferOk,
+                "abr=" + abr200.CurrentBitrateKbps + " enc200=" + enc200 + " rtxCap=" + BoBoUdpRetransmitCache.MaxCachedBytes + " infer=" + inferOk);
+
+            // 2. UU-style 1-200M slider submenu & remote screenshot tools menu
+            var cc200 = new StreamControlCenterModel
+            {
+                CurrentWidth = 2560,
+                CurrentHeight = 1440,
+                Fps = 144,
+                AutoBitrate = false,
+                QualityTier = ControlQualityTier.Custom,
+                BitrateKbps = 160000,
+                CustomBitrateKbps = 160000
+            };
+            List<CcMenuItem> root = UuControlCenterSession.BuildRootMenuItems(cc200, null);
+            List<CcMenuItem> qItems = null;
+            List<CcMenuItem> toolItems = null;
+            foreach (CcMenuItem item in root)
+            {
+                if (item.Text == "画质" && item.SubmenuBuilder != null) qItems = item.SubmenuBuilder();
+                if (item.Text == "工具" && item.SubmenuBuilder != null) toolItems = item.SubmenuBuilder();
+            }
+            bool hasSliderItem = qItems != null && qItems.Any(q => q.IsBitrateSliderSubmenu);
+            bool hasRemoteShot = toolItems != null && toolItems.Any(t => t.Shortcut == "Win+Shift+S");
+            bool hasWinLock = toolItems != null && toolItems.Any(t => t.Shortcut == "Win+L");
+            bool popupBuiltOk = false;
+            using (var bitratePopup = new UuMenuPopupForm(null, 1, null, false, true, cc200))
+            {
+                popupBuiltOk = bitratePopup.Width >= 300 && bitratePopup.Height >= 90;
+            }
+            Check("UU 风格自定义 1-200M 滑块子菜单与默认系统快捷键/远端截图工具完整",
+                cc200.SendSystemShortcuts && hasSliderItem && popupBuiltOk && hasRemoteShot && hasWinLock,
+                "sysKeys=" + cc200.SendSystemShortcuts + " slider=" + hasSliderItem + " popup=" + popupBuiltOk + " shot=" + hasRemoteShot);
+
+            // 3. Closed StyledChoiceBox must NOT change selection or fail under WM_MOUSEWHEEL on Win10/Win11
+            bool wheelProtected = false;
+            using (var hostForm = new System.Windows.Forms.Form { ShowInTaskbar = false, StartPosition = System.Windows.Forms.FormStartPosition.Manual, Location = new System.Drawing.Point(-3200, -3200), Size = new System.Drawing.Size(420, 260) })
+            using (var vp = new RemoteTheme.SlimScrollViewport { Size = new System.Drawing.Size(400, 220) })
+            using (var content = new System.Windows.Forms.Panel { Size = new System.Drawing.Size(380, 900) })
+            using (var choice = (RemoteTheme.StyledChoiceBox)RemoteTheme.Choice("断开后动作测试", false))
+            {
+                choice.Items.AddRange(new object[] { "回到桌面", "自动锁屏", "保持防窥锁屏" });
+                choice.SelectedIndex = 0;
+                choice.Bounds = new System.Drawing.Rectangle(12, 12, 160, 28);
+                content.Controls.Add(choice);
+                vp.Controls.Add(content);
+                hostForm.Controls.Add(vp);
+                IntPtr h = choice.Handle;
+                SendMessage(h, 0x020A, new IntPtr((-120) << 16), IntPtr.Zero);
+                SendMessage(h, 0x020A, new IntPtr((-120) << 16), IntPtr.Zero);
+                wheelProtected = choice.SelectedIndex == 0;
+            }
+            Check("Win10/Win11 StyledChoiceBox 滚轮隔离：下拉框滚轮路由滚动容器且不误改选项",
+                wheelProtected,
+                "protected=" + wheelProtected);
+
+            // 4. 3-mode disconnect action persistence & legacy migration
+            string dir = Path.Combine(Path.GetTempPath(), "bobo-disc-test-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(dir);
+                string cfgPath = Path.Combine(dir, "privacy.txt");
+                string err;
+                var cfg = new PrivacyWallpaperConfig { DisconnectAction = HostDisconnectAction.KeepPrivacyCurtain };
+                bool s1 = cfg.Save(out err, cfgPath);
+                var loadedKeep = PrivacyWallpaperConfig.Load(cfgPath);
+                bool keepOk = s1 && loadedKeep.DisconnectAction == HostDisconnectAction.KeepPrivacyCurtain && !loadedKeep.LockOnRemoteDisconnect;
+
+                cfg.DisconnectAction = HostDisconnectAction.LockWorkstation;
+                bool s2 = cfg.Save(out err, cfgPath);
+                var loadedLock = PrivacyWallpaperConfig.Load(cfgPath);
+                bool lockOk = s2 && loadedLock.DisconnectAction == HostDisconnectAction.LockWorkstation && loadedLock.LockOnRemoteDisconnect;
+
+                File.WriteAllText(cfgPath, "lockOnDisconnect=1" + Environment.NewLine, Encoding.UTF8);
+                var legacyLock = PrivacyWallpaperConfig.Load(cfgPath);
+                bool legacyOk = legacyLock.DisconnectAction == HostDisconnectAction.LockWorkstation && legacyLock.LockOnRemoteDisconnect;
+
+                Check("被控断开后动作三态持久化（回桌面 / 自动锁屏 / 保持防窥）与旧配置兼容",
+                    keepOk && lockOk && legacyOk,
+                    "keep=" + keepOk + " lock=" + lockOk + " legacy=" + legacyOk);
+            }
+            finally
+            {
+                try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
+            }
         }
 
         private static bool ReadExactSync(System.Net.Sockets.NetworkStream stream, byte[] buf, int count)

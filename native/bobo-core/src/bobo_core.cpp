@@ -38,6 +38,8 @@ struct ScopedTimerResolution1ms {
     ~ScopedTimerResolution1ms() { timeEndPeriod(1); }
 };
 
+static constexpr int32_t kMaxHostBitrateKbps = 200000;
+
 // ==================== Host Session (In-Process Zero-Copy Capture + H.264 Encode + WASAPI Loopback) ====================
 struct BoBoHostSession {
     struct StagedCaptureFrame {
@@ -210,7 +212,7 @@ struct BoBoHostSession {
                 encOpen = false;
                 std::string encOpenErr;
                 ID3D11Device* zcDev = (!work.compositeCursor) ? work.zeroCopyDev : nullptr;
-                int32_t clampedReqBps = (work.bitrateKbps >= 500 && work.bitrateKbps <= 80000) ? work.bitrateKbps : 14000;
+                int32_t clampedReqBps = (work.bitrateKbps >= 500 && work.bitrateKbps <= kMaxHostBitrateKbps) ? work.bitrateKbps : 14000;
                 if (encoder.Open(work.width, work.height,
                                  reqEncFps,
                                  static_cast<uint32_t>(clampedReqBps),
@@ -238,8 +240,8 @@ struct BoBoHostSession {
                     continue;
                 }
             } else {
-                int32_t baseBps = (work.bitrateKbps >= 500 && work.bitrateKbps <= 80000) ? work.bitrateKbps : encBps;
-                int32_t effBps = static_cast<int32_t>(std::min<double>(80000.0, static_cast<double>(baseBps) * vfrBoost));
+                int32_t baseBps = (work.bitrateKbps >= 500 && work.bitrateKbps <= kMaxHostBitrateKbps) ? work.bitrateKbps : encBps;
+                int32_t effBps = static_cast<int32_t>(std::min<double>(static_cast<double>(kMaxHostBitrateKbps), static_cast<double>(baseBps) * vfrBoost));
                 if (effBps < 500) effBps = 500;
                 if (baseBps != encBps || std::abs(effBps - appliedMftBps) >= std::max(200, appliedMftBps / 12)) {
                     encoder.UpdateBitrateLive(static_cast<uint32_t>(effBps));
@@ -394,7 +396,7 @@ struct BoBoHostSession {
                     reqW = targetWidth;
                     reqH = targetHeight;
                     reqFps = (fps >= 15 && fps <= 144) ? fps : 60;
-                    reqBps = (bitrateKbps >= 500 && bitrateKbps <= 80000) ? bitrateKbps : 10000;
+                    reqBps = (bitrateKbps >= 500 && bitrateKbps <= kMaxHostBitrateKbps) ? bitrateKbps : 10000;
                     reqHevc = preferHevcVideo;
                 }
                 liveFpsTarget.store(reqFps, std::memory_order_release);
@@ -444,7 +446,7 @@ struct BoBoHostSession {
             }
 
             int32_t pendingBps = liveBitratePending.exchange(0, std::memory_order_acq_rel);
-            if (pendingBps >= 500 && pendingBps <= 80000) {
+            if (pendingBps >= 500 && pendingBps <= kMaxHostBitrateKbps) {
                 curBps = pendingBps;
             }
             int32_t targetFpsNow = liveFpsTarget.load(std::memory_order_acquire);
@@ -666,7 +668,7 @@ struct BoundedVideoDecodeQueue {
 
     static constexpr size_t kSoftTrimFrames = 20;
     static constexpr size_t kMaxFrames = 32;
-    static constexpr size_t kMaxBytes = 12u * 1024u * 1024u; // 12 MiB hard cap (handles NACK bursts at 2K/4K 144Hz)
+    static constexpr size_t kMaxBytes = 24u * 1024u * 1024u; // 24 MiB hard cap (handles NACK bursts up to 200 Mbps)
     static constexpr double kMaxWaitMs = 250.0;
     static constexpr double kIdrRequestCooldownMs = 300.0;
 
@@ -850,6 +852,9 @@ struct BoBoClientSession {
     bool viewOnly = false;
     bool sendSysKeys = false;
     bool ctrlAltSoloActive = false;
+    bool llLWinDown = false;
+    bool llRWinDown = false;
+    bool llInterceptedDown[256] = {};
     bool hasLastRawAbs = false;
     LONG lastRawAbsX = 0;
     LONG lastRawAbsY = 0;
@@ -1191,21 +1196,139 @@ static bool IsClientFocused(const BoBoClientSession* st) {
     return false;
 }
 
+static bool IsExtendedVirtualKey(uint16_t vk) {
+    switch (vk) {
+        case VK_LWIN:
+        case VK_RWIN:
+        case VK_APPS:
+        case VK_SNAPSHOT:
+        case VK_RMENU:
+        case VK_RCONTROL:
+        case VK_INSERT:
+        case VK_DELETE:
+        case VK_HOME:
+        case VK_END:
+        case VK_PRIOR:
+        case VK_NEXT:
+        case VK_LEFT:
+        case VK_RIGHT:
+        case VK_UP:
+        case VK_DOWN:
+        case VK_NUMLOCK:
+        case VK_DIVIDE:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool IsModifierVk(uint16_t vk) {
+    switch (vk) {
+        case VK_SHIFT:
+        case VK_LSHIFT:
+        case VK_RSHIFT:
+        case VK_CONTROL:
+        case VK_LCONTROL:
+        case VK_RCONTROL:
+        case VK_MENU:
+        case VK_LMENU:
+        case VK_RMENU:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool IsBoBoLocalClientHotkey(uint16_t vk, bool ctrl, bool alt, bool shift) {
+    if (ctrl && alt && shift) {
+        return vk == 'Q' || vk == 'B' || vk == 'S' || vk == 'Z' || vk == 'P';
+    }
+    if (ctrl && alt && !shift) {
+        return vk == 'M' || vk == 'F' || vk == 'G' || vk == 'U' || vk == VK_RIGHT;
+    }
+    return false;
+}
+
+static void ClearClientSysKeyTracking(BoBoClientSession* st) {
+    if (!st) return;
+    st->llLWinDown = false;
+    st->llRWinDown = false;
+    std::memset(st->llInterceptedDown, 0, sizeof(st->llInterceptedDown));
+}
+
 static LRESULT CALLBACK ClientLowLevelKeyProc(int nCode, WPARAM wParam, LPARAM lParam) {
     BoBoClientSession* st = g_activeClient.load(std::memory_order_acquire);
     if (nCode == HC_ACTION && st && st->alive.load(std::memory_order_acquire)) {
-        if (st->sendSysKeys && !st->viewOnly && st->onInput && IsClientFocused(st)) {
-            const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
-            if (kb && (kb->flags & LLKHF_INJECTED) == 0) {
-                uint16_t vk = static_cast<uint16_t>(kb->vkCode);
-                bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
-                bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
-                bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 || (kb->flags & LLKHF_ALTDOWN) != 0;
+        const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        if (kb && (kb->flags & LLKHF_INJECTED) == 0) {
+            uint16_t vk = static_cast<uint16_t>(kb->vkCode);
+            bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+            bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+            bool extended = ((kb->flags & LLKHF_EXTENDED) != 0) || IsExtendedVirtualKey(vk);
+
+            if (isUp && vk < 256 && st->llInterceptedDown[vk]) {
+                st->llInterceptedDown[vk] = false;
+                if (vk == VK_LWIN) st->llLWinDown = false;
+                else if (vk == VK_RWIN) st->llRWinDown = false;
+                if (!st->viewOnly && st->onInput) {
+                    BoBoInputPacket pkt = {};
+                    pkt.kind = 5;
+                    pkt.flags = static_cast<uint8_t>(extended ? 2 : 0);
+                    pkt.a = static_cast<int16_t>(vk);
+                    st->onInput(&pkt, st->userCtx);
+                }
+                return 1;
+            }
+
+            if (st->sendSysKeys && !st->viewOnly && st->onInput && IsClientFocused(st) && (isDown || isUp)) {
                 bool ctrlDown = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-                bool extended = (kb->flags & LLKHF_EXTENDED) != 0;
-                bool forwardWin = (vk == VK_LWIN || vk == VK_RWIN) && !ctrlDown;
-                bool forwardAltTab = (vk == VK_TAB && altDown && !ctrlDown);
-                if ((forwardWin || forwardAltTab) && (isDown || isUp)) {
+                bool altDown = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 || (kb->flags & LLKHF_ALTDOWN) != 0;
+                bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+
+                if (IsBoBoLocalClientHotkey(vk, ctrlDown, altDown, shiftDown)) {
+                    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+                }
+
+                bool isWinKey = (vk == VK_LWIN || vk == VK_RWIN) && !(ctrlDown && altDown);
+                bool winHeld = st->llLWinDown || st->llRWinDown;
+
+                // Physical Win+L cannot be synthesized on remote hosts; trigger remote lock RPC instead.
+                if (isDown && vk == 'L' && winHeld && !ctrlDown && !altDown && !shiftDown) {
+                    ClearClientSysKeyTracking(st);
+                    BoBoInputPacket rel = { 6, 0, 0, 0 };
+                    st->onInput(&rel, st->userCtx);
+                    if (st->onHotkey) st->onHotkey(9, 0, st->userCtx);
+                    return 1;
+                }
+
+                // Ctrl+Alt+End triggers remote Ctrl+Alt+Del (SAS) cleanly.
+                if (isDown && vk == VK_END && ctrlDown && altDown && !shiftDown) {
+                    st->ctrlAltSoloActive = false;
+                    if (st->onHotkey) st->onHotkey(11, 0, st->userCtx);
+                    return 1;
+                }
+
+                // Ensure modifiers reach remote even if parentHwnd momentarily holds focus instead of viewportHwnd.
+                if (IsModifierVk(vk)) {
+                    if (GetFocus() != st->viewportHwnd) {
+                        BoBoInputPacket modPkt = {};
+                        modPkt.kind = 5;
+                        modPkt.flags = static_cast<uint8_t>((isDown ? 1 : 0) | (extended ? 2 : 0));
+                        modPkt.a = static_cast<int16_t>(vk);
+                        st->onInput(&modPkt, st->userCtx);
+                    }
+                    return CallNextHookEx(nullptr, nCode, wParam, lParam);
+                }
+
+                bool isSnapshot = (vk == VK_SNAPSHOT);
+                bool isWinCombo = isWinKey || winHeld;
+                bool isGlobalShortcut = altDown || (ctrlDown && shiftDown);
+                if (isSnapshot || isWinCombo || isGlobalShortcut) {
+                    st->ctrlAltSoloActive = false;
+                    if (vk == VK_LWIN) st->llLWinDown = isDown;
+                    else if (vk == VK_RWIN) st->llRWinDown = isDown;
+                    if (isDown && vk < 256) st->llInterceptedDown[vk] = true;
+
                     BoBoInputPacket pkt = {};
                     pkt.kind = 5;
                     pkt.flags = static_cast<uint8_t>((isDown ? 1 : 0) | (extended ? 2 : 0));
@@ -1226,6 +1349,7 @@ static void SyncClientSysKeyHook(BoBoClientSession* st) {
     } else if (!st->sendSysKeys && st->llKeyHook) {
         UnhookWindowsHookEx(st->llKeyHook);
         st->llKeyHook = nullptr;
+        ClearClientSysKeyTracking(st);
     }
 }
 
@@ -1631,6 +1755,10 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
                 EmitHotkey(st, 2, 0);
                 return 0;
             }
+            if (ctrl && alt && shift && vk == 'S') {
+                EmitHotkey(st, 10, 0);
+                return 0;
+            }
             if (ctrl && alt && !shift && vk == 'M') {
                 ApplyClientMouseMode(st, !st->freeMouse);
                 EmitHotkey(st, 1, st->freeMouse ? 1 : 0);
@@ -1655,7 +1783,7 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
                 return 0;
             }
 
-            bool extended = ((lParam & (1L << 24)) != 0);
+            bool extended = ((lParam & (1L << 24)) != 0) || IsExtendedVirtualKey(vk);
             BoBoInputPacket pkt = {};
             pkt.kind = 5;
             pkt.flags = static_cast<uint8_t>(1 | (extended ? 2 : 0));
@@ -1677,7 +1805,7 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
                     EmitHotkey(st, 1, 1);
                 }
             }
-            bool extended = ((lParam & (1L << 24)) != 0);
+            bool extended = ((lParam & (1L << 24)) != 0) || IsExtendedVirtualKey(vk);
             BoBoInputPacket pkt = {};
             pkt.kind = 5;
             pkt.flags = static_cast<uint8_t>(extended ? 2 : 0);
@@ -1689,6 +1817,7 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
         case WM_KILLFOCUS:
             st->pointerInVideoRect = false;
             st->mouseTracking = false;
+            ClearClientSysKeyTracking(st);
             SetCursor(LoadCursorW(nullptr, IDC_ARROW));
             if (!st->freeMouse) {
                 ApplyClientMouseMode(st, true);
@@ -1970,9 +2099,9 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
         }
     }
     bool noFiller = !encodedIdr.empty() && !HasFillerNal(encodedIdr.data(), encodedIdr.size(), false);
-    bool liveBpsOk = encOpen && encoder.UpdateBitrateLive(2500);
+    bool liveBpsOk = encOpen && encoder.UpdateBitrateLive(200000) && encoder.UpdateBitrateLive(2500);
     int32_t curShape = ScreenCapturer::DetectStandardCursorShape();
-    check("H.264 Annex-B IDR encode (zero NAL12 filler + live ABR bitrate)",
+    check("H.264 Annex-B IDR encode (zero NAL12 filler + 200M/live ABR bitrate)",
           !encodedIdr.empty() && noFiller && liveBpsOk && curShape >= 0 && curShape <= 13,
           "bytes=" + std::to_string(encodedIdr.size()) + " idr=" + (gotIdr ? "1" : "0") +
               " noFiller=" + (noFiller ? "1" : "0") + " liveBps=" + (liveBpsOk ? "1" : "0"));
@@ -2144,13 +2273,13 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
                           (recoveryKeyRc == BOBO_PUSH_VIDEO_ACCEPTED) &&
                           !q.waitingForKeyframe && (q.frames.size() == 1);
 
-        // 6b. Byte cap (12 MiB) reset on deltas & single oversized keyframe acceptance (no deadlock)
+        // 6b. Byte cap (24 MiB) reset on deltas & single oversized keyframe acceptance (no deadlock)
         BoundedVideoDecodeQueue qBytes;
         qBytes.Push(makeFrame(true, 102400), atMs(0));
-        qBytes.Push(makeFrame(false, 6u * 1024u * 1024u), atMs(10));
-        int32_t byteOverflowRc = qBytes.Push(makeFrame(false, 6u * 1024u * 1024u), atMs(20));
+        qBytes.Push(makeFrame(false, 12u * 1024u * 1024u), atMs(10));
+        int32_t byteOverflowRc = qBytes.Push(makeFrame(false, 12u * 1024u * 1024u), atMs(20));
         BoundedVideoDecodeQueue qBigKey;
-        int32_t bigKeyRc = qBigKey.Push(makeFrame(true, (12u * 1024u * 1024u) + 512u), atMs(0));
+        int32_t bigKeyRc = qBigKey.Push(makeFrame(true, (24u * 1024u * 1024u) + 512u), atMs(0));
         bool byteCapOk = (byteOverflowRc == BOBO_PUSH_VIDEO_NEED_KEYFRAME) && qBytes.Empty() &&
                          (bigKeyRc == BOBO_PUSH_VIDEO_ACCEPTED) && (qBigKey.frames.size() == 1);
 
@@ -2177,7 +2306,7 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
         bool stalePopDropped = !qPop.Pop(popped, waitMs, moreQueuedPop, atMs(2300)) &&
                                qPop.Empty() && qPop.waitingForKeyframe;
 
-        check("Bounded video decode queue (32 frames / 12MiB / 250ms / IDR recovery)",
+        check("Bounded video decode queue (32 frames / 24MiB / 250ms / IDR recovery)",
               capResetOk && recoveryOk && byteCapOk && ageJumpOk && ageExpireOk && popOk && stalePopDropped,
               "cap=" + std::to_string(capResetOk) + " rec=" + std::to_string(recoveryOk) +
                   " bytes=" + std::to_string(byteCapOk) + " age=" + std::to_string(ageJumpOk && ageExpireOk) +
@@ -2496,7 +2625,7 @@ BOBO_API int32_t __stdcall BoBoHost_Reconfigure(
 
 BOBO_API int32_t __stdcall BoBoHost_SetBitrate(void* handle, int32_t bitrateKbps) {
     auto* session = static_cast<BoBoHostSession*>(handle);
-    if (!session || bitrateKbps < 500 || bitrateKbps > 80000) return 0;
+    if (!session || bitrateKbps < 500 || bitrateKbps > kMaxHostBitrateKbps) return 0;
     {
         std::lock_guard<std::mutex> lk(session->cfgMutex);
         session->bitrateKbps = bitrateKbps;
@@ -2717,7 +2846,7 @@ BOBO_API void __stdcall BoBoHost_InjectInput(int32_t monitorIndex, const BoBoInp
             g_lastRemoteKeyInjectMs.store(GetTickCount64(), std::memory_order_release);
             uint16_t vk = static_cast<uint16_t>(pkt->a) & 0xFF;
             bool down = (pkt->flags & 1) != 0;
-            bool extended = (pkt->flags & 2) != 0;
+            bool extended = ((pkt->flags & 2) != 0) || IsExtendedVirtualKey(vk);
             inp.type = INPUT_KEYBOARD;
             inp.ki.wVk = vk;
             inp.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
@@ -2735,7 +2864,7 @@ BOBO_API void __stdcall BoBoHost_InjectInput(int32_t monitorIndex, const BoBoInp
                 u.type = INPUT_KEYBOARD;
                 u.ki.wVk = vk;
                 u.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
-                u.ki.dwFlags = KEYEVENTF_KEYUP;
+                u.ki.dwFlags = KEYEVENTF_KEYUP | (IsExtendedVirtualKey(vk) ? KEYEVENTF_EXTENDEDKEY : 0);
                 u.ki.dwExtraInfo = kBoBoInjectedMagic;
                 SendInput(1, &u, sizeof(INPUT));
             }
@@ -3307,6 +3436,7 @@ BOBO_API void __stdcall BoBoClient_SetSysKeys(void* handle, int32_t sendSysKeys)
     auto* st = static_cast<BoBoClientSession*>(handle);
     if (!st) return;
     st->sendSysKeys = (sendSysKeys != 0);
+    if (!st->sendSysKeys) ClearClientSysKeyTracking(st);
     SyncClientSysKeyHook(st);
 }
 

@@ -75,7 +75,8 @@ namespace DualRemote
         private bool restoreHostAudioOnDisconnect = true;
         private bool remotePrivacyActive;
         private bool autoRemotePrivacyOnConnect;
-        private bool sendSystemShortcuts;
+        private bool sendSystemShortcuts = true;
+        private int customBitrateKbps = 50000;
         private ControlMouseMode mouseMode = ControlMouseMode.Free;
         private bool micEnabled;
         private bool hideFloatBallInFullscreen;
@@ -126,7 +127,9 @@ namespace DualRemote
         internal event Action<bool> HideFloatBallPreferenceChanged;
         internal event Action<bool> ShowFloatBallWindowedPreferenceChanged;
         internal event Action<bool> SendSysKeysPreferenceChanged;
+        internal event Action<int> CustomBitratePreferenceChanged;
         internal event Action<int> MiniOpacityPreferenceChanged;
+        internal event Action StreamConnected;
         internal event Action<string> StatusUpdated;
         internal event Action<string> PairRequired;
         internal event Action SessionEnded;
@@ -175,11 +178,12 @@ namespace DualRemote
             bool lockHostOnDisconnect = false,
             bool hideFloatBallInFullscreen = false,
             bool showFloatBallInWindowed = false,
-            bool sendSystemShortcuts = false,
+            bool sendSystemShortcuts = true,
             int miniOpacity = 100,
             bool superDisplay = true,
             int port = BoBoProtocol.DefaultTcpPort,
-            bool preferCompressedAudio = true)
+            bool preferCompressedAudio = true,
+            int customBitrateKbps = 50000)
         {
             this.host = host ?? "";
             this.targetPort = port > 0 && port <= 65535 ? port : BoBoProtocol.DefaultTcpPort;
@@ -205,6 +209,7 @@ namespace DualRemote
             this.hideFloatBallInFullscreen = hideFloatBallInFullscreen;
             this.showFloatBallInWindowed = showFloatBallInWindowed;
             this.sendSystemShortcuts = sendSystemShortcuts;
+            this.customBitrateKbps = Math.Max(1000, Math.Min(BoBoUdpFec.MaxEncoderBitrateKbps, customBitrateKbps));
             this.miniWindowOpacity = Math.Max(50, Math.Min(100, miniOpacity));
             superDisplayMode = superDisplay;
             superDisplayResizeTimer = new System.Windows.Forms.Timer { Interval = 350 };
@@ -418,6 +423,12 @@ namespace DualRemote
                     ApplyMouseModeSelection(ControlMouseMode.Free, false);
                     RaiseToolbarHotkey();
                 }
+                else if (e.Control && e.Alt && e.Shift && e.KeyCode == Keys.S)
+                {
+                    e.Handled = true;
+                    if (ToggleHudRequested != null) ToggleHudRequested();
+                    else SetHudVisible(!hudVisible);
+                }
                 else if (e.Control && e.Alt && !e.Shift && e.KeyCode == Keys.F)
                 {
                     e.Handled = true;
@@ -442,6 +453,10 @@ namespace DualRemote
                 {
                     e.Handled = true;
                     SwitchNextRemoteDisplay();
+                }
+                else
+                {
+                    FocusChildViewport();
                 }
             };
 
@@ -514,6 +529,7 @@ namespace DualRemote
                 DisplayScalePercent = displayScalePercent,
                 ResolutionMode = resolutionMode,
                 BitrateKbps = currentBitrateKbps,
+                CustomBitrateKbps = customBitrateKbps,
                 AutoBitrate = autoBitrate,
                 QualityTier = qualityTier,
                 Fps = currentFps,
@@ -581,9 +597,16 @@ namespace DualRemote
                     autoBitrate = (tier == ControlQualityTier.Auto);
                     int effW = actualStreamSize.Width > 0 ? actualStreamSize.Width : currentWidth;
                     int effH = actualStreamSize.Height > 0 ? actualStreamSize.Height : currentHeight;
+                    int clampedCustom = Math.Max(1000, Math.Min(BoBoUdpFec.MaxEncoderBitrateKbps, kbps));
                     int targetBps = tier == ControlQualityTier.Custom
-                        ? kbps
+                        ? clampedCustom
                         : StreamControlCenterModel.ComputeTierBitrateKbps(tier, effW, effH, currentFps);
+                    if (tier == ControlQualityTier.Custom)
+                    {
+                        customBitrateKbps = targetBps;
+                        if (CustomBitratePreferenceChanged != null)
+                            try { CustomBitratePreferenceChanged(customBitrateKbps); } catch { }
+                    }
                     string tierName = tier == ControlQualityTier.Auto ? "自动超清"
                         : (tier == ControlQualityTier.Original ? "原画"
                         : (tier == ControlQualityTier.UltraHd ? "超清"
@@ -716,6 +739,17 @@ namespace DualRemote
                 OnSendRemoteKeys = delegate(int[] vks) { SendRemoteKeys(vks); },
                 OnSendClipboardText = delegate { SyncLocalClipboardToRemote(); },
                 OnCaptureScreenshot = delegate { CaptureScreenshotToPictures(); },
+                OnRemoteRegionScreenshot = delegate
+                {
+                    SendRemoteKeys(new[] { 0x5B, 0xA0, 0x53 });
+                    ShowToastHint("已向被控端发送区域截图快捷键 (Win+Shift+S)");
+                },
+                OnLockRemoteScreen = delegate
+                {
+                    BoBoStreamClient scLock = streamClient;
+                    if (scLock != null && scLock.IsConnected) scLock.SendLockWorkstation();
+                    ShowToastHint("已通知被控端立即锁定屏幕");
+                },
                 OnRestoreMainWindow = delegate
                 {
                     Engines.ReleaseCursorClip();
@@ -764,6 +798,7 @@ namespace DualRemote
                 {
                     if (topBarControlCenterBtn != null && !topBarControlCenterBtn.IsDisposed)
                         Theme.Highlight(topBarControlCenterBtn, false);
+                    FocusChildViewport();
                 });
             });
             Rectangle btnScreen = topBarControlCenterBtn.RectangleToScreen(topBarControlCenterBtn.ClientRectangle);
@@ -1138,23 +1173,8 @@ namespace DualRemote
             }
             closingIntentionally = true;
 
-            // 若开启「远程结束后被控端自动锁屏」，在断开前直接通过 BoBo 协议通知被控端锁屏
-            // SendLockWorkstation() 与后续 Disconnect() 中的 DISCONNECT 严格按 FIFO 发送队列顺序刷出，无需在 UI 线程 Thread.Sleep 阻塞
             bool shouldLockRemote = cancelRemoteHost && lockHostOnDisconnect && remoteSessionConnected;
-            if (shouldLockRemote)
-            {
-                try
-                {
-                    BoBoStreamClient sc = streamClient;
-                    if (sc != null && sc.IsConnected)
-                    {
-                        sc.SendLockWorkstation();
-                    }
-                }
-                catch { }
-            }
-
-            CleanupSessionResources(cancelRemoteHost);
+            CleanupSessionResources(cancelRemoteHost, shouldLockRemote, restoreHostAudioOnDisconnect);
             if (!IsDisposed)
             {
                 try
@@ -1276,6 +1296,10 @@ namespace DualRemote
                         if (!hudOverlay.Visible) hudOverlay.Show(this);
                     }
                     if (autoRemotePrivacyOnConnect) remotePrivacyActive = true;
+                    if (StreamConnected != null)
+                    {
+                        try { StreamConnected(); } catch { }
+                    }
                     if (PlayerProcessStarted != null)
                     {
                         try { PlayerProcessStarted(Process.GetCurrentProcess().Id); } catch { }
@@ -1530,17 +1554,35 @@ namespace DualRemote
                     case 7: // Disconnect (Ctrl+Alt+Shift+Q)
                         DisconnectAndClose(true);
                         break;
+                    case 9: // Win+L -> Remote LockWorkstation RPC
+                        {
+                            BoBoStreamClient scLock = streamClient;
+                            if (scLock != null && scLock.IsConnected)
+                            {
+                                scLock.SendLockWorkstation();
+                                ShowToastHint("已向被控端发送锁屏指令 (Win+L)");
+                            }
+                        }
+                        break;
+                    case 10: // Ctrl+Alt+Shift+S -> Toggle HUD
+                        if (ToggleHudRequested != null) ToggleHudRequested();
+                        else SetHudVisible(!hudVisible);
+                        break;
+                    case 11: // Ctrl+Alt+End -> Remote Ctrl+Alt+Del (SAS)
+                        SendRemoteKeys(new[] { 0x11, 0x12, 0x2E });
+                        ShowToastHint("已向被控端发送安全注意序列 (Ctrl+Alt+Del)");
+                        break;
                 }
             });
         }
 
-        private void CleanupSessionResources(bool cancelRemoteHost)
+        private void CleanupSessionResources(bool cancelRemoteHost, bool lockOnDisconnect = false, bool restoreHostAudio = true)
         {
             Engines.ReleaseCursorClip();
-            StopCurrentPlayerAndCancelCts(cancelRemoteHost);
+            StopCurrentPlayerAndCancelCts(cancelRemoteHost, lockOnDisconnect, restoreHostAudio);
         }
 
-        private void StopCurrentPlayerAndCancelCts(bool cancelRemoteHost)
+        private void StopCurrentPlayerAndCancelCts(bool cancelRemoteHost, bool lockOnDisconnect = false, bool restoreHostAudio = true)
         {
             superDisplayResizeTimer.Stop();
             if (statsTimer != null)
@@ -1569,7 +1611,7 @@ namespace DualRemote
 
             if (scToClose != null)
             {
-                try { scToClose.Dispose(); } catch { }
+                try { scToClose.Disconnect(lockOnDisconnect, restoreHostAudio); } catch { }
             }
             if (ncToClose != null)
             {

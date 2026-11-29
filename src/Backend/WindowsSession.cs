@@ -21,9 +21,20 @@ namespace DualRemote
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool LockWorkStation();
 
+        [DllImport("wtsapi32.dll", SetLastError = true)]
+        private static extern bool WTSDisconnectSession(IntPtr hServer, int sessionId, bool bWait);
+
         internal static bool TryLockWorkstation()
         {
-            try { return LockWorkStation(); }
+            try
+            {
+                if (LockWorkStation()) return true;
+                if (!BoBoCoreInterop.IsInputDesktopAccessible()) return true;
+                System.Threading.Thread.Sleep(25);
+                if (LockWorkStation()) return true;
+                if (!BoBoCoreInterop.IsInputDesktopAccessible()) return true;
+                return WTSDisconnectSession(IntPtr.Zero, -1, false);
+            }
             catch { return false; }
         }
 

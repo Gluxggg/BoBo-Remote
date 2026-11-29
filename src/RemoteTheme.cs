@@ -743,6 +743,9 @@ namespace DualRemote
 
         internal sealed class StyledChoiceBox : ComboBox
         {
+            [ThreadStatic]
+            private static StyledChoiceBox activeDroppedChoice;
+
             private readonly UiTransition hoverTransition;
             private readonly UiTransition openTransition;
             private bool hovered;
@@ -812,8 +815,38 @@ namespace DualRemote
                 base.OnLostFocus(e);
             }
 
+            internal static StyledChoiceBox ActiveDroppedChoice
+            {
+                get { return activeDroppedChoice != null && !activeDroppedChoice.IsDisposed && activeDroppedChoice.DroppedDown ? activeDroppedChoice : null; }
+            }
+
+            internal static void CloseAnyDroppedDown()
+            {
+                StyledChoiceBox active = ActiveDroppedChoice;
+                if (active != null)
+                {
+                    try { active.DroppedDown = false; } catch { }
+                }
+                if (activeDroppedChoice != null && (activeDroppedChoice.IsDisposed || !activeDroppedChoice.DroppedDown))
+                    activeDroppedChoice = null;
+            }
+
+            internal static ComboBox FindDroppedComboBox(Control root)
+            {
+                if (root == null || root.IsDisposed) return null;
+                var cb = root as ComboBox;
+                if (cb != null && cb.DroppedDown) return cb;
+                foreach (Control child in root.Controls)
+                {
+                    ComboBox found = FindDroppedComboBox(child);
+                    if (found != null) return found;
+                }
+                return null;
+            }
+
             protected override void OnDropDown(EventArgs e)
             {
+                activeDroppedChoice = this;
                 openTransition.AnimateTo(1f, 170, UiEase.EaseOutQuint);
                 Invalidate();
                 base.OnDropDown(e);
@@ -821,9 +854,17 @@ namespace DualRemote
 
             protected override void OnDropDownClosed(EventArgs e)
             {
+                if (object.ReferenceEquals(activeDroppedChoice, this)) activeDroppedChoice = null;
                 openTransition.AnimateTo(0f, 160, UiEase.EaseOutQuint);
                 Invalidate();
                 base.OnDropDownClosed(e);
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing && object.ReferenceEquals(activeDroppedChoice, this))
+                    activeDroppedChoice = null;
+                base.Dispose(disposing);
             }
 
             protected override void OnSelectedIndexChanged(EventArgs e)
@@ -980,8 +1021,33 @@ namespace DualRemote
             {
                 const int WmPaint = 0x000F;
                 const int WmEraseBkgnd = 0x0014;
+                const int WmMouseWheel = 0x020A;
                 const int WmPrint = 0x0317;
                 const int WmPrintClient = 0x0318;
+                if (m.Msg == WmMouseWheel)
+                {
+                    int delta = (short)((long)m.WParam >> 16);
+                    if (!DroppedDown || Items.Count <= MaxDropDownItems)
+                    {
+                        if (DroppedDown)
+                        {
+                            try { DroppedDown = false; } catch { }
+                        }
+                        Control cur = Parent;
+                        while (cur != null)
+                        {
+                            var vp = cur as SlimScrollViewport;
+                            if (vp != null)
+                            {
+                                vp.ScrollByWheel(delta);
+                                break;
+                            }
+                            cur = cur.Parent;
+                        }
+                        m.Result = IntPtr.Zero;
+                        return;
+                    }
+                }
                 if (m.Msg == WmEraseBkgnd)
                 {
                     m.Result = (IntPtr)1;
@@ -2236,6 +2302,7 @@ namespace DualRemote
             internal void ScrollByWheel(int delta)
             {
                 if (!HasOverflow()) return;
+                StyledChoiceBox.CloseAnyDroppedDown();
                 if (!Visible || !IsHandleCreated || !UiTransition.AreAnimationsEnabled())
                 {
                     SetOffset(offset - delta / 3);
@@ -2472,6 +2539,7 @@ namespace DualRemote
 
             private void MoveThumb(int pointerY, RectangleF track, RectangleF thumb)
             {
+                StyledChoiceBox.CloseAnyDroppedDown();
                 float travel = track.Height - thumb.Height;
                 if (travel <= 0) return;
                 float ratio = (pointerY - track.Top - thumbGrab * thumb.Height) / travel;

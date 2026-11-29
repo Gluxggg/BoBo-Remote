@@ -137,7 +137,7 @@ namespace DualRemote
             privacyHostDisconnectActionCombo = CreateHostDisconnectActionCombo();
             AddGroupedSettingRow(policyList, true, Theme.Glyph.Power, "断开后主机动作",
                 "远控结束并解除防窥后的系统状态",
-                Theme.WrapInput(privacyHostDisconnectActionCombo), 160);
+                Theme.WrapInput(privacyHostDisconnectActionCombo), 176);
 
             var badgeSwitch = BuildToggle("显示时间与提示文案", privacyConfig.ShowOverlayBadge);
             badgeSwitch.CheckedChanged += delegate
@@ -166,20 +166,22 @@ namespace DualRemote
         private ComboBox CreateHostDisconnectActionCombo()
         {
             var combo = Theme.Choice("远控退出后主机动作", false);
-            combo.Items.AddRange(new object[] { "回到桌面", "自动锁屏" });
-            combo.SelectedIndex = privacyConfig.LockOnRemoteDisconnect ? 1 : 0;
+            combo.Items.AddRange(new object[] { "回到桌面", "自动锁屏", "保持防窥锁屏" });
+            int sel = (int)privacyConfig.DisconnectAction;
+            if (sel < 0 || sel > 2) sel = 0;
+            combo.SelectedIndex = sel;
             combo.SelectedIndexChanged += delegate
             {
-                if (syncingHostDisconnectAction || combo.SelectedIndex < 0) return;
-                bool previous = privacyConfig.LockOnRemoteDisconnect;
-                privacyConfig.LockOnRemoteDisconnect = combo.SelectedIndex == 1;
+                if (syncingHostDisconnectAction || combo.SelectedIndex < 0 || combo.SelectedIndex > 2) return;
+                HostDisconnectAction previous = privacyConfig.DisconnectAction;
+                privacyConfig.DisconnectAction = (HostDisconnectAction)combo.SelectedIndex;
                 string error;
-                if (!privacyConfig.Save(out error)) privacyConfig.LockOnRemoteDisconnect = previous;
+                if (!privacyConfig.Save(out error)) privacyConfig.DisconnectAction = previous;
 
                 syncingHostDisconnectAction = true;
                 try
                 {
-                    int index = privacyConfig.LockOnRemoteDisconnect ? 1 : 0;
+                    int index = (int)privacyConfig.DisconnectAction;
                     if (privacyHostDisconnectActionCombo != null) privacyHostDisconnectActionCombo.SelectedIndex = index;
                     if (settingsHostDisconnectActionCombo != null) settingsHostDisconnectActionCombo.SelectedIndex = index;
                 }

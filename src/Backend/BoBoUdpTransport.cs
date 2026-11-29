@@ -750,6 +750,8 @@ namespace DualRemote
         internal const int DefaultSendShardPayloadBytes = 1060;
         internal const int ShardHeaderBytes = 19;
         internal const int MaxDataShardsPerFrame = 4096;
+        internal const int MaxWireBudgetKbps = 260000;
+        internal const int MaxEncoderBitrateKbps = 200000;
         internal const byte FlagKeyframe = 1;
         internal const byte FlagParity = 2;
         internal const byte FlagInterleaved = 4;
@@ -843,8 +845,8 @@ namespace DualRemote
             double audioAndCtrlReserve = 0.02;
             double totalExpansion = fecFactor * headerFactor * (1.0 + rtxReserve + audioAndCtrlReserve);
 
-            int safeWire = Math.Max(600, Math.Min(80000, totalWireBudgetKbps));
-            encoderBitrateKbps = Math.Max(450, Math.Min(safeWire, (int)Math.Floor(safeWire / totalExpansion)));
+            int safeWire = Math.Max(600, Math.Min(MaxWireBudgetKbps, totalWireBudgetKbps));
+            encoderBitrateKbps = Math.Max(450, Math.Min(MaxEncoderBitrateKbps, Math.Min(safeWire, (int)Math.Floor(safeWire / totalExpansion))));
             pacerWireKbps = safeWire;
             if (signal == BoBoCongestionSignal.Overuse) pacerDrainMargin = 1.08;
             else if (signal == BoBoCongestionSignal.Hold) pacerDrainMargin = 1.15;
@@ -1025,7 +1027,7 @@ namespace DualRemote
     internal sealed class BoBoUdpRetransmitCache
     {
         internal const int MaxCachedFrames = 36;
-        internal const int MaxCachedBytes = 4 * 1024 * 1024;
+        internal const int MaxCachedBytes = 12 * 1024 * 1024;
 
         private sealed class CachedFrame
         {
@@ -2335,10 +2337,12 @@ namespace DualRemote
             return Math.Min(targetBitrateKbps, Math.Max(2500, (int)((long)targetBitrateKbps * 35L / 100L)));
         }
 
+        internal const int MaxSupportedBitrateKbps = 200000;
+
         private static int ClampBitrate(int kbps)
         {
             if (kbps < 600) return 600;
-            if (kbps > 80000) return 80000;
+            if (kbps > MaxSupportedBitrateKbps) return MaxSupportedBitrateKbps;
             return kbps;
         }
 
@@ -2495,8 +2499,8 @@ namespace DualRemote
         internal static void ConfigureLowLatencySocket(Socket sock, int sendBufBytes, int recvBufBytes)
         {
             if (sock == null) return;
-            try { sock.SendBufferSize = sendBufBytes; } catch { }
-            try { sock.ReceiveBufferSize = recvBufBytes; } catch { }
+            TrySetSocketBuffer(sock, true, sendBufBytes);
+            TrySetSocketBuffer(sock, false, recvBufBytes);
             try { sock.SendTimeout = 50; } catch { }
             try
             {
@@ -2523,6 +2527,27 @@ namespace DualRemote
                     sock.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.TypeOfService, 0x88);
             }
             catch { }
+        }
+
+        private static void TrySetSocketBuffer(Socket sock, bool isSend, int desiredBytes)
+        {
+            try
+            {
+                if (isSend) sock.SendBufferSize = desiredBytes;
+                else sock.ReceiveBufferSize = desiredBytes;
+            }
+            catch
+            {
+                if (desiredBytes > 4 * 1024 * 1024)
+                {
+                    try
+                    {
+                        if (isSend) sock.SendBufferSize = 4 * 1024 * 1024;
+                        else sock.ReceiveBufferSize = 4 * 1024 * 1024;
+                    }
+                    catch { }
+                }
+            }
         }
     }
 }

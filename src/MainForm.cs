@@ -245,8 +245,8 @@ namespace DualRemote
                 customRelayModeChoice.DropDownWidth = (int)Math.Round(290f * scale);
             if (settingsDefaultProfileCombo != null)
                 settingsDefaultProfileCombo.DropDownWidth = (int)Math.Round(380f * scale);
-            if (settingsHostDisconnectActionCombo != null) settingsHostDisconnectActionCombo.DropDownWidth = DevicePixels(180);
-            if (privacyHostDisconnectActionCombo != null) privacyHostDisconnectActionCombo.DropDownWidth = DevicePixels(180);
+            if (settingsHostDisconnectActionCombo != null) settingsHostDisconnectActionCombo.DropDownWidth = DevicePixels(196);
+            if (privacyHostDisconnectActionCombo != null) privacyHostDisconnectActionCombo.DropDownWidth = DevicePixels(196);
 
             for (int i = 0; i < pages.Length; i++)
             {
@@ -1252,6 +1252,20 @@ namespace DualRemote
                     boboHostServer = new BoBoHostServer(BoBoIdentityStore.Default, BoBoProtocol.DefaultTcpPort, true);
                     boboHostServer.AllowIncomingControl = allowIncomingControl;
                     boboHostServer.SessionStateChanged += OnBoBoHostSessionStateChanged;
+                    boboHostServer.LockWorkstationRequested += delegate
+                    {
+                        if (IsDisposed || !IsHandleCreated) return;
+                        try
+                        {
+                            BeginInvoke(new Action(delegate
+                            {
+                                if (IsDisposed) return;
+                                bool hadCurtain = privacyCurtain != null && privacyCurtain.IsActive && !privacyCurtain.IsPreview;
+                                TryLockHostWorkstationCleanly(hadCurtain);
+                            }));
+                        }
+                        catch { }
+                    };
                     boboHostServer.PrivacyStateController = delegate(bool enable)
                     {
                         var tcs = new System.Threading.Tasks.TaskCompletionSource<bool>(
@@ -1351,7 +1365,7 @@ namespace DualRemote
             }
         }
 
-        private void OnBoBoHostSessionStateChanged(bool active, string peerName, bool requestPrivacy)
+        private void OnBoBoHostSessionStateChanged(bool active, string peerName, bool sessionFlag)
         {
             if (IsDisposed || !IsHandleCreated) return;
             Action apply = delegate
@@ -1361,7 +1375,7 @@ namespace DualRemote
                 SyncActiveControlIndicators();
                 if (active)
                 {
-                    if ((privacyConfig.AutoOnRemote || requestPrivacy) && !privacyGuard.SessionLocked)
+                    if ((privacyConfig.AutoOnRemote || sessionFlag) && !privacyGuard.SessionLocked)
                     {
                         if (!privacyCurtain.IsActive || privacyCurtain.IsPreview)
                         {
@@ -1382,6 +1396,25 @@ namespace DualRemote
                 else
                 {
                     bool hadCurtain = privacyCurtain.IsActive && !privacyCurtain.IsPreview;
+                    HostDisconnectAction effectiveAction = sessionFlag
+                        ? HostDisconnectAction.LockWorkstation
+                        : privacyConfig.DisconnectAction;
+
+                    if (effectiveAction == HostDisconnectAction.KeepPrivacyCurtain && !privacyGuard.SessionLocked)
+                    {
+                        if (!hadCurtain)
+                        {
+                            ClearPrivacyButtonFocus();
+                            string keepMsg;
+                            privacyCurtain.Activate(privacyConfig, false, out keepMsg);
+                        }
+                        privacyGuard.OnManualActivate();
+                        string msgKeep = "远控会话已结束，本机保持防窥黑屏锁定（按 Ctrl+Alt+Shift+P 可本地解除）。";
+                        ShowDisplayBanner(msgKeep, Theme.PillTone.Info);
+                        deviceBanner.Set(msgKeep, Theme.PillTone.Info);
+                        return;
+                    }
+
                     if (hadCurtain)
                     {
                         ClearPrivacyButtonFocus();
@@ -1396,16 +1429,30 @@ namespace DualRemote
                     {
                         message = "远控会话已结束，Windows 处于锁定状态。";
                     }
-                    else if (privacyConfig.LockOnRemoteDisconnect)
+                    else if (effectiveAction == HostDisconnectAction.LockWorkstation)
                     {
-                        if (WindowsSession.TryLockWorkstation())
+                        if (TryLockHostWorkstationCleanly(hadCurtain))
                         {
-                            message = "远控会话已结束，已请求 Windows 自动锁屏。";
+                            message = "远控会话已结束，已恢复显示并自动锁定 Windows。";
                         }
                         else
                         {
-                            message = "远控会话已结束，Windows 未接受自动锁屏请求。";
-                            tone = Theme.PillTone.Warning;
+                            message = "远控会话已结束，正在请求 Windows 自动锁屏…";
+                            var lockRetry = new Timer { Interval = 90 };
+                            lockRetry.Tick += delegate
+                            {
+                                lockRetry.Stop();
+                                lockRetry.Dispose();
+                                if (IsDisposed || privacyGuard.SessionLocked) return;
+                                bool ok = TryLockHostWorkstationCleanly(hadCurtain);
+                                string retryMsg = ok
+                                    ? "远控会话已结束，已自动锁定 Windows。"
+                                    : "远控会话已结束，Windows 未接受自动锁屏请求（请确认系统未禁锁屏）。";
+                                Theme.PillTone retryTone = ok ? Theme.PillTone.Info : Theme.PillTone.Warning;
+                                ShowDisplayBanner(retryMsg, retryTone);
+                                deviceBanner.Set(retryMsg, retryTone);
+                            };
+                            lockRetry.Start();
                         }
                     }
                     ShowDisplayBanner(message, tone);
@@ -1417,7 +1464,7 @@ namespace DualRemote
                 if (InvokeRequired)
                 {
                     // Synchronous invoke on session start so physical curtain drops BEFORE frame 1 (<5ms)!
-                    if (active && (privacyConfig.AutoOnRemote || requestPrivacy))
+                    if (active && (privacyConfig.AutoOnRemote || sessionFlag))
                         Invoke(apply);
                     else
                         BeginInvoke(apply);
@@ -1428,6 +1475,26 @@ namespace DualRemote
                 }
             }
             catch { }
+        }
+
+        private bool TryLockHostWorkstationCleanly(bool hadCurtain)
+        {
+            if (privacyCurtain != null && privacyCurtain.IsActive && !privacyCurtain.IsPreview)
+            {
+                ClearPrivacyButtonFocus();
+                privacyCurtain.Deactivate(false);
+            }
+            if (privacyGuard.SessionLocked || !BoBoCoreInterop.IsInputDesktopAccessible())
+            {
+                privacyGuard.OnSessionLock(hadCurtain);
+                return true;
+            }
+            if (WindowsSession.TryLockWorkstation())
+            {
+                privacyGuard.OnSessionLock(hadCurtain);
+                return true;
+            }
+            return false;
         }
 
         private Task BeginLocalPairingAsync()
@@ -1759,11 +1826,34 @@ namespace DualRemote
                 miniWindowOpacity,
                 true,
                 targetPort,
-                preferCompressedAudio);
+                preferCompressedAudio,
+                customBitrateKbps);
 
             if (route != null) nativeForm.SetRouteTransportHints(route);
 
             nativeForm.LocalPrivacyActiveProvider = delegate { return privacyCurtain.IsActive; };
+
+            nativeForm.StreamConnected += delegate
+            {
+                if (IsDisposed || activeNativeStreamForm != nativeForm) return;
+                BeginInvoke(new Action(delegate
+                {
+                    if (IsDisposed || activeNativeStreamForm != nativeForm) return;
+                    if (activeStreamToolbar != null && !activeStreamToolbar.IsDisposed)
+                    {
+                        activeStreamToolbar.NotifyStreamConnected();
+                    }
+                }));
+            };
+
+            nativeForm.Activated += delegate
+            {
+                if (IsDisposed || activeNativeStreamForm != nativeForm) return;
+                if (activeStreamToolbar != null && !activeStreamToolbar.IsDisposed && nativeForm.ShouldShowFloatingSquare)
+                {
+                    activeStreamToolbar.EnsureTopMostNoActivate();
+                }
+            };
 
             nativeForm.PlayerProcessStarted += delegate(int pid)
             {
@@ -1885,6 +1975,12 @@ namespace DualRemote
                 SavePreferences();
             };
 
+            nativeForm.CustomBitratePreferenceChanged += delegate(int kbps)
+            {
+                customBitrateKbps = kbps;
+                SavePreferences();
+            };
+
             nativeForm.MiniOpacityPreferenceChanged += delegate(int pct)
             {
                 miniWindowOpacity = pct;
@@ -1980,12 +2076,14 @@ namespace DualRemote
                 CurrentWidth = p.Width,
                 CurrentHeight = p.Height,
                 BitrateKbps = p.BitrateKbps,
+                CustomBitrateKbps = customBitrateKbps,
                 Fps = p.Fps,
                 IsFullscreen = !windowedStream,
                 MuteHostAudio = !playAudioOnHost,
                 LocalPrivacyActive = privacyCurtain.IsActive,
                 AutoRemotePrivacyOnConnect = autoRemotePrivacyOnConnect,
                 LockHostOnDisconnect = lockHostOnDisconnect,
+                SendSystemShortcuts = sendSystemShortcuts,
                 MouseMode = useAbsoluteMouse ? ControlMouseMode.Free : ControlMouseMode.Locked,
                 ShowNetworkStats = showStreamStats,
                 HideFloatBallInFullscreen = hideFloatBallInFullscreen,
@@ -2739,7 +2837,7 @@ namespace DualRemote
                         privacyGuard.OnManualExit(DateTime.UtcNow);
                     }
                 }
-                else if (action == PrivacyGuardAction.DeactivateAuto)
+                else if (action == PrivacyGuardAction.DeactivateAuto && privacyConfig.DisconnectAction != HostDisconnectAction.KeepPrivacyCurtain)
                 {
                     ClearPrivacyButtonFocus();
                     privacyCurtain.Deactivate(false);
@@ -2994,7 +3092,13 @@ namespace DualRemote
                 if (target != null)
                 {
                     var combo = target as ComboBox;
-                    if (combo != null && combo.DroppedDown) return false;
+                    if (combo != null && combo.DroppedDown && combo.Items.Count > combo.MaxDropDownItems) return false;
+                }
+                ComboBox openCombo = Theme.StyledChoiceBox.ActiveDroppedChoice ?? Theme.StyledChoiceBox.FindDroppedComboBox(owner);
+                if (openCombo != null && openCombo.DroppedDown)
+                {
+                    if (openCombo.Items.Count > openCombo.MaxDropDownItems) return false;
+                    try { openCombo.DroppedDown = false; } catch { }
                 }
                 Point cursor = Control.MousePosition;
                 if (!owner.Bounds.Contains(cursor)) return false;

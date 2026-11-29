@@ -164,6 +164,13 @@ namespace DualRemote
         }
     }
 
+    internal enum HostDisconnectAction
+    {
+        ReturnToDesktop = 0,
+        LockWorkstation = 1,
+        KeepPrivacyCurtain = 2
+    }
+
     /// <summary>被控端防窥屏壁纸设置（持久化于 %LOCALAPPDATA%\双端远程\privacy-wallpaper.txt）。</summary>
     internal sealed class PrivacyWallpaperConfig
     {
@@ -182,10 +189,16 @@ namespace DualRemote
         internal bool AutoOnRemote = true;
         internal bool ShowOverlayBadge = true;
         internal bool LockOnLocalExit = false;
-        internal bool LockOnRemoteDisconnect = false;
+        internal HostDisconnectAction DisconnectAction = HostDisconnectAction.ReturnToDesktop;
         internal bool BlockLocalInput = true;
         internal bool HardwareBlackout = false;
         internal string Caption = "远程安全防窥保护中";
+
+        internal bool LockOnRemoteDisconnect
+        {
+            get { return DisconnectAction == HostDisconnectAction.LockWorkstation; }
+            set { DisconnectAction = value ? HostDisconnectAction.LockWorkstation : HostDisconnectAction.ReturnToDesktop; }
+        }
 
         internal static string ConfigPath
         {
@@ -213,6 +226,7 @@ namespace DualRemote
                     else if (k == "badge") cfg.ShowOverlayBadge = v != "0";
                     else if (k == "lock") cfg.LockOnLocalExit = v == "1";
                     else if (k == "lockOnDisconnect") cfg.LockOnRemoteDisconnect = v == "1";
+                    else if (k == "disconnectAction" && int.TryParse(v, out n) && n >= 0 && n <= 2) cfg.DisconnectAction = (HostDisconnectAction)n;
                     else if (k == "blockInput") cfg.BlockLocalInput = v != "0";
                     else if (k == "hwBlackout") cfg.HardwareBlackout = v == "1";
                     else if (k == "caption" && v.Length <= 60) cfg.Caption = v;
@@ -243,6 +257,7 @@ namespace DualRemote
                 sb.AppendLine("badge=" + (ShowOverlayBadge ? "1" : "0"));
                 sb.AppendLine("lock=" + (LockOnLocalExit ? "1" : "0"));
                 sb.AppendLine("lockOnDisconnect=" + (LockOnRemoteDisconnect ? "1" : "0"));
+                sb.AppendLine("disconnectAction=" + (int)DisconnectAction);
                 sb.AppendLine("blockInput=" + (BlockLocalInput ? "1" : "0"));
                 sb.AppendLine("hwBlackout=" + (HardwareBlackout ? "1" : "0"));
                 sb.AppendLine("caption=" + (Caption ?? "").Replace("\r", "").Replace("\n", ""));

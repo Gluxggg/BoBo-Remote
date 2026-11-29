@@ -118,7 +118,7 @@ Host → Client:
   "deviceCode": "987654321",
   "deviceName": "Workstation",
   "certThumbprint": "<64-hex>",
-  "version": "7.6.7",
+  "version": "7.6.8",
   "allowIncoming": true,
   "authorized": true,
   "publicIpv6s": ["2409:8900:..."],
@@ -148,8 +148,8 @@ Host → Client:
 
 | 消息 `type` | 方向 | 关键字段 |
 |---|---|---|
-| `START_STREAM` | C → H | `monitorIndex`, `width`, `height`, `fps`, `bitrateKbps`, `muteHost`, `requestPrivacy`, `superDisplay`, `clientWidth`, `clientHeight`（V6.3–v7.6.7 可选：`autoBitrate`, `freeMouse`, `udpTransport`, `udpCipher`, `udpCiphers`, `udpInterleavedFec`, `udpNack`, `audioCodecs`, `preferHevc`, `videoCodecs`, `stunHost`, `stunPort`, `nativeLocalCursor`, `initialRttMs`, `udpCandidates`） |
-| `STREAM_STARTED` | H → C | `width`, `height`, `fps`, `bitrateKbps`, `monitorIndex`, `superDisplayActive`, `superDisplayNativeMatch`, `monitors`, `platform`, `hostControlMode`, `hostCursorComposited`（V6.3–v7.6.7 可选：`udpPort`, `udpSessionId`, `udpKey`, `udpCipher`, `udpNack`, `audioCodec`, `videoCodec`, `lockServiceActive`, `udpCandidates`） |
+| `START_STREAM` | C → H | `monitorIndex`, `width`, `height`, `fps`, `bitrateKbps`, `muteHost`, `requestPrivacy`, `superDisplay`, `clientWidth`, `clientHeight`（V6.3–v7.6.8 可选：`autoBitrate`, `freeMouse`, `udpTransport`, `udpCipher`, `udpCiphers`, `udpInterleavedFec`, `udpNack`, `audioCodecs`, `preferHevc`, `videoCodecs`, `stunHost`, `stunPort`, `nativeLocalCursor`, `initialRttMs`, `udpCandidates`） |
+| `STREAM_STARTED` | H → C | `width`, `height`, `fps`, `bitrateKbps`, `monitorIndex`, `superDisplayActive`, `superDisplayNativeMatch`, `monitors`, `platform`, `hostControlMode`, `hostCursorComposited`（V6.3–v7.6.8 可选：`udpPort`, `udpSessionId`, `udpKey`, `udpCipher`, `udpNack`, `audioCodec`, `videoCodec`, `lockServiceActive`, `udpCandidates`） |
 | `UDP_CANDIDATES` | 双向 | `v7.4.0+`：`candidates` 数组（`kind`: `lan`/`ipv6`/`direct4`/`srflx`/`relay`/`tsnet`, `host`, `port`, `priority`；`v7.5.0+` 新增 `"sym": true`；`v7.6.0+` 新增有符号 `"delta"` 指示统一对称 NAT 端口步长预测与并行 NAT-PMP/UPnP IGD 外部端口租约），经已认证 TLS 通道交换并用 SSRF 白名单校验 |
 | `RECONFIGURE` / `RECONFIGURED` | C ↔ H | `monitorIndex`, `width`, `height`, `fps`, `bitrateKbps`（Windows `v7.6.2+` 强制 `16×8` 编码尺寸对齐以消除硬编右/底边绿边）；`v7.6.1+` `RECONFIGURED`（及 `SUPER_DISPLAY_STATE`）携带 `ok` 与失败原因 `error`（并支持失败回滚），Helper 重连后自动重建采集与关键帧 |
 | `SET_SUPER_DISPLAY` / `SUPER_DISPLAY_STATE` | C ↔ H | `enable`/`active`, `nativeMatch`, `clientWidth`/`width`, `clientHeight`/`height` |
@@ -163,14 +163,14 @@ Host → Client:
 | `CLIPBOARD_TEXT` | C → H | `text`, `injectUnicode` |
 | `PING` / `PONG` | C ↔ H | `ts`（回传相同数值） |
 | `FILE_OFFER` → `FILE_ACCEPT` → `0x05 FileChunk*` → `FILE_DONE` → `FILE_ACK` | C ↔ H | `transferId` (16B ASCII), `fileName`, `totalBytes` (`<= 2 GiB`), `sha256` (必填 64-hex), `ok`, `savedPath`, `error` |
-| `DISCONNECT` | 双向 | 优雅断开 |
+| `DISCONNECT` | 双向 | 优雅断开（`v7.6.8+` `C → H` 可选携带 `lockOnDisconnect`、`restoreHostAudio`） |
 | `ERROR` | H → C | `code`, `message`。Android 和 Apple 被控端在有活动串流时可返回 `HOST_BUSY`，采集未就绪时可返回 `CAPTURE_NOT_READY`。 |
 
 Windows 被控端可以在 `HELLO_ACK` 中声明 `superDisplayVersion: 2`。支持此版本的 Windows 控制端在 `START_STREAM` 中回传版本，`clientWidth` / `clientHeight` 表示视频区域的实际像素大小，`fullscreen` 表示当前是否全屏。调整窗口后用 `SET_SUPER_DISPLAY` 更新这三个字段，并发送递增的 `displayRequestId`。全屏时可以临时切换当前被控显示器的模式。窗口模式使用原桌面比例调整串流尺寸。
 
 协商后的 `STREAM_STARTED`、`RECONFIGURED` 和 `SUPER_DISPLAY_STATE` 中，`width` / `height` 表示串流尺寸，`desktopWidth` / `desktopHeight` 表示被控显示器模式，`desktopModeChanged` 表示当前会话是否临时更改了该模式。`superDisplayNativeMatch`（更新回执中为 `nativeMatch`）要求桌面像素尺寸与视频区域完全一致。回执携带 `clientWidth`、`clientHeight` 和 `displayRequestId`。未协商版本的旧客户端仍收到原格式，`SUPER_DISPLAY_STATE.width` / `height` 对它们表示桌面尺寸。
 
-Windows 端在 `START_STREAM` 与 `STREAM_STARTED` 协商 `udpNack: true` 后，加密 UDP 通道支持分片级选择性重传：客户端通过报文类型 `10 (Nack)` 发送 `[uint16 LE count]` 与最多 48 条 `[uint32 LE frameId][uint16 LE shardIdx]` 请求补发；被控端在 36 帧 / 4 MiB 环形缓存与限速预算（单窗最多 48 片）内补发原数据分片，并在分片标志位附加 `0x08`（重传标记）；接收端支持最长 `380 ms` NACK 宽限及 `320–450 ms` 高 RTT 重传窗口。自 `v7.4.0` 起发送端默认每分片数据载荷收缩至 `1060 B`（兼容 `1140 B` 接收上限）以适配 `1280 B` IPv6+WireGuard MTU，并新增分片标志位 `0x10`（`FlagHevc`）指示 H.265 负载。
+Windows 端在 `START_STREAM` 与 `STREAM_STARTED` 协商 `udpNack: true` 后，加密 UDP 通道支持分片级选择性重传：客户端通过报文类型 `10 (Nack)` 发送 `[uint16 LE count]` 与最多 48 条 `[uint32 LE frameId][uint16 LE shardIdx]` 请求补发；被控端在 36 帧 / 12 MiB（`v7.6.8+`，最高适配 200 Mbps）环形缓存与限速预算（单窗最多 48 片）内补发原数据分片，并在分片标志位附加 `0x08`（重传标记）；接收端支持最长 `380 ms` NACK 宽限及 `320–450 ms` 高 RTT 重传窗口。自 `v7.4.0` 起发送端默认每分片数据载荷收缩至 `1060 B`（兼容 `1140 B` 接收上限）以适配 `1280 B` IPv6+WireGuard MTU，并新增分片标志位 `0x10`（`FlagHevc`）指示 H.265 负载。
 
 ### 4.4 加密 UDP 通道（`UDP 49811` · 四端互通 `AES-128-GCM` + `v7.4`–`v7.6.1` 路径隔离、BOP7 探测与总发送预算 FEC）
 

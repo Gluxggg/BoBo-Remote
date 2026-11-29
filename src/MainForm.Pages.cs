@@ -75,7 +75,8 @@ namespace DualRemote
         private bool lockHostOnDisconnect = false;
         private bool hideFloatBallInFullscreen = false;
         private bool showFloatBallInWindowed = false;
-        private bool sendSystemShortcuts = false;
+        private bool sendSystemShortcuts = true;
+        private int customBitrateKbps = 50000;
         private int miniWindowOpacity = 100;
 
         private Control BuildChrome()
@@ -579,8 +580,8 @@ namespace DualRemote
 
             settingsHostDisconnectActionCombo = CreateHostDisconnectActionCombo();
             AddGroupedSettingRow(basicList, true, Theme.Glyph.ScreenLock, "被控断开后动作",
-                "远控结束时回到桌面或锁屏",
-                Theme.WrapInput(settingsHostDisconnectActionCombo), 160);
+                "远控结束时回到桌面、锁屏或防窥",
+                Theme.WrapInput(settingsHostDisconnectActionCombo), 176);
 
             basicCard.Controls.Add(basicList);
             Theme.Row(page, SumRows(basicList) + basicCard.Padding.Vertical, basicCard);
@@ -671,6 +672,10 @@ namespace DualRemote
             AddGroupedSettingRow(controlList, true, Theme.Glyph.FloatBall, "全屏隐藏悬浮球",
                 "Ctrl+Alt+G 显示或隐藏",
                 PreferenceToggle("全屏隐藏悬浮球", hideFloatBallInFullscreen, value => hideFloatBallInFullscreen = value));
+
+            AddGroupedSettingRow(controlList, true, Theme.Glyph.Keyboard, "同步系统与截图快捷键",
+                "窗口激活时转发 Win+Shift+S / PrtScn / Alt+Tab 等热键",
+                PreferenceToggle("同步系统与截图快捷键", sendSystemShortcuts, value => sendSystemShortcuts = value));
 
             controlCard.Controls.Add(controlList);
             Theme.Row(page, SumRows(controlList) + controlCard.Padding.Vertical, controlCard);
@@ -1182,7 +1187,7 @@ namespace DualRemote
                 var infoCard = new Theme.Card { Padding = new Padding(16, 12, 16, 12) };
                 var ic = Theme.Grid(1);
                 Theme.FillColumn(ic);
-                Theme.Row(ic, 26, Theme.Text("• 自研内核：BoBo6.2 四端互通（DXGI + 硬件 H.265/H.264 144Hz + D3D11VA + AAC-LC）", Theme.TextSize.Small, Theme.BodyInk));
+                Theme.Row(ic, 26, Theme.Text("• 自研内核：BoBo6.2 四端互通（DXGI + 硬件 H.265/H.264 144Hz/200M + D3D11VA + AAC-LC）", Theme.TextSize.Small, Theme.BodyInk));
                 Theme.Row(ic, 26, Theme.Text("• 网络与安全：TLS 1.2 钉扎 + 4 位配对码授权 + AES-128-GCM 加密 UDP/FEC/NACK", Theme.TextSize.Small, Theme.BodyInk));
                 Theme.Row(ic, 26, Theme.Text("• 跨网与隐私：内置免装 Tailscale / IPv6 打洞 + 锁屏穿透服务 + 物理级防窥壁纸", Theme.TextSize.Small, Theme.BodyInk));
                 Theme.Row(ic, 26, Theme.Text("• 配置目录：" + RecentStore.DirPath, Theme.TextSize.Small, Theme.Muted));
@@ -1721,7 +1726,8 @@ namespace DualRemote
                     lockHostOnDisconnect = ReadFlag(lines, 15, false);
                     hideFloatBallInFullscreen = ReadFlag(lines, 16, false);
                     showFloatBallInWindowed = ReadFlag(lines, 17, false);
-                    sendSystemShortcuts = ReadFlag(lines, 18, false);
+                    bool sysKeysInit = ReadFlag(lines, 23, false);
+                    sendSystemShortcuts = sysKeysInit ? ReadFlag(lines, 18, true) : true;
                     int op;
                     if (lines.Length > 19 && int.TryParse(lines[19], out op) && op >= 50 && op <= 100)
                         miniWindowOpacity = op;
@@ -1732,6 +1738,10 @@ namespace DualRemote
                         && routePref <= (int)BoBoRoutePreference.CustomRelayFallback)
                         preferredConnectionRoute = (BoBoRoutePreference)routePref;
                     preferCompressedAudio = ReadFlag(lines, 22, true);
+                    int savedCustomBps;
+                    if (lines.Length > 24 && int.TryParse(lines[24], out savedCustomBps)
+                        && savedCustomBps >= 1000 && savedCustomBps <= BoBoUdpFec.MaxEncoderBitrateKbps)
+                        customBitrateKbps = savedCustomBps;
                 }
                 else
                 {
@@ -1782,7 +1792,9 @@ namespace DualRemote
                     miniWindowOpacity.ToString(),
                     WriteFlag(allowIncomingControl),
                     ((int)preferredConnectionRoute).ToString(),
-                    WriteFlag(preferCompressedAudio)
+                    WriteFlag(preferCompressedAudio),
+                    "1", // 系统快捷键默认同步已完成迁移
+                    customBitrateKbps.ToString()
                 });
                 ShowSettingsBanner("设置已自动保存到本机。", Theme.PillTone.Success);
             }

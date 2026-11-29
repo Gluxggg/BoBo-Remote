@@ -1347,7 +1347,7 @@ namespace DualRemote
             {
                 uc = new UdpClient(AddressFamily.InterNetworkV6);
                 uc.Client.DualMode = true;
-                BoBoUdpSocketUtil.ConfigureLowLatencySocket(uc.Client, 2 * 1024 * 1024, 4 * 1024 * 1024);
+                BoBoUdpSocketUtil.ConfigureLowLatencySocket(uc.Client, 8 * 1024 * 1024, 8 * 1024 * 1024);
                 BoBoNatTraversal.ConfigureLowLatencyUdpSocket(uc.Client);
                 uc.Client.Bind(new IPEndPoint(IPAddress.IPv6Any, 0));
                 BoBoHostServer.DisableSocketInheritance(uc.Client);
@@ -1357,7 +1357,7 @@ namespace DualRemote
             {
                 if (uc != null) { try { uc.Close(); } catch { } }
                 uc = new UdpClient(AddressFamily.InterNetwork);
-                BoBoUdpSocketUtil.ConfigureLowLatencySocket(uc.Client, 2 * 1024 * 1024, 4 * 1024 * 1024);
+                BoBoUdpSocketUtil.ConfigureLowLatencySocket(uc.Client, 8 * 1024 * 1024, 8 * 1024 * 1024);
                 BoBoNatTraversal.ConfigureLowLatencyUdpSocket(uc.Client);
                 uc.Client.Bind(new IPEndPoint(IPAddress.Any, 0));
                 BoBoHostServer.DisableSocketInheritance(uc.Client);
@@ -2759,6 +2759,11 @@ namespace DualRemote
 
         internal void Disconnect()
         {
+            Disconnect(false, true);
+        }
+
+        internal void Disconnect(bool lockOnDisconnect, bool restoreHostAudio)
+        {
             bool wasConnected = connected;
             connected = false;
             routedViaEmbeddedTailnet = false;
@@ -2770,6 +2775,8 @@ namespace DualRemote
                 {
                     var disc = new Dictionary<string, object>();
                     disc["type"] = "DISCONNECT";
+                    if (lockOnDisconnect) disc["lockOnDisconnect"] = true;
+                    disc["restoreHostAudio"] = restoreHostAudio;
                     var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                     EnqueueSend(BoBoPacketType.ControlJson, 0, SerializeJsonPayload(disc), tcs);
                     try { tcs.Task.Wait(250); } catch { }
