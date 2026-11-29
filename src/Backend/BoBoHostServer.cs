@@ -66,8 +66,8 @@ namespace DualRemote
         private volatile bool activeStreamRunning;
         private readonly object sharedRootsGate = new object();
         private List<string> customSharedRoots;
-        private readonly ConcurrentDictionary<CancellationTokenSource, byte> activeFileReadOps =
-            new ConcurrentDictionary<CancellationTokenSource, byte>();
+        private readonly ConcurrentDictionary<CancellationTokenSource, string> activeFileReadOps =
+            new ConcurrentDictionary<CancellationTokenSource, string>();
         private readonly ConcurrentDictionary<CancellationTokenSource, byte> activeFileWriteOps =
             new ConcurrentDictionary<CancellationTokenSource, byte>();
 
@@ -213,7 +213,7 @@ namespace DualRemote
                 allowIncomingControl = value;
                 if (!value)
                 {
-                    CancelActiveFileTransferOps(activeFileReadOps);
+                    CancelActiveFileReadOps();
                     CancelActiveFileTransferOps(activeFileWriteOps);
                     DisconnectAllActiveStreams("主机已关闭「允许本机被控」", "HOST_DISABLED");
                 }
@@ -226,7 +226,7 @@ namespace DualRemote
             set
             {
                 allowRemoteFileRead = value;
-                if (!value) CancelActiveFileTransferOps(activeFileReadOps);
+                if (!value) CancelActiveFileReadOps();
             }
         }
 
@@ -243,7 +243,31 @@ namespace DualRemote
         internal bool AllowFullDriveBrowse
         {
             get { return allowFullDriveBrowse; }
-            set { allowFullDriveBrowse = value; }
+            set
+            {
+                allowFullDriveBrowse = value;
+                if (!value) CancelOutOfScopeFileReadOps();
+            }
+        }
+
+        private void CancelActiveFileReadOps()
+        {
+            foreach (KeyValuePair<CancellationTokenSource, string> kv in activeFileReadOps)
+            {
+                try { kv.Key.Cancel(); } catch { }
+            }
+        }
+
+        private void CancelOutOfScopeFileReadOps()
+        {
+            foreach (KeyValuePair<CancellationTokenSource, string> kv in activeFileReadOps)
+            {
+                string canonical = kv.Value;
+                if (string.IsNullOrEmpty(canonical) || !IsPathWithinAllowedScope(canonical))
+                {
+                    try { kv.Key.Cancel(); } catch { }
+                }
+            }
         }
 
         private static void CancelActiveFileTransferOps(ConcurrentDictionary<CancellationTokenSource, byte> ops)
@@ -268,6 +292,7 @@ namespace DualRemote
                 }
             }
             lock (sharedRootsGate) { customSharedRoots = list; }
+            CancelOutOfScopeFileReadOps();
         }
 
         internal void AddSharedFileRoot(string rootPath)
@@ -488,6 +513,7 @@ namespace DualRemote
             lock (streamOwnerGate)
             {
                 BoBoCoreInterop.RestoreSuperDisplay();
+                BoBoCoreInterop.RestoreDisplayScale();
             }
 
             if (cts != null)
@@ -1773,6 +1799,10 @@ namespace DualRemote
                             started["audioCodec"] = nativeHost.AudioCodec == BoBoCoreInterop.AudioCodecAac ? "aac" : "adpcm";
                             started["lockServiceActive"] = nativeHost.IsUsingSystemHelper;
                             started["monitors"] = BoBoProtocol.SerializeMonitors(curMons);
+                            int curDispScale = nativeHost.GetDisplayScale(reqMon);
+                            if (curDispScale > 0) started["displayScalePercent"] = curDispScale;
+                            int curDispHz = nativeHost.GetMonitorRefreshHz(reqMon);
+                            if (curDispHz > 0) started["hostDisplayHz"] = curDispHz;
                             if (activeUdpSession != null && udpKeyBytes != null)
                             {
                                 started["udpPort"] = boundUdpPort;
@@ -1958,6 +1988,10 @@ namespace DualRemote
                                         abrController.UpdateTarget(prevAuto, prevWireBps, prevFps);
                                         display.PreserveNativeResolution = prevPreserveNative;
                                         display.SetRequestedStream(prevW, prevH);
+                                        if (switchingMonitor || display.Active)
+                                        {
+                                            display.UpdateDesktop(prevMon, nativeHost.EnumerateMonitors(), nativeHost, prevFps);
+                                        }
                                         int revertEnc = prevWireBps;
                                         if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, curU, prevWireBps), abrController.CurrentSignal, out revertEnc);
                                         reqMon = prevMon;
@@ -1965,6 +1999,7 @@ namespace DualRemote
                                         reqH = prevH;
                                         reqFps = prevFps;
                                         reqBps = prevWireBps;
+                                        hostHz = nativeHost.GetMonitorRefreshHz(prevMon);
                                         ackCfg["ok"] = false;
                                         ackCfg["error"] = "采编配置切换超时或失败，已保持当前参数";
                                     }
@@ -1981,6 +2016,8 @@ namespace DualRemote
                                 ackCfg["height"] = reqH;
                                 ackCfg["fps"] = reqFps;
                                 if (hostHz > 0) ackCfg["hostDisplayHz"] = hostHz;
+                                int curScaleAfterCfg = nativeHost.GetDisplayScale(reqMon);
+                                if (curScaleAfterCfg > 0) ackCfg["displayScalePercent"] = curScaleAfterCfg;
                                 ackCfg["bitrateKbps"] = reqBps;
                                 ackCfg["targetBitrateKbps"] = abrController.TargetBitrateKbps;
                                 int actualEnc = nativeHost.ActualBitrateKbps;
@@ -2094,6 +2131,31 @@ namespace DualRemote
                                 display.WriteViewportState(ackSd);
                             }
                             await conn.SendJsonSafeAsync(ackSd, ct).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        if (msgType == "SET_DISPLAY_SCALE" && hostStarted && allowIncomingControl)
+                        {
+                            int reqMon = BoBoProtocol.GetInt(msg, "monitorIndex", activeMonitorIndex);
+                            int reqScale = BoBoProtocol.GetInt(msg, "scalePercent", 100);
+                            int appliedScale = 0;
+                            if (reqScale >= 100 && reqScale <= 500)
+                            {
+                                List<BoBoMonitorDescriptor> curMons = nativeHost.EnumerateMonitors();
+                                reqMon = FindMonitorIndex(curMons, reqMon);
+                                appliedScale = nativeHost.SetDisplayScale(reqMon, reqScale);
+                            }
+                            int currentScale = appliedScale > 0 ? appliedScale : nativeHost.GetDisplayScale(reqMon);
+                            var ackDs = new Dictionary<string, object>();
+                            ackDs["type"] = "DISPLAY_SCALE_STATE";
+                            ackDs["ok"] = appliedScale > 0;
+                            ackDs["monitorIndex"] = reqMon;
+                            ackDs["scalePercent"] = currentScale > 0 ? currentScale : reqScale;
+                            if (appliedScale <= 0)
+                            {
+                                ackDs["error"] = "被控端显示器不支持该缩放比例或系统设置未接受更改。";
+                            }
+                            await conn.SendJsonSafeAsync(ackDs, ct).ConfigureAwait(false);
                             continue;
                         }
 
@@ -2417,14 +2479,104 @@ namespace DualRemote
                             var fAck = new Dictionary<string, object>();
                             fAck["type"] = "FILE_ACK";
                             fAck["transferId"] = tid;
-                            if (!authorized || !allowIncomingControl || !allowRemoteFileWrite ||
-                                (activeWriteOpCts != null && activeWriteOpCts.IsCancellationRequested))
+                            CancellationToken writeToken = activeWriteOpCts != null ? activeWriteOpCts.Token : ct;
+                            try
                             {
-                                if (activeFileStream != null)
+                                if (!authorized || !allowIncomingControl || !allowRemoteFileWrite ||
+                                    writeToken.IsCancellationRequested)
                                 {
-                                    try { activeFileStream.Flush(); activeFileStream.Dispose(); } catch { }
-                                    activeFileStream = null;
+                                    if (activeFileStream != null)
+                                    {
+                                        try { activeFileStream.Flush(); activeFileStream.Dispose(); } catch { }
+                                        activeFileStream = null;
+                                    }
+                                    fAck["ok"] = false;
+                                    fAck["error"] = "被控端已关闭接收远程文件权限，文件写入已中止。";
                                 }
+                                else if (activeFileStream != null && string.Equals(tid, activeFileId, StringComparison.Ordinal))
+                                {
+                                    activeFileStream.Flush();
+                                    activeFileStream.Dispose();
+                                    activeFileStream = null;
+
+                                    long actualLen = File.Exists(activeFileTmpPath) ? new FileInfo(activeFileTmpPath).Length : -1;
+                                    string actualSha = "";
+                                    bool revokedDuringVerify = false;
+                                    if (actualLen == activeFileTotalBytes)
+                                    {
+                                        try
+                                        {
+                                            actualSha = await ComputeFileSha256HexAsync(activeFileTmpPath, writeToken, delegate
+                                            {
+                                                Action cb = conn.OnFrameSent;
+                                                if (cb != null) cb();
+                                                if (!authorized || !allowIncomingControl || !allowRemoteFileWrite)
+                                                    throw new OperationCanceledException();
+                                            }).ConfigureAwait(false);
+                                        }
+                                        catch (OperationCanceledException)
+                                        {
+                                            revokedDuringVerify = true;
+                                        }
+                                    }
+                                    if (revokedDuringVerify || !authorized || !allowIncomingControl || !allowRemoteFileWrite ||
+                                        writeToken.IsCancellationRequested)
+                                    {
+                                        fAck["ok"] = false;
+                                        fAck["error"] = "被控端已关闭接收远程文件权限，文件写入已中止。";
+                                    }
+                                    else
+                                    {
+                                        bool valid = actualLen == activeFileTotalBytes &&
+                                                     BoBoProtocol.IsValidHexSha256(activeFileExpectedSha) &&
+                                                     BoBoIdentityStore.FixedTimeEqualsHex(actualSha, activeFileExpectedSha);
+                                        if (valid)
+                                        {
+                                            string recvDir = Path.GetDirectoryName(activeFileTmpPath);
+                                            string finalPath = AllocateUniqueFilePath(recvDir, activeFileName);
+                                            File.Move(activeFileTmpPath, finalPath);
+                                            activeFileTmpPath = "";
+                                            if (activeFileRecord != null)
+                                            {
+                                                lock (activeFileRecord.Sync)
+                                                {
+                                                    activeFileRecord.Completed = true;
+                                                    activeFileRecord.SavedPath = finalPath;
+                                                    activeFileRecord.TempFilePath = "";
+                                                    activeFileRecord.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
+                                                }
+                                            }
+                                            fAck["ok"] = true;
+                                            fAck["savedPath"] = finalPath;
+                                            fAck["sha256"] = actualSha;
+                                            Action<string, string> fEv = FileReceived;
+                                            if (fEv != null) { try { fEv(clientName, finalPath); } catch { } }
+                                        }
+                                        else
+                                        {
+                                            try { File.Delete(activeFileTmpPath); } catch { }
+                                            activeFileTmpPath = "";
+                                            if (activeFileRecord != null)
+                                            {
+                                                FileTransferRecord unused;
+                                                fileTransferRecords.TryRemove(activeFileRecord.Key, out unused);
+                                                activeFileRecord = null;
+                                            }
+                                            fAck["ok"] = false;
+                                            fAck["error"] = actualLen != activeFileTotalBytes
+                                                ? "文件接收字节数与声明不一致，已丢弃。"
+                                                : "文件 SHA-256 校验不一致，已丢弃损坏文件。";
+                                        }
+                                    }
+                                }
+                                else
+                                {
+                                    fAck["ok"] = false;
+                                    fAck["error"] = "未找到对应的文件接收上下文。";
+                                }
+                            }
+                            finally
+                            {
                                 if (activeWriteOpCts != null)
                                 {
                                     byte rmW;
@@ -2434,73 +2586,6 @@ namespace DualRemote
                                     try { activeWriteOpCts.Dispose(); } catch { }
                                     activeWriteOpCts = null;
                                 }
-                                fAck["ok"] = false;
-                                fAck["error"] = "被控端已关闭接收远程文件权限，文件写入已中止。";
-                                await conn.SendJsonSafeAsync(fAck, ct).ConfigureAwait(false);
-                                continue;
-                            }
-                            if (activeWriteOpCts != null)
-                            {
-                                byte rmW;
-                                activeFileWriteOps.TryRemove(activeWriteOpCts, out rmW);
-                                try { activeWriteOpReg.Dispose(); } catch { }
-                                activeWriteOpReg = default(CancellationTokenRegistration);
-                                try { activeWriteOpCts.Dispose(); } catch { }
-                                activeWriteOpCts = null;
-                            }
-                            if (activeFileStream != null && string.Equals(tid, activeFileId, StringComparison.Ordinal))
-                            {
-                                activeFileStream.Flush();
-                                activeFileStream.Dispose();
-                                activeFileStream = null;
-
-                                long actualLen = File.Exists(activeFileTmpPath) ? new FileInfo(activeFileTmpPath).Length : -1;
-                                string actualSha = actualLen == activeFileTotalBytes ? ComputeFileSha256Hex(activeFileTmpPath) : "";
-                                bool valid = actualLen == activeFileTotalBytes &&
-                                             BoBoProtocol.IsValidHexSha256(activeFileExpectedSha) &&
-                                             BoBoIdentityStore.FixedTimeEqualsHex(actualSha, activeFileExpectedSha);
-                                if (valid)
-                                {
-                                    string recvDir = Path.GetDirectoryName(activeFileTmpPath);
-                                    string finalPath = AllocateUniqueFilePath(recvDir, activeFileName);
-                                    File.Move(activeFileTmpPath, finalPath);
-                                    activeFileTmpPath = "";
-                                    if (activeFileRecord != null)
-                                    {
-                                        lock (activeFileRecord.Sync)
-                                        {
-                                            activeFileRecord.Completed = true;
-                                            activeFileRecord.SavedPath = finalPath;
-                                            activeFileRecord.TempFilePath = "";
-                                            activeFileRecord.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
-                                        }
-                                    }
-                                    fAck["ok"] = true;
-                                    fAck["savedPath"] = finalPath;
-                                    fAck["sha256"] = actualSha;
-                                    Action<string, string> fEv = FileReceived;
-                                    if (fEv != null) { try { fEv(clientName, finalPath); } catch { } }
-                                }
-                                else
-                                {
-                                    try { File.Delete(activeFileTmpPath); } catch { }
-                                    activeFileTmpPath = "";
-                                    if (activeFileRecord != null)
-                                    {
-                                        FileTransferRecord unused;
-                                        fileTransferRecords.TryRemove(activeFileRecord.Key, out unused);
-                                        activeFileRecord = null;
-                                    }
-                                    fAck["ok"] = false;
-                                    fAck["error"] = actualLen != activeFileTotalBytes
-                                        ? "文件接收字节数与声明不一致，已丢弃。"
-                                        : "文件 SHA-256 校验不一致，已丢弃损坏文件。";
-                                }
-                            }
-                            else
-                            {
-                                fAck["ok"] = false;
-                                fAck["error"] = "未找到对应的文件接收上下文。";
                             }
                             await conn.SendJsonSafeAsync(fAck, ct).ConfigureAwait(false);
                             continue;
@@ -2520,7 +2605,8 @@ namespace DualRemote
                             string reqPath = BoBoProtocol.GetStr(msg, "path", "").Trim();
                             long reqResumeOffset = Math.Max(0L, BoBoProtocol.GetLong(msg, "resumeOffset", 0L));
                             string reqKnownSha = BoBoProtocol.GetStr(msg, "knownSha256", "").Trim();
-                            await HandleFilePullRequestAsync(conn, tid, reqPath, reqResumeOffset, reqKnownSha, ct).ConfigureAwait(false);
+                            bool supportsPreparing = BoBoProtocol.GetBool(msg, "supportsPreparing", false);
+                            await HandleFilePullRequestAsync(conn, tid, reqPath, reqResumeOffset, reqKnownSha, supportsPreparing, ct).ConfigureAwait(false);
                             continue;
                         }
 
@@ -2593,6 +2679,7 @@ namespace DualRemote
                             nativeHost.InjectInput(activeMonitorIndex, new BoBoInputPacket { Kind = 6 });
                             nativeHost.SetRestoreAudioOnStop(restoreHostAudioOnDisconnect);
                             nativeHost.RestoreSuperDisplay();
+                            nativeHost.RestoreDisplayScale();
                             activeStreamRunning = false;
                             activePeerName = "";
                             notifyStopped = true;
@@ -2637,6 +2724,28 @@ namespace DualRemote
             using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {
                 byte[] hash = sha.ComputeHash(fs);
+                StringBuilder sb = new StringBuilder(64);
+                for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
+                return sb.ToString();
+            }
+        }
+
+        internal static async Task<string> ComputeFileSha256HexAsync(string path, CancellationToken ct, Action onChunk)
+        {
+            using (SHA256 sha = SHA256.Create())
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 262144, true))
+            {
+                byte[] buf = new byte[262144];
+                int n;
+                while ((n = await fs.ReadAsync(buf, 0, buf.Length, ct).ConfigureAwait(false)) > 0)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    sha.TransformBlock(buf, 0, n, null, 0);
+                    if (onChunk != null) onChunk();
+                }
+                ct.ThrowIfCancellationRequested();
+                sha.TransformFinalBlock(new byte[0], 0, 0);
+                byte[] hash = sha.Hash;
                 StringBuilder sb = new StringBuilder(64);
                 for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
                 return sb.ToString();
@@ -2973,6 +3082,7 @@ namespace DualRemote
             string rawPath,
             long reqResumeOffset,
             string reqKnownSha,
+            bool supportsPreparing,
             CancellationToken ct)
         {
             var offer = new Dictionary<string, object>();
@@ -3033,13 +3143,14 @@ namespace DualRemote
 
             bool offerSent = false;
             string pullErr = null;
+            string activeCanonical = preCanonical;
             using (var readOpCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                activeFileReadOps[readOpCts] = 0;
+                activeFileReadOps[readOpCts] = preCanonical;
                 CancellationToken readCt = readOpCts.Token;
                 try
                 {
-                    using (var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                    using (var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 262144, true))
                     {
                         string openedCanonical;
                         if (!TryGetCanonicalFinalPath(fs.SafeFileHandle, out openedCanonical) ||
@@ -3050,12 +3161,11 @@ namespace DualRemote
                             await conn.SendJsonSafeAsync(offer, ct).ConfigureAwait(false);
                             return;
                         }
-                        if (!allowIncomingControl || !allowRemoteFileRead || readCt.IsCancellationRequested)
+                        activeCanonical = openedCanonical;
+                        activeFileReadOps[readOpCts] = openedCanonical;
+                        if (!allowIncomingControl || !allowRemoteFileRead || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
                         {
-                            offer["ok"] = false;
-                            offer["error"] = "对方当前已关闭远程文件读取权限。";
-                            await conn.SendJsonSafeAsync(offer, ct).ConfigureAwait(false);
-                            return;
+                            throw new OperationCanceledException();
                         }
 
                         long totalBytes = fs.Length;
@@ -3070,7 +3180,38 @@ namespace DualRemote
                         string shaHex;
                         using (var sha = SHA256.Create())
                         {
-                            byte[] hash = sha.ComputeHash(fs);
+                            byte[] hashBuf = new byte[262144];
+                            long hashedBytes = 0;
+                            long lastNotifyTicks = Stopwatch.GetTimestamp();
+                            int hn;
+                            while ((hn = await fs.ReadAsync(hashBuf, 0, hashBuf.Length, readCt).ConfigureAwait(false)) > 0)
+                            {
+                                if (!allowIncomingControl || !allowRemoteFileRead || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                                {
+                                    throw new OperationCanceledException();
+                                }
+                                sha.TransformBlock(hashBuf, 0, hn, null, 0);
+                                hashedBytes += hn;
+                                Action touchCb = conn.OnFrameSent;
+                                if (touchCb != null) touchCb();
+                                if (supportsPreparing &&
+                                    ((Stopwatch.GetTimestamp() - lastNotifyTicks) * 1000.0 / Stopwatch.Frequency) >= 900.0)
+                                {
+                                    lastNotifyTicks = Stopwatch.GetTimestamp();
+                                    var prepMsg = new Dictionary<string, object>();
+                                    prepMsg["type"] = "FILE_PULL_PREPARING";
+                                    prepMsg["transferId"] = tid;
+                                    prepMsg["hashedBytes"] = hashedBytes;
+                                    prepMsg["totalBytes"] = totalBytes;
+                                    await conn.SendJsonSafeAsync(prepMsg, readCt).ConfigureAwait(false);
+                                }
+                            }
+                            if (!allowIncomingControl || !allowRemoteFileRead || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                            {
+                                throw new OperationCanceledException();
+                            }
+                            sha.TransformFinalBlock(new byte[0], 0, 0);
+                            byte[] hash = sha.Hash;
                             var sb = new StringBuilder(64);
                             for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
                             shaHex = sb.ToString();
@@ -3079,6 +3220,11 @@ namespace DualRemote
                             (string.IsNullOrEmpty(reqKnownSha) || BoBoIdentityStore.FixedTimeEqualsHex(reqKnownSha, shaHex)))
                             ? reqResumeOffset
                             : 0L;
+
+                        if (!allowIncomingControl || !allowRemoteFileRead || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                        {
+                            throw new OperationCanceledException();
+                        }
 
                         offer["ok"] = true;
                         offer["fileName"] = BoBoProtocol.SanitizeReceivedFileName(Path.GetFileName(openedCanonical));
@@ -3096,8 +3242,8 @@ namespace DualRemote
                             int n;
                             while ((n = await fs.ReadAsync(buf, 0, buf.Length, readCt).ConfigureAwait(false)) > 0)
                             {
-                                if (!allowIncomingControl || !allowRemoteFileRead || readCt.IsCancellationRequested)
-                                    throw new OperationCanceledException("被控端已撤销远程文件读取权限。");
+                                if (!allowIncomingControl || !allowRemoteFileRead || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                                    throw new OperationCanceledException();
                                 byte[] chunkPayload = BoBoProtocol.BuildFileChunkPayload(tid, offset, buf, n);
                                 bool sent = await conn.SendFrameSafeAsync(BoBoPacketType.FileChunk, 0, chunkPayload, readCt).ConfigureAwait(false);
                                 if (!sent) return;
@@ -3105,6 +3251,10 @@ namespace DualRemote
                             }
                         }
 
+                        if (!allowIncomingControl || !allowRemoteFileRead || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                        {
+                            throw new OperationCanceledException();
+                        }
                         var done = new Dictionary<string, object>();
                         done["type"] = "FILE_PULL_DONE";
                         done["ok"] = true;
@@ -3118,9 +3268,14 @@ namespace DualRemote
                 {
                     if (!ct.IsCancellationRequested)
                     {
-                        pullErr = !allowIncomingControl
-                            ? "对方已关闭「允许本机被控」，文件传输已停止。"
-                            : "对方已关闭「允许远程读取文件」，文件传输已停止。";
+                        if (!allowIncomingControl)
+                            pullErr = "对方已关闭「允许本机被控」，文件传输已停止。";
+                        else if (!allowRemoteFileRead)
+                            pullErr = "对方已关闭「允许远程读取文件」，文件传输已停止。";
+                        else if (!IsPathWithinAllowedScope(activeCanonical))
+                            pullErr = "被控端已调整共享目录范围，文件读取已停止。";
+                        else
+                            pullErr = "远端文件传输已被取消。";
                     }
                 }
                 catch (Exception ex)
@@ -3129,7 +3284,7 @@ namespace DualRemote
                 }
                 finally
                 {
-                    byte rmR;
+                    string rmR;
                     activeFileReadOps.TryRemove(readOpCts, out rmR);
                 }
             }

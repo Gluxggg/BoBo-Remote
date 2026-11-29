@@ -120,6 +120,15 @@ private:
     uint32_t videoW_ = 1920;
     uint32_t videoH_ = 1080;
     int scaleMode_ = 2; // 0=OneToOne, 1=AspectFit, 2=SuperFill (zero black bars)
+    struct CachedBackBufferOutView {
+        ID3D11Texture2D* backBufferRaw = nullptr;
+        Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> outView;
+    };
+    std::vector<CachedBackBufferOutView> cachedOutViews_;
+    ID3D11VideoProcessorEnumerator* cachedOutViewsVpEnum_ = nullptr;
+    uint64_t lastPresentTickMs_ = 0;
+    uint64_t lastSnapshotTickMs_ = 0;
+    std::atomic<bool> screenshotRequested_{ false };
     GpuCapabilities caps_;
 };
 

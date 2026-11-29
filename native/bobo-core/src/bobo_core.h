@@ -168,6 +168,14 @@ BOBO_API int32_t __stdcall BoBoHost_Reconfigure(
     int32_t targetHeight,
     int32_t fps,
     int32_t bitrateKbps);
+BOBO_API int32_t __stdcall BoBoHost_ReconfigureEx(
+    void* handle,
+    int32_t monitorIndex,
+    int32_t targetWidth,
+    int32_t targetHeight,
+    int32_t fps,
+    int32_t bitrateKbps,
+    int32_t preferHevcMode); // 0=unchanged, 1=H264, 2=HEVC
 
 BOBO_API int32_t __stdcall BoBoHost_SetBitrate(void* handle, int32_t bitrateKbps);
 BOBO_API int32_t __stdcall BoBoHost_SetFps(void* handle, int32_t fps);
@@ -208,6 +216,11 @@ BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplayEx(
     int32_t* outActualHeight,
     int32_t* outActualHz);
 BOBO_API void __stdcall BoBoHost_RestoreSuperDisplay(void);
+
+// ---- Host Windows DPI Display Scale Control & Safe Auto-Restore ----
+BOBO_API int32_t __stdcall BoBoHost_GetDisplayScale(int32_t monitorIndex);
+BOBO_API int32_t __stdcall BoBoHost_SetDisplayScale(int32_t monitorIndex, int32_t scalePercent);
+BOBO_API void __stdcall BoBoHost_RestoreDisplayScale(void);
 
 // ---- Host Hardware Physical Input Blocker (Privacy Shield: blocks local mouse/kb, allows tagged remote SendInput & Ctrl+Alt+Shift+P) ----
 BOBO_API int32_t __stdcall BoBoHost_SetPrivacyInputBlock(

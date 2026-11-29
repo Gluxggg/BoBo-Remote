@@ -568,24 +568,30 @@ void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrate
     v.ulVal = static_cast<ULONG>(vbvBytes);
     api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
-    // Align MinQP / MaxQP & QualityVsSpeed with quality tiers so Original/Ultra/HD produce distinct clarity.
-    uint32_t minQp = 24u;
-    uint32_t maxQp = 38u;
+    // Align MinQP / MaxQP / QualityVsSpeed / CommonQuality with quality tiers so Original/Ultra/HD produce distinct clarity.
+    uint32_t minQp = 26u;
+    uint32_t maxQp = 40u;
     uint32_t qvs = 40u;
+    uint32_t quality = 50u;
     if (bitrateKbps >= 50000u) {
-        minQp = 8u;
-        maxQp = 18u;
-        qvs = 85u;
+        minQp = 6u;
+        maxQp = 16u;
+        qvs = 90u;
+        quality = 95u;
     } else if (bitrateKbps >= 28000u) {
         minQp = 14u;
-        maxQp = 25u;
+        maxQp = 26u;
         qvs = 70u;
+        quality = 80u;
     } else if (bitrateKbps >= 14000u) {
         minQp = 20u;
-        maxQp = 32u;
+        maxQp = 34u;
         qvs = 55u;
+        quality = 65u;
     }
     v.vt = VT_UI4;
+    v.ulVal = quality;
+    api->SetValue(&CODECAPI_AVEncCommonQuality, &v);
     v.ulVal = minQp;
     api->SetValue(&CODECAPI_AVEncVideoMinQP, &v);
     v.ulVal = maxQp;
@@ -1035,7 +1041,26 @@ bool MfH264Encoder::HandleOutputStreamChange() {
         if (hr == MF_E_NO_MORE_TYPES || FAILED(hr)) break;
         GUID sub = GUID_NULL;
         if (SUCCEEDED(availMt->GetGUID(MF_MT_SUBTYPE, &sub)) && sub == desiredSub) {
-            if (SUCCEEDED(encoder_->SetOutputType(outStreamId_, availMt.Get(), 0))) {
+            Microsoft::WRL::ComPtr<IMFMediaType> customMt;
+            bool customOk = false;
+            if (SUCCEEDED(MFCreateMediaType(customMt.GetAddressOf())) && SUCCEEDED(availMt->CopyAllItems(customMt.Get()))) {
+                customMt->SetUINT32(MF_MT_AVG_BITRATE, bitrateKbps_ * 1000u);
+                customMt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+                MFSetAttributeSize(customMt.Get(), MF_MT_FRAME_SIZE, width_, height_);
+                MFSetAttributeRatio(customMt.Get(), MF_MT_FRAME_RATE, fps_, 1);
+                MFSetAttributeRatio(customMt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
+                customOk = SUCCEEDED(encoder_->SetOutputType(outStreamId_, customMt.Get(), 0));
+            }
+            if (!customOk) {
+                Microsoft::WRL::ComPtr<IMFMediaType> freshMt;
+                customOk = SUCCEEDED(encoder_->GetOutputAvailableType(outStreamId_, idx, freshMt.GetAddressOf())) &&
+                           freshMt &&
+                           SUCCEEDED(encoder_->SetOutputType(outStreamId_, freshMt.Get(), 0));
+            }
+            if (customOk) {
+                if (codecApi_) {
+                    ApplyCodecApiLowLatency(codecApi_.Get(), fps_, bitrateKbps_);
+                }
                 MFT_OUTPUT_STREAM_INFO osi = {};
                 if (SUCCEEDED(encoder_->GetOutputStreamInfo(outStreamId_, &osi))) {
                     outBufMinSize_ = osi.cbSize > 0 ? osi.cbSize : (width_ * height_);

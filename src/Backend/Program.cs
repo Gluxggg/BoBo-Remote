@@ -136,7 +136,10 @@ namespace DualRemote
                     if (string.IsNullOrEmpty(baseDir) || !Directory.Exists(baseDir)) return 10;
                     string ver = AppUpdater.CurrentVersion;
                     string code = BoBoIdentityStore.Default.DeviceCode;
-                    return string.IsNullOrEmpty(ver) || string.IsNullOrEmpty(code) ? 11 : 0;
+                    if (string.IsNullOrEmpty(ver) || string.IsNullOrEmpty(code)) return 11;
+                    string coreErr;
+                    if (!BoBoCoreInterop.EnsureLoaded(out coreErr)) return 13;
+                    return 0;
                 }
                 catch
                 {

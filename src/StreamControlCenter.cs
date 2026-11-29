@@ -46,6 +46,8 @@ namespace DualRemote
         internal int LocalDisplayHeight = 1080;
         internal int HostNativeWidth = 1920;
         internal int HostNativeHeight = 1080;
+        internal int HostDisplayHz = 0;
+        internal double MeasuredFps = 0.0;
         internal int CurrentWidth = 1920;
         internal int CurrentHeight = 1080;
         internal int DisplayScalePercent = 100;
@@ -595,6 +597,46 @@ namespace DualRemote
 
             items.Add(new CcMenuItem { IsSeparator = true });
 
+            int[] scales = new[] { 100, 125, 150, 175, 200 };
+            foreach (int pct in scales)
+            {
+                int captured = pct;
+                string suffix = (captured == 100 && lw <= 1920) || (captured == 150 && lw >= 2560 && lw < 2800) || (captured == 200 && lw >= 2800)
+                    ? " (推荐)"
+                    : "";
+                items.Add(new CcMenuItem
+                {
+                    Text = "缩放 " + captured + "%" + suffix,
+                    RadioSelected = m.DisplayScalePercent == captured,
+                    OnClick = delegate
+                    {
+                        if (m.OnSelectDisplayScale != null) m.OnSelectDisplayScale(captured);
+                    }
+                });
+            }
+            items.Add(new CcMenuItem
+            {
+                Text = "其他缩放",
+                RadioSelected = m.DisplayScalePercent > 200,
+                SubmenuBuilder = delegate
+                {
+                    var moreScales = new List<CcMenuItem>();
+                    foreach (int s in new[] { 225, 250, 300 })
+                    {
+                        int cap = s;
+                        moreScales.Add(new CcMenuItem
+                        {
+                            Text = "缩放 " + cap + "%",
+                            RadioSelected = m.DisplayScalePercent == cap,
+                            OnClick = delegate { if (m.OnSelectDisplayScale != null) m.OnSelectDisplayScale(cap); }
+                        });
+                    }
+                    return moreScales;
+                }
+            });
+
+            items.Add(new CcMenuItem { IsSeparator = true });
+
             items.Add(new CcMenuItem
             {
                 Icon = CcIcon.SuperScreen,
@@ -663,10 +705,13 @@ namespace DualRemote
             int tgtShowKbps = m.TargetBitrateKbps > 0 ? m.TargetBitrateKbps : (curCustomMbps * 1000);
             int encShowKbps = m.EncoderBitrateKbps > 0 ? m.EncoderBitrateKbps : tgtShowKbps;
             int measShowKbps = m.MeasuredRecvKbps > 0 ? m.MeasuredRecvKbps : m.MeasuredSendKbps;
+            string fpsTail = m.MeasuredFps > 0.5
+                ? string.Format(System.Globalization.CultureInfo.InvariantCulture, " · 实测 {0:F0} fps", m.MeasuredFps)
+                : "";
             string customSub = (m.EncoderBitrateKbps > 0 || measShowKbps > 0)
                 ? string.Format(System.Globalization.CultureInfo.InvariantCulture,
-                    "设定 {0:F0}M · 编码生效 {1:F0}M · 实测 {2:F1} Mbps",
-                    tgtShowKbps / 1000.0, encShowKbps / 1000.0, measShowKbps / 1000.0)
+                    "设定 {0:F0}M · 编码生效 {1:F0}M · 实测 {2:F1} Mbps{3}",
+                    tgtShowKbps / 1000.0, encShowKbps / 1000.0, measShowKbps / 1000.0, fpsTail)
                 : "1 – 200 Mbps 自由拖动与快捷选择";
             items.Add(new CcMenuItem
             {
@@ -681,9 +726,13 @@ namespace DualRemote
             foreach (int fps in new[] { 144, 120, 90, 60, 30 })
             {
                 int cap = fps;
+                string hzSub = (m.HostDisplayHz >= 30 && cap > Math.Max(60, m.HostDisplayHz))
+                    ? ("受被控端物理屏 " + m.HostDisplayHz + "Hz 限制")
+                    : "";
                 items.Add(new CcMenuItem
                 {
                     Text = cap + " 帧",
+                    Subtitle = hzSub,
                     RadioSelected = m.Fps == cap,
                     OnClick = delegate { if (m.OnSelectFps != null) m.OnSelectFps(cap); }
                 });

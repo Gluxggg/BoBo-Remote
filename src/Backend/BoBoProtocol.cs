@@ -75,6 +75,8 @@ namespace DualRemote
         internal string FileName = "";
         internal long BytesTransferred;
         internal long TotalBytes;
+        internal bool Preparing;
+        internal long PreparedBytes;
         internal bool Completed;
         internal bool IdentityConflict;
         internal bool Resumed;

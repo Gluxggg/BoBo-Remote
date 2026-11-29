@@ -15,6 +15,13 @@ using Theme = DualRemote.RemoteTheme;
 
 namespace DualRemote
 {
+    internal enum EndpointSwitchOutcome
+    {
+        Switched,
+        RolledBackToPrevious,
+        ReconnectingFallback
+    }
+
     /// <summary>
     /// BoBo Remote V5.1 原生一体化远程控制窗口（对齐 UU远程 交互体验）：
     /// - 窗口模式配备浅色 UU 风格顶栏（静音按钮 +「控制中心」级联菜单按钮 + 醒目红色「退出远控」）；
@@ -50,6 +57,8 @@ namespace DualRemote
         // Extended UU Control Center live session state
         private int hostNativeWidth;
         private int hostNativeHeight;
+        private int hostDisplayHz;
+        private double lastPresentedFps;
         private int displayScalePercent = 100;
         private ControlResolutionMode resolutionMode = ControlResolutionMode.FollowHost;
         private bool autoBitrate = true;
@@ -600,6 +609,8 @@ namespace DualRemote
                 LocalDisplayHeight = viewport.Height > 0 ? viewport.Height : currentHeight,
                 HostNativeWidth = hostNativeWidth > 0 ? hostNativeWidth : currentWidth,
                 HostNativeHeight = hostNativeHeight > 0 ? hostNativeHeight : currentHeight,
+                HostDisplayHz = hostDisplayHz,
+                MeasuredFps = lastPresentedFps,
                 CurrentWidth = actualStreamSize.Width > 0 ? actualStreamSize.Width : currentWidth,
                 CurrentHeight = actualStreamSize.Height > 0 ? actualStreamSize.Height : currentHeight,
                 DisplayScalePercent = displayScalePercent,
@@ -652,8 +663,14 @@ namespace DualRemote
                 },
                 OnSelectDisplayScale = delegate(int pct)
                 {
-                    displayScalePercent = pct;
-                    ShowToastHint("已记录远控显示缩放 " + pct + "%（被控端 DPI 缩放生效后画面将按此比例呈现）");
+                    BoBoStreamClient scScale = streamClient;
+                    if (scScale == null || !scScale.IsConnected || !remoteSessionConnected)
+                    {
+                        ShowToastHint("远控连接尚未建立，暂无法切换远端屏幕缩放");
+                        return;
+                    }
+                    ShowToastHint("正在将远端屏幕缩放切换为 " + pct + "%…");
+                    scScale.SendSetDisplayScale(activeMonitorIndex, pct);
                 },
                 OnToggleSuperDisplay = delegate
                 {
@@ -1426,12 +1443,30 @@ namespace DualRemote
             }
         }
 
-        internal Task<bool> SwitchEndpointAsync(string newHost, int newPort, string reasonText)
+        internal static bool ShouldAbortReconnectOnDisconnect(bool reconnecting, bool allowAutoReconnect, string disconnectCode)
+        {
+            return !allowAutoReconnect;
+        }
+
+        internal bool IsLiveStreamHealthyForRelayHold()
+        {
+            return !IsDisposed
+                && !closingIntentionally
+                && remoteSessionConnected
+                && firstFramePresented
+                && !reconnecting
+                && !stallWarnShown
+                && streamClient != null
+                && streamClient.IsConnected
+                && lastRttMs < 250.0;
+        }
+
+        internal Task<EndpointSwitchOutcome> SwitchEndpointAsync(string newHost, int newPort, string reasonText)
         {
             return SwitchEndpointAsync(newHost, newPort, 0, "", 0, reasonText);
         }
 
-        internal async Task<bool> SwitchEndpointAsync(
+        internal async Task<EndpointSwitchOutcome> SwitchEndpointAsync(
             string newHost,
             int newPort,
             int newUdpPort,
@@ -1439,7 +1474,8 @@ namespace DualRemote
             int newStunPort,
             string reasonText)
         {
-            if (IsDisposed || closingIntentionally || string.IsNullOrWhiteSpace(newHost)) return false;
+            if (IsDisposed || closingIntentionally || string.IsNullOrWhiteSpace(newHost))
+                return EndpointSwitchOutcome.RolledBackToPrevious;
             CancelReconnectLoop();
 
             string prevHost = host;
@@ -1467,9 +1503,9 @@ namespace DualRemote
             if (res.Item1 && launchCts != null && !IsDisposed && !closingIntentionally)
             {
                 bool presented = await WaitForFirstFramePresentedAsync(sessionGeneration, 6000, launchCts.Token);
-                if (presented) return true;
+                if (presented) return EndpointSwitchOutcome.Switched;
             }
-            if (IsDisposed || closingIntentionally) return false;
+            if (IsDisposed || closingIntentionally) return EndpointSwitchOutcome.RolledBackToPrevious;
 
             host = prevHost;
             targetPort = prevPort;
@@ -1482,13 +1518,13 @@ namespace DualRemote
             if (rollbackRes.Item1 && launchCts != null && !IsDisposed && !closingIntentionally)
             {
                 bool rollbackPresented = await WaitForFirstFramePresentedAsync(sessionGeneration, 6000, launchCts.Token);
-                if (rollbackPresented) return false;
+                if (rollbackPresented) return EndpointSwitchOutcome.RolledBackToPrevious;
             }
             if (!IsDisposed && !closingIntentionally)
             {
-                BeginAutoReconnectAsync("备用中转节点未出画，正在自动恢复原线路");
+                BeginAutoReconnectAsync("备用中转节点未出画且原线路暂未恢复，正在自动重连原线路");
             }
-            return false;
+            return EndpointSwitchOutcome.ReconnectingFallback;
         }
 
         private async Task<Tuple<bool, string, string>> StartOrRestartStreamInternalAsync(bool preserveReconnectLoop = false, int connectTimeoutMs = 0)
@@ -1579,6 +1615,10 @@ namespace DualRemote
                         hostNativeWidth = mons[idx].Width;
                         hostNativeHeight = mons[idx].Height;
                     }
+                    if (client.InitialDisplayScalePercent > 0)
+                        displayScalePercent = client.InitialDisplayScalePercent;
+                    if (client.InitialHostDisplayHz > 0)
+                        hostDisplayHz = client.InitialHostDisplayHz;
                     actualStreamSize = new Size(w, h);
                     SaveConfirmedReconfigureSnapshot();
                     MaybeUpgradeBitrateForActualResolution(w, h, fps);
@@ -1652,6 +1692,20 @@ namespace DualRemote
                 remotePrivacyActive = active;
             };
 
+            client.DisplayScaleStateChanged += delegate(bool ok, int scalePct, string scaleErr)
+            {
+                if (gen != sessionGeneration || IsDisposed) return;
+                SafeUiInvoke(delegate
+                {
+                    if (gen != sessionGeneration || IsDisposed) return;
+                    if (scalePct > 0) displayScalePercent = scalePct;
+                    if (ok)
+                        ShowToastHint("远端屏幕缩放已生效：" + scalePct + "%（断开远控后自动恢复）");
+                    else
+                        ShowToastHint(string.IsNullOrEmpty(scaleErr) ? "远端屏幕缩放切换未成功" : scaleErr);
+                });
+            };
+
             client.DisplayStateChanged += delegate(BoBoDisplayState state)
             {
                 SafeUiInvoke(delegate
@@ -1702,6 +1756,8 @@ namespace DualRemote
                         actualStreamSize = new Size(res.Width, res.Height);
                     }
                     if (res.Fps > 0) currentFps = res.Fps;
+                    if (res.HostDisplayHz > 0) hostDisplayHz = res.HostDisplayHz;
+                    if (res.DisplayScalePercent > 0) displayScalePercent = res.DisplayScalePercent;
                     if (res.BitrateKbps > 0) currentBitrateKbps = res.BitrateKbps;
                     if (!string.IsNullOrEmpty(res.VideoCodec))
                     {
@@ -1743,9 +1799,16 @@ namespace DualRemote
                 SafeUiInvoke(delegate
                 {
                     if (gen != sessionGeneration || closingIntentionally || switchingQuality || IsDisposed) return;
-                    if (reconnecting) return;
                     string discCode = client.LastDisconnectCode;
                     bool allowAuto = client.LastDisconnectAllowsAutoReconnect;
+                    if (ShouldAbortReconnectOnDisconnect(reconnecting, allowAuto, discCode))
+                    {
+                        CancelReconnectLoop();
+                        NotifyStatus("远程桌面会话已结束：" + (string.IsNullOrEmpty(reason) ? "对方已断开" : reason));
+                        DisconnectAndClose(false);
+                        return;
+                    }
+                    if (reconnecting) return;
                     string effectiveErr = string.IsNullOrEmpty(lastErrorMessage) ? (reason ?? "") : lastErrorMessage;
                     if (allowAuto && (remoteSessionConnected || hasEverPresentedFrame) && IsRetriableReconnectError(discCode, effectiveErr))
                     {
@@ -1916,6 +1979,7 @@ namespace DualRemote
                 lastMeasuredSendKbps = stats.MeasuredSendKbps;
                 lastMeasuredRecvKbps = stats.MeasuredRecvKbps;
                 lastRttMs = stats.RttMs;
+                lastPresentedFps = stats.Fps;
 
                 long nowTicks = Stopwatch.GetTimestamp();
                 if (!firstFramePresented)
@@ -2264,6 +2328,14 @@ namespace DualRemote
                                 return;
                             }
                             if (IsDisposed || closingIntentionally || cts.IsCancellationRequested) return;
+                            BoBoStreamClient curSc = streamClient;
+                            if (curSc != null && !curSc.LastDisconnectAllowsAutoReconnect)
+                            {
+                                CancelReconnectLoop();
+                                NotifyStatus("对方已主动结束远控会话，已停止自动重连。");
+                                DisconnectAndClose(false);
+                                return;
+                            }
                             lastErr = "通道 " + epKey + " 控制已连通但首帧上屏超时";
                             StopCurrentPlayerAndCancelCts(true);
                             continue;

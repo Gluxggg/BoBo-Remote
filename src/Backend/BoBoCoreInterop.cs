@@ -252,6 +252,16 @@ namespace DualRemote
             int bitrateKbps);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnHostReconfigureEx(
+            IntPtr handle,
+            int monitorIndex,
+            int targetWidth,
+            int targetHeight,
+            int fps,
+            int bitrateKbps,
+            int preferHevcMode);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int FnHostSetBitrate(IntPtr handle, int bitrateKbps);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -328,6 +338,15 @@ namespace DualRemote
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void FnHostRestoreSuperDisplay();
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnHostGetDisplayScale(int monitorIndex);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnHostSetDisplayScale(int monitorIndex, int scalePercent);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void FnHostRestoreDisplayScale();
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int FnHostSetPrivacyInputBlock(
@@ -453,6 +472,7 @@ namespace DualRemote
         private static FnHostGetAudioCodec fnHostGetAudioCodec;
         private static FnHostGetVideoCodec fnHostGetVideoCodec;
         private static FnHostReconfigure fnHostReconfigure;
+        private static FnHostReconfigureEx fnHostReconfigureEx;
         private static FnHostSetBitrate fnHostSetBitrate;
         private static FnHostSetFps fnHostSetFps;
         private static FnHostSetPreferHevc fnHostSetPreferHevc;
@@ -475,6 +495,9 @@ namespace DualRemote
         private static FnHostApplySuperDisplay fnHostApplySuperDisplay;
         private static FnHostApplySuperDisplayEx fnHostApplySuperDisplayEx;
         private static FnHostRestoreSuperDisplay fnHostRestoreSuperDisplay;
+        private static FnHostGetDisplayScale fnHostGetDisplayScale;
+        private static FnHostSetDisplayScale fnHostSetDisplayScale;
+        private static FnHostRestoreDisplayScale fnHostRestoreDisplayScale;
         private static FnHostSetPrivacyInputBlock fnHostSetPrivacyInputBlock;
         private static FnHostIsPrivacyInputBlocked fnHostIsPrivacyInputBlocked;
         private static FnHostSetPrivacyCursorMask fnHostSetPrivacyCursorMask;
@@ -566,6 +589,7 @@ namespace DualRemote
                     fnHostGetAudioCodec = TryBind<FnHostGetAudioCodec>(mod, "BoBoHost_GetAudioCodec");
                     fnHostGetVideoCodec = TryBind<FnHostGetVideoCodec>(mod, "BoBoHost_GetVideoCodec");
                     fnHostReconfigure = Bind<FnHostReconfigure>(mod, "BoBoHost_Reconfigure");
+                    fnHostReconfigureEx = TryBind<FnHostReconfigureEx>(mod, "BoBoHost_ReconfigureEx");
                     fnHostSetBitrate = TryBind<FnHostSetBitrate>(mod, "BoBoHost_SetBitrate");
                     fnHostSetFps = TryBind<FnHostSetFps>(mod, "BoBoHost_SetFps");
                     fnHostSetPreferHevc = TryBind<FnHostSetPreferHevc>(mod, "BoBoHost_SetPreferHevc");
@@ -588,6 +612,9 @@ namespace DualRemote
                     fnHostApplySuperDisplay = Bind<FnHostApplySuperDisplay>(mod, "BoBoHost_ApplySuperDisplay");
                     fnHostApplySuperDisplayEx = TryBind<FnHostApplySuperDisplayEx>(mod, "BoBoHost_ApplySuperDisplayEx");
                     fnHostRestoreSuperDisplay = Bind<FnHostRestoreSuperDisplay>(mod, "BoBoHost_RestoreSuperDisplay");
+                    fnHostGetDisplayScale = TryBind<FnHostGetDisplayScale>(mod, "BoBoHost_GetDisplayScale");
+                    fnHostSetDisplayScale = TryBind<FnHostSetDisplayScale>(mod, "BoBoHost_SetDisplayScale");
+                    fnHostRestoreDisplayScale = TryBind<FnHostRestoreDisplayScale>(mod, "BoBoHost_RestoreDisplayScale");
                     fnHostSetPrivacyInputBlock = Bind<FnHostSetPrivacyInputBlock>(mod, "BoBoHost_SetPrivacyInputBlock");
                     fnHostIsPrivacyInputBlocked = Bind<FnHostIsPrivacyInputBlocked>(mod, "BoBoHost_IsPrivacyInputBlocked");
                     fnHostSetPrivacyCursorMask = TryBind<FnHostSetPrivacyCursorMask>(mod, "BoBoHost_SetPrivacyCursorMask");
@@ -992,6 +1019,27 @@ namespace DualRemote
             try { fnHostRestoreSuperDisplay(); } catch { }
         }
 
+        internal static int GetDisplayScale(int monitorIndex)
+        {
+            string err;
+            if (!EnsureLoaded(out err) || fnHostGetDisplayScale == null) return 0;
+            try { return fnHostGetDisplayScale(monitorIndex); } catch { return 0; }
+        }
+
+        internal static int SetDisplayScale(int monitorIndex, int scalePercent)
+        {
+            string err;
+            if (!EnsureLoaded(out err) || fnHostSetDisplayScale == null) return 0;
+            try { return fnHostSetDisplayScale(monitorIndex, scalePercent); } catch { return 0; }
+        }
+
+        internal static void RestoreDisplayScale()
+        {
+            string err;
+            if (!EnsureLoaded(out err) || fnHostRestoreDisplayScale == null) return;
+            try { fnHostRestoreDisplayScale(); } catch { }
+        }
+
         internal static bool SetPrivacyInputBlock(bool enable, Action onLocalEscape)
         {
             string err;
@@ -1206,12 +1254,19 @@ namespace DualRemote
                 }
             }
 
-            internal bool Reconfigure(int monitorIndex, int width, int height, int fps, int bitrateKbps)
+            internal bool Reconfigure(int monitorIndex, int width, int height, int fps, int bitrateKbps, bool? preferHevc = null)
             {
                 rwLock.EnterReadLock();
                 try
                 {
                     if (handle == IntPtr.Zero) return false;
+                    if (fnHostReconfigureEx != null)
+                    {
+                        int hevcMode = preferHevc.HasValue ? (preferHevc.Value ? 2 : 1) : 0;
+                        return fnHostReconfigureEx(handle, monitorIndex, width, height, fps, bitrateKbps, hevcMode) != 0;
+                    }
+                    if (preferHevc.HasValue && fnHostSetPreferHevc != null)
+                        fnHostSetPreferHevc(handle, preferHevc.Value ? 1 : 0);
                     return fnHostReconfigure(handle, monitorIndex, width, height, fps, bitrateKbps) != 0;
                 }
                 finally { rwLock.ExitReadLock(); }

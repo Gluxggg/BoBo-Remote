@@ -28,6 +28,10 @@ D3D11Renderer::~D3D11Renderer() {
 }
 
 void D3D11Renderer::ResetResourcesLocked() {
+    cachedOutViews_.clear();
+    cachedOutViewsVpEnum_ = nullptr;
+    lastPresentTickMs_ = 0;
+    lastSnapshotTickMs_ = 0;
     lastFrameNv12_.Reset();
     lastFrameCpuBgra_.clear();
     swBgraTex_.Reset();
@@ -284,6 +288,8 @@ bool D3D11Renderer::AttachToHwndLocked(HWND targetHwnd, uint32_t width, uint32_t
     scDesc.Flags = tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
 
     allowTearing_ = false;
+    cachedOutViews_.clear();
+    cachedOutViewsVpEnum_ = nullptr;
     hr = factory->CreateSwapChainForHwnd(device_.Get(), targetHwnd, &scDesc, nullptr, nullptr, swapChain_.ReleaseAndGetAddressOf());
     if (FAILED(hr) && scDesc.Flags != 0u) {
         scDesc.Flags = 0u;
@@ -315,7 +321,13 @@ bool D3D11Renderer::ResizeSwapChain(uint32_t width, uint32_t height, std::string
     if (!swapChain_ || width == 0 || height == 0) return true;
     if (swapW_ == width && swapH_ == height) return true;
 
+    bool hadCachedViews = !cachedOutViews_.empty();
+    cachedOutViews_.clear();
+    cachedOutViewsVpEnum_ = nullptr;
     context_->ClearState();
+    if (hadCachedViews) {
+        context_->Flush();
+    }
     UINT flags = allowTearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
     HRESULT hr = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, flags);
     if (FAILED(hr) && flags != 0u) {
@@ -354,6 +366,8 @@ bool D3D11Renderer::EnsureVideoProcessorLocked(uint32_t srcW, uint32_t srcH, uin
     desc.OutputHeight = dstH;
     desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
 
+    cachedOutViews_.clear();
+    cachedOutViewsVpEnum_ = nullptr;
     HRESULT hr = videoDevice_->CreateVideoProcessorEnumerator(&desc, vpEnum_.ReleaseAndGetAddressOf());
     if (FAILED(hr)) {
         outError = FormatHr("CreateVideoProcessorEnumerator failed", hr);
@@ -666,20 +680,39 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
         }
     }
 
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc = {};
-    outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-    Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> outView;
-    hr = videoDevice_->CreateVideoProcessorOutputView(backBuffer.Get(), vpEnum_.Get(), &outDesc, outView.GetAddressOf());
-    if (FAILED(hr)) {
-        return trySoftwareFallbackOnVpFailure("CreateVideoProcessorOutputView failed", hr);
+    if (cachedOutViewsVpEnum_ != vpEnum_.Get()) {
+        cachedOutViews_.clear();
+        cachedOutViewsVpEnum_ = vpEnum_.Get();
+    }
+    ID3D11VideoProcessorOutputView* cachedOutViewPtr = nullptr;
+    for (size_t vi = 0; vi < cachedOutViews_.size(); ++vi) {
+        if (cachedOutViews_[vi].backBufferRaw == backBuffer.Get()) {
+            cachedOutViewPtr = cachedOutViews_[vi].outView.Get();
+            break;
+        }
+    }
+    if (!cachedOutViewPtr) {
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc = {};
+        outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> createdOutView;
+        hr = videoDevice_->CreateVideoProcessorOutputView(backBuffer.Get(), vpEnum_.Get(), &outDesc, createdOutView.GetAddressOf());
+        if (FAILED(hr)) {
+            return trySoftwareFallbackOnVpFailure("CreateVideoProcessorOutputView failed", hr);
+        }
+        if (cachedOutViews_.size() >= 8) {
+            cachedOutViews_.clear();
+        }
+        cachedOutViews_.push_back(CachedBackBufferOutView{ backBuffer.Get(), createdOutView });
+        cachedOutViewPtr = createdOutView.Get();
     }
 
     D3D11_VIDEO_PROCESSOR_STREAM stream = {};
     stream.Enable = TRUE;
     stream.pInputSurface = inView.Get();
 
-    hr = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), outView.Get(), 0, 1, &stream);
+    hr = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), cachedOutViewPtr, 0, 1, &stream);
     if (FAILED(hr)) {
+        cachedOutViews_.clear();
         return trySoftwareFallbackOnVpFailure("VideoProcessorBlt failed", hr);
     }
 
@@ -691,40 +724,52 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
     }
     if (FAILED(hr)) { outError = FormatHr("Present failed", hr); return false; }
 
-    // Retain the latest presented remote desktop NV12 texture so screenshots can capture the clean decoded remote frame.
-    if (!lastFrameNv12_ || lastFrameTexW_ != srcDesc.Width || lastFrameTexH_ != srcDesc.Height) {
-        lastFrameNv12_.Reset();
-        lastFrameTexW_ = 0;
-        lastFrameTexH_ = 0;
-        D3D11_TEXTURE2D_DESC sd = {};
-        sd.Width = srcDesc.Width;
-        sd.Height = srcDesc.Height;
-        sd.MipLevels = 1;
-        sd.ArraySize = 1;
-        sd.Format = DXGI_FORMAT_NV12;
-        sd.SampleDesc.Count = 1;
-        sd.Usage = D3D11_USAGE_DEFAULT;
-        const UINT tryBinds[] = {
-            D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
-            D3D11_BIND_SHADER_RESOURCE,
-            D3D11_BIND_DECODER,
-            0u
-        };
-        for (UINT bf : tryBinds) {
-            sd.BindFlags = bf;
-            if (SUCCEEDED(device_->CreateTexture2D(&sd, nullptr, lastFrameNv12_.ReleaseAndGetAddressOf())) && lastFrameNv12_) {
-                lastFrameTexW_ = srcDesc.Width;
-                lastFrameTexH_ = srcDesc.Height;
-                break;
+    // Retain the latest decoded NV12 texture for clean screenshots while throttling 120/144Hz full-frame VRAM copies.
+    uint64_t nowTick = GetTickCount64();
+    uint64_t sincePrevPresent = (lastPresentTickMs_ > 0 && nowTick >= lastPresentTickMs_) ? (nowTick - lastPresentTickMs_) : 1000ULL;
+    lastPresentTickMs_ = nowTick;
+    bool sizeChanged = !hasLastFrame_ || lastFrameTexW_ != srcDesc.Width || lastFrameTexH_ != srcDesc.Height ||
+                       lastFrameVisW_ != visW || lastFrameVisH_ != visH;
+    bool needSnapshotCopy = sizeChanged ||
+                            screenshotRequested_.exchange(false, std::memory_order_acq_rel) ||
+                            (sincePrevPresent >= 25ULL) ||
+                            (lastSnapshotTickMs_ == 0 || nowTick < lastSnapshotTickMs_ || (nowTick - lastSnapshotTickMs_) >= 250ULL);
+    if (needSnapshotCopy) {
+        if (!lastFrameNv12_ || lastFrameTexW_ != srcDesc.Width || lastFrameTexH_ != srcDesc.Height) {
+            lastFrameNv12_.Reset();
+            lastFrameTexW_ = 0;
+            lastFrameTexH_ = 0;
+            D3D11_TEXTURE2D_DESC sd = {};
+            sd.Width = srcDesc.Width;
+            sd.Height = srcDesc.Height;
+            sd.MipLevels = 1;
+            sd.ArraySize = 1;
+            sd.Format = DXGI_FORMAT_NV12;
+            sd.SampleDesc.Count = 1;
+            sd.Usage = D3D11_USAGE_DEFAULT;
+            const UINT tryBinds[] = {
+                D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                D3D11_BIND_SHADER_RESOURCE,
+                D3D11_BIND_DECODER,
+                0u
+            };
+            for (UINT bf : tryBinds) {
+                sd.BindFlags = bf;
+                if (SUCCEEDED(device_->CreateTexture2D(&sd, nullptr, lastFrameNv12_.ReleaseAndGetAddressOf())) && lastFrameNv12_) {
+                    lastFrameTexW_ = srcDesc.Width;
+                    lastFrameTexH_ = srcDesc.Height;
+                    break;
+                }
             }
         }
-    }
-    if (lastFrameNv12_) {
-        context_->CopySubresourceRegion(lastFrameNv12_.Get(), 0, 0, 0, 0, nv12Tex, subresourceIndex, nullptr);
-        lastFrameCpuBgra_.clear();
-        lastFrameVisW_ = visW;
-        lastFrameVisH_ = visH;
-        hasLastFrame_ = true;
+        if (lastFrameNv12_) {
+            context_->CopySubresourceRegion(lastFrameNv12_.Get(), 0, 0, 0, 0, nv12Tex, subresourceIndex, nullptr);
+            lastFrameCpuBgra_.clear();
+            lastFrameVisW_ = visW;
+            lastFrameVisH_ = visH;
+            hasLastFrame_ = true;
+            lastSnapshotTickMs_ = nowTick;
+        }
     }
     return true;
 }
@@ -813,6 +858,7 @@ bool D3D11Renderer::CaptureLastFrameBgra(std::vector<uint8_t>& outBgra, uint32_t
     outBgra.clear();
     outW = 0;
     outH = 0;
+    screenshotRequested_.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> lock(mutex_);
     if (!device_ || !context_ || !hasLastFrame_ || lastFrameVisW_ == 0 || lastFrameVisH_ == 0) {
         outError = "No decoded remote frame available";

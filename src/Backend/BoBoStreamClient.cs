@@ -85,6 +85,7 @@ namespace DualRemote
         internal int Fps;
         internal int BitrateKbps;
         internal int HostDisplayHz;
+        internal int DisplayScalePercent;
         internal string VideoCodec;
         internal string Error;
         internal string Notice;
@@ -246,12 +247,15 @@ namespace DualRemote
         internal event Action<double> RttUpdated;
         internal event Action<int, int> LiveBitrateUpdated;
         internal event Action<BoBoReconfigureResult> ReconfigureCompleted;
+        internal event Action<bool, int, string> DisplayScaleStateChanged;
         internal event Action<byte[], bool, int, int> RawVideoFrameReceived;
 
         internal bool SuperDisplayActive { get; private set; }
         internal bool SuperDisplayNativeMatch { get; private set; }
         internal bool SupportsSuperDisplayViewport { get; private set; }
         internal bool HostCursorComposited { get; private set; }
+        internal int InitialDisplayScalePercent { get; private set; }
+        internal int InitialHostDisplayHz { get; private set; }
         internal string RemotePlatform { get; private set; }
         internal string RemoteHostControlMode { get; private set; }
         internal bool RemotePrivacyActive { get { return remotePrivacyActive; } }
@@ -1551,26 +1555,57 @@ namespace DualRemote
                                     }
                                 }
 
+                                hsCts.CancelAfter(Timeout.Infinite);
+
                                 var pullReq = new Dictionary<string, object>();
                                 pullReq["type"] = "FILE_PULL_REQ";
                                 pullReq["transferId"] = effectiveTid;
                                 pullReq["path"] = remoteFilePath;
+                                pullReq["supportsPreparing"] = true;
                                 if (existingResumeOffset > 0)
                                 {
                                     pullReq["resumeOffset"] = existingResumeOffset;
                                     if (!string.IsNullOrEmpty(knownSha)) pullReq["knownSha256"] = knownSha;
                                 }
-                                await BoBoProtocol.WriteJsonAsync(sslStream, pullReq, hsCts.Token).ConfigureAwait(false);
 
-                                BoBoFrame? offerFrame = await BoBoProtocol.ReadOneFrameAsync(sslStream, hsCts.Token, BoBoProtocol.MaxControlPayloadBytes).ConfigureAwait(false);
-                                if (!offerFrame.HasValue || offerFrame.Value.Type != BoBoPacketType.ControlJson)
+                                Dictionary<string, object> offerObj = null;
+                                using (var prepCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                                using (prepCts.Token.Register(delegate { try { client.Close(); } catch { } }))
                                 {
-                                    prog.Error = "远端未响应文件取回请求。";
-                                    return prog;
+                                    prepCts.CancelAfter(120000);
+                                    await BoBoProtocol.WriteJsonAsync(sslStream, pullReq, prepCts.Token).ConfigureAwait(false);
+                                    while (true)
+                                    {
+                                        BoBoFrame? prepOrOffer = await BoBoProtocol.ReadOneFrameAsync(sslStream, prepCts.Token, BoBoProtocol.MaxControlPayloadBytes).ConfigureAwait(false);
+                                        if (!prepOrOffer.HasValue || prepOrOffer.Value.Type != BoBoPacketType.ControlJson)
+                                        {
+                                            prog.Error = "远端未响应文件取回请求。";
+                                            return prog;
+                                        }
+                                        var obj = BoBoProtocol.ParseJsonPayload(prepOrOffer.Value.Payload);
+                                        string msgT = BoBoProtocol.GetStr(obj, "type", "");
+                                        if (msgT == "FILE_PULL_PREPARING")
+                                        {
+                                            prepCts.CancelAfter(45000);
+                                            prog.Preparing = true;
+                                            prog.PreparedBytes = BoBoProtocol.GetLong(obj, "hashedBytes", 0);
+                                            long prepTotal = BoBoProtocol.GetLong(obj, "totalBytes", prog.TotalBytes);
+                                            if (prepTotal > 0) prog.TotalBytes = prepTotal;
+                                            if (onProgress != null) { try { onProgress(prog); } catch { } }
+                                            continue;
+                                        }
+                                        if (msgT == "FILE_PULL_OFFER")
+                                        {
+                                            prog.Preparing = false;
+                                            prepCts.CancelAfter(Timeout.Infinite);
+                                            offerObj = obj;
+                                            break;
+                                        }
+                                        prog.Error = "远端未返回有效的文件准备响应。";
+                                        return prog;
+                                    }
                                 }
-                                var offerObj = BoBoProtocol.ParseJsonPayload(offerFrame.Value.Payload);
-                                if (BoBoProtocol.GetStr(offerObj, "type", "") != "FILE_PULL_OFFER" ||
-                                    !BoBoProtocol.GetBool(offerObj, "ok", false))
+                                if (offerObj == null || !BoBoProtocol.GetBool(offerObj, "ok", false))
                                 {
                                     prog.Error = BoBoProtocol.GetStr(offerObj, "error", "远端拒绝传出该文件。");
                                     return prog;
@@ -1587,8 +1622,6 @@ namespace DualRemote
                                 }
                                 prog.FileName = sanitizedName;
                                 prog.TotalBytes = totalBytes;
-
-                                hsCts.CancelAfter(Timeout.Infinite);
 
                                 if (acceptedResume > 0 && !string.IsNullOrEmpty(tmpPartPath) && File.Exists(tmpPartPath))
                                 {
@@ -2203,6 +2236,10 @@ namespace DualRemote
                             activeVideoCodecId = string.Equals(startedVideoCodec, "hevc", StringComparison.OrdinalIgnoreCase)
                                 ? BoBoCoreInterop.VideoCodecHevc
                                 : BoBoCoreInterop.VideoCodecH264;
+                            int initDispScale = BoBoProtocol.GetInt(msg, "displayScalePercent", 0);
+                            if (initDispScale > 0) InitialDisplayScalePercent = initDispScale;
+                            int initHostHz = BoBoProtocol.GetInt(msg, "hostDisplayHz", 0);
+                            if (initHostHz > 0) InitialHostDisplayHz = initHostHz;
                             BoBoCoreInterop.BoBoClientNativeHandle curNc = nativeClient;
                             if (curNc != null) curNc.SetHostCursorComposited(HostCursorComposited);
 
@@ -2257,6 +2294,7 @@ namespace DualRemote
                                     Fps = BoBoProtocol.GetInt(msg, "fps", 0),
                                     BitrateKbps = actualBps > 0 ? actualBps : tgtBps,
                                     HostDisplayHz = BoBoProtocol.GetInt(msg, "hostDisplayHz", 0),
+                                    DisplayScalePercent = BoBoProtocol.GetInt(msg, "displayScalePercent", 0),
                                     VideoCodec = vCodecStr,
                                     Error = BoBoProtocol.GetStr(msg, "error", ""),
                                     Notice = BoBoProtocol.GetStr(msg, "notice", "")
@@ -2315,6 +2353,14 @@ namespace DualRemote
                         else if (t == "SUPER_DISPLAY_STATE")
                         {
                             PublishDisplayState(msg, true, true);
+                        }
+                        else if (t == "DISPLAY_SCALE_STATE")
+                        {
+                            bool ok = BoBoProtocol.GetBool(msg, "ok", false);
+                            int scalePct = BoBoProtocol.GetInt(msg, "scalePercent", 0);
+                            string err = BoBoProtocol.GetStr(msg, "error", "");
+                            Action<bool, int, string> dsEv = DisplayScaleStateChanged;
+                            if (dsEv != null) { try { dsEv(ok, scalePct, err); } catch { } }
                         }
                         else if (t == "PONG")
                         {
@@ -3678,6 +3724,15 @@ namespace DualRemote
                 cmd["fullscreen"] = fullscreen;
                 cmd["displayRequestId"] = requestId;
             }
+            SendJsonFireAndForget(cmd);
+        }
+
+        internal void SendSetDisplayScale(int monitorIndex, int scalePercent)
+        {
+            var cmd = new Dictionary<string, object>();
+            cmd["type"] = "SET_DISPLAY_SCALE";
+            cmd["monitorIndex"] = monitorIndex;
+            cmd["scalePercent"] = scalePercent;
             SendJsonFireAndForget(cmd);
         }
 

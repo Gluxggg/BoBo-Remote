@@ -3595,9 +3595,9 @@ namespace DualRemote
             sC.Score = BoBoRelayScheduler.ComputeScore(rC, sC, BoBoRelaySelectionMode.DynamicLoadBalanced, nowTicks);
             bool migrateUdp = BoBoRelayScheduler.ShouldMigrateActiveRelay(sC, sH, BoBoRelaySelectionMode.DynamicLoadBalanced);
 
-            var ccCheckModel = new StreamControlCenterModel { CurrentWidth = 2560, CurrentHeight = 1440, Fps = 120, TrueColor = true };
+            var ccCheckModel = new StreamControlCenterModel { CurrentWidth = 2560, CurrentHeight = 1440, Fps = 120, TrueColor = true, HostDisplayHz = 60, MeasuredFps = 60.0 };
             List<CcMenuItem> ccRootItems = UuControlCenterSession.BuildRootMenuItems(ccCheckModel, null);
-            CcMenuItem dispMenu = ccRootItems.FirstOrDefault(x => x.Text == "显示");
+            CcMenuItem dispMenu = ccRootItems.FirstOrDefault(x => x.Icon == CcIcon.Monitor);
             CcMenuItem qualMenu = ccRootItems.FirstOrDefault(x => x.Text == "画质");
             CcMenuItem fileMenu = ccRootItems.FirstOrDefault(x => x.Text == "文件传输");
             List<CcMenuItem> dispSub = (dispMenu != null && dispMenu.SubmenuBuilder != null) ? dispMenu.SubmenuBuilder() : new List<CcMenuItem>();
@@ -3606,7 +3606,8 @@ namespace DualRemote
             bool ccMenusClean = qualSub.Any(x => x.Text == "高效画质 (H.265)")
                 && qualSub.Any(x => x.Text == "标准兼容 (H.264)")
                 && !qualSub.Any(x => x.Text == "HDR")
-                && !dispSub.Any(x => !string.IsNullOrEmpty(x.Text) && x.Text.StartsWith("缩放 100%", StringComparison.Ordinal))
+                && dispSub.Any(x => !string.IsNullOrEmpty(x.Text) && x.Text.StartsWith("缩放 100%", StringComparison.Ordinal))
+                && qualSub.Any(x => x.Text == "120 帧" && !string.IsNullOrEmpty(x.Subtitle) && x.Subtitle.Contains("60Hz"))
                 && fileSub.Any(x => x.Text == "发送文件到被控端")
                 && fileSub.Any(x => x.Text == "从被控端取回文件");
             string hudLimitedLine = NativeStreamForm.FormatHudMetricsLine(new NativeStreamStats
@@ -3873,6 +3874,83 @@ namespace DualRemote
                         + " pull=" + resumedPull.Completed + "/" + resumedPull.Resumed + " match=" + pullMatches
                         + " full100=" + full100Recovered
                         + " sessEnd=" + sessionEndedNoAutoOk + " hostDis=" + hostDisabledRejected);
+
+                    // V7.6.13 regressions: scope shrink mid-pull, async sha cancel, reconnect abort on SESSION_ENDED, rollback backup preserve, GetDisplayScale
+                    string shrinkDir = Path.Combine(Path.GetTempPath(), "bobo-shrink-" + Guid.NewGuid().ToString("N"));
+                    Directory.CreateDirectory(shrinkDir);
+                    string shrinkFile = Path.Combine(shrinkDir, "shrink-pull.bin");
+                    bool midPullShrunkAborted = false;
+                    bool asyncHashCanceled = false;
+                    bool rollbackFailPreservesBackup = false;
+                    bool rollbackRetrySucceeds = false;
+                    try
+                    {
+                        byte[] block = new byte[1024 * 1024];
+                        new Random(7613).NextBytes(block);
+                        using (var bw = new FileStream(shrinkFile, FileMode.Create, FileAccess.Write, FileShare.None))
+                        {
+                            for (int mb = 0; mb < 24; mb++) bw.Write(block, 0, block.Length);
+                        }
+
+                        srvA.AllowFullDriveBrowse = true;
+                        BoBoFileTransferProgress shrunkPull = BoBoStreamClient.PullFileAsync(
+                            "127.0.0.1", portA, shrinkFile, pullSaveDir, cId,
+                            delegate(BoBoFileTransferProgress p)
+                            {
+                                if (p != null && (p.Preparing || p.BytesTransferred > 0))
+                                    srvA.AllowFullDriveBrowse = false;
+                            },
+                            System.Threading.CancellationToken.None,
+                            hA.NodeId, hA.CertThumbprint, "tidshrink01").GetAwaiter().GetResult();
+                        srvA.AllowFullDriveBrowse = false;
+                        midPullShrunkAborted = !shrunkPull.Completed;
+
+                        using (var hashCts = new System.Threading.CancellationTokenSource())
+                        {
+                            try
+                            {
+                                BoBoHostServer.ComputeFileSha256HexAsync(shrinkFile, hashCts.Token, delegate { hashCts.Cancel(); }).GetAwaiter().GetResult();
+                            }
+                            catch (OperationCanceledException)
+                            {
+                                asyncHashCanceled = true;
+                            }
+                        }
+
+                        string rbBakDir = Path.Combine(shrinkDir, "bak");
+                        string rbTgtDir = Path.Combine(shrinkDir, "tgt");
+                        Directory.CreateDirectory(rbBakDir);
+                        Directory.CreateDirectory(rbTgtDir);
+                        string rbBakFile = Path.Combine(rbBakDir, "locked.dat");
+                        string rbTgtFile = Path.Combine(rbTgtDir, "locked.dat");
+                        File.WriteAllBytes(rbBakFile, new byte[] { 1, 2, 3, 4 });
+                        File.WriteAllBytes(rbTgtFile, new byte[] { 9, 9 });
+                        using (var lockFs = new FileStream(rbTgtFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                        {
+                            bool okLocked = AppUpdater.RestoreRollbackBackup(rbBakDir, rbTgtDir, null);
+                            rollbackFailPreservesBackup = !okLocked && File.Exists(rbBakFile);
+                        }
+                        bool okUnlocked = AppUpdater.RestoreRollbackBackup(rbBakDir, rbTgtDir, null);
+                        byte[] restoredBytes = File.ReadAllBytes(rbTgtFile);
+                        rollbackRetrySucceeds = okUnlocked && restoredBytes.Length == 4 && restoredBytes[0] == 1 && restoredBytes[3] == 4;
+                    }
+                    finally
+                    {
+                        srvA.AllowFullDriveBrowse = false;
+                        try { if (Directory.Exists(shrinkDir)) Directory.Delete(shrinkDir, true); } catch { }
+                    }
+
+                    bool abortHostEnd = NativeStreamForm.ShouldAbortReconnectOnDisconnect(true, false, "HOST_USER_DISCONNECT");
+                    bool allowNetRetry = !NativeStreamForm.ShouldAbortReconnectOnDisconnect(true, true, "NETWORK");
+                    int dispScaleNow = BoBoCoreInterop.GetDisplayScale(0);
+                    bool dispScaleRangeOk = dispScaleNow == 0 || (dispScaleNow >= 100 && dispScaleNow <= 500);
+
+                    Check("V7.6.13 共享范围缩窄即时中止、异步校验撤权取消、主动断开终止重连、回滚失败保留备份及真实DPI读取",
+                        midPullShrunkAborted && asyncHashCanceled && rollbackFailPreservesBackup && rollbackRetrySucceeds
+                        && abortHostEnd && allowNetRetry && dispScaleRangeOk,
+                        "shrink=" + midPullShrunkAborted + " hashCancel=" + asyncHashCanceled
+                        + " rbPreserved=" + rollbackFailPreservesBackup + " rbRetry=" + rollbackRetrySucceeds
+                        + " abortEnd=" + (abortHostEnd && allowNetRetry) + " scale0=" + dispScaleNow);
                 }
             }
             finally

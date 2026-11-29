@@ -132,6 +132,61 @@ void WasapiLoopbackCapturer::Stop() {
     }
 }
 
+class DefaultRenderDeviceNotifyClient final : public IMMNotificationClient {
+public:
+    explicit DefaultRenderDeviceNotifyClient(std::atomic<bool>& flag) : changedFlag_(flag) {}
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == __uuidof(IMMNotificationClient)) {
+            *ppv = static_cast<IMMNotificationClient*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+
+    STDMETHODIMP_(ULONG) AddRef() override {
+        return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG r = static_cast<ULONG>(refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1);
+        if (r == 0) delete this;
+        return r;
+    }
+
+    STDMETHODIMP OnDeviceStateChanged(LPCWSTR, DWORD) override { return S_OK; }
+    STDMETHODIMP OnDeviceAdded(LPCWSTR) override { return S_OK; }
+    STDMETHODIMP OnDeviceRemoved(LPCWSTR) override { return S_OK; }
+    STDMETHODIMP OnDefaultDeviceChanged(EDataFlow flow, ERole role, LPCWSTR) override {
+        if (flow == eRender && (role == eConsole || role == eMultimedia)) {
+            changedFlag_.store(true, std::memory_order_release);
+        }
+        return S_OK;
+    }
+    STDMETHODIMP OnPropertyValueChanged(LPCWSTR, const PROPERTYKEY) override { return S_OK; }
+
+private:
+    std::atomic<long> refCount_{ 1 };
+    std::atomic<bool>& changedFlag_;
+};
+
+struct EndpointNotificationRegGuard {
+    IMMDeviceEnumerator* enumerator = nullptr;
+    DefaultRenderDeviceNotifyClient* client = nullptr;
+    ~EndpointNotificationRegGuard() {
+        if (enumerator && client) {
+            enumerator->UnregisterEndpointNotificationCallback(client);
+        }
+        if (client) {
+            client->Release();
+            client = nullptr;
+        }
+    }
+};
+
 void WasapiLoopbackCapturer::CaptureLoop() {
     HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     std::vector<int16_t> stereoBuf;
@@ -151,6 +206,16 @@ void WasapiLoopbackCapturer::CaptureLoop() {
             SignalStartupComplete(kAudioCodecAdpcm);
             for (int w = 0; w < 6 && running_.load(std::memory_order_acquire); ++w) Sleep(50);
             continue;
+        }
+
+        std::atomic<bool> defaultRenderChanged{ false };
+        EndpointNotificationRegGuard notifyGuard;
+        auto* notifyClient = new DefaultRenderDeviceNotifyClient(defaultRenderChanged);
+        if (SUCCEEDED(en->RegisterEndpointNotificationCallback(notifyClient))) {
+            notifyGuard.enumerator = en.Get();
+            notifyGuard.client = notifyClient;
+        } else {
+            notifyClient->Release();
         }
 
         std::wstring activeDevId = GetMmDeviceIdString(dev.Get());
@@ -193,9 +258,36 @@ void WasapiLoopbackCapturer::CaptureLoop() {
 
         stereoBuf.clear();
         int idleProbeTicks = 0;
+        uint64_t lastActiveCheckMs = GetTickCount64();
         bool needRebind = false;
 
+        auto isDefaultEndpointChanged = [&]() -> bool {
+            Microsoft::WRL::ComPtr<IMMDevice> curDev;
+            if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, curDev.GetAddressOf()))) {
+                std::wstring curId = GetMmDeviceIdString(curDev.Get());
+                if (!curId.empty() && curId != activeDevId) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
         while (running_.load(std::memory_order_acquire) && !needRebind) {
+            if (defaultRenderChanged.exchange(false, std::memory_order_acq_rel)) {
+                if (isDefaultEndpointChanged()) {
+                    needRebind = true;
+                    break;
+                }
+            }
+            uint64_t nowMs = GetTickCount64();
+            if (nowMs >= lastActiveCheckMs + 2000ULL) {
+                lastActiveCheckMs = nowMs;
+                if (isDefaultEndpointChanged()) {
+                    needRebind = true;
+                    break;
+                }
+            }
+
             UINT32 packetLen = 0;
             HRESULT hrSize = cap->GetNextPacketSize(&packetLen);
             if (FAILED(hrSize)) {
@@ -206,13 +298,9 @@ void WasapiLoopbackCapturer::CaptureLoop() {
                 Sleep(5);
                 if (++idleProbeTicks >= 160) {
                     idleProbeTicks = 0;
-                    Microsoft::WRL::ComPtr<IMMDevice> curDev;
-                    if (SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, curDev.GetAddressOf()))) {
-                        std::wstring curId = GetMmDeviceIdString(curDev.Get());
-                        if (!curId.empty() && curId != activeDevId) {
-                            needRebind = true;
-                            break;
-                        }
+                    if (isDefaultEndpointChanged()) {
+                        needRebind = true;
+                        break;
                     }
                 }
                 continue;

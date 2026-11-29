@@ -469,6 +469,12 @@ namespace DualRemote
                     statusLabel.ForeColor = Theme.Accent;
                     statusLabel.Text = "正在取回 (" + indexShown + "/" + totalShown + ") " + entry.Name + "…";
 
+                    long lastUiTicks = 0;
+                    int lastUiPct = -1;
+                    bool lastUiPrep = false;
+                    BoBoFileTransferProgress latestProg = null;
+                    int uiQueued = 0;
+
                     BoBoFileTransferProgress res = await BoBoStreamClient.PullFileWithFailoverAsync(
                         primaryHost,
                         primaryPort,
@@ -478,18 +484,47 @@ namespace DualRemote
                         identityStore,
                         delegate(BoBoFileTransferProgress p)
                         {
-                            if (IsDisposed || !IsHandleCreated) return;
+                            if (p == null || IsDisposed || !IsHandleCreated) return;
+                            int pct = p.TotalBytes > 0
+                                ? (int)Math.Min(100, ((p.Preparing ? p.PreparedBytes : p.BytesTransferred) * 100L) / p.TotalBytes)
+                                : 100;
+                            long nowTicks = Stopwatch.GetTimestamp();
+                            double elapsedMs = lastUiTicks == 0 ? 1000.0 : ((nowTicks - lastUiTicks) * 1000.0 / Stopwatch.Frequency);
+                            if (elapsedMs < 80.0 && pct == lastUiPct && p.Preparing == lastUiPrep && !p.Completed)
+                                return;
+
+                            lastUiTicks = nowTicks;
+                            lastUiPct = pct;
+                            lastUiPrep = p.Preparing;
+                            Interlocked.Exchange(ref latestProg, p);
+                            if (Interlocked.Exchange(ref uiQueued, 1) != 0) return;
+
                             try
                             {
                                 BeginInvoke(new Action(delegate
                                 {
+                                    Interlocked.Exchange(ref uiQueued, 0);
                                     if (IsDisposed) return;
-                                    int pct = p.TotalBytes > 0 ? (int)Math.Min(100, (p.BytesTransferred * 100L) / p.TotalBytes) : 100;
-                                    string rTag = p.Resumed ? "续传 " : "";
-                                    statusLabel.Text = "正在" + rTag + "取回 (" + indexShown + "/" + totalShown + ") " + p.FileName + " · " + pct + "%";
+                                    BoBoFileTransferProgress cur = Volatile.Read(ref latestProg);
+                                    if (cur == null) return;
+                                    int curPct = cur.TotalBytes > 0
+                                        ? (int)Math.Min(100, ((cur.Preparing ? cur.PreparedBytes : cur.BytesTransferred) * 100L) / cur.TotalBytes)
+                                        : 100;
+                                    if (cur.Preparing)
+                                    {
+                                        statusLabel.Text = "正在准备校验 (" + indexShown + "/" + totalShown + ") " + cur.FileName + " · " + curPct + "%";
+                                    }
+                                    else
+                                    {
+                                        string rTag = cur.Resumed ? "续传 " : "";
+                                        statusLabel.Text = "正在" + rTag + "取回 (" + indexShown + "/" + totalShown + ") " + cur.FileName + " · " + curPct + "%";
+                                    }
                                 }));
                             }
-                            catch { }
+                            catch
+                            {
+                                Interlocked.Exchange(ref uiQueued, 0);
+                            }
                         },
                         cts.Token,
                         pinnedNodeId,

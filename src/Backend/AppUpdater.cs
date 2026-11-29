@@ -67,7 +67,7 @@ namespace DualRemote
         internal const string FullSetupAssetName = "BoBoRemote-Setup-x64.exe";
         internal const string Sha256SumsAssetName = "SHA256SUMS.txt";
         internal const string VersionResourceName = "DualRemote.app-version.txt";
-        internal const string FallbackVersion = "7.6.12";
+        internal const string FallbackVersion = "7.6.13";
 
         /// <summary>当前内嵌架构指纹；与发布流水线写入 SHA256SUMS.txt 的 # engines= 对齐。从 V5 升级至 V6 时强制走完整安装包以彻底清理旧外置引擎。</summary>
         internal const string CurrentEnginesStamp = "bobo-v6-allinone-inproc";
@@ -837,20 +837,20 @@ namespace DualRemote
                 }
                 catch
                 {
-                    RestoreRollbackBackup(rollbackDir, fullTarget, newlyAddedPaths);
-                    TryDeleteDirectoryQuietly(rollbackDir);
-                    return 5;
+                    bool restoredCopy = RestoreRollbackBackup(rollbackDir, fullTarget, newlyAddedPaths);
+                    if (restoredCopy) TryDeleteDirectoryQuietly(rollbackDir);
+                    return restoredCopy ? 5 : 7;
                 }
 
                 if (File.Exists(launchedExe))
                 {
-                    if (!RunSmokeCheck(launchedExe, fullTarget, 5000))
+                    if (!RunSmokeCheck(launchedExe, fullTarget, 8000))
                     {
-                        RestoreRollbackBackup(rollbackDir, fullTarget, newlyAddedPaths);
-                        TryDeleteDirectoryQuietly(rollbackDir);
+                        bool restoredSmoke = RestoreRollbackBackup(rollbackDir, fullTarget, newlyAddedPaths);
+                        if (restoredSmoke) TryDeleteDirectoryQuietly(rollbackDir);
                         try
                         {
-                            if (File.Exists(launchedExe))
+                            if (restoredSmoke && File.Exists(launchedExe))
                             {
                                 var revPsi = new ProcessStartInfo(launchedExe)
                                 {
@@ -861,7 +861,7 @@ namespace DualRemote
                             }
                         }
                         catch { }
-                        return 6;
+                        return restoredSmoke ? 6 : 7;
                     }
 
                     UpdateUninstallDisplayVersion(fullTarget, version);
@@ -996,23 +996,54 @@ namespace DualRemote
             }
         }
 
-        private static void RestoreRollbackBackup(string backupRoot, string dstRoot, List<string> newlyAddedPaths)
+        internal static bool RestoreRollbackBackup(string backupRoot, string dstRoot, List<string> newlyAddedPaths)
         {
-            try
+            bool allOk = true;
+            if (newlyAddedPaths != null)
             {
-                if (newlyAddedPaths != null)
+                for (int i = 0; i < newlyAddedPaths.Count; i++)
                 {
-                    for (int i = 0; i < newlyAddedPaths.Count; i++)
+                    try
                     {
-                        try { if (File.Exists(newlyAddedPaths[i])) File.Delete(newlyAddedPaths[i]); } catch { }
+                        if (!string.IsNullOrEmpty(newlyAddedPaths[i]) && File.Exists(newlyAddedPaths[i]))
+                            File.Delete(newlyAddedPaths[i]);
+                    }
+                    catch
+                    {
+                        allOk = false;
                     }
                 }
-                if (Directory.Exists(backupRoot))
+            }
+            if (Directory.Exists(backupRoot))
+            {
+                try
                 {
                     CopyTreeWithRetry(backupRoot, dstRoot);
+                    if (!VerifyDirectoryCopied(backupRoot, dstRoot))
+                        allOk = false;
+                }
+                catch
+                {
+                    allOk = false;
                 }
             }
-            catch { }
+            return allOk;
+        }
+
+        private static bool VerifyDirectoryCopied(string srcRoot, string dstRoot)
+        {
+            foreach (string srcFile in Directory.GetFiles(srcRoot))
+            {
+                string dstFile = Path.Combine(dstRoot, Path.GetFileName(srcFile));
+                if (!File.Exists(dstFile)) return false;
+                if (new FileInfo(dstFile).Length != new FileInfo(srcFile).Length) return false;
+            }
+            foreach (string srcSub in Directory.GetDirectories(srcRoot))
+            {
+                string dstSub = Path.Combine(dstRoot, Path.GetFileName(srcSub));
+                if (!Directory.Exists(dstSub) || !VerifyDirectoryCopied(srcSub, dstSub)) return false;
+            }
+            return true;
         }
 
         private static void TryDeleteDirectoryQuietly(string dir)

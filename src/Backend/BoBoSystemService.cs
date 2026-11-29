@@ -1178,6 +1178,9 @@ namespace DualRemote
         private const byte OpGetActualBitrate = 17;
         private const byte OpApplySuperDisplayEx = 18;
         private const byte OpGetMonitorRefreshHz = 19;
+        private const byte OpGetDisplayScale = 20;
+        private const byte OpSetDisplayScale = 21;
+        private const byte OpRestoreDisplayScale = 22;
 
         private const byte OpVideoFrame = 100;
         private const byte OpAudioFrame = 101;
@@ -1188,6 +1191,7 @@ namespace DualRemote
         private const byte OpMonitorsReply = 107;
         private const byte OpBitrateReply = 108;
         private const byte OpRefreshHzReply = 109;
+        private const byte OpDisplayScaleReply = 110;
 
         private static bool WritePipeMessage(Stream stream, object writeLock, byte op, byte[] payload)
         {
@@ -1583,8 +1587,8 @@ namespace DualRemote
                             lock (hostGate) { hLocal = activeHostHandle; }
                             if (hLocal != null)
                             {
-                                if (hevcMode != 0) hLocal.SetPreferHevc(hevcMode == 2);
-                                ok = hLocal.Reconfigure(monIdx, w, h, fps, bitrate);
+                                bool? prefHevc = hevcMode == 0 ? (bool?)null : (hevcMode == 2);
+                                ok = hLocal.Reconfigure(monIdx, w, h, fps, bitrate, prefHevc);
                             }
                             WritePipeMessage(pipe, writeLock, OpAck, new byte[] { ok ? (byte)1 : (byte)0 });
                         }
@@ -1707,6 +1711,27 @@ namespace DualRemote
                         else if (op == OpRestoreSuperDisplay)
                         {
                             BoBoCoreInterop.RestoreSuperDisplay();
+                        }
+                        else if (op == OpGetDisplayScale && payload != null && payload.Length >= 4)
+                        {
+                            int monIdx = ReadInt32LE(payload, 0);
+                            int scale = BoBoCoreInterop.GetDisplayScale(monIdx);
+                            byte[] rep = new byte[4];
+                            WriteInt32LE(rep, 0, scale);
+                            WritePipeMessage(pipe, writeLock, OpDisplayScaleReply, rep);
+                        }
+                        else if (op == OpSetDisplayScale && payload != null && payload.Length >= 8)
+                        {
+                            int monIdx = ReadInt32LE(payload, 0);
+                            int scalePct = ReadInt32LE(payload, 4);
+                            int appliedScale = BoBoCoreInterop.SetDisplayScale(monIdx, scalePct);
+                            byte[] rep = new byte[4];
+                            WriteInt32LE(rep, 0, appliedScale);
+                            WritePipeMessage(pipe, writeLock, OpDisplayScaleReply, rep);
+                        }
+                        else if (op == OpRestoreDisplayScale)
+                        {
+                            BoBoCoreInterop.RestoreDisplayScale();
                         }
                         else if (op == OpEnumerateMonitors)
                         {
@@ -2299,6 +2324,30 @@ namespace DualRemote
                 WritePipeMessage(pipe, writeLock, OpRestoreSuperDisplay, null);
             }
 
+            internal int GetDisplayScale(int monitorIndex)
+            {
+                byte[] req = new byte[4];
+                WriteInt32LE(req, 0, monitorIndex);
+                byte[] rep = SendRpc(OpGetDisplayScale, req, OpDisplayScaleReply, 800);
+                if (rep != null && rep.Length >= 4) return ReadInt32LE(rep, 0);
+                return 0;
+            }
+
+            internal int SetDisplayScale(int monitorIndex, int scalePercent)
+            {
+                byte[] req = new byte[8];
+                WriteInt32LE(req, 0, monitorIndex);
+                WriteInt32LE(req, 4, scalePercent);
+                byte[] rep = SendRpc(OpSetDisplayScale, req, OpDisplayScaleReply, 1500);
+                if (rep != null && rep.Length >= 4) return ReadInt32LE(rep, 0);
+                return 0;
+            }
+
+            internal void RestoreDisplayScale()
+            {
+                WritePipeMessage(pipe, writeLock, OpRestoreDisplayScale, null);
+            }
+
             internal List<BoBoMonitorDescriptor> EnumerateMonitors()
             {
                 byte[] rep = SendRpc(OpEnumerateMonitors, null, OpMonitorsReply, 1500);
@@ -2875,8 +2924,7 @@ namespace DualRemote
                 }
                 if (lh != null)
                 {
-                    if (preferHevc.HasValue) lh.SetPreferHevc(preferHevc.Value);
-                    return lh.Reconfigure(monitorIndex, width, height, fps, bitrateKbps);
+                    return lh.Reconfigure(monitorIndex, width, height, fps, bitrateKbps, preferHevc);
                 }
                 return false;
             }
@@ -3072,6 +3120,55 @@ namespace DualRemote
                     }
                 }
                 BoBoCoreInterop.RestoreSuperDisplay();
+            }
+
+            internal int GetDisplayScale(int monitorIndex)
+            {
+                DesktopHelperClient hc = helperClient;
+                if (hc != null && hc.IsConnected)
+                {
+                    int sc = hc.GetDisplayScale(monitorIndex);
+                    if (sc > 0) return sc;
+                }
+                return BoBoCoreInterop.GetDisplayScale(monitorIndex);
+            }
+
+            internal int SetDisplayScale(int monitorIndex, int scalePercent)
+            {
+                DesktopHelperClient hc = helperClient;
+                if (hc != null && hc.IsConnected)
+                {
+                    int sc = hc.SetDisplayScale(monitorIndex, scalePercent);
+                    if (sc > 0) return sc;
+                }
+                using (DesktopHelperClient temp = TryConnectHelper(false))
+                {
+                    if (temp != null && temp.IsConnected)
+                    {
+                        int sc = temp.SetDisplayScale(monitorIndex, scalePercent);
+                        if (sc > 0) return sc;
+                    }
+                }
+                return BoBoCoreInterop.SetDisplayScale(monitorIndex, scalePercent);
+            }
+
+            internal void RestoreDisplayScale()
+            {
+                DesktopHelperClient hc = helperClient;
+                if (hc != null && hc.IsConnected)
+                {
+                    hc.RestoreDisplayScale();
+                    return;
+                }
+                using (DesktopHelperClient temp = TryConnectHelper(false))
+                {
+                    if (temp != null && temp.IsConnected)
+                    {
+                        temp.RestoreDisplayScale();
+                        return;
+                    }
+                }
+                BoBoCoreInterop.RestoreDisplayScale();
             }
 
             internal List<BoBoMonitorDescriptor> EnumerateMonitors()

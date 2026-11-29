@@ -729,10 +729,17 @@ namespace DualRemote
                         customRelayStore.RecordConnectOutcome(best.Relay.Id, hpOk);
                         if (!hpOk) return;
 
+                        if (!hardTrigger && session.IsLiveStreamHealthyForRelayHold())
+                        {
+                            degradeStrikes = 0;
+                            SetStatus("备用中转延迟/负载略优，当前线路画面稳定流畅，已继续保持不中断会话。", Theme.PillTone.Success);
+                            return;
+                        }
+
                         string switchPrompt = "原中转「" + active.DisplayLabel + "」"
                             + (!curSnap.Reachable ? "连接中断" : !curSnap.Accepting ? "进入维护" : "负载或延迟偏高")
                             + "，正在验证切换至 " + best.Summary;
-                        bool switched = await session.SwitchEndpointAsync(
+                        EndpointSwitchOutcome switchOutcome = await session.SwitchEndpointAsync(
                             best.Relay.Host,
                             best.Relay.Port,
                             best.UdpPort,
@@ -740,10 +747,13 @@ namespace DualRemote
                             best.StunPort,
                             switchPrompt);
                         if (IsDisposed || session.IsDisposed || activeNativeStreamForm != session) return;
-                        if (!switched)
+                        if (switchOutcome != EndpointSwitchOutcome.Switched)
                         {
                             customRelayStore.RecordConnectOutcome(best.Relay.Id, false);
-                            SetStatus("备用中转验证出画未通过，已保持原线路运行。", Theme.PillTone.Warning);
+                            SetStatus(switchOutcome == EndpointSwitchOutcome.RolledBackToPrevious
+                                ? "备用中转验证出画未通过，已恢复原线路运行。"
+                                : "备用中转验证未通过且原线路暂未恢复，正在自动重连中…",
+                                Theme.PillTone.Warning);
                             return;
                         }
 

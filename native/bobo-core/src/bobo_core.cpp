@@ -65,6 +65,7 @@ struct BoBoHostSession {
     std::atomic<bool> running{ false };
     std::atomic<bool> reconfigPending{ false };
     std::atomic<uint64_t> reconfigSeqPending{ 0 };
+    std::atomic<uint64_t> latestValidReconfigSeq{ 0 };
     std::atomic<bool> forceEncoderReopen{ false };
     std::atomic<bool> keyframePending{ true };
     std::atomic<bool> compositeCursor{ true }; // Default true for V6.2 legacy clients; V6.3 sets 0 in Free Mouse for 0ms local cursor + zero-copy GPU!
@@ -161,6 +162,7 @@ struct BoBoHostSession {
         bool encOpen = false;
         bool lastAttemptedHevc = false;
         int consecutiveEncodeFailures = 0;
+        uint64_t pendingConfirmSeq = 0;
 
         while (true) {
             StagedCaptureFrame work;
@@ -214,6 +216,15 @@ struct BoBoHostSession {
                 staged.gpuSlot = -1;
                 stagedGpuSlot = -1;
                 encodingGpuSlot = work.gpuSlot;
+                if (work.reconfigSeq > 0) {
+                    uint64_t minValid = latestValidReconfigSeq.load(std::memory_order_acquire);
+                    if (work.reconfigSeq >= minValid && work.reconfigSeq > pendingConfirmSeq) {
+                        pendingConfirmSeq = work.reconfigSeq;
+                    }
+                }
+                if (pendingConfirmSeq > 0 && pendingConfirmSeq < latestValidReconfigSeq.load(std::memory_order_acquire)) {
+                    pendingConfirmSeq = 0;
+                }
             }
 
             if (work.width < 16 || work.height < 16) {
@@ -265,9 +276,13 @@ struct BoBoHostSession {
                     encoderAllowZeroCopy.store(encoder.IsD3D11ZeroCopy(), std::memory_order_release);
                     keyframePending.store(true, std::memory_order_release);
                     work.forceKey = true;
-                    CompleteReconfigSeq(work.reconfigSeq, true);
                 } else {
-                    CompleteReconfigSeq(work.reconfigSeq, false);
+                    if (pendingConfirmSeq != 0) {
+                        if (pendingConfirmSeq >= latestValidReconfigSeq.load(std::memory_order_acquire)) {
+                            CompleteReconfigSeq(pendingConfirmSeq, false);
+                        }
+                        pendingConfirmSeq = 0;
+                    }
                     std::lock_guard<std::mutex> lk(frameMutex);
                     encodingGpuSlot = -1;
                     keyframePending.store(true, std::memory_order_release);
@@ -281,7 +296,6 @@ struct BoBoHostSession {
                     actualEncoderBitrateKbps.store(static_cast<int32_t>(encoder.BitrateKbps()), std::memory_order_release);
                     encBps = baseBps;
                 }
-                CompleteReconfigSeq(work.reconfigSeq, true);
             }
 
             bool useGpuThisFrame = encoder.IsD3D11ZeroCopy() && (work.gpuTex != nullptr);
@@ -326,12 +340,24 @@ struct BoBoHostSession {
                             static_cast<int32_t>(work.height),
                             tsMs,
                             userCtx);
+                    if (pendingConfirmSeq != 0) {
+                        if (pendingConfirmSeq >= latestValidReconfigSeq.load(std::memory_order_acquire)) {
+                            CompleteReconfigSeq(pendingConfirmSeq, true);
+                        }
+                        pendingConfirmSeq = 0;
+                    }
                 }
             } else {
                 if (work.forceKey) keyframePending.store(true, std::memory_order_release);
                 if (++consecutiveEncodeFailures >= 5) {
                     encoderResetRequested.store(true, std::memory_order_release);
                     consecutiveEncodeFailures = 0;
+                    if (pendingConfirmSeq != 0) {
+                        if (pendingConfirmSeq >= latestValidReconfigSeq.load(std::memory_order_acquire)) {
+                            CompleteReconfigSeq(pendingConfirmSeq, false);
+                        }
+                        pendingConfirmSeq = 0;
+                    }
                 }
             }
         }
@@ -442,9 +468,10 @@ struct BoBoHostSession {
             bool reconfigTriggered = reconfigPending.exchange(false, std::memory_order_acq_rel);
             if (reconfigTriggered) {
                 uint64_t pendingSeq = reconfigSeqPending.exchange(0, std::memory_order_acq_rel);
-                if (pendingSeq > activeReconfigSeq) {
+                if (pendingSeq >= latestValidReconfigSeq.load(std::memory_order_acquire) && pendingSeq > activeReconfigSeq) {
                     activeReconfigSeq = pendingSeq;
                 }
+                nextDeadline = std::chrono::steady_clock::now();
             }
 
             if (!initialized || capDeviceChanged || reconfigTriggered) {
@@ -534,10 +561,9 @@ struct BoBoHostSession {
             auto frameStart = std::chrono::steady_clock::now();
             int64_t periodUs = 1000000LL / (curFps > 0 ? curFps : 60);
             if (periodUs < 6944LL) periodUs = 6944LL;
-            int capWaitMs = (curFps >= 90 && capturer.UsingDxgi() && hasEmittedAnyRealFrame)
-                ? 1
-                : static_cast<int>(periodUs / 1000LL);
-            if (curFps < 90 && capWaitMs < 4) capWaitMs = 4;
+            int capWaitMs = capturer.UsingDxgi()
+                ? std::max(2, static_cast<int>(periodUs / 1000LL))
+                : std::max(4, static_cast<int>(periodUs / 1000LL));
 
             bool forceKey = keyframePending.exchange(false, std::memory_order_acq_rel);
             if (activeReconfigSeq != 0) forceKey = true;
@@ -586,11 +612,13 @@ struct BoBoHostSession {
             }
 
             if (capOk && !changed && !forceProduce) {
-                if (curFps >= 90 && hasEmittedAnyRealFrame) {
-                    sleepPreciseUs(1000LL);
+                auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - frameStart).count();
+                if (capturer.UsingDxgi() && hasEmittedAnyRealFrame) {
+                    if (elapsedUs < 1000LL && running.load(std::memory_order_acquire)) {
+                        sleepPreciseUs(500LL);
+                    }
                 } else {
-                    auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
-                        std::chrono::steady_clock::now() - frameStart).count();
                     int64_t sleepIdleUs = periodUs - elapsedUs;
                     if (sleepIdleUs > 1500LL && running.load(std::memory_order_acquire)) {
                         sleepPreciseUs(sleepIdleUs);
@@ -652,7 +680,8 @@ struct BoBoHostSession {
                     staged.bitrateKbps = curBps;
                     staged.fps = curFps;
                     staged.monitorIndex = curMon;
-                    if (activeReconfigSeq > staged.reconfigSeq) {
+                    uint64_t minValidSeq = latestValidReconfigSeq.load(std::memory_order_acquire);
+                    if (activeReconfigSeq >= minValidSeq && activeReconfigSeq > staged.reconfigSeq) {
                         staged.reconfigSeq = activeReconfigSeq;
                     }
                     activeReconfigSeq = 0;
@@ -2871,6 +2900,64 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
                   " snap=" + snapDetail);
     }
 
+    // 13. High-FPS D3D11 OutputView cache, SwapChain resize safety, P95 latency & Display DPI query
+    {
+        bool p95Ok = true;
+        bool resizeOk = true;
+        std::string p95Detail = "headless-skip";
+        if (d3dOk && !nv12.empty()) {
+            WNDCLASSEXW wc = {};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = DefWindowProcW;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.lpszClassName = L"BoBoSelfTestPerfRender";
+            RegisterClassExW(&wc);
+            HWND perfHwnd = CreateWindowExW(
+                0, L"BoBoSelfTestPerfRender", L"", WS_POPUP,
+                0, 0, 1280, 720, nullptr, nullptr, wc.hInstance, nullptr);
+            if (perfHwnd) {
+                std::string rErr;
+                D3D11Renderer perfRen;
+                bool initOk = perfRen.InitializeDevice(true, rErr) &&
+                              perfRen.AttachToHwnd(perfHwnd, 1280, 720, rErr);
+                std::vector<double> frameMs;
+                frameMs.reserve(30);
+                if (initOk) {
+                    for (int f = 0; f < 30; ++f) {
+                        auto pt0 = std::chrono::steady_clock::now();
+                        bool okF = perfRen.PresentNv12CpuBuffer(nv12.data(), 640, 360, 640, rErr);
+                        auto pt1 = std::chrono::steady_clock::now();
+                        if (!okF) {
+                            p95Ok = false;
+                            break;
+                        }
+                        frameMs.push_back(std::chrono::duration<double, std::milli>(pt1 - pt0).count());
+                    }
+                    resizeOk = perfRen.ResizeSwapChain(1600, 900, rErr) &&
+                               perfRen.PresentNv12CpuBuffer(nv12.data(), 640, 360, 640, rErr);
+                } else {
+                    p95Ok = false;
+                }
+                if (!frameMs.empty()) {
+                    std::sort(frameMs.begin(), frameMs.end());
+                    size_t p95Idx = (frameMs.size() * 95) / 100;
+                    if (p95Idx >= frameMs.size()) p95Idx = frameMs.size() - 1;
+                    char pBuf[64] = {};
+                    std::snprintf(pBuf, sizeof(pBuf), "%.2f", frameMs[p95Idx]);
+                    p95Detail = std::string(pBuf) + "ms(resize=" + (resizeOk ? "1" : "0") + ")";
+                } else {
+                    p95Detail = rErr;
+                }
+                DestroyWindow(perfHwnd);
+            }
+        }
+        int32_t scale0 = BoBoHost_GetDisplayScale(0);
+        bool scaleValid = (scale0 == 0) || (scale0 >= 100 && scale0 <= 500);
+        check("D3D11 cached OutputView P95 render, ResizeSwapChain & DisplayScale query",
+              p95Ok && resizeOk && scaleValid,
+              "p95=" + p95Detail + " scale=" + std::to_string(scale0));
+    }
+
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";
 
     std::string finalReport = log.str();
@@ -3021,46 +3108,65 @@ BOBO_API void* __stdcall BoBoHost_Create(
         muteHostSpeakers, 1, onVideo, onAudio, userCtx);
 }
 
-BOBO_API int32_t __stdcall BoBoHost_Reconfigure(
+BOBO_API int32_t __stdcall BoBoHost_ReconfigureEx(
     void* handle,
     int32_t monitorIndex,
     int32_t targetWidth,
     int32_t targetHeight,
     int32_t fps,
-    int32_t bitrateKbps) {
+    int32_t bitrateKbps,
+    int32_t preferHevcMode) {
     auto* session = static_cast<BoBoHostSession*>(handle);
     if (!session || !session->running.load(std::memory_order_acquire)) return 0;
+
+    int32_t prevBps = 14000;
+    int32_t prevFps = 60;
+    int32_t prevW = 1920;
+    int32_t prevH = 1080;
+    int32_t prevMon = 0;
+    bool prevHevc = false;
+    int32_t newFps = 60;
+    int32_t newBps = 14000;
     bool needReopenEncoder = false;
     {
         std::lock_guard<std::mutex> lk(session->cfgMutex);
-        int32_t prevBps = session->bitrateKbps;
-        int32_t prevFps = session->fps;
-        int32_t prevW = session->targetWidth;
-        int32_t prevH = session->targetHeight;
-        int32_t prevMon = session->monitorIndex;
+        prevBps = session->bitrateKbps;
+        prevFps = session->fps;
+        prevW = session->targetWidth;
+        prevH = session->targetHeight;
+        prevMon = session->monitorIndex;
+        prevHevc = session->preferHevcVideo;
+
         if (monitorIndex >= 0) session->monitorIndex = monitorIndex;
         if (targetWidth > 0) session->targetWidth = targetWidth;
         if (targetHeight > 0) session->targetHeight = targetHeight;
         if (fps > 0) session->fps = fps;
         if (bitrateKbps > 0) session->bitrateKbps = bitrateKbps;
+        if (preferHevcMode == 1) session->preferHevcVideo = false;
+        else if (preferHevcMode == 2) session->preferHevcVideo = true;
+
+        newFps = session->fps;
+        newBps = session->bitrateKbps;
         int32_t bpsDelta = std::abs(session->bitrateKbps - prevBps);
         if (session->monitorIndex != prevMon || session->targetWidth != prevW ||
             session->targetHeight != prevH || session->fps != prevFps ||
+            session->preferHevcVideo != prevHevc ||
             (prevBps > 0 && bpsDelta * 100 >= prevBps * 15)) {
             needReopenEncoder = true;
         }
     }
-    if (fps >= 15 && fps <= 144) {
-        session->liveFpsTarget.store(fps, std::memory_order_release);
+    if (newFps >= 15 && newFps <= 144) {
+        session->liveFpsTarget.store(newFps, std::memory_order_release);
     }
-    if (bitrateKbps >= 500 && bitrateKbps <= kMaxHostBitrateKbps) {
-        session->liveBitratePending.store(bitrateKbps, std::memory_order_release);
+    if (newBps >= 500 && newBps <= kMaxHostBitrateKbps) {
+        session->liveBitratePending.store(newBps, std::memory_order_release);
     }
     InvalidateHostMonitorCache();
     uint64_t seq = 0;
     {
         std::lock_guard<std::mutex> lk(session->reconfigDoneMutex);
         seq = ++session->reconfigRequestedSeq;
+        session->latestValidReconfigSeq.store(seq, std::memory_order_release);
         if (needReopenEncoder) {
             session->forceEncoderReopen.store(true, std::memory_order_release);
         }
@@ -3076,10 +3182,50 @@ BOBO_API int32_t __stdcall BoBoHost_Reconfigure(
         [&]() {
             return !session->running.load(std::memory_order_acquire) || session->reconfigAppliedSeq >= seq;
         });
-    if (!signaled || !session->running.load(std::memory_order_acquire)) {
-        return 0;
+    if (signaled && session->running.load(std::memory_order_acquire) && session->reconfigAppliedOk) {
+        return 1;
     }
-    return session->reconfigAppliedOk ? 1 : 0;
+
+    if (session->running.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard<std::mutex> lk(session->cfgMutex);
+            session->monitorIndex = prevMon;
+            session->targetWidth = prevW;
+            session->targetHeight = prevH;
+            session->fps = prevFps;
+            session->bitrateKbps = prevBps;
+            session->preferHevcVideo = prevHevc;
+        }
+        if (prevFps >= 15 && prevFps <= 144) {
+            session->liveFpsTarget.store(prevFps, std::memory_order_release);
+        }
+        if (prevBps >= 500 && prevBps <= kMaxHostBitrateKbps) {
+            session->liveBitratePending.store(prevBps, std::memory_order_release);
+        }
+        uint64_t rollbackSeq = ++session->reconfigRequestedSeq;
+        session->latestValidReconfigSeq.store(rollbackSeq, std::memory_order_release);
+        session->forceEncoderReopen.store(true, std::memory_order_release);
+        session->reconfigSeqPending.store(rollbackSeq, std::memory_order_release);
+        session->reconfigPending.store(true, std::memory_order_release);
+        session->keyframePending.store(true, std::memory_order_release);
+        session->reconfigDoneCv.wait_for(
+            waitLk,
+            std::chrono::milliseconds(1500),
+            [&]() {
+                return !session->running.load(std::memory_order_acquire) || session->reconfigAppliedSeq >= rollbackSeq;
+            });
+    }
+    return 0;
+}
+
+BOBO_API int32_t __stdcall BoBoHost_Reconfigure(
+    void* handle,
+    int32_t monitorIndex,
+    int32_t targetWidth,
+    int32_t targetHeight,
+    int32_t fps,
+    int32_t bitrateKbps) {
+    return BoBoHost_ReconfigureEx(handle, monitorIndex, targetWidth, targetHeight, fps, bitrateKbps, 0);
 }
 
 BOBO_API int32_t __stdcall BoBoHost_SetBitrate(void* handle, int32_t bitrateKbps) {
@@ -3765,6 +3911,160 @@ BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplay(
 BOBO_API void __stdcall BoBoHost_RestoreSuperDisplay() {
     std::lock_guard<std::mutex> lk(g_superDispMutex);
     RestoreSuperDisplayLocked();
+}
+
+namespace {
+constexpr DISPLAYCONFIG_DEVICE_INFO_TYPE kDisplayConfigGetDpiScale = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-3);
+constexpr DISPLAYCONFIG_DEVICE_INFO_TYPE kDisplayConfigSetDpiScale = static_cast<DISPLAYCONFIG_DEVICE_INFO_TYPE>(-4);
+constexpr int32_t kDpiScaleTable[] = { 100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500 };
+
+struct DisplayConfigGetDpiScale {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    int32_t minScaleRel;
+    int32_t curScaleRel;
+    int32_t maxScaleRel;
+};
+
+struct DisplayConfigSetDpiScale {
+    DISPLAYCONFIG_DEVICE_INFO_HEADER header;
+    int32_t scaleRel;
+};
+
+struct SavedDisplayDpiEntry {
+    LUID adapterId;
+    UINT32 sourceId;
+    int32_t origScaleRel;
+};
+
+std::mutex g_dpiScaleMutex;
+std::vector<SavedDisplayDpiEntry> g_savedDisplayDpiEntries;
+
+bool FindActiveDisplaySourceForMonitor(int32_t monitorIndex, LUID& outAdapterId, UINT32& outSourceId) {
+    auto devs = ListMonitorDevicesOrdered();
+    if (monitorIndex < 0 || monitorIndex >= static_cast<int32_t>(devs.size())) return false;
+    const std::wstring& devName = devs[static_cast<size_t>(monitorIndex)].deviceName;
+
+    UINT32 numPaths = 0, numModes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &numPaths, &numModes) != ERROR_SUCCESS || numPaths == 0) {
+        return false;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(numPaths);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(numModes);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &numPaths, paths.data(), &numModes, modes.data(), nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    for (UINT32 i = 0; i < numPaths; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName = {};
+        srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        srcName.header.size = sizeof(srcName);
+        srcName.header.adapterId = paths[i].sourceInfo.adapterId;
+        srcName.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&srcName.header) == ERROR_SUCCESS &&
+            _wcsicmp(srcName.viewGdiDeviceName, devName.c_str()) == 0) {
+            outAdapterId = paths[i].sourceInfo.adapterId;
+            outSourceId = paths[i].sourceInfo.id;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool QueryDpiScaleInfo(const LUID& adapterId, UINT32 sourceId, DisplayConfigGetDpiScale& outInfo) {
+    outInfo = {};
+    outInfo.header.type = kDisplayConfigGetDpiScale;
+    outInfo.header.size = sizeof(outInfo);
+    outInfo.header.adapterId = adapterId;
+    outInfo.header.id = sourceId;
+    return DisplayConfigGetDeviceInfo(&outInfo.header) == ERROR_SUCCESS;
+}
+
+int32_t RelativeScaleToPercent(const DisplayConfigGetDpiScale& info) {
+    int32_t count = static_cast<int32_t>(sizeof(kDpiScaleTable) / sizeof(kDpiScaleTable[0]));
+    int32_t idx = info.curScaleRel - info.minScaleRel;
+    if (idx < 0) idx = 0;
+    if (idx >= count) idx = count - 1;
+    return kDpiScaleTable[idx];
+}
+} // namespace
+
+BOBO_API int32_t __stdcall BoBoHost_GetDisplayScale(int32_t monitorIndex) {
+    LUID adapterId = {};
+    UINT32 sourceId = 0;
+    if (!FindActiveDisplaySourceForMonitor(monitorIndex, adapterId, sourceId)) return 0;
+    DisplayConfigGetDpiScale info = {};
+    if (!QueryDpiScaleInfo(adapterId, sourceId, info)) return 0;
+    return RelativeScaleToPercent(info);
+}
+
+BOBO_API int32_t __stdcall BoBoHost_SetDisplayScale(int32_t monitorIndex, int32_t scalePercent) {
+    if (scalePercent < 100 || scalePercent > 500) return 0;
+    LUID adapterId = {};
+    UINT32 sourceId = 0;
+    if (!FindActiveDisplaySourceForMonitor(monitorIndex, adapterId, sourceId)) return 0;
+
+    DisplayConfigGetDpiScale info = {};
+    if (!QueryDpiScaleInfo(adapterId, sourceId, info)) return 0;
+
+    int32_t tableCount = static_cast<int32_t>(sizeof(kDpiScaleTable) / sizeof(kDpiScaleTable[0]));
+    int32_t bestIdx = 0;
+    int32_t bestDiff = std::abs(scalePercent - kDpiScaleTable[0]);
+    for (int32_t i = 1; i < tableCount; ++i) {
+        int32_t diff = std::abs(scalePercent - kDpiScaleTable[i]);
+        if (diff < bestDiff) {
+            bestDiff = diff;
+            bestIdx = i;
+        }
+    }
+
+    int32_t targetRel = info.minScaleRel + bestIdx;
+    if (targetRel < info.minScaleRel) targetRel = info.minScaleRel;
+    if (targetRel > info.maxScaleRel) targetRel = info.maxScaleRel;
+
+    {
+        std::lock_guard<std::mutex> lk(g_dpiScaleMutex);
+        bool alreadySaved = false;
+        for (const auto& e : g_savedDisplayDpiEntries) {
+            if (e.adapterId.LowPart == adapterId.LowPart &&
+                e.adapterId.HighPart == adapterId.HighPart &&
+                e.sourceId == sourceId) {
+                alreadySaved = true;
+                break;
+            }
+        }
+        if (!alreadySaved) {
+            g_savedDisplayDpiEntries.push_back(SavedDisplayDpiEntry{ adapterId, sourceId, info.curScaleRel });
+        }
+
+        DisplayConfigSetDpiScale setReq = {};
+        setReq.header.type = kDisplayConfigSetDpiScale;
+        setReq.header.size = sizeof(setReq);
+        setReq.header.adapterId = adapterId;
+        setReq.header.id = sourceId;
+        setReq.scaleRel = targetRel;
+        if (DisplayConfigSetDeviceInfo(&setReq.header) != ERROR_SUCCESS) {
+            return 0;
+        }
+    }
+
+    DisplayConfigGetDpiScale readBack = {};
+    if (!QueryDpiScaleInfo(adapterId, sourceId, readBack)) {
+        return kDpiScaleTable[bestIdx];
+    }
+    return RelativeScaleToPercent(readBack);
+}
+
+BOBO_API void __stdcall BoBoHost_RestoreDisplayScale(void) {
+    std::lock_guard<std::mutex> lk(g_dpiScaleMutex);
+    for (const auto& entry : g_savedDisplayDpiEntries) {
+        DisplayConfigSetDpiScale setReq = {};
+        setReq.header.type = kDisplayConfigSetDpiScale;
+        setReq.header.size = sizeof(setReq);
+        setReq.header.adapterId = entry.adapterId;
+        setReq.header.id = entry.sourceId;
+        setReq.scaleRel = entry.origScaleRel;
+        DisplayConfigSetDeviceInfo(&setReq.header);
+    }
+    g_savedDisplayDpiEntries.clear();
 }
 
 BOBO_API int32_t __stdcall BoBoHost_SetPrivacyInputBlock(
