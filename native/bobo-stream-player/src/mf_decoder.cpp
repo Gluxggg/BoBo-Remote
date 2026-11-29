@@ -6,8 +6,18 @@
 #include <wmcodecdsp.h>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 namespace bobo {
+
+static HRESULT EnsureDecoderMfStartupOnce() {
+    static std::once_flag mfInitOnce;
+    static HRESULT mfInitHr = E_FAIL;
+    std::call_once(mfInitOnce, []() {
+        mfInitHr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    });
+    return mfInitHr;
+}
 
 static std::string WideToUtf8Mf(const wchar_t* wstr) {
     if (!wstr || !*wstr) return std::string();
@@ -50,10 +60,7 @@ static std::vector<std::string> EnumMftNames(const GUID& subtype, UINT32 flags) 
 MfHardwareDecoder::~MfHardwareDecoder() {
     CloseCodec();
     dxgiManager_.Reset();
-    if (mfStarted_) {
-        MFShutdown();
-        mfStarted_ = false;
-    }
+    mfStarted_ = false;
 }
 
 void MfHardwareDecoder::CloseCodec() {
@@ -74,7 +81,7 @@ void MfHardwareDecoder::Flush() {
 bool MfHardwareDecoder::Initialize(ID3D11Device* d3dDevice, std::string& outError) {
     HRESULT hr = S_OK;
     if (!mfStarted_) {
-        hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+        hr = EnsureDecoderMfStartupOnce();
         if (FAILED(hr)) {
             outError = FormatMfHr("MFStartup failed", hr);
             return false;

@@ -125,11 +125,23 @@ func deriveUdpForwardTarget(tcpTarget string) string {
 }
 
 func newTsManager(ctx context.Context, cancel context.CancelFunc, stateDir, hostname, forwardTarget, token string) *tsManager {
+	return newTsManagerWithUdp(ctx, cancel, stateDir, hostname, forwardTarget, "", token)
+}
+
+func newTsManagerWithUdp(ctx context.Context, cancel context.CancelFunc, stateDir, hostname, forwardTarget, udpForwardTarget, token string) *tsManager {
+	tcpT := strings.TrimSpace(forwardTarget)
+	if tcpT == "" {
+		tcpT = defaultForwardTarget
+	}
+	udpT := strings.TrimSpace(udpForwardTarget)
+	if udpT == "" {
+		udpT = deriveUdpForwardTarget(tcpT)
+	}
 	return &tsManager{
 		stateDir:         stateDir,
 		hostname:         sanitizeHostname(hostname),
-		forwardTarget:    forwardTarget,
-		udpForwardTarget: deriveUdpForwardTarget(forwardTarget),
+		forwardTarget:    tcpT,
+		udpForwardTarget: udpT,
 		token:            token,
 		appCtx:           ctx,
 		appCancel:        cancel,
@@ -311,11 +323,18 @@ func (m *tsManager) getForwardTargets() (string, string) {
 }
 
 func (m *tsManager) setForwardTargetPort(port int) (string, string, bool) {
-	if port <= 0 || port > 65535 {
+	return m.setForwardTargetPorts(port, 0)
+}
+
+func (m *tsManager) setForwardTargetPorts(tcpPort, udpPort int) (string, string, bool) {
+	if tcpPort <= 0 || tcpPort > 65535 || udpPort < 0 || udpPort > 65535 {
 		return "", "", false
 	}
-	tcpTarget := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	tcpTarget := net.JoinHostPort("127.0.0.1", strconv.Itoa(tcpPort))
 	udpTarget := deriveUdpForwardTarget(tcpTarget)
+	if udpPort > 0 {
+		udpTarget = net.JoinHostPort("127.0.0.1", strconv.Itoa(udpPort))
+	}
 	m.mu.Lock()
 	changed := (m.forwardTarget != tcpTarget || m.udpForwardTarget != udpTarget)
 	m.forwardTarget = tcpTarget
@@ -1351,7 +1370,16 @@ func buildControlMux(token string, m *tsManager, statusOverride func(context.Con
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid port"})
 			return
 		}
-		tcpTarget, udpTarget, ok := m.setForwardTargetPort(port)
+		udpPort := 0
+		if rawUdp := strings.TrimSpace(r.URL.Query().Get("udpPort")); rawUdp != "" {
+			parsedUdp, uErr := strconv.Atoi(rawUdp)
+			if uErr != nil || parsedUdp <= 0 || parsedUdp > 65535 {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid udpPort"})
+				return
+			}
+			udpPort = parsedUdp
+		}
+		tcpTarget, udpTarget, ok := m.setForwardTargetPorts(port, udpPort)
 		if !ok {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid port"})
 			return
@@ -1511,6 +1539,7 @@ func main() {
 	stateDir := flag.String("state-dir", "", "tsnet state directory")
 	hostname := flag.String("hostname", "", "tailnet node hostname")
 	forwardTarget := flag.String("forward-target", defaultForwardTarget, "local BoBoHostServer target host:port")
+	udpForwardTarget := flag.String("udp-forward-target", "", "local BoBoHostServer UDP target host:port")
 	parentPID := flag.Int("parent-pid", 0, "parent process PID to monitor")
 	autoStart := flag.Bool("auto-start", false, "automatically start tsnet engine if state exists or requested")
 	selfTest := flag.Bool("self-test", false, "run offline self-test and exit")
@@ -1543,7 +1572,7 @@ func main() {
 	appCtx, appCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer appCancel()
 
-	mgr := newTsManager(appCtx, appCancel, *stateDir, *hostname, *forwardTarget, token)
+	mgr := newTsManagerWithUdp(appCtx, appCancel, *stateDir, *hostname, *forwardTarget, *udpForwardTarget, token)
 
 	socksPort, socksLn, err := startSocks5Server(appCtx, token, mgr.dialTailnet, mgr.isHostAllowed)
 	if err != nil {

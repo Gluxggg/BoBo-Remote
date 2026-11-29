@@ -30,6 +30,9 @@ namespace DualRemote
         private string clientPairHostName = "";
         private int clientPairPort = BoBoProtocol.DefaultTcpPort;
         private string clientPairDisplayInput = "";
+        private string clientPairNodeId = "";
+        private string clientPairThumbprint = "";
+        private System.Collections.Generic.List<string> clientPairAlternateEndpoints = new System.Collections.Generic.List<string>();
         private int connectRequestGeneration;
         private ComboBox connectionRouteChoice;
         private Label connectionRouteHint;
@@ -866,60 +869,240 @@ namespace DualRemote
                 clientPairCancelButton.Enabled = busy || (clientPairPanel != null && clientPairPanel.Visible);
         }
 
+        private static void AddUniqueEndpoint(
+            System.Collections.Generic.List<string> list,
+            string host,
+            int port,
+            string excludeEndpoint)
+        {
+            if (list == null || string.IsNullOrWhiteSpace(host)) return;
+            int effectivePort = (port > 0 && port <= 65535) ? port : BoBoProtocol.DefaultTcpPort;
+            string ep = Engines.FormatHostPort(host, effectivePort);
+            if (string.IsNullOrEmpty(ep)) return;
+            if (!string.IsNullOrEmpty(excludeEndpoint) &&
+                string.Equals(ep, excludeEndpoint, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (string.Equals(list[i], ep, StringComparison.OrdinalIgnoreCase)) return;
+            }
+            list.Add(ep);
+        }
+
+        private static bool HasExplicitPort(string rawInput)
+        {
+            string s = (rawInput ?? "").Trim();
+            if (s.Length == 0) return false;
+            if (s[0] == '[')
+            {
+                int closeIdx = s.IndexOf(']');
+                return closeIdx > 1 && closeIdx + 1 < s.Length && s[closeIdx + 1] == ':';
+            }
+            int firstColon = s.IndexOf(':');
+            return firstColon > 0 && firstColon == s.LastIndexOf(':');
+        }
+
+        private static bool MatchesRoutePreference(BoBoRoutePreference preference, string host)
+        {
+            if (string.IsNullOrWhiteSpace(host)) return false;
+            IPAddress requestedAddress;
+            if (preference == BoBoRoutePreference.LanOnly)
+                return IPAddress.TryParse(host, out requestedAddress) && BoBoConnectionRoute.IsOnLocalSubnet(requestedAddress, null);
+            if (preference == BoBoRoutePreference.Tailnet)
+                return Tailscale.IsTailnetAddress(host);
+            return true;
+        }
+
+        internal bool ResolveBoBoTargetEndpoint(
+            string rawInput,
+            TsPeer sourcePeer,
+            out string cleanHost,
+            out int port,
+            out System.Collections.Generic.List<string> alternateEndpoints,
+            out string error)
+        {
+            cleanHost = null;
+            port = BoBoProtocol.DefaultTcpPort;
+            alternateEndpoints = new System.Collections.Generic.List<string>();
+            error = null;
+
+            string raw = (rawInput ?? "").Trim();
+            BoBoAuthorizedPeer saved = null;
+
+            if (sourcePeer != null && !string.IsNullOrWhiteSpace(sourcePeer.Ip))
+            {
+                string parsedHost;
+                int parsedPort;
+                string unusedErr;
+                int peerPort = (sourcePeer.Port > 0 && sourcePeer.Port <= 65535) ? sourcePeer.Port : BoBoProtocol.DefaultTcpPort;
+                if (Engines.TryNormalizeHostAndPort(sourcePeer.PrimaryEndpoint, peerPort, out parsedHost, out parsedPort, out unusedErr))
+                {
+                    cleanHost = parsedHost;
+                    port = parsedPort;
+                }
+                if (!string.IsNullOrEmpty(sourcePeer.NodeId))
+                    saved = BoBoIdentityStore.Default.FindPeerByNodeId(sourcePeer.NodeId);
+                if (saved == null && !string.IsNullOrEmpty(cleanHost))
+                    saved = BoBoIdentityStore.Default.FindPeerByAddress(cleanHost);
+            }
+
+            if (string.IsNullOrEmpty(cleanHost))
+            {
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    error = "请先填写主机地址或 9 位 BoBo 设备码，或点「发现设备」。";
+                    return false;
+                }
+
+                if (BoBoIdentityStore.IsNineDigitCode(raw))
+                {
+                    if (boboHostServer != null)
+                    {
+                        string lanHost;
+                        int lanPort;
+                        if (boboHostServer.ResolveTargetEndpoint(raw, out lanHost, out lanPort) && !string.IsNullOrWhiteSpace(lanHost))
+                        {
+                            cleanHost = lanHost.Trim();
+                            port = (lanPort > 0 && lanPort <= 65535) ? lanPort : BoBoProtocol.DefaultTcpPort;
+                        }
+                    }
+                    saved = BoBoIdentityStore.Default.FindPeerByCodeOrHost(raw);
+                    if (string.IsNullOrEmpty(cleanHost) && saved != null && !string.IsNullOrWhiteSpace(saved.LastHost))
+                    {
+                        cleanHost = saved.LastHost.Trim();
+                        port = (saved.LastPort > 0 && saved.LastPort <= 65535) ? saved.LastPort : BoBoProtocol.DefaultTcpPort;
+                    }
+                    if (string.IsNullOrEmpty(cleanHost))
+                    {
+                        error = "未在同局域网或已授权记录中找到设备码 " + BoBoIdentityStore.FormatDeviceCode(raw) + " 对应的地址；请先点「发现设备」或输入对方 IP 地址。";
+                        return false;
+                    }
+                }
+                else
+                {
+                    string parsedHost;
+                    int parsedPort;
+                    if (!Engines.TryNormalizeHostAndPort(raw, BoBoProtocol.DefaultTcpPort, out parsedHost, out parsedPort, out error))
+                        return false;
+
+                    cleanHost = parsedHost;
+                    port = parsedPort;
+                    saved = BoBoIdentityStore.Default.FindPeerByAddress(parsedHost) ?? BoBoIdentityStore.Default.FindPeerByCodeOrHost(raw);
+
+                    if (!HasExplicitPort(raw))
+                    {
+                        string discHost;
+                        int discPort;
+                        if (boboHostServer != null && boboHostServer.ResolveTargetEndpoint(parsedHost, out discHost, out discPort) && discPort > 0)
+                            port = discPort;
+                        else if (saved != null && saved.LastPort > 0 && saved.LastPort <= 65535)
+                            port = saved.LastPort;
+                    }
+                }
+            }
+
+            string primaryEp = Engines.FormatHostPort(cleanHost, port);
+            if (sourcePeer != null)
+            {
+                for (int i = 0; i < sourcePeer.Endpoints.Count; i++)
+                {
+                    string epHost;
+                    int epPort;
+                    string epErr;
+                    if (Engines.TryNormalizeHostAndPort(sourcePeer.Endpoints[i], port, out epHost, out epPort, out epErr))
+                        AddUniqueEndpoint(alternateEndpoints, epHost, epPort, primaryEp);
+                }
+            }
+            if (saved != null)
+            {
+                if (!string.IsNullOrWhiteSpace(saved.LastHost))
+                    AddUniqueEndpoint(alternateEndpoints, saved.LastHost, saved.LastPort, primaryEp);
+                if (saved.KnownEndpoints != null)
+                {
+                    for (int i = 0; i < saved.KnownEndpoints.Count; i++)
+                    {
+                        string epHost;
+                        int epPort;
+                        string epErr;
+                        if (Engines.TryNormalizeHostAndPort(saved.KnownEndpoints[i], BoBoProtocol.DefaultTcpPort, out epHost, out epPort, out epErr))
+                            AddUniqueEndpoint(alternateEndpoints, epHost, epPort, primaryEp);
+                    }
+                }
+            }
+            return true;
+        }
+
         private string ResolveBoBoHostTarget(string rawInput)
         {
             if (string.IsNullOrWhiteSpace(rawInput)) return "";
-            if (boboHostServer != null)
-            {
-                string resolved = boboHostServer.ResolveTargetHost(rawInput);
-                if (!string.IsNullOrWhiteSpace(resolved)) return resolved;
-            }
-            BoBoAuthorizedPeer saved = BoBoIdentityStore.Default.FindPeerByCodeOrHost(rawInput);
-            if (saved != null && !string.IsNullOrWhiteSpace(saved.LastHost))
-                return saved.LastHost;
+            string h;
+            int p;
+            System.Collections.Generic.List<string> alts;
+            string err;
+            if (ResolveBoBoTargetEndpoint(rawInput, null, out h, out p, out alts, out err))
+                return Engines.FormatHostPort(h, p);
             return rawInput.Trim();
         }
 
-        private async Task ConnectToDeviceAsync(string host, string hostName)
+        private async Task ConnectToDeviceAsync(string host, string hostName, TsPeer sourcePeer = null)
         {
             BoBoRoutePreference preference = SelectedConnectionRoute;
             BoBoCustomRelay activeRelay = customRelayStore != null ? customRelayStore.ActiveRelay : null;
-            string resolvedInput = ResolveBoBoHostTarget(host);
+            string rawTrimmed = (host ?? "").Trim();
 
-            bool directToRelayOnly = string.IsNullOrWhiteSpace(resolvedInput)
+            bool directToRelayOnly = string.IsNullOrWhiteSpace(rawTrimmed)
+                && sourcePeer == null
                 && preference == BoBoRoutePreference.CustomRelayFallback
                 && activeRelay != null;
 
             string cleanHost = null;
+            int targetPort = BoBoProtocol.DefaultTcpPort;
+            var alternateEndpoints = new System.Collections.Generic.List<string>();
             if (!directToRelayOnly)
             {
-                if (BoBoIdentityStore.IsNineDigitCode(resolvedInput))
-                {
-                    SetStatus("未在同局域网或已授权记录中找到设备码 " + BoBoIdentityStore.FormatDeviceCode(resolvedInput) + " 对应的 IP；请先点「发现设备」或输入对方 IP 地址。", Theme.PillTone.Warning);
-                    streamHost.Focus();
-                    return;
-                }
-
                 string error;
-                cleanHost = Engines.NormalizeHost(resolvedInput, out error);
-                if (cleanHost == null)
+                if (!ResolveBoBoTargetEndpoint(rawTrimmed, sourcePeer, out cleanHost, out targetPort, out alternateEndpoints, out error))
                 {
                     SetStatus(error, Theme.PillTone.Warning);
                     streamHost.Focus();
                     return;
                 }
 
-                IPAddress requestedAddress;
-                if (preference == BoBoRoutePreference.LanOnly &&
-                    (!IPAddress.TryParse(cleanHost, out requestedAddress) || !BoBoConnectionRoute.IsOnLocalSubnet(requestedAddress, null)))
+                if (!MatchesRoutePreference(preference, cleanHost))
                 {
-                    SetStatus("局域网直连需要对方的同网段 IP 地址，可在「发现设备」选择。", Theme.PillTone.Warning);
-                    return;
-                }
-                if (preference == BoBoRoutePreference.Tailnet && !Tailscale.IsTailnetAddress(cleanHost))
-                {
-                    SetStatus("跨网连接请输入对方的 Tailscale IP 或完整 MagicDNS 地址。", Theme.PillTone.Warning);
-                    return;
+                    bool promotedAlt = false;
+                    for (int i = 0; i < alternateEndpoints.Count; i++)
+                    {
+                        string altH;
+                        int altP;
+                        string altE;
+                        if (Engines.TryNormalizeHostAndPort(alternateEndpoints[i], BoBoProtocol.DefaultTcpPort, out altH, out altP, out altE)
+                            && MatchesRoutePreference(preference, altH))
+                        {
+                            string oldPrimary = Engines.FormatHostPort(cleanHost, targetPort);
+                            alternateEndpoints.RemoveAt(i);
+                            if (!string.IsNullOrEmpty(oldPrimary)) alternateEndpoints.Add(oldPrimary);
+                            cleanHost = altH;
+                            targetPort = altP;
+                            promotedAlt = true;
+                            break;
+                        }
+                    }
+                    if (!promotedAlt)
+                    {
+                        if (preference == BoBoRoutePreference.LanOnly)
+                        {
+                            SetStatus("局域网直连需要对方的同网段 IP 地址，可在「发现设备」选择。", Theme.PillTone.Warning);
+                            return;
+                        }
+                        if (preference == BoBoRoutePreference.Tailnet)
+                        {
+                            SetStatus("跨网连接请输入对方的 Tailscale IP 或完整 MagicDNS 地址。", Theme.PillTone.Warning);
+                            return;
+                        }
+                    }
                 }
             }
 
@@ -937,12 +1120,17 @@ namespace DualRemote
             }
 
             clientPairHost = pendingDisplayHost;
-            clientPairPort = directToRelayOnly ? activeRelay.Port : BoBoProtocol.DefaultTcpPort;
-            clientPairDisplayInput = directToRelayOnly ? activeRelay.EndpointText : cleanHost;
+            clientPairPort = directToRelayOnly ? activeRelay.Port : targetPort;
+            clientPairDisplayInput = directToRelayOnly ? activeRelay.EndpointText : Engines.FormatHostPort(cleanHost, targetPort);
             clientPairHostName = string.IsNullOrEmpty(hostName) && directToRelayOnly ? activeRelay.Name : (hostName ?? "");
+            clientPairNodeId = (!directToRelayOnly && sourcePeer != null) ? (sourcePeer.NodeId ?? "") : "";
+            clientPairThumbprint = (!directToRelayOnly && sourcePeer != null) ? (sourcePeer.CertThumbprint ?? "") : "";
+            clientPairAlternateEndpoints = directToRelayOnly
+                ? new System.Collections.Generic.List<string>()
+                : new System.Collections.Generic.List<string>(alternateEndpoints);
             ShowPage(AssistPage);
             SelectAssistMode(0);
-            if (!directToRelayOnly) streamHost.Text = cleanHost;
+            if (!directToRelayOnly) streamHost.Text = clientPairDisplayInput;
             SetClientPairPanelVisible(false);
 
             BoBoHostProbeResult probe = null;
@@ -952,13 +1140,13 @@ namespace DualRemote
 
             if (!directToRelayOnly)
             {
-                string targetLabel = string.IsNullOrEmpty(hostName) ? cleanHost : hostName;
+                string targetLabel = string.IsNullOrEmpty(hostName) ? clientPairDisplayInput : hostName;
                 int initialProbeTimeoutMs = Tailscale.IsTailnetAddress(cleanHost) ? 8000 : 4500;
                 SetStatus("正在验证对方是否已打开 BoBo远程（" + targetLabel + "）…", Theme.PillTone.Info);
                 try
                 {
                     probe = await BoBoStreamClient.ProbeHostAsync(
-                        cleanHost, BoBoProtocol.DefaultTcpPort, BoBoIdentityStore.Default, initialProbeTimeoutMs, CancellationToken.None);
+                        cleanHost, targetPort, BoBoIdentityStore.Default, initialProbeTimeoutMs, CancellationToken.None);
                 }
                 catch (Exception ex)
                 {
@@ -981,13 +1169,52 @@ namespace DualRemote
                     try
                     {
                         probe = await BoBoStreamClient.ProbeHostAsync(
-                            cleanHost, BoBoProtocol.DefaultTcpPort, BoBoIdentityStore.Default, initialProbeTimeoutMs, CancellationToken.None);
+                            cleanHost, targetPort, BoBoIdentityStore.Default, initialProbeTimeoutMs, CancellationToken.None);
                     }
                     catch (Exception ex)
                     {
                         probe = new BoBoHostProbeResult { Error = "探测目标 BoBo远程 失败：" + ex.Message };
                     }
                     if (IsDisposed || request != connectRequestGeneration) return;
+                }
+
+                if ((!probe.Reachable || !probe.IsBoBoHost) && alternateEndpoints.Count > 0)
+                {
+                    for (int altIdx = 0; altIdx < alternateEndpoints.Count; altIdx++)
+                    {
+                        string altHost;
+                        int altPort;
+                        string altErr;
+                        if (!Engines.TryNormalizeHostAndPort(alternateEndpoints[altIdx], BoBoProtocol.DefaultTcpPort, out altHost, out altPort, out altErr))
+                            continue;
+                        if (!MatchesRoutePreference(preference, altHost))
+                            continue;
+                        SetStatus("主地址未响应，正在尝试备选地址 " + Engines.FormatHostPort(altHost, altPort) + "…", Theme.PillTone.Info);
+                        int altTimeoutMs = Tailscale.IsTailnetAddress(altHost) ? 7000 : 3500;
+                        BoBoHostProbeResult altProbe;
+                        try
+                        {
+                            altProbe = await BoBoStreamClient.ProbeHostAsync(
+                                altHost, altPort, BoBoIdentityStore.Default, altTimeoutMs, CancellationToken.None);
+                        }
+                        catch (Exception ex)
+                        {
+                            altProbe = new BoBoHostProbeResult { Error = ex.Message };
+                        }
+                        if (IsDisposed || request != connectRequestGeneration) return;
+                        if (altProbe.Reachable && altProbe.IsBoBoHost)
+                        {
+                            AddUniqueEndpoint(clientPairAlternateEndpoints, cleanHost, targetPort, alternateEndpoints[altIdx]);
+                            probe = altProbe;
+                            cleanHost = altHost;
+                            targetPort = altPort;
+                            clientPairHost = cleanHost;
+                            clientPairPort = targetPort;
+                            clientPairDisplayInput = Engines.FormatHostPort(cleanHost, targetPort);
+                            streamHost.Text = clientPairDisplayInput;
+                            break;
+                        }
+                    }
                 }
 
                 if ((!probe.Reachable || !probe.IsBoBoHost) && preference == BoBoRoutePreference.CustomRelayFallback)
@@ -1121,6 +1348,10 @@ namespace DualRemote
 
             if (!string.IsNullOrEmpty(probe.HostName))
                 clientPairHostName = probe.HostName;
+            if (!string.IsNullOrEmpty(probe.HostNodeId))
+                clientPairNodeId = probe.HostNodeId;
+            if (!string.IsNullOrEmpty(probe.HostThumbprint))
+                clientPairThumbprint = probe.HostThumbprint;
 
             BoBoConnectionRoute route;
             string effectiveHost;
@@ -1148,9 +1379,11 @@ namespace DualRemote
                 effectiveHost = selectedRelay.Host;
                 clientPairPort = selectedRelay.Port;
                 clientPairDisplayInput = selectedRelay.EndpointText;
+                clientPairAlternateEndpoints.Clear();
             }
             else
             {
+                int resolvedPort = (probe.Port > 0 && probe.Port <= 65535) ? probe.Port : targetPort;
                 route = new BoBoConnectionRoute(probe.ConnectedAddress, probe.LocalAddress, probe.HandshakeRttMs);
                 if ((preference == BoBoRoutePreference.Auto || preference == BoBoRoutePreference.CustomRelayFallback) && route.IsTailnet)
                 {
@@ -1163,7 +1396,13 @@ namespace DualRemote
                     if (IsDisposed || request != connectRequestGeneration) return;
                     if (direct != null)
                     {
+                        AddUniqueEndpoint(clientPairAlternateEndpoints,
+                            route.RemoteAddress != null ? route.RemoteAddress.ToString() : cleanHost,
+                            resolvedPort,
+                            null);
                         probe = direct;
+                        if (direct.Port > 0 && direct.Port <= 65535)
+                            resolvedPort = direct.Port;
                         route = new BoBoConnectionRoute(probe.ConnectedAddress, probe.LocalAddress, probe.HandshakeRttMs);
                     }
                 }
@@ -1191,8 +1430,22 @@ namespace DualRemote
                     catch { }
                     if (IsDisposed || request != connectRequestGeneration) return;
                 }
+                route.SetTargetPort(resolvedPort);
                 effectiveHost = route.RemoteAddress != null ? route.RemoteAddress.ToString() : cleanHost;
-                clientPairPort = BoBoProtocol.DefaultTcpPort;
+                clientPairPort = route.TargetPort;
+                string activeEp = Engines.FormatHostPort(effectiveHost, clientPairPort);
+                int lanAdvPort = (probe.HostListeningTcpPort > 0 && probe.HostListeningTcpPort <= 65535)
+                    ? probe.HostListeningTcpPort
+                    : clientPairPort;
+                if (probe.LanIps != null)
+                {
+                    for (int li = 0; li < probe.LanIps.Count; li++)
+                        AddUniqueEndpoint(clientPairAlternateEndpoints, probe.LanIps[li], lanAdvPort, activeEp);
+                }
+                clientPairAlternateEndpoints.RemoveAll(delegate(string ep)
+                {
+                    return string.Equals(ep, activeEp, StringComparison.OrdinalIgnoreCase);
+                });
             }
 
             clientPairRoute = route;

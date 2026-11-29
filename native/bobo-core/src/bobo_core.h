@@ -45,6 +45,15 @@ typedef struct BoBoClientStatsEx {
     uint64_t queueResets;
 } BoBoClientStatsEx;
 
+typedef struct BoBoClientPresentationStats {
+    double presentedFps;
+    double decodedFps;
+    uint64_t totalPresentedFrames;
+    uint64_t totalDecodedFrames;
+    uint64_t lastPresentedTickMs;
+    int32_t hasPresentedFrame;
+} BoBoClientPresentationStats;
+
 #define BOBO_PUSH_VIDEO_IGNORED 0
 #define BOBO_PUSH_VIDEO_ACCEPTED 1
 #define BOBO_PUSH_VIDEO_NEED_KEYFRAME 2
@@ -169,6 +178,8 @@ BOBO_API int32_t __stdcall BoBoHost_GetCursorInfo(int32_t monitorIndex, int32_t*
 
 BOBO_API void __stdcall BoBoHost_RequestKeyframe(void* handle);
 BOBO_API void __stdcall BoBoHost_SetMuteHost(void* handle, int32_t mute);
+BOBO_API void __stdcall BoBoHost_SetRestoreAudioOnStop(void* handle, int32_t restore);
+BOBO_API int32_t __stdcall BoBoHost_GetActualBitrateKbps(void* handle);
 BOBO_API void __stdcall BoBoHost_Destroy(void* handle);
 
 BOBO_API void __stdcall BoBoHost_InjectInput(int32_t monitorIndex, const BoBoInputPacket* pkt);
@@ -252,6 +263,8 @@ BOBO_API void __stdcall BoBoClient_SetRemoteCursorShape(void* handle, int32_t sh
 BOBO_API void __stdcall BoBoClient_SetRemoteCursorInfo(void* handle, int32_t shapeId, int32_t width, int32_t height);
 BOBO_API void __stdcall BoBoClient_GetStats(void* handle, BoBoClientStats* outStats);
 BOBO_API void __stdcall BoBoClient_GetStatsEx(void* handle, BoBoClientStatsEx* outStats);
+BOBO_API void __stdcall BoBoClient_GetPresentationStats(void* handle, BoBoClientPresentationStats* outStats);
+BOBO_API int32_t __stdcall BoBoClient_CaptureFrameBgra(void* handle, uint8_t* outBuf, int32_t bufBytes, int32_t* outWidth, int32_t* outHeight);
 BOBO_API void __stdcall BoBoClient_Destroy(void* handle);
 
 #ifdef __cplusplus

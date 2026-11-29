@@ -8,18 +8,56 @@ using System.Web.Script.Serialization;
 
 namespace DualRemote
 {
-    /// <summary>一个 Tailscale 节点的只读快照。</summary>
+    internal enum DevicePresenceState
+    {
+        Offline = 0,
+        Unverified = 1,
+        Online = 2
+    }
+
+    /// <summary>一个 Tailscale 或本地/跨网设备的只读快照。</summary>
     internal sealed class TsPeer
     {
         internal string HostName = "";
         internal string DnsName = "";
         internal string Ip = "";
+        internal int Port = BoBoProtocol.DefaultTcpPort;
         internal bool Online;
+        internal DevicePresenceState? ExplicitPresence;
+        internal string NodeId = "";
+        internal string DeviceCode = "";
+        internal string CertThumbprint = "";
+        internal readonly List<string> Endpoints = new List<string>();
         internal string CurAddr = "";
         internal string Relay = "";
         internal string PeerRelay = "";
         internal string Os = "";
         private string customLinkText = "";
+
+        internal DevicePresenceState EffectivePresence
+        {
+            get
+            {
+                if (ExplicitPresence.HasValue) return ExplicitPresence.Value;
+                return Online ? DevicePresenceState.Online : DevicePresenceState.Offline;
+            }
+        }
+
+        internal string PrimaryEndpoint
+        {
+            get { return Engines.FormatHostPort(Ip, Port); }
+        }
+
+        internal void AddEndpoint(string host, int port)
+        {
+            string formatted = Engines.FormatHostPort(host, port > 0 ? port : BoBoProtocol.DefaultTcpPort);
+            if (string.IsNullOrEmpty(formatted)) return;
+            for (int i = 0; i < Endpoints.Count; i++)
+            {
+                if (string.Equals(Endpoints[i], formatted, StringComparison.OrdinalIgnoreCase)) return;
+            }
+            Endpoints.Add(formatted);
+        }
 
         /// <summary>最近一次记录到的连接路径；对于局域网 BoBo V6 发现节点可直接写入自定义链路状态。</summary>
         internal string LinkText
@@ -41,7 +79,9 @@ namespace DualRemote
         internal string DisplayText()
         {
             string name = HostName.Length > 0 ? HostName : DnsName;
-            return name + "  ·  " + Ip + "  ·  " + (Online ? "在线" : "离线") + "  ·  " + LinkText;
+            string statusText = EffectivePresence == DevicePresenceState.Online ? "在线"
+                : (EffectivePresence == DevicePresenceState.Unverified ? "待验证" : "离线");
+            return name + "  ·  " + PrimaryEndpoint + "  ·  " + statusText + "  ·  " + LinkText;
         }
     }
 

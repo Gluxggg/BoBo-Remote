@@ -440,4 +440,27 @@ func TestControlMuxForwardTargetUpdate(t *testing.T) {
 	if gotTcp != "127.0.0.1:49823" || gotUdp != "127.0.0.1:49824" {
 		t.Fatalf("manager forward targets not updated: tcp=%q udp=%q", gotTcp, gotUdp)
 	}
+
+	// 4. Explicit udpPort parameter overrides derived port when host UDP bound to an independent fallback port
+	expReq, _ := http.NewRequest(http.MethodPost, baseURL+"/forward-target?port=49823&udpPort=55123", nil)
+	expReq.Header.Set("X-BoBo-Token", "tok-fwd")
+	expResp, err := http.DefaultClient.Do(expReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer expResp.Body.Close()
+	if expResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK with explicit udpPort, got %d", expResp.StatusCode)
+	}
+	var expOut struct {
+		OK               bool   `json:"ok"`
+		ForwardTarget    string `json:"forwardTarget"`
+		UdpForwardTarget string `json:"udpForwardTarget"`
+	}
+	if err := json.NewDecoder(expResp.Body).Decode(&expOut); err != nil {
+		t.Fatal(err)
+	}
+	if !expOut.OK || expOut.ForwardTarget != "127.0.0.1:49823" || expOut.UdpForwardTarget != "127.0.0.1:55123" {
+		t.Fatalf("unexpected explicit udpPort output: %+v", expOut)
+	}
 }

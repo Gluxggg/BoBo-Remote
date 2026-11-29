@@ -648,6 +648,7 @@ namespace DualRemote
             RunHighRefreshUltraQualitySelfTests();
             RunV768BitrateShortcutAndDisconnectSelfTests();
             RunV769DisconnectKeyboardAndWheelSelfTests();
+            RunV7610AuditClosureSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -3233,6 +3234,284 @@ namespace DualRemote
             Check("V7.6.9 高精度触摸板滚轮直达（无延迟动画卡顿）与被控默认回桌面策略",
                 directHiResOk && defPrivacy.DisconnectAction == HostDisconnectAction.ReturnToDesktop && !defPrivacy.LockOnRemoteDisconnect,
                 "hiRes=" + directHiResOk + " defAction=" + defPrivacy.DisconnectAction);
+        }
+
+        private static void RunV7610AuditClosureSelfTests()
+        {
+            Log("");
+            Log("—— v7.6.10 审查收口闭环自检（断连锁屏防竞态/非默认端口多端点/待验证身份去重/重连锁身份/8M缓冲不回退/实际码率与上屏FPS） ——");
+
+            // 1. P1 #2 Non-default port parsing, Formatting & Route SetTargetPort
+            string nh;
+            int np;
+            string nerr;
+            bool pV4 = Engines.TryNormalizeHostAndPort("192.168.1.50:49815", BoBoProtocol.DefaultTcpPort, out nh, out np, out nerr)
+                && nh == "192.168.1.50" && np == 49815;
+            string nh6;
+            int np6;
+            bool pV6 = Engines.TryNormalizeHostAndPort("[fd00::12]:49822", BoBoProtocol.DefaultTcpPort, out nh6, out np6, out nerr)
+                && nh6 == "fd00::12" && np6 == 49822;
+            bool fmtOk = Engines.FormatHostPort("192.168.1.50", 49810) == "192.168.1.50"
+                && Engines.FormatHostPort("192.168.1.50", 49815) == "192.168.1.50:49815"
+                && Engines.FormatHostPort("fd00::12", 49822) == "[fd00::12]:49822";
+            var rt = new BoBoConnectionRoute(System.Net.IPAddress.Parse("100.64.0.8"), null, 12.0);
+            rt.SetTargetPort(49815);
+            Check("V7.6.10 端口解析与路由留存：非默认 TCP 端口（含 IPv6）直达连接路由",
+                pV4 && pV6 && fmtOk && rt.TargetPort == 49815,
+                "v4=" + nh + ":" + np + " v6=" + nh6 + ":" + np6 + " routePort=" + rt.TargetPort);
+
+            // 2. P1 #3 Strict identity deduplication (same-named distinct PCs kept separate, multi-endpoints merged, archived Unverified)
+            var merged = new List<TsPeer>();
+            var idMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var epMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var localSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var pc1Lan = new TsPeer
+            {
+                HostName = "OFFICE-PC",
+                Ip = "192.168.1.10",
+                Port = 49810,
+                NodeId = "node-pc-1111",
+                Online = true,
+                ExplicitPresence = DevicePresenceState.Online
+            };
+            var pc2Lan = new TsPeer
+            {
+                HostName = "OFFICE-PC",
+                Ip = "192.168.1.11",
+                Port = 49815,
+                NodeId = "node-pc-2222",
+                Online = true,
+                ExplicitPresence = DevicePresenceState.Online
+            };
+            var pc1Tailnet = new TsPeer
+            {
+                HostName = "bobo-office-pc",
+                Ip = "100.64.0.10",
+                Port = 49810,
+                NodeId = "node-pc-1111",
+                Online = true,
+                ExplicitPresence = DevicePresenceState.Online
+            };
+            var archivedPeer = new TsPeer
+            {
+                HostName = "SLEEPING-PC",
+                Ip = "100.64.0.99",
+                Port = 49816,
+                NodeId = "node-pc-9999",
+                Online = false,
+                ExplicitPresence = DevicePresenceState.Unverified
+            };
+            MainForm.MergeDedupPeer(merged, idMap, epMap, localSet, "self-node", "000000000", null, pc1Lan);
+            MainForm.MergeDedupPeer(merged, idMap, epMap, localSet, "self-node", "000000000", null, pc2Lan);
+            MainForm.MergeDedupPeer(merged, idMap, epMap, localSet, "self-node", "000000000", null, pc1Tailnet);
+            MainForm.MergeDedupPeer(merged, idMap, epMap, localSet, "self-node", "000000000", null, archivedPeer);
+            bool distinctSameNameOk = merged.Count == 3
+                && merged[0].NodeId == "node-pc-1111" && merged[0].Endpoints.Count == 2
+                && merged[1].NodeId == "node-pc-2222" && merged[1].Port == 49815
+                && merged[2].EffectivePresence == DevicePresenceState.Unverified
+                && merged[2].DisplayText().IndexOf("待验证", StringComparison.Ordinal) >= 0
+                && merged[2].DisplayText().IndexOf("在线", StringComparison.Ordinal) < 0;
+            Check("V7.6.10 严格身份合并与状态诚实化：同名两机不误合并、多端点共存且存档设备标为待验证",
+                distinctSameNameOk,
+                "count=" + merged.Count + " ep0=" + (merged.Count > 0 ? merged[0].Endpoints.Count : 0) + " disp2=" + (merged.Count > 2 ? merged[2].DisplayText() : ""));
+
+            // 3. P2 #5 UDP 8 MiB socket buffer preservation (must NOT downgrade to 2 MiB / 4 MiB)
+            bool udpBufNotDowngraded = false;
+            string udpBufDetail = "";
+            using (var udpSock = new System.Net.Sockets.Socket(
+                System.Net.Sockets.AddressFamily.InterNetwork,
+                System.Net.Sockets.SocketType.Dgram,
+                System.Net.Sockets.ProtocolType.Udp))
+            {
+                int actualSend8M, actualRecv8M;
+                BoBoUdpSocketUtil.ConfigureLowLatencySocket(udpSock, 8 * 1024 * 1024, 8 * 1024 * 1024, out actualSend8M, out actualRecv8M);
+                int beforeSend = udpSock.SendBufferSize;
+                int beforeRecv = udpSock.ReceiveBufferSize;
+                BoBoNatTraversal.ConfigureLowLatencyUdpSocket(udpSock);
+                int afterSend = udpSock.SendBufferSize;
+                int afterRecv = udpSock.ReceiveBufferSize;
+                udpBufNotDowngraded = actualSend8M > 0 && actualRecv8M > 0
+                    && afterSend == beforeSend && afterRecv == beforeRecv;
+                udpBufDetail = "req8M=(" + actualSend8M + "," + actualRecv8M + ") after=(" + afterSend + "," + afterRecv + ")";
+            }
+            Check("V7.6.10 UDP 8 MiB 收发缓冲保真：BoBoNatTraversal 不得降级回写 2 MiB/4 MiB",
+                udpBufNotDowngraded, udpBufDetail);
+
+            // 4. P1 #4 & P2 #5 Native Presentation ABI + HUD FPS / Real Bitrate / Freeze formatting + ControlCenter divergence badge
+            int presSize = System.Runtime.InteropServices.Marshal.SizeOf(typeof(BoBoNativeClientPresentationStats));
+            var hudSample = new NativeStreamStats
+            {
+                Width = 2560,
+                Height = 1440,
+                Fps = 48.0,
+                DecodedFps = 60.0,
+                Codec = "H.265",
+                Transport = "UDP+FEC/NACK",
+                Decoder = "D3D11VA",
+                RttMs = 8.0,
+                JitterMs = 1.0,
+                PacketLossPct = 0.0,
+                TargetBitrateKbps = 200000,
+                EncoderBitrateKbps = 120000,
+                MeasuredRecvKbps = 114500,
+                QueueWaitMs = 1.1,
+                DecodeMs = 2.0,
+                RenderMs = 0.8,
+                FrameTotalMs = 3.9,
+                QueueDepth = 1,
+                VideoStalled = true
+            };
+            string hudH = NativeStreamForm.FormatHudHeaderLine(hudSample);
+            string hudM = NativeStreamForm.FormatHudMetricsLine(hudSample);
+            string hudP = NativeStreamForm.FormatHudPipelineLine(hudSample);
+            var ccLive = new StreamControlCenterModel
+            {
+                CurrentWidth = 2560,
+                CurrentHeight = 1440,
+                Fps = 144,
+                AutoBitrate = false,
+                QualityTier = ControlQualityTier.Custom,
+                BitrateKbps = 200000,
+                CustomBitrateKbps = 200000,
+                TargetBitrateKbps = 200000,
+                EncoderBitrateKbps = 120000,
+                MeasuredRecvKbps = 114500
+            };
+            List<CcMenuItem> ccRoot = UuControlCenterSession.BuildRootMenuItems(ccLive, null);
+            CcMenuItem qItem = ccRoot.FirstOrDefault(x => x.Text == "画质");
+            int sliderPopupH = 0;
+            using (var sp = new UuMenuPopupForm(null, 1, null, false, true, ccLive))
+            {
+                sliderPopupH = sp.Height;
+            }
+            bool hudAndCcOk = presSize == 44 && BoBoCoreInterop.HasClientPresentationStats
+                && hudH.IndexOf("上屏 48.0/解码 60.0 FPS", StringComparison.Ordinal) >= 0
+                && hudM.IndexOf("设定 200.0M · 生效 120.0M · 实测 114.5M", StringComparison.Ordinal) >= 0
+                && hudP.IndexOf("画面未刷新", StringComparison.Ordinal) >= 0
+                && qItem != null && qItem.Shortcut.IndexOf("实120M", StringComparison.Ordinal) >= 0
+                && sliderPopupH >= 110;
+            Check("V7.6.10 上屏/解码双 FPS 统计 + 200M 设定/生效/实测三元组呈现 + 画面停滞告警 + 44B ABI",
+                hudAndCcOk,
+                "presSize=" + presSize + " qTag=" + (qItem != null ? qItem.Shortcut : "-") + " h=" + hudH + " m=" + hudM);
+
+            // 5. P1 #1 & P1 #4 Live loopback: HELLO_ACK tcpPort + LastPort store + Identity-Locked Reconnect + SET_DISCONNECT_POLICY ACK + DISCONNECT bypass cancelled CT
+            string dir = Path.Combine(Path.GetTempPath(), "BoBoV7610-Test-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(dir);
+                var hId = new BoBoIdentityStore(Path.Combine(dir, "host"));
+                var cId = new BoBoIdentityStore(Path.Combine(dir, "client"));
+                hId.EnsureLoaded();
+                cId.EnsureLoaded();
+
+                using (var srv = new BoBoHostServer(hId, 0, false))
+                {
+                    string srvErr;
+                    bool started = srv.Start(out srvErr);
+                    int srvPort = srv.ListeningPort;
+                    BoBoLocalPairSession ps = started ? srv.BeginPairing(120) : null;
+                    Tuple<bool, string, string> pairRes = (ps != null)
+                        ? BoBoStreamClient.PairWithPinAsync("127.0.0.1", srvPort, ps.Pin, cId, System.Threading.CancellationToken.None).GetAwaiter().GetResult()
+                        : Tuple.Create(false, "FAIL", "no pair");
+
+                    // Reload peer store and confirm LastPort & KnownEndpoints saved for non-default port
+                    var cIdReloaded = new BoBoIdentityStore(Path.Combine(dir, "client"));
+                    BoBoAuthorizedPeer savedHost = cIdReloaded.FindPeerByNodeId(hId.NodeId);
+                    bool portPersistedOk = started && pairRes.Item1 && savedHost != null && savedHost.LastPort == srvPort;
+
+                    // Probe verifies advertised HostListeningTcpPort matches srvPort
+                    BoBoHostProbeResult probeRes = BoBoStreamClient.ProbeHostAsync(
+                        "127.0.0.1", srvPort, cId, 3000, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                    bool probePortOk = probeRes.Reachable && probeRes.Port == srvPort && probeRes.HostListeningTcpPort == srvPort;
+
+                    // Reconnect identity lock must reject wrong ExpectedHostNodeId
+                    bool idMismatchRejected = false;
+                    using (var badIdClient = new BoBoStreamClient(cId))
+                    {
+                        var misRes = badIdClient.ConnectAndStartStreamAsync(
+                            new BoBoStreamStartOptions
+                            {
+                                Host = "127.0.0.1",
+                                Port = srvPort,
+                                Width = 640,
+                                Height = 360,
+                                Fps = 30,
+                                BitrateKbps = 4000,
+                                ExpectedHostNodeId = "other-host-node-id"
+                            },
+                            null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                        idMismatchRejected = !misRes.Item1 && string.Equals(misRes.Item2, "PEER_IDENTITY_CHANGED", StringComparison.Ordinal);
+                    }
+
+                    // Live disconnect policy ACK & DISCONNECT bypassing a previously cancelled CancellationToken
+                    var polAckEvt = new System.Threading.ManualResetEventSlim(false);
+                    var endEvt = new System.Threading.ManualResetEventSlim(false);
+                    bool polLockAck = false;
+                    bool polRestoreAck = true;
+                    bool hostEndLockFlag = false;
+                    srv.SessionStateChanged += delegate(bool active, string peerName, bool flag)
+                    {
+                        if (!active)
+                        {
+                            hostEndLockFlag = flag;
+                            endEvt.Set();
+                        }
+                    };
+
+                    bool connOk = false;
+                    bool pol1Ok = false;
+                    bool pol2Ok = false;
+                    bool endSignaled = false;
+                    using (var extCts = new System.Threading.CancellationTokenSource())
+                    using (var cli = new BoBoStreamClient(cId))
+                    {
+                        cli.DisconnectPolicyConfirmed += delegate(bool lk, bool rst)
+                        {
+                            polLockAck = lk;
+                            polRestoreAck = rst;
+                            polAckEvt.Set();
+                        };
+                        var conn = cli.ConnectAndStartStreamAsync(
+                            new BoBoStreamStartOptions
+                            {
+                                Host = "127.0.0.1",
+                                Port = srvPort,
+                                Width = 640,
+                                Height = 360,
+                                Fps = 30,
+                                BitrateKbps = 4000,
+                                MuteHostAudio = false,
+                                LockOnDisconnect = false,
+                                RestoreHostAudio = false,
+                                ExpectedHostNodeId = hId.NodeId,
+                                ExpectedHostThumbprint = hId.CertThumbprint
+                            },
+                            null, extCts.Token).GetAwaiter().GetResult();
+                        connOk = conn.Item1;
+                        if (connOk)
+                        {
+                            cli.SendDisconnectPolicy(true, false);
+                            pol1Ok = polAckEvt.Wait(3000) && polLockAck && !polRestoreAck;
+                            polAckEvt.Reset();
+                            cli.SendDisconnectPolicy(false, true);
+                            pol2Ok = polAckEvt.Wait(3000) && !polLockAck && polRestoreAck;
+                            // Cancel external token BEFORE calling Disconnect(true, false) to prove BypassCancellation overrides host lock state!
+                            extCts.Cancel();
+                            cli.Disconnect(true, false);
+                            endSignaled = endEvt.Wait(5000);
+                        }
+                    }
+
+                    Check("V7.6.10 闭环安全与断连协议：非默认端口持久留存、重连锁身份防窜台、实时断开策略回执与取消令牌后 DISCONNECT 必达",
+                        portPersistedOk && probePortOk && idMismatchRejected && connOk && pol1Ok && pol2Ok && endSignaled && hostEndLockFlag,
+                        "portSaved=" + portPersistedOk + " probePort=" + probePortOk + " idRej=" + idMismatchRejected
+                        + " conn=" + connOk + " pol1=" + pol1Ok + " pol2=" + pol2Ok + " endSig=" + endSignaled + " hostLock=" + hostEndLockFlag);
+                }
+            }
+            finally
+            {
+                try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
+            }
         }
 
         private static bool ReadExactSync(System.Net.Sockets.NetworkStream stream, byte[] buf, int count)

@@ -19,6 +19,15 @@ namespace bobo {
 
 namespace {
 
+HRESULT EnsureAudioMfStartupOnce() {
+    static std::once_flag mfInitOnce;
+    static HRESULT mfInitHr = E_FAIL;
+    std::call_once(mfInitOnce, []() {
+        mfInitHr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    });
+    return mfInitHr;
+}
+
 IMFTransform* AsMft(void* p) {
     return reinterpret_cast<IMFTransform*>(p);
 }
@@ -113,7 +122,7 @@ bool MfAacEncoder::Open(int sampleRate, int channels, int bitrateBps) {
     if (sampleRate != 44100 && sampleRate != 48000) return false;
     if (channels != 1 && channels != 2) return false;
 
-    HRESULT hrMf = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    HRESULT hrMf = EnsureAudioMfStartupOnce();
     if (FAILED(hrMf)) return false;
     mfStarted_ = true;
 
@@ -297,10 +306,7 @@ void MfAacEncoder::Close() {
         mft->Release();
         mftRaw_ = nullptr;
     }
-    if (mfStarted_) {
-        MFShutdown();
-        mfStarted_ = false;
-    }
+    mfStarted_ = false;
 }
 
 // ==================== MfAacDecoder ====================
@@ -314,7 +320,7 @@ bool MfAacDecoder::Open(int sampleRate, int channels) {
     if (sampleRate != 44100 && sampleRate != 48000) return false;
     if (channels != 1 && channels != 2) return false;
 
-    HRESULT hrMf = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    HRESULT hrMf = EnsureAudioMfStartupOnce();
     if (FAILED(hrMf)) return false;
     mfStarted_ = true;
 
@@ -528,10 +534,7 @@ void MfAacDecoder::Close() {
         mft->Release();
         mftRaw_ = nullptr;
     }
-    if (mfStarted_) {
-        MFShutdown();
-        mfStarted_ = false;
-    }
+    mfStarted_ = false;
 }
 
 bool IsMfAacAudioSupported() {

@@ -34,6 +34,7 @@ namespace DualRemote
         internal List<BoBoMonitorDescriptor> Monitors = new List<BoBoMonitorDescriptor>();
         internal List<string> LanIps = new List<string>();
         internal List<string> PublicIpv6s = new List<string>();
+        internal int HostListeningTcpPort;
         internal bool UdpSupported;
         internal double HandshakeRttMs;
         internal IPAddress ConnectedAddress;
@@ -57,6 +58,8 @@ namespace DualRemote
         internal bool PreferCompressedAudio = true;
         internal bool PreferHevc = true;
         internal bool RequestPrivacy = false;
+        internal bool LockOnDisconnect = false;
+        internal bool RestoreHostAudio = true;
         internal bool SuperDisplay = true;
         internal int ClientWidth = 0;
         internal int ClientHeight = 0;
@@ -65,6 +68,8 @@ namespace DualRemote
         internal int RelayUdpPort = 0;
         internal string CustomStunHost = "";
         internal int CustomStunPort = 0;
+        internal string ExpectedHostNodeId = "";
+        internal string ExpectedHostThumbprint = "";
     }
 
     internal sealed class BoBoDisplayState
@@ -125,6 +130,7 @@ namespace DualRemote
             internal byte[] Payload;
             internal TaskCompletionSource<bool> Completion;
             internal CancellationTokenRegistration CancelReg;
+            internal bool BypassCancellation;
         }
 
         private TcpClient tcp;
@@ -132,11 +138,27 @@ namespace DualRemote
         private CancellationTokenSource cts;
         private BoBoCoreInterop.BoBoClientNativeHandle nativeClient;
         private volatile bool connected;
+        private volatile bool sessionEstablished;
+        private int disconnectSent;
         private volatile string forcedDisconnectReason;
         private long lastRxTicks;
         private double latestRttMs;
         private double latestPacketLossPct;
         private int activeBitrateKbps;
+        private int targetBitrateKbps;
+        private int encoderBitrateKbps;
+        private int hostMeasuredSendKbps;
+        private int hostUdpSendBufBytes;
+        private int hostUdpRecvBufBytes;
+        private int clientUdpSendBufBytes;
+        private int clientUdpRecvBufBytes;
+        private long clientMediaBytesAccum;
+        private long lastRecvSampleTicks;
+        private long lastRecvSampleBytes;
+        private int clientMeasuredRecvKbps;
+        private volatile bool lastRestoreHostAudio = true;
+        private string connectedHostNodeId = "";
+        private string connectedHostThumbprint = "";
         private long videoFramesReceived;
         private List<BoBoMonitorDescriptor> remoteMonitors = new List<BoBoMonitorDescriptor>();
 
@@ -198,6 +220,7 @@ namespace DualRemote
         internal event Action<string, string> HostNoticeReceived;
         internal event Action<string> Disconnected;
         internal event Action<bool> RemotePrivacyStateChanged;
+        internal event Action<bool, bool> DisconnectPolicyConfirmed;
         internal event Action<double> RttUpdated;
         internal event Action<int, int> LiveBitrateUpdated;
         internal event Action<byte[], bool, int, int> RawVideoFrameReceived;
@@ -218,6 +241,8 @@ namespace DualRemote
         internal bool IsUdpActive { get { return udpActive; } }
         internal bool IsDirectUdpPromoted { get { return udpActive && activeUdpPathRank >= 40; } }
         internal bool IsUdpNackActive { get { return udpActive && udpNackNegotiated; } }
+        internal string ConnectedHostNodeId { get { return connectedHostNodeId ?? ""; } }
+        internal string ConnectedHostThumbprint { get { return connectedHostThumbprint ?? ""; } }
         internal string ActiveVideoCodecLabel
         {
             get { return activeVideoCodecId == BoBoCoreInterop.VideoCodecHevc ? "H.265" : "H.264"; }
@@ -255,6 +280,38 @@ namespace DualRemote
         internal int UdpNackRecoveredPackets { get { BoBoUdpVideoAssembler a = udpAssembler; return a != null ? a.NackRecoveredPackets : 0; } }
         internal int UdpDroppedFrames { get { BoBoUdpVideoAssembler a = udpAssembler; return a != null ? a.DroppedIncompleteFrames : 0; } }
         internal int ActiveBitrateKbps { get { return activeBitrateKbps; } }
+        internal int TargetBitrateKbps { get { return targetBitrateKbps > 0 ? targetBitrateKbps : activeBitrateKbps; } }
+        internal int EncoderBitrateKbps { get { return encoderBitrateKbps > 0 ? encoderBitrateKbps : ActiveBitrateKbps; } }
+        internal int HostMeasuredSendKbps { get { return Volatile.Read(ref hostMeasuredSendKbps); } }
+        internal int HostUdpSendBufBytes { get { return Volatile.Read(ref hostUdpSendBufBytes); } }
+        internal int HostUdpRecvBufBytes { get { return Volatile.Read(ref hostUdpRecvBufBytes); } }
+        internal int ClientUdpSendBufBytes { get { return Volatile.Read(ref clientUdpSendBufBytes); } }
+        internal int ClientUdpRecvBufBytes { get { return Volatile.Read(ref clientUdpRecvBufBytes); } }
+        internal int ClientMeasuredRecvKbps
+        {
+            get
+            {
+                long now = Stopwatch.GetTimestamp();
+                long prev = Interlocked.Read(ref lastRecvSampleTicks);
+                long curBytes = Interlocked.Read(ref clientMediaBytesAccum);
+                if (prev == 0)
+                {
+                    Interlocked.CompareExchange(ref lastRecvSampleTicks, now, 0);
+                    Interlocked.Exchange(ref lastRecvSampleBytes, curBytes);
+                    return Volatile.Read(ref clientMeasuredRecvKbps);
+                }
+                double sec = (now - prev) / (double)Stopwatch.Frequency;
+                if (sec >= 0.45 && Interlocked.CompareExchange(ref lastRecvSampleTicks, now, prev) == prev)
+                {
+                    long prevBytes = Interlocked.Exchange(ref lastRecvSampleBytes, curBytes);
+                    long dBytes = curBytes - prevBytes;
+                    if (dBytes < 0) dBytes = 0;
+                    int kbps = (int)Math.Round((dBytes * 8.0) / (sec * 1000.0));
+                    Volatile.Write(ref clientMeasuredRecvKbps, kbps);
+                }
+                return Volatile.Read(ref clientMeasuredRecvKbps);
+            }
+        }
         internal long VideoFramesReceived { get { return Interlocked.Read(ref videoFramesReceived); } }
         internal long DecodeQueueIdrRequests { get { return Interlocked.Read(ref decodeQueueIdrRequests); } }
         internal List<BoBoMonitorDescriptor> RemoteMonitors { get { return remoteMonitors; } }
@@ -446,6 +503,8 @@ namespace DualRemote
                             res.Monitors = BoBoProtocol.ParseMonitors(ack, "monitors");
                             res.LanIps = BoBoProtocol.ParseStringList(ack, "lanIps");
                             res.PublicIpv6s = BoBoProtocol.ParseStringList(ack, "publicIpv6s");
+                            int advTcpPort = BoBoProtocol.GetInt(ack, "tcpPort", 0);
+                            res.HostListeningTcpPort = (advTcpPort > 0 && advTcpPort <= 65535) ? advTcpPort : res.Port;
                             res.UdpSupported = BoBoProtocol.GetBool(ack, "udpSupported", false);
                             return res;
                         }
@@ -510,9 +569,10 @@ namespace DualRemote
                 if (orderedTargets.Count == 0) return null;
 
                 var tasks = new List<Task<BoBoHostProbeResult>>(Math.Min(6, orderedTargets.Count));
+                int directPort = initialProbe.HostListeningTcpPort > 0 ? initialProbe.HostListeningTcpPort : initialProbe.Port;
                 for (int i = 0; i < orderedTargets.Count && tasks.Count < 6; i++)
                 {
-                    tasks.Add(ProbeHostAsync(orderedTargets[i].ToString(), initialProbe.Port, identityStore, timeoutMs, directCts.Token));
+                    tasks.Add(ProbeHostAsync(orderedTargets[i].ToString(), directPort, identityStore, timeoutMs, directCts.Token));
                 }
 
                 while (tasks.Count > 0)
@@ -613,7 +673,8 @@ namespace DualRemote
                                 DeviceCode = hostCode,
                                 DeviceName = hostName,
                                 CertThumbprint = hostThumb,
-                                LastHost = host
+                                LastHost = host,
+                                LastPort = targetPort
                             })) return Tuple.Create(false, hostName, PinMismatchMessage);
                             return Tuple.Create(true, hostName, "");
                         }
@@ -806,6 +867,8 @@ namespace DualRemote
             for (int attempt = 0; attempt < 2; attempt++)
             {
                 Disconnect();
+                sessionEstablished = false;
+                Interlocked.Exchange(ref disconnectSent, 0);
                 identity.EnsureLoaded();
                 nativeClient = nativeHandle;
                 forcedDisconnectReason = null;
@@ -878,11 +941,23 @@ namespace DualRemote
                     string hostName = BoBoProtocol.GetStr(ack, "deviceName", options.Host);
                     string nonce = BoBoProtocol.GetStr(ack, "nonce", "");
 
-                    // Strict Client TOFU Certificate Pinning: NEVER trust JSON certThumbprint or silently overwrite a pinned mismatch!
+                    // Strict Client TOFU Certificate Pinning + Session Reconnect Identity Lock
                     if (string.IsNullOrEmpty(serverThumb))
                     {
                         Disconnect();
                         return Tuple.Create(false, "CERT_MISSING", "未能从 TLS 握手获取目标主机证书指纹，已拒绝连接。");
+                    }
+                    if (!string.IsNullOrEmpty(options.ExpectedHostNodeId) &&
+                        !string.Equals(hostNodeId, options.ExpectedHostNodeId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Disconnect();
+                        return Tuple.Create(false, "PEER_IDENTITY_CHANGED", "重连目标的设备身份与原会话不一致，已中止自动重连。");
+                    }
+                    if (!string.IsNullOrEmpty(options.ExpectedHostThumbprint) &&
+                        !BoBoIdentityStore.FixedTimeEqualsHex(serverThumb, options.ExpectedHostThumbprint))
+                    {
+                        Disconnect();
+                        return Tuple.Create(false, "CERT_MISMATCH", PinMismatchMessage);
                     }
                     if (HasPinMismatch(identity, hostNodeId, serverThumb))
                     {
@@ -921,6 +996,8 @@ namespace DualRemote
                         }
                     }
 
+                    connectedHostNodeId = hostNodeId;
+                    connectedHostThumbprint = serverThumb;
                     if (!string.IsNullOrEmpty(hostNodeId))
                     {
                         identity.AuthorizeOrUpdatePeer(new BoBoAuthorizedPeer
@@ -929,13 +1006,18 @@ namespace DualRemote
                             DeviceCode = hostCode,
                             DeviceName = hostName,
                             CertThumbprint = serverThumb,
-                            LastHost = options.Host
+                            LastHost = options.Host,
+                            LastPort = targetPort
                         });
                     }
 
                     lastStartOptions = options;
                     activeVideoCodecId = BoBoCoreInterop.VideoCodecH264;
                     activeBitrateKbps = options.BitrateKbps;
+                    targetBitrateKbps = options.BitrateKbps;
+                    encoderBitrateKbps = 0;
+                    Volatile.Write(ref hostMeasuredSendKbps, 0);
+                    lastRestoreHostAudio = options.RestoreHostAudio;
                     var startReq = new Dictionary<string, object>();
                     startReq["type"] = "START_STREAM";
                     startReq["monitorIndex"] = options.MonitorIndex;
@@ -946,6 +1028,8 @@ namespace DualRemote
                     startReq["autoBitrate"] = options.AutoBitrate;
                     startReq["freeMouse"] = options.FreeMouse;
                     startReq["muteHost"] = options.MuteHostAudio;
+                    startReq["lockOnDisconnect"] = options.LockOnDisconnect;
+                    startReq["restoreHostAudio"] = options.RestoreHostAudio;
                     startReq["requestPrivacy"] = options.RequestPrivacy;
                     startReq["superDisplay"] = options.SuperDisplay && SupportsSuperDisplayViewport;
                     startReq["clientWidth"] = options.ClientWidth;
@@ -976,9 +1060,12 @@ namespace DualRemote
                     startReq["initialRttMs"] = Math.Round(handshakeRttMs, 1);
                     try
                     {
-                        UdpClient preUc = CreateDualStackMediaUdp();
+                        int preSendBuf, preRecvBuf;
+                        UdpClient preUc = CreateDualStackMediaUdp(out preSendBuf, out preRecvBuf);
                         if (preUc != null)
                         {
+                            Volatile.Write(ref clientUdpSendBufBytes, preSendBuf);
+                            Volatile.Write(ref clientUdpRecvBufBytes, preRecvBuf);
                             int prePort = ((IPEndPoint)preUc.Client.LocalEndPoint).Port;
                             lock (udpGate)
                             {
@@ -997,6 +1084,7 @@ namespace DualRemote
 
                     Interlocked.Exchange(ref lastRxTicks, Stopwatch.GetTimestamp());
                     connected = true;
+                    sessionEstablished = true;
                     Task _rx = Task.Run(delegate { return ReceiveLoopAsync(ct); });
                     Task _ping = Task.Run(delegate { return PingLoopAsync(ct); });
                     return Tuple.Create(true, "OK", hostName);
@@ -1049,6 +1137,7 @@ namespace DualRemote
                     if (frame.Type == BoBoPacketType.VideoH264 || frame.Type == BoBoPacketType.VideoHevc)
                     {
                         if (udpActive) continue; // Ignore straggling pre-switchover TCP video once UDP+FEC is active
+                        Interlocked.Add(ref clientMediaBytesAccum, (frame.Payload != null ? frame.Payload.Length : 0) + BoBoProtocol.HeaderBytes);
                         int w, h;
                         bool isKey;
                         byte[] h264;
@@ -1077,6 +1166,7 @@ namespace DualRemote
                     if (frame.Type == BoBoPacketType.AudioAdpcm || frame.Type == BoBoPacketType.AudioAac)
                     {
                         if (udpActive) continue;
+                        Interlocked.Add(ref clientMediaBytesAccum, (frame.Payload != null ? frame.Payload.Length : 0) + BoBoProtocol.HeaderBytes);
                         int sr, ch, samples;
                         byte[] audioBytes;
                         if (BoBoProtocol.ParseAudioPayload(frame.Payload, out sr, out ch, out samples, out audioBytes))
@@ -1110,6 +1200,14 @@ namespace DualRemote
                             int fps = BoBoProtocol.GetInt(msg, "fps", 60);
                             int actualBps = BoBoProtocol.GetInt(msg, "bitrateKbps", activeBitrateKbps);
                             if (actualBps > 0) activeBitrateKbps = actualBps;
+                            int tgtBps = BoBoProtocol.GetInt(msg, "targetBitrateKbps", actualBps);
+                            if (tgtBps > 0) targetBitrateKbps = tgtBps;
+                            int encBps = BoBoProtocol.GetInt(msg, "encoderBitrateKbps", 0);
+                            if (encBps > 0) encoderBitrateKbps = encBps;
+                            int hSndBuf = BoBoProtocol.GetInt(msg, "udpSendBufBytes", 0);
+                            int hRcvBuf = BoBoProtocol.GetInt(msg, "udpRecvBufBytes", 0);
+                            if (hSndBuf > 0) Volatile.Write(ref hostUdpSendBufBytes, hSndBuf);
+                            if (hRcvBuf > 0) Volatile.Write(ref hostUdpRecvBufBytes, hRcvBuf);
                             string startedPlat = BoBoProtocol.GetStr(msg, "platform", "");
                             if (!string.IsNullOrEmpty(startedPlat)) RemotePlatform = startedPlat;
                             string startedMode = BoBoProtocol.GetStr(msg, "hostControlMode", "");
@@ -1122,8 +1220,9 @@ namespace DualRemote
                             BoBoCoreInterop.BoBoClientNativeHandle curNc = nativeClient;
                             if (curNc != null) curNc.SetHostCursorComposited(HostCursorComposited);
 
-                            // Auto-activate encrypted UDP+FEC/NACK channel (including over embedded tsnet /udp-bridge and direct IPv6/STUN punching)
+                            // Auto-activate encrypted UDP+FEC/NACK channel (preserving tsnet 49811 bridge vs direct host media port)
                             int udpPort = BoBoProtocol.GetInt(msg, "udpPort", 0);
+                            int tsnetUdpPort = BoBoProtocol.GetInt(msg, "tsnetUdpPort", 0);
                             long udpSidLong = BoBoProtocol.GetLong(msg, "udpSessionId", 0);
                             string udpKeyB64 = BoBoProtocol.GetStr(msg, "udpKey", "");
                             string udpCipherStr = BoBoProtocol.GetStr(msg, "udpCipher", "aes-128-ctr-hmac");
@@ -1134,7 +1233,7 @@ namespace DualRemote
                             List<BoBoUdpCandidate> hostInitCands = BoBoNatTraversal.ParseCandidatesFromKey(msg, "udpCandidates");
                             if (udpPort > 0 && udpSidLong != 0 && !string.IsNullOrEmpty(udpKeyB64))
                             {
-                                TryStartUdpChannel(udpPort, unchecked((uint)udpSidLong), udpKeyB64, hostUdpNack, udpCipherMode, hostInitCands, ct);
+                                TryStartUdpChannel(udpPort, tsnetUdpPort, unchecked((uint)udpSidLong), udpKeyB64, hostUdpNack, udpCipherMode, hostInitCands, ct);
                             }
 
                             Action<List<BoBoMonitorDescriptor>, int, int, int> ev = StreamStarted;
@@ -1145,6 +1244,10 @@ namespace DualRemote
                         {
                             int actualBps = BoBoProtocol.GetInt(msg, "bitrateKbps", activeBitrateKbps);
                             if (actualBps > 0) activeBitrateKbps = actualBps;
+                            int tgtBps = BoBoProtocol.GetInt(msg, "targetBitrateKbps", actualBps);
+                            if (tgtBps > 0) targetBitrateKbps = tgtBps;
+                            int encBps = BoBoProtocol.GetInt(msg, "encoderBitrateKbps", 0);
+                            if (encBps > 0) encoderBitrateKbps = encBps;
                             PublishDisplayState(msg, false, false);
                         }
                         else if (t == "UDP_CANDIDATES")
@@ -1166,8 +1269,33 @@ namespace DualRemote
                             int newBps = BoBoProtocol.GetInt(msg, "bitrateKbps", activeBitrateKbps);
                             int newFps = BoBoProtocol.GetInt(msg, "fps", 60);
                             if (newBps > 0) activeBitrateKbps = newBps;
+                            int tgtBps = BoBoProtocol.GetInt(msg, "targetBitrateKbps", newBps);
+                            if (tgtBps > 0) targetBitrateKbps = tgtBps;
+                            int encBps = BoBoProtocol.GetInt(msg, "encoderBitrateKbps", 0);
+                            if (encBps > 0) encoderBitrateKbps = encBps;
                             Action<int, int> brEv = LiveBitrateUpdated;
                             if (brEv != null) { try { brEv(newBps, newFps); } catch { } }
+                        }
+                        else if (t == "BITRATE_STATS")
+                        {
+                            int tgtBps = BoBoProtocol.GetInt(msg, "targetBitrateKbps", 0);
+                            int encBps = BoBoProtocol.GetInt(msg, "encoderBitrateKbps", 0);
+                            int sndKbps = BoBoProtocol.GetInt(msg, "actualSendKbps", -1);
+                            int hSndBuf = BoBoProtocol.GetInt(msg, "udpSendBufBytes", 0);
+                            int hRcvBuf = BoBoProtocol.GetInt(msg, "udpRecvBufBytes", 0);
+                            if (tgtBps > 0) targetBitrateKbps = tgtBps;
+                            if (encBps > 0) encoderBitrateKbps = encBps;
+                            if (sndKbps >= 0) Volatile.Write(ref hostMeasuredSendKbps, sndKbps);
+                            if (hSndBuf > 0) Volatile.Write(ref hostUdpSendBufBytes, hSndBuf);
+                            if (hRcvBuf > 0) Volatile.Write(ref hostUdpRecvBufBytes, hRcvBuf);
+                        }
+                        else if (t == "DISCONNECT_POLICY_STATE")
+                        {
+                            bool lockPol = BoBoProtocol.GetBool(msg, "lockOnDisconnect", false);
+                            bool audPol = BoBoProtocol.GetBool(msg, "restoreHostAudio", true);
+                            lastRestoreHostAudio = audPol;
+                            Action<bool, bool> polEv = DisconnectPolicyConfirmed;
+                            if (polEv != null) { try { polEv(lockPol, audPol); } catch { } }
                         }
                         else if (t == "SUPER_DISPLAY_STATE")
                         {
@@ -1340,15 +1468,16 @@ namespace DualRemote
             return cand;
         }
 
-        private static UdpClient CreateDualStackMediaUdp()
+        private static UdpClient CreateDualStackMediaUdp(out int actualSendBytes, out int actualRecvBytes)
         {
+            actualSendBytes = 0;
+            actualRecvBytes = 0;
             UdpClient uc = null;
             try
             {
                 uc = new UdpClient(AddressFamily.InterNetworkV6);
                 uc.Client.DualMode = true;
-                BoBoUdpSocketUtil.ConfigureLowLatencySocket(uc.Client, 8 * 1024 * 1024, 8 * 1024 * 1024);
-                BoBoNatTraversal.ConfigureLowLatencyUdpSocket(uc.Client);
+                BoBoUdpSocketUtil.ConfigureLowLatencySocket(uc.Client, 8 * 1024 * 1024, 8 * 1024 * 1024, out actualSendBytes, out actualRecvBytes);
                 uc.Client.Bind(new IPEndPoint(IPAddress.IPv6Any, 0));
                 BoBoHostServer.DisableSocketInheritance(uc.Client);
                 return uc;
@@ -1357,8 +1486,7 @@ namespace DualRemote
             {
                 if (uc != null) { try { uc.Close(); } catch { } }
                 uc = new UdpClient(AddressFamily.InterNetwork);
-                BoBoUdpSocketUtil.ConfigureLowLatencySocket(uc.Client, 8 * 1024 * 1024, 8 * 1024 * 1024);
-                BoBoNatTraversal.ConfigureLowLatencyUdpSocket(uc.Client);
+                BoBoUdpSocketUtil.ConfigureLowLatencySocket(uc.Client, 8 * 1024 * 1024, 8 * 1024 * 1024, out actualSendBytes, out actualRecvBytes);
                 uc.Client.Bind(new IPEndPoint(IPAddress.Any, 0));
                 BoBoHostServer.DisableSocketInheritance(uc.Client);
                 return uc;
@@ -1403,6 +1531,7 @@ namespace DualRemote
 
         private void TryStartUdpChannel(
             int udpPort,
+            int tsnetUdpPort,
             uint udpSessionId,
             string udpKeyB64,
             bool hostUdpNack,
@@ -1431,7 +1560,10 @@ namespace DualRemote
                 }
                 if (uc == null)
                 {
-                    uc = CreateDualStackMediaUdp();
+                    int actSend, actRecv;
+                    uc = CreateDualStackMediaUdp(out actSend, out actRecv);
+                    Volatile.Write(ref clientUdpSendBufBytes, actSend);
+                    Volatile.Write(ref clientUdpRecvBufBytes, actRecv);
                 }
 
                 int localUdpPort = ((IPEndPoint)uc.Client.LocalEndPoint).Port;
@@ -1489,6 +1621,15 @@ namespace DualRemote
                         fallbackEp = initCand.EndPoint;
                         udpRemoteEp = fallbackEp;
                     }
+                    if (!useRelay && Tailscale.IsTailnetAddress(targetIp.ToString()))
+                    {
+                        int tsPort = (tsnetUdpPort > 0 && tsnetUdpPort <= 65535) ? tsnetUdpPort : BoBoProtocol.DefaultUdpPort;
+                        if (tsPort != initPort)
+                        {
+                            UdpProbeCandidate tsCand = RegisterUdpCandidate(BoBoUdpCandidate.KindTsNet, new IPEndPoint(targetIp, tsPort));
+                            if (tsCand != null && fallbackEp == null) fallbackEp = tsCand.EndPoint;
+                        }
+                    }
                 }
                 else
                 {
@@ -1506,13 +1647,14 @@ namespace DualRemote
                         RegisterUdpCandidate(directKind, new IPEndPoint(tip, udpPort));
                     }
 
+                    int tsnetRemoteUdpPort = (tsnetUdpPort > 0 && tsnetUdpPort <= 65535) ? tsnetUdpPort : BoBoProtocol.DefaultUdpPort;
                     Task _bridgeTask = Task.Run(async delegate
                     {
                         int bPort = 0;
                         try
                         {
                             bPort = await BoBoEmbeddedTailnet.Default.OpenUdpBridgeAsync(
-                                peerHost, udpPort, localUdpPort, 4000, ct).ConfigureAwait(false);
+                                peerHost, tsnetRemoteUdpPort, localUdpPort, 4000, ct).ConfigureAwait(false);
                         }
                         catch { }
                         if (bPort <= 0) return;
@@ -1681,6 +1823,7 @@ namespace DualRemote
                     byte[] plain;
                     if (!crypto.TryOpen(buf, n, out ptype, out seq, out plain)) continue;
 
+                    Interlocked.Add(ref clientMediaBytesAccum, n);
                     Interlocked.Exchange(ref lastRxTicks, rxNow);
 
                     if (ptype == BoBoUdpPacketType.Ping)
@@ -2508,10 +2651,16 @@ namespace DualRemote
 
         internal void SendDisconnectLockPreference(bool lockOnDisconnect)
         {
+            SendDisconnectPolicy(lockOnDisconnect, lastRestoreHostAudio);
+        }
+
+        internal void SendDisconnectPolicy(bool lockOnDisconnect, bool restoreHostAudio)
+        {
+            lastRestoreHostAudio = restoreHostAudio;
             var cmd = new Dictionary<string, object>();
-            cmd["type"] = "LOCK_WORKSTATION";
-            if (lockOnDisconnect) cmd["deferUntilDisconnect"] = true;
-            else cmd["clearDeferredLock"] = true;
+            cmd["type"] = "SET_DISCONNECT_POLICY";
+            cmd["lockOnDisconnect"] = lockOnDisconnect;
+            cmd["restoreHostAudio"] = restoreHostAudio;
             SendJsonFireAndForget(cmd);
         }
 
@@ -2655,7 +2804,13 @@ namespace DualRemote
             return null;
         }
 
-        private void EnqueueSend(BoBoPacketType type, uint flags, byte[] payload, TaskCompletionSource<bool> tcs, CancellationTokenRegistration cancelReg = default(CancellationTokenRegistration))
+        private void EnqueueSend(
+            BoBoPacketType type,
+            uint flags,
+            byte[] payload,
+            TaskCompletionSource<bool> tcs,
+            CancellationTokenRegistration cancelReg = default(CancellationTokenRegistration),
+            bool bypassCancellation = false)
         {
             bool rejected = false;
             bool startLoop = false;
@@ -2674,7 +2829,8 @@ namespace DualRemote
                         Flags = flags,
                         Payload = payload ?? new byte[0],
                         Completion = tcs,
-                        CancelReg = cancelReg
+                        CancelReg = cancelReg,
+                        BypassCancellation = bypassCancellation
                     });
                     if (!sendLoopRunning)
                     {
@@ -2723,12 +2879,12 @@ namespace DualRemote
                     SslStream s = ssl;
                     CancellationTokenSource curCts = cts;
                     CancellationToken ct = CancellationToken.None;
-                    if (curCts != null)
+                    if (!item.BypassCancellation && curCts != null)
                     {
                         try { ct = curCts.Token; }
                         catch (ObjectDisposedException) { ct = new CancellationToken(true); }
                     }
-                    if (s == null || ct.IsCancellationRequested)
+                    if (s == null || (!item.BypassCancellation && ct.IsCancellationRequested))
                     {
                         try { item.CancelReg.Dispose(); } catch { }
                         if (item.Completion != null) item.Completion.TrySetResult(false);
@@ -2797,22 +2953,25 @@ namespace DualRemote
         internal void Disconnect(bool lockOnDisconnect, bool restoreHostAudio)
         {
             bool wasConnected = connected;
+            bool shouldSendDisconnect = (wasConnected || sessionEstablished) && Interlocked.Exchange(ref disconnectSent, 1) == 0;
             connected = false;
+            sessionEstablished = false;
             routedViaEmbeddedTailnet = false;
             HostCursorComposited = false;
             Interlocked.Exchange(ref lastDecodeQueueIdrReqTicks, 0);
             try
             {
-                if (wasConnected && ssl != null)
+                if (shouldSendDisconnect && ssl != null)
                 {
                     var disc = new Dictionary<string, object>();
                     disc["type"] = "DISCONNECT";
-                    if (lockOnDisconnect) disc["lockOnDisconnect"] = true;
+                    disc["lockOnDisconnect"] = lockOnDisconnect;
                     disc["restoreHostAudio"] = restoreHostAudio;
                     var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                    EnqueueSend(BoBoPacketType.ControlJson, 0, SerializeJsonPayload(disc), tcs);
-                    try { tcs.Task.Wait(250); } catch { }
+                    EnqueueSend(BoBoPacketType.ControlJson, 0, SerializeJsonPayload(disc), tcs, default(CancellationTokenRegistration), true);
+                    try { tcs.Task.Wait(300); } catch { }
                     try { if (tcp != null && tcp.Client != null && tcp.Client.Connected) tcp.Client.Shutdown(SocketShutdown.Send); } catch { }
+                    try { Thread.Sleep(25); } catch { }
                 }
             }
             catch { }

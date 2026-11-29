@@ -141,6 +141,7 @@ namespace DualRemote
         private string activeStreamHost = "";
         private int activeStreamPid;
         private bool hostCurrentlyControlled;
+        private bool pendingDisconnectLockBanner;
         private bool initialScaleApplied;
         private float appliedDpiScale = 1f;
         private string updatedFromVersion;
@@ -1033,7 +1034,7 @@ namespace DualRemote
                     DisconnectActiveStreamSession();
                     return;
                 }
-                await ConnectToDeviceAsync(SelectedHost(), null);
+                await ConnectToDeviceAsync(SelectedHost(), null, null);
             };
             discover.Click += async delegate { await DiscoverPeers(); };
             streamHost.KeyDown += delegate(object sender, KeyEventArgs args) { RunOnEnter(streamHost, streamConnectBtn, args); };
@@ -1355,7 +1356,7 @@ namespace DualRemote
                 }
                 else
                 {
-                    BoBoEmbeddedTailnet.Default.SetForwardTargetPort(boboHostServer.ListeningPort);
+                    BoBoEmbeddedTailnet.Default.SetForwardTargetPorts(boboHostServer.ListeningPort, boboHostServer.ListeningUdpPort);
                 }
                 ApplyHostSnapshotToUi();
             }
@@ -1372,6 +1373,7 @@ namespace DualRemote
             {
                 if (IsDisposed || (!active && boboHostServer != null && boboHostServer.HasActiveRemoteSession)) return;
                 hostCurrentlyControlled = active;
+                if (active) pendingDisconnectLockBanner = false;
                 SyncActiveControlIndicators();
                 if (active)
                 {
@@ -1425,54 +1427,73 @@ namespace DualRemote
                         ? "远控会话已结束，已收起防窥壁纸并回到桌面。"
                         : "远控会话已结束，本机恢复就绪状态。";
                     Theme.PillTone tone = Theme.PillTone.Info;
-                    if (privacyGuard.SessionLocked)
+                    if (privacyGuard.SessionLocked || !BoBoCoreInterop.IsInputDesktopAccessible())
                     {
-                        message = "远控会话已结束，Windows 处于锁定状态。";
+                        if (!privacyGuard.SessionLocked) privacyGuard.OnSessionLock(hadCurtain);
+                        pendingDisconnectLockBanner = false;
+                        message = "远控会话已结束，已确认 Windows 自动锁屏。";
                     }
                     else if (effectiveAction == HostDisconnectAction.LockWorkstation)
                     {
-                        if (TryLockHostWorkstationCleanly(hadCurtain))
+                        pendingDisconnectLockBanner = true;
+                        bool invoked = TryLockHostWorkstationCleanly(hadCurtain);
+                        if (privacyGuard.SessionLocked || !BoBoCoreInterop.IsInputDesktopAccessible())
                         {
-                            message = "远控会话已结束，已恢复显示并自动锁定 Windows。";
-                            var lockVerify = new Timer { Interval = 240 };
-                            lockVerify.Tick += delegate
-                            {
-                                lockVerify.Stop();
-                                lockVerify.Dispose();
-                                if (IsDisposed || privacyGuard.SessionLocked) return;
-                                if (boboHostServer != null && boboHostServer.HasActiveRemoteSession) return;
-                                if (!BoBoCoreInterop.IsInputDesktopAccessible())
-                                {
-                                    privacyGuard.OnSessionLock(false);
-                                    return;
-                                }
-                                bool retryOk = TryLockHostWorkstationCleanly(false);
-                                if (!retryOk && BoBoCoreInterop.IsInputDesktopAccessible())
-                                {
-                                    ShowDisplayBanner("远控会话已结束，Windows 未接受自动锁屏请求（请确认系统未禁锁屏）。", Theme.PillTone.Warning);
-                                    deviceBanner.Set("远控会话已结束，Windows 未接受自动锁屏请求（请确认系统未禁锁屏）。", Theme.PillTone.Warning);
-                                }
-                            };
-                            lockVerify.Start();
+                            privacyGuard.OnSessionLock(hadCurtain);
+                            pendingDisconnectLockBanner = false;
+                            message = "远控会话已结束，已确认 Windows 自动锁屏。";
                         }
                         else
                         {
-                            message = "远控会话已结束，正在请求 Windows 自动锁屏…";
-                            var lockRetry = new Timer { Interval = 90 };
-                            lockRetry.Tick += delegate
+                            message = invoked
+                                ? "远控会话已结束，正在等待 Windows 锁屏事件确认…"
+                                : "远控会话已结束，正在重试触发 Windows 自动锁屏…";
+                            int verifyStage = 0;
+                            var lockVerify = new Timer { Interval = invoked ? 240 : 90 };
+                            lockVerify.Tick += delegate
                             {
-                                lockRetry.Stop();
-                                lockRetry.Dispose();
-                                if (IsDisposed || privacyGuard.SessionLocked) return;
-                                bool ok = TryLockHostWorkstationCleanly(hadCurtain);
-                                string retryMsg = ok
-                                    ? "远控会话已结束，已自动锁定 Windows。"
-                                    : "远控会话已结束，Windows 未接受自动锁屏请求（请确认系统未禁锁屏）。";
-                                Theme.PillTone retryTone = ok ? Theme.PillTone.Info : Theme.PillTone.Warning;
-                                ShowDisplayBanner(retryMsg, retryTone);
-                                deviceBanner.Set(retryMsg, retryTone);
+                                if (IsDisposed || !pendingDisconnectLockBanner || privacyGuard.SessionLocked)
+                                {
+                                    lockVerify.Stop();
+                                    lockVerify.Dispose();
+                                    return;
+                                }
+                                if (boboHostServer != null && boboHostServer.HasActiveRemoteSession)
+                                {
+                                    pendingDisconnectLockBanner = false;
+                                    lockVerify.Stop();
+                                    lockVerify.Dispose();
+                                    return;
+                                }
+                                if (!BoBoCoreInterop.IsInputDesktopAccessible())
+                                {
+                                    HandleSessionLocked();
+                                    lockVerify.Stop();
+                                    lockVerify.Dispose();
+                                    return;
+                                }
+                                verifyStage++;
+                                if (verifyStage == 1)
+                                {
+                                    TryLockHostWorkstationCleanly(false);
+                                    if (!BoBoCoreInterop.IsInputDesktopAccessible())
+                                    {
+                                        HandleSessionLocked();
+                                        lockVerify.Stop();
+                                        lockVerify.Dispose();
+                                        return;
+                                    }
+                                    lockVerify.Interval = 320;
+                                    return;
+                                }
+                                lockVerify.Stop();
+                                lockVerify.Dispose();
+                                pendingDisconnectLockBanner = false;
+                                const string warnLock = "远控会话已结束，尚未收到 Windows 锁屏确认（请确认系统未禁锁屏）。";
+                                ShowDisplayBanner(warnLock, Theme.PillTone.Warning);
+                                deviceBanner.Set(warnLock, Theme.PillTone.Warning);
                             };
-                            lockRetry.Start();
+                            lockVerify.Start();
                         }
                     }
                     ShowDisplayBanner(message, tone);
@@ -1713,12 +1734,13 @@ namespace DualRemote
                 remoteId.Focus();
                 return;
             }
-            string resolved = ResolveBoBoHostTarget(raw);
+            string cleanHost;
+            int targetPort;
+            List<string> alternateEndpoints;
             string err;
-            string cleanHost = Engines.NormalizeHost(resolved, out err);
-            if (cleanHost == null)
+            if (!ResolveBoBoTargetEndpoint(raw, null, out cleanHost, out targetPort, out alternateEndpoints, out err))
             {
-                SetStatus(err ?? "无法解析目标主机地址，请输入有效 IP 或同网已发现的 9 位 BoBo 设备码。", Theme.PillTone.Warning);
+                SetStatus(err ?? "无法解析目标主机地址，请输入有效 IP、端口或已发现的 9 位 BoBo 设备码。", Theme.PillTone.Warning);
                 remoteId.Focus();
                 return;
             }
@@ -1726,7 +1748,7 @@ namespace DualRemote
             string selectedFile = null;
             using (var ofd = new OpenFileDialog())
             {
-                ofd.Title = "选择要发送到 " + cleanHost + " 的文件";
+                ofd.Title = "选择要发送到 " + Engines.FormatHostPort(cleanHost, targetPort) + " 的文件";
                 ofd.CheckFileExists = true;
                 if (ofd.ShowDialog(this) != DialogResult.OK) return;
                 selectedFile = ofd.FileName;
@@ -1739,7 +1761,7 @@ namespace DualRemote
             {
                 BoBoFileTransferProgress res = await BoBoStreamClient.SendFileAsync(
                     cleanHost,
-                    BoBoProtocol.DefaultTcpPort,
+                    targetPort,
                     selectedFile,
                     BoBoIdentityStore.Default,
                     delegate(BoBoFileTransferProgress p)
@@ -1759,6 +1781,43 @@ namespace DualRemote
                     System.Threading.CancellationToken.None);
 
                 if (IsDisposed) return;
+                if (!res.Completed && alternateEndpoints != null && alternateEndpoints.Count > 0)
+                {
+                    for (int ai = 0; ai < alternateEndpoints.Count; ai++)
+                    {
+                        string altHost;
+                        int altPort;
+                        string altErr;
+                        if (!Engines.TryNormalizeHostAndPort(alternateEndpoints[ai], BoBoProtocol.DefaultTcpPort, out altHost, out altPort, out altErr))
+                            continue;
+                        BoBoFileTransferProgress altRes = await BoBoStreamClient.SendFileAsync(
+                            altHost,
+                            altPort,
+                            selectedFile,
+                            BoBoIdentityStore.Default,
+                            delegate(BoBoFileTransferProgress p)
+                            {
+                                if (IsDisposed || !IsHandleCreated) return;
+                                try
+                                {
+                                    BeginInvoke(new Action(delegate
+                                    {
+                                        if (IsDisposed) return;
+                                        int pct = p.TotalBytes > 0 ? (int)Math.Min(100, (p.BytesTransferred * 100L) / p.TotalBytes) : 100;
+                                        SetStatus("正在发送 " + p.FileName + "（" + pct + "%）…", Theme.PillTone.Info);
+                                    }));
+                                }
+                                catch { }
+                            },
+                            System.Threading.CancellationToken.None);
+                        if (IsDisposed) return;
+                        if (altRes.Completed)
+                        {
+                            res = altRes;
+                            break;
+                        }
+                    }
+                }
                 if (res.Completed)
                 {
                     recent.RememberRustDeskId(raw);
@@ -1850,6 +1909,7 @@ namespace DualRemote
                 customBitrateKbps);
 
             if (route != null) nativeForm.SetRouteTransportHints(route);
+            nativeForm.SetPinnedPeerIdentity(clientPairNodeId, clientPairThumbprint, clientPairAlternateEndpoints);
 
             nativeForm.LocalPrivacyActiveProvider = delegate { return privacyCurtain.IsActive; };
 
@@ -2674,6 +2734,8 @@ namespace DualRemote
         private void HandleSessionLocked()
         {
             if (IsDisposed) return;
+            bool wasPendingLock = pendingDisconnectLockBanner;
+            pendingDisconnectLockBanner = false;
             bool curtainWasActive = privacyCurtain.IsActive && !privacyCurtain.IsPreview;
             if (!privacyGuard.SessionLocked || curtainWasActive)
             {
@@ -2686,6 +2748,12 @@ namespace DualRemote
                 privacyCurtain.Deactivate(false);
             }
             UpdatePrivacyIndicators();
+            if (wasPendingLock)
+            {
+                const string lockOkMsg = "远控会话已结束，已确认 Windows 自动锁屏。";
+                ShowDisplayBanner(lockOkMsg, Theme.PillTone.Info);
+                deviceBanner.Set(lockOkMsg, Theme.PillTone.Info);
+            }
         }
 
         private void HandleSessionUnlocked()
@@ -2825,7 +2893,7 @@ namespace DualRemote
                     {
                         if (boboHostServer.TryPromoteToRequestedPort())
                         {
-                            BoBoEmbeddedTailnet.Default.SetForwardTargetPort(boboHostServer.ListeningPort);
+                            BoBoEmbeddedTailnet.Default.SetForwardTargetPorts(boboHostServer.ListeningPort, boboHostServer.ListeningUdpPort);
                             ApplyHostSnapshotToUi();
                         }
                     }

@@ -83,6 +83,17 @@ namespace DualRemote
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    internal struct BoBoNativeClientPresentationStats
+    {
+        internal double PresentedFps;
+        internal double DecodedFps;
+        internal ulong TotalPresentedFrames;
+        internal ulong TotalDecodedFrames;
+        internal ulong LastPresentedTickMs;
+        internal int HasPresentedFrame;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
     internal struct BoBoInputPacket
     {
         internal byte Kind;   // 1=MouseAbs, 2=MouseRel, 3=MouseBtn, 4=MouseWheel, 5=Key, 6=ReleaseAll
@@ -262,6 +273,12 @@ namespace DualRemote
         private delegate void FnHostSetMuteHost(IntPtr handle, int mute);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void FnHostSetRestoreAudioOnStop(IntPtr handle, int restore);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnHostGetActualBitrateKbps(IntPtr handle);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void FnHostDestroy(IntPtr handle);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -390,6 +407,12 @@ namespace DualRemote
         private delegate void FnClientGetStatsEx(IntPtr handle, ref BoBoNativeClientStatsEx outStats);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void FnClientGetPresentationStats(IntPtr handle, ref BoBoNativeClientPresentationStats outStats);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnClientCaptureFrameBgra(IntPtr handle, IntPtr outBuf, int bufBytes, out int outWidth, out int outHeight);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void FnClientDestroy(IntPtr handle);
 
         private static readonly object LoadGate = new object();
@@ -418,6 +441,8 @@ namespace DualRemote
         private static FnHostGetCursorInfo fnHostGetCursorInfo;
         private static FnHostRequestKeyframe fnHostRequestKeyframe;
         private static FnHostSetMuteHost fnHostSetMuteHost;
+        private static FnHostSetRestoreAudioOnStop fnHostSetRestoreAudioOnStop;
+        private static FnHostGetActualBitrateKbps fnHostGetActualBitrateKbps;
         private static FnHostDestroy fnHostDestroy;
         private static FnHostInjectInput fnHostInjectInput;
         private static FnHostInjectUnicodeText fnHostInjectUnicodeText;
@@ -449,11 +474,18 @@ namespace DualRemote
         private static FnClientSetRemoteCursorInfo fnClientSetRemoteCursorInfo;
         private static FnClientGetStats fnClientGetStats;
         private static FnClientGetStatsEx fnClientGetStatsEx;
+        private static FnClientGetPresentationStats fnClientGetPresentationStats;
+        private static FnClientCaptureFrameBgra fnClientCaptureFrameBgra;
         private static FnClientDestroy fnClientDestroy;
 
         internal static bool HasClientGetStatsEx
         {
             get { return fnClientGetStatsEx != null; }
+        }
+
+        internal static bool HasClientPresentationStats
+        {
+            get { return fnClientGetPresentationStats != null; }
         }
 
         internal static bool IsLoaded
@@ -518,6 +550,8 @@ namespace DualRemote
                     fnHostGetCursorInfo = TryBind<FnHostGetCursorInfo>(mod, "BoBoHost_GetCursorInfo");
                     fnHostRequestKeyframe = Bind<FnHostRequestKeyframe>(mod, "BoBoHost_RequestKeyframe");
                     fnHostSetMuteHost = Bind<FnHostSetMuteHost>(mod, "BoBoHost_SetMuteHost");
+                    fnHostSetRestoreAudioOnStop = TryBind<FnHostSetRestoreAudioOnStop>(mod, "BoBoHost_SetRestoreAudioOnStop");
+                    fnHostGetActualBitrateKbps = TryBind<FnHostGetActualBitrateKbps>(mod, "BoBoHost_GetActualBitrateKbps");
                     fnHostDestroy = Bind<FnHostDestroy>(mod, "BoBoHost_Destroy");
                     fnHostInjectInput = Bind<FnHostInjectInput>(mod, "BoBoHost_InjectInput");
                     fnHostInjectUnicodeText = Bind<FnHostInjectUnicodeText>(mod, "BoBoHost_InjectUnicodeText");
@@ -547,6 +581,8 @@ namespace DualRemote
                     fnClientSetRemoteCursorInfo = TryBind<FnClientSetRemoteCursorInfo>(mod, "BoBoClient_SetRemoteCursorInfo");
                     fnClientGetStats = Bind<FnClientGetStats>(mod, "BoBoClient_GetStats");
                     fnClientGetStatsEx = TryBind<FnClientGetStatsEx>(mod, "BoBoClient_GetStatsEx");
+                    fnClientGetPresentationStats = TryBind<FnClientGetPresentationStats>(mod, "BoBoClient_GetPresentationStats");
+                    fnClientCaptureFrameBgra = TryBind<FnClientCaptureFrameBgra>(mod, "BoBoClient_CaptureFrameBgra");
                     fnClientDestroy = Bind<FnClientDestroy>(mod, "BoBoClient_Destroy");
 
                     loadedDllPath = dllPath;
@@ -1149,6 +1185,27 @@ namespace DualRemote
                 }
             }
 
+            internal void SetRestoreAudioOnStop(bool restore)
+            {
+                lock (gate)
+                {
+                    if (handle != IntPtr.Zero && fnHostSetRestoreAudioOnStop != null)
+                        fnHostSetRestoreAudioOnStop(handle, restore ? 1 : 0);
+                }
+            }
+
+            internal int ActualBitrateKbps
+            {
+                get
+                {
+                    lock (gate)
+                    {
+                        if (handle == IntPtr.Zero || fnHostGetActualBitrateKbps == null) return 0;
+                        try { return fnHostGetActualBitrateKbps(handle); } catch { return 0; }
+                    }
+                }
+            }
+
             public void Dispose()
             {
                 IntPtr toDestroy;
@@ -1369,9 +1426,82 @@ namespace DualRemote
                         st.Height = raw.Height;
                         st.Decoder = raw.GetDecoderName();
                     }
+                    if (fnClientGetPresentationStats != null)
+                    {
+                        var pres = new BoBoNativeClientPresentationStats();
+                        fnClientGetPresentationStats(handle, ref pres);
+                        st.Fps = pres.PresentedFps;
+                        st.DecodedFps = pres.DecodedFps;
+                        st.TotalPresentedFrames = unchecked((long)pres.TotalPresentedFrames);
+                        st.TotalDecodedFrames = unchecked((long)pres.TotalDecodedFrames);
+                        st.LastPresentedTickMs = pres.LastPresentedTickMs;
+                        st.HasPresentedFrame = pres.HasPresentedFrame != 0;
+                    }
                 }
                 finally { rwLock.ExitReadLock(); }
                 return st;
+            }
+
+            internal System.Drawing.Bitmap TryCaptureDecodedFrameBitmap()
+            {
+                if (fnClientCaptureFrameBgra == null) return null;
+                rwLock.EnterReadLock();
+                try
+                {
+                    if (handle == IntPtr.Zero) return null;
+                    int w, h;
+                    int probe = fnClientCaptureFrameBgra(handle, IntPtr.Zero, 0, out w, out h);
+                    if (probe == 0 || w <= 0 || h <= 0) return null;
+                    long totalLong = (long)w * (long)h * 4L;
+                    if (totalLong <= 0 || totalLong > 128L * 1024L * 1024L) return null;
+                    int reqBytes = (int)totalLong;
+                    byte[] bgra = new byte[reqBytes];
+                    GCHandle pin = GCHandle.Alloc(bgra, GCHandleType.Pinned);
+                    try
+                    {
+                        int rw, rh;
+                        int rc = fnClientCaptureFrameBgra(handle, pin.AddrOfPinnedObject(), bgra.Length, out rw, out rh);
+                        if (rc == -1 && rw > 0 && rh > 0)
+                        {
+                            long retryLong = (long)rw * (long)rh * 4L;
+                            if (retryLong <= 0 || retryLong > 128L * 1024L * 1024L) return null;
+                            pin.Free();
+                            bgra = new byte[(int)retryLong];
+                            pin = GCHandle.Alloc(bgra, GCHandleType.Pinned);
+                            w = rw;
+                            h = rh;
+                            rc = fnClientCaptureFrameBgra(handle, pin.AddrOfPinnedObject(), bgra.Length, out w, out h);
+                        }
+                        if (rc != 1 || w <= 0 || h <= 0) return null;
+                        var bmp = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                        var bmd = bmp.LockBits(
+                            new System.Drawing.Rectangle(0, 0, w, h),
+                            System.Drawing.Imaging.ImageLockMode.WriteOnly,
+                            System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                        try
+                        {
+                            int srcStride = w * 4;
+                            for (int row = 0; row < h; row++)
+                            {
+                                Marshal.Copy(bgra, row * srcStride, IntPtr.Add(bmd.Scan0, row * bmd.Stride), srcStride);
+                            }
+                        }
+                        finally
+                        {
+                            bmp.UnlockBits(bmd);
+                        }
+                        return bmp;
+                    }
+                    finally
+                    {
+                        if (pin.IsAllocated) pin.Free();
+                    }
+                }
+                catch
+                {
+                    return null;
+                }
+                finally { rwLock.ExitReadLock(); }
             }
 
             public void Dispose()

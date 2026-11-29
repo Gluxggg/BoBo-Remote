@@ -155,6 +155,83 @@ namespace DualRemote
             return host;
         }
 
+        internal static bool TryNormalizeHostAndPort(
+            string raw,
+            int defaultPort,
+            out string cleanHost,
+            out int port,
+            out string error)
+        {
+            cleanHost = null;
+            port = (defaultPort > 0 && defaultPort <= 65535) ? defaultPort : BoBoProtocol.DefaultTcpPort;
+            error = null;
+            string s = (raw == null) ? "" : raw.Trim();
+            if (s.Length == 0)
+            {
+                error = "请先填写主机地址，或点“查找设备”。";
+                return false;
+            }
+
+            if (s[0] == '[')
+            {
+                int closeIdx = s.IndexOf(']');
+                if (closeIdx > 1)
+                {
+                    string hostPart = s.Substring(1, closeIdx - 1);
+                    string rest = s.Substring(closeIdx + 1).Trim();
+                    if (rest.Length == 0)
+                    {
+                        cleanHost = NormalizeHost(hostPart, out error);
+                        return cleanHost != null;
+                    }
+                    if (rest[0] == ':')
+                    {
+                        int parsedPort;
+                        if (!int.TryParse(rest.Substring(1), out parsedPort) || parsedPort < 1 || parsedPort > 65535)
+                        {
+                            error = "端口号无效（需为 1–65535）。";
+                            return false;
+                        }
+                        cleanHost = NormalizeHost(hostPart, out error);
+                        if (cleanHost == null) return false;
+                        port = parsedPort;
+                        return true;
+                    }
+                }
+            }
+
+            int firstColon = s.IndexOf(':');
+            int lastColon = s.LastIndexOf(':');
+            if (firstColon > 0 && firstColon == lastColon)
+            {
+                string hostPart = s.Substring(0, lastColon).Trim();
+                string portPart = s.Substring(lastColon + 1).Trim();
+                int parsedPort;
+                if (!int.TryParse(portPart, out parsedPort) || parsedPort < 1 || parsedPort > 65535)
+                {
+                    error = "端口号无效（需为 1–65535）。";
+                    return false;
+                }
+                cleanHost = NormalizeHost(hostPart, out error);
+                if (cleanHost == null) return false;
+                port = parsedPort;
+                return true;
+            }
+
+            cleanHost = NormalizeHost(s, out error);
+            return cleanHost != null;
+        }
+
+        internal static string FormatHostPort(string host, int port)
+        {
+            string h = (host ?? "").Trim();
+            if (h.Length == 0) return "";
+            if (port <= 0 || port > 65535 || port == BoBoProtocol.DefaultTcpPort) return h;
+            if (h.IndexOf(':') >= 0 && !h.StartsWith("[", StringComparison.Ordinal))
+                return "[" + h + "]:" + port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            return h + ":" + port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+
         private static bool TryStrictIPv4(string value)
         {
             string[] parts = value.Split('.');

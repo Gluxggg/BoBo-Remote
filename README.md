@@ -26,13 +26,17 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v7.6.9`）
+### 核心速览（`v7.6.10`）
 
-- **主被控键盘全链路同步、滚轮流畅不抢焦与断连锁屏可靠闭环（`v7.6.9`）**：原生流窗关闭本地输入法劫持（`ImmAssociateContext`）兼恢复 `VK_PROCESSKEY`、统一左右 `L/R` 修饰键码并自动同步 `CapsLock`/`NumLock`/`ScrollLock`、`Win+L` 抬起彻底拦截、UDP 离散 6 槽冗余与关键键双发、全键松开防卡死及顶栏操作即时还焦；阻止后台主窗滚轮过滤器抢占远控滚轮，免除滚轮 `2 ms` 防窥突发与每包 `SyncInputDesktop` 阻塞并优化 `SlimScrollViewport` 局部重绘/高精度触控板直滚；支持断连默认归回桌面，开启自动锁屏后无论点控制中心断开、点关闭 `×` 或突发断线均可靠触发并带 `240 ms` 二次核验。
+- **连接确定性、首帧出画门禁、断网保窗重连与断开策略核验闭环（`v7.6.10`）**：
+  - **断开锁屏与声音策略双向闭环**：修正关闭流窗先取消令牌导致 `DISCONNECT` 漏发及异步取消竞态；新增 `SET_DISCONNECT_POLICY` / `DISCONNECT_POLICY_STATE` 实时回执与 WASAPI `SetRestoreAudioOnStop` 策略（初始静音即时生效、关闭「断开后恢复声音」不再被原生退出还原），被控端仅在 `SessionLock` 或桌面不可达复核后才确认「已自动锁定 Windows」。
+  - **多端口直连透传与诚实设备状态**：连接/配对/文件传输共享含非默认端口（`49820..49829` 等）的目标解析与备用端点故障切换，分离宿主 UDP 监听口与 `BoBoTsNet` UDP `:49811` 转发口（支持 `--udp-forward-target` 与 `/forward-target` 独立更新）；授权存档与手动条目诚实显示 **`待验证`**，严格按 `NodeId` / 证书指纹 / 设备码合并（绝不误合同名双机）并保留多端点。
+  - **真首帧出画、断网保窗重连、200M 真实码率与纯净截图**：收到 Swapchain 首个有效上屏帧才收起等待层（区分 `上屏 FPS` / `解码 FPS`，心跳在线但画面停滞 `6.5s/12.5s` 自动告警/重连），短时断网保留窗口/画质设置并锁定原 `NodeId`+证书指纹退避重连；移除 `2 MiB / 4 MiB` UDP 缓冲覆写，回读 OS 缓冲与 MFT 实际平均码率并显示 `设定 / 编码生效 / 实测`；本机截图直取 D3D11 已解码 BGRA 帧（零浮窗遮挡）并修净快速启停下的 `MFPlat` 并发崩溃。
+- **主被控键盘全链路同步、滚轮流畅不抢焦与断连锁屏可靠闭环（`v7.6.9`）**：原生流窗关闭本地输入法劫持（`ImmAssociateContext`）兼恢复 `VK_PROCESSKEY`、统一左右 `L/R` 修饰键码并自动同步 `CapsLock`/`NumLock`/`ScrollLock`、`Win+L` 抬起彻底拦截、UDP 离散 6 槽冗余与关键键双发、全键松开防卡死及顶栏操作即时还焦；阻止后台主窗滚轮过滤器抢占远控滚轮，免除滚轮 `2 ms` 防窥突发与每包 `SyncInputDesktop` 阻塞并优化 `SlimScrollViewport` 局部重绘/高精度触控板直滚；支持断连默认归回桌面，开启自动锁屏后无论点控制中心断开、点关闭 `×` 或突发断线均可靠触发并带二次核验。
 - **200M 自定义码率、连后秒出悬浮球、远控截图同步与 Win11 下拉/三态断开加固（`v7.6.8`）**：画质菜单新增 UU 风格 `1–200 Mbps` 自定义码率滑块（支持滚轮 `±5M` 与预设快捷档），打通 MF 硬件编码器/VBV `6 MiB`/Pacer `260M` 总预算/`12 MiB` RTX 缓存/`24 MiB` 解码队列；连后小浮窗前置即显并支持 `50 ms` 近边唤醒；默认开启系统与截图快捷键同步（`PrtScn`、`Win+Shift+S` 远端区域截图、`Win+L` 与 `Ctrl+Alt+End` → SAS）；被控断开后动作支持「回到桌面 / 自动锁屏 / 保持防窥锁屏」三态，并彻底隔离 Win10/Win11 下拉框滚轮穿透偏移。
 - **UU 风格极简界面、物理弹簧滑块、78 枚精准图标与六级字体规范（`v7.6.7`）**：新增 `SpringSmooth` 阻尼弹簧曲线与无硬边柔灰开关拨片、`SlidingTabStrip` 共享滑轨选项卡、`SettingRow` 联动缩放与平滑滚轮；重构 ClearType 无彩边绿点 `在线` 微标签与设备状态点；确立 `9pt–16.25pt` 六级清晰字阶与 `78` 枚全界面匹配矢量图标；设备目录合并去重并支持手动增删改名，点击 `• • • •` 即可生成配对码，并将「防窥与显示」归并至设置页。
 - **首次建连高可靠 & 端口自愈（`v7.6.6`）**：彻底隔离握手中途取消关闭 `TcpClient` 导致的 `.NET ObjectDisposedException`，冷启动等待内置 `tsnet` 就绪并后台预热 `BoBoCore.dll` 兼自动瞬态重试；全链路禁用子进程句柄继承，端口冲突时无缝切至 `49820..49829` 并在释放后 `TryPromoteToRequestedPort()` 自动升回 `49810`，支持 `POST /forward-target` 热更新零断线。
-- **跨显卡互通与 `2K @ 144 Hz`（最高 `200 Mbps`）硬件管线（`v7.6.4` – `v7.6.9`）**：**DXGI**（自动 GDI 回退）→ GPU D3D11 NV12 → **Media Foundation 硬件 `H.265` / `H.264`**（兼容 NVIDIA NVENC / AMD AMF / Intel QSV 及 Optimus 跨卡 LUID 上传环、动态 `30–144 Hz` 与最高 `200 Mbps` 联动画质、VBV 最大 `6 MiB`、`16×8` 裁切对齐与 `32 帧 / 24 MiB` 防重置解码队列）+ **WASAPI 48 kHz 立体声 / `AAC-LC 96 kbps`**。
+- **跨显卡互通与 `2K @ 144 Hz`（最高 `200 Mbps`）硬件管线（`v7.6.4` – `v7.6.10`）**：**DXGI**（自动 GDI 回退）→ GPU D3D11 NV12 → **Media Foundation 硬件 `H.265` / `H.264`**（兼容 NVIDIA NVENC / AMD AMF / Intel QSV 及 Optimus 跨卡 LUID 上传环、动态 `30–144 Hz` 与最高 `200 Mbps` 联动画质、VBV 最大 `6 MiB`、`16×8` 裁切对齐与 `32 帧 / 24 MiB` 防重置解码队列）+ **WASAPI 48 kHz 立体声 / `AAC-LC 96 kbps`**。
 - **弱网传输引擎、内置免装 Tailscale 与多路径 NAT 穿透**：统一 [**BoBo6.2**](protocol/BOBO6-SPEC.md) + **`AES-128-GCM` 加密 UDP** + **`1 ms` Wire-Budget-First Pacer** + **GCC 延迟梯度 ABR** + **动态 Tight-FEC (`G=2/3/5/8`) / 发送后 NACK**；内置纯 Go `BoBoTsNet`（`:49813` + `/udp-bridge`）、公网 IPv6、`NAT-PMP + UPnP IGD`、`BOP7` 无状态对称打洞与自建 VPS 双栈 [`bobo-relay`](tools/bobo-relay/README.md)。
 - **锁屏穿透、物理防窥守护与四端一致体验**：受保护 `Program Files\BoBoRemote\Service` **`SYSTEM`** 服务（16 实例零空窗双向管道 + 进程镜像鉴权）支持登录后 `Win+L` / UAC / `Ctrl+Alt+Del` 无感续连；STA `2 ms` 突发防窥幕布（`WDA_EXCLUDEFROMCAPTURE` + 物理键鼠锁）；最大 **2 GiB** SHA-256 加密传文件；Android 持久化 `v2+v3` 签名与加密备份迁移、macOS 原生 `ScreenCaptureKit` 及 iOS `ReplayKit`。
 
@@ -50,20 +54,20 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot-devices.png" alt="BoBo Remote v7.6.9 极简设备管理主界面" width="900" />
+  <img src="assets/screenshot-devices.png" alt="BoBo Remote v7.6.10 极简设备管理主界面" width="900" />
 </p>
 
 ---
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.6.9`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.6.10`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端常设会员付费墙 | 缺少防窥、文件传输或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2K @ 144 Hz（最高 200 Mbps）**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、2 GiB 文件传输全部开放 |
 | **安装模式与锁屏能力** | 默认常驻特权服务，含闭源驱动与商业推广 | 不处理 `Winlogon` / UAC 导致 `Win+L` 断控 | **绿跑/受保护服务双模**：绿色免装即开即用；管理员安装或手动提权将 **`BoBoRemoteService` (`SYSTEM`)** 部署至受保护 `Program Files\BoBoRemote\Service`，支持**登录后** `Win+L` 解锁、UAC 与 `Ctrl+Alt+Del` |
 | **弱网传输与音视频引擎** | 黑盒协议与中继限速 | 仅单一 TCP 或缺动态 FEC/NACK | **硬件 `H.265` + `AES-128-GCM` UDP + 无状态 `BOP7`/IPv6/UPnP 打洞 + `1 ms` 线速总预算 Pacer + 分路 RTT/丢包 ABR + Tight-FEC/`NACK` + `AAC-LC 96k`** |
-| **物理防窥与交互体验** | 假黑屏易被输入法弹窗、任务栏点击穿透；广告多 | 无物理隐私幕布或仅简单列表切换 | **`WDA_EXCLUDEFROMCAPTURE` + 2ms 突发防窥线程 + 实效确认回执 + 现场键鼠锁 + `v7.6.9` 全键锁灯同步/零抢焦滚轮/200M 滑块 & 断连可靠锁屏** |
+| **物理防窥与交互体验** | 假黑屏易被输入法弹窗、任务栏点击穿透；广告多 | 无物理隐私幕布或仅简单列表切换 | **`WDA_EXCLUDEFROMCAPTURE` + 2ms 突发防窥线程 + 实效确认回执 + 现场键鼠锁 + `v7.6.10` 首帧上屏门禁/断网保窗重连/真实码率回读 & 双向确认断开锁屏** |
 
 ---
 
@@ -93,7 +97,7 @@
 - **Windows (`BoBoCore.dll`)**：**DXGI Desktop Duplication**（自动 GDI 回退）→ GPU D3D11 NV12 → **Media Foundation 硬件 `H.265 (HEVC)` / `H.264` 编码**（全面打通 NVIDIA NVENC / AMD AMF / Intel QSV 及 Optimus 跨卡 LUID 上传环、`16×8` 裁切对齐与 `VPS/SPS/PPS` 强关键帧补全）→ **有界解码队列（`32 帧 / 24 MiB / 250 ms` + `MF_MT_MINIMUM_DISPLAY_APERTURE` 宏块裁切）+ D3D11 Flip-Model 渲染** → **WASAPI 48 kHz 立体声采集 + MF `AAC-LC 96 kbps` / IMA-ADPCM 编码**；支持 `30–144 Hz` 与 **`1–200 Mbps`** 自定义高码率联调。
 - **Android / macOS / iOS**：Android 主控 `MediaCodec` 零拷贝硬解 + 被控无 Root `MediaProjection` + `AccessibilityService` 触控注入；macOS 原生 `ScreenCaptureKit` 音视频 + `VideoToolbox` + `CGEventTap` + `⌘→Ctrl` 智能映射；iOS 支持前台低延迟主控与 `ReplayKit Broadcast Extension` 共享观屏。
 
-### 5. `v7.6.9` UU 风格极简界面、200M 滑块、全键滚轮零卡顿同步与三行 HUD
+### 5. `v7.6.10` UU 风格极简界面、200M 真实码率/出画可观测性与全键滚轮同步
 - **物理弹簧微交互、UU 在线规范与精准设计体系（[`UiTransition.cs`](src/UiTransition.cs) · [`RemoteTheme.cs`](src/RemoteTheme.cs) · [`MainForm.Pages.cs`](src/MainForm.Pages.cs)）**：按需 `120 Hz` 节拍器配备 `SpringSmooth` 二阶阻尼弹簧（无边框 `Theme.Switch` 按压拉伸回弹、共享滑块 `SlidingTabStrip`、`SettingRow` + `IconTile` 联动放大、`SlimScrollViewport` 局部重绘/高精度触控板直滚、`90°` 折叠箭头与点击水波纹）；ClearType 消除彩边的 `5px` 翠绿呼吸微标签 `● 在线` 与设备角标；`9pt–16.25pt` 六级排版体系 + `78` 枚全界面及菜单精准矢量图标；整合 `全部设备` 增删去重、点击直出配对码与设置内「防窥与显示」分页。
 - **超级屏 v2 与极简流控中心**：自动匹配主控视口长宽比并在退出后精确还原原分辨率；自由出框鼠标同步远端指针形态，锁定模式下轻敲 `Ctrl + Alt` 瞬间释鼠；支持四边贴边平滑伸缩悬浮球、控制中心弹出淡入与滑动菜单高亮胶囊、置顶透明度小窗、无跳变音量条及 **三行全链路管线 HUD**。
 
@@ -105,7 +109,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v7.6.9` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v7.6.10` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航与 iOS 观看 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（144 Hz / 200M + `6 MiB` VBV + 禁 IME/锁灯同步/顺滑滚轮 + 无锁 Helper 重建/`SendSAS`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + `1 ms` UDP Pacer + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -118,11 +122,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v7.6.9`）
+### 当前已落地架构（`BoBo6.2` · `v7.6.10`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.6.9)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.6.10)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]
@@ -153,8 +157,8 @@ flowchart LR
 ## 界面预览
 
 <p align="center">
-  <img src="assets/screenshot-privacy-display.png" alt="BoBo Remote v7.6.9 设置页防窥与显示配置" width="450" />
-  <img src="assets/screenshot-onboarding.png" alt="BoBo Remote v7.6.9 6 步双层 ClearType 新手引导" width="450" />
+  <img src="assets/screenshot-privacy-display.png" alt="BoBo Remote v7.6.10 设置页防窥与显示配置" width="450" />
+  <img src="assets/screenshot-onboarding.png" alt="BoBo Remote v7.6.10 6 步双层 ClearType 新手引导" width="450" />
 </p>
 
 <details>
@@ -222,13 +226,13 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**`v7.6.9` 已验证测试矩阵**：
+**`v7.6.10` 已验证测试矩阵**：
 - **本地 Windows 与纯 Go 全量回归**：
-  - 原生 `BoBoCore.dll` 自检 **`18/18`** 通过（含左右修饰键/IME `VK_PROCESSKEY` 恢复与全按键松开、锁灯无副作用校准、`200M`/高刷动态调码、`6 MiB` VBV/`MaxQP` 编码、`32 帧 / 24 MiB` 解码队列、`1920×1080` D3D11 NV12 上传、回退 PTS 单调防护、`16×8` 对齐、`Winlogon` 动态切桌线程重生与 `90 Hz` 管线，MSVC `/W4 /WX` 零警告）
-  - 纯 Go `native/bobo-tsnet` **`11/11`** 单测（含 `/forward-target` 热更新校验）+ `--self-test` 通过；纯 Go `tools/bobo-relay` **`6/6`** 单测通过（含活跃连接 `DrainTimeout` 限时退出测试）
-  - 托管核心 `BoBo远程.exe --self-test` 全量通过（涵盖 **UDP 6 槽组合键补全与去重**、**`MainForm` 滚轮防抢焦与防窥突发豁免**、**高精度触摸板滚轮直滚/断开预同步锁屏与默认回桌面策略**、**`200 Mbps` 全链路预算**、**UU `1–200M` 滑块**、**Win10/Win11 下拉滚轮隔离**、`78` 枚矢量图标、`SpringSmooth` 缓动及 `BoBo6.2`–`v7.6.9` 全部回归，零 `/warn:4` 警告）
-  - 安装器 `BoBoRemote-Setup-x64.exe --self-test`、`CurtainSmoke` 及 PowerShell BOM + AST 校验全数通过
-- **GitHub Actions 四端 CI / Release 流水线**：自动跑通 Windows x64（含 CI `--self-test` 失败日志直出）、Android（`testDebugUnitTest` + 固定密钥 `v2+v3` 签名校验 `assembleRelease`）、Apple `BoBoAppleCore` Swift XCTest 与 macOS DMG / iOS IPA 构建并发布 `SHA256SUMS.txt`。（注：上述为本地 AMD/软件模拟与 CI 自动化自检；NVIDIA RTX ↔ NVIDIA / NVIDIA ↔ AMD 真机跨卡串流、Windows 登录后锁屏/UAC/Helper 重启恢复及校园网/热点实网延时丢包仍需物理多卡双机实测验证。）
+  - 原生 `BoBoCore.dll` 自检 **`19/19`** 通过（含 WASAPI 退出静音策略、`44 B` 上屏统计 ABI、`640×360 BGRA` 解码帧直出截图、左右修饰键/IME `VK_PROCESSKEY` 恢复与全按键松开、锁灯无副作用校准、`200M`/实际码率回读、`6 MiB` VBV/`MaxQP` 编码、`32 帧 / 24 MiB` 解码队列、`1920×1080` D3D11 NV12 上传、回退 PTS 单调防护、`16×8` 对齐、`Winlogon` 动态切桌线程重生与 `90 Hz` 管线，MSVC `/W4 /WX` 零警告）
+  - 纯 Go `native/bobo-tsnet` **`11/11`** 单测（含 `--udp-forward-target` 与 `/forward-target?...&udpPort=` 端口隔离校验）+ `--self-test` 通过；纯 Go `tools/bobo-relay` **`6/6`** 单测通过（含活跃连接 `DrainTimeout` 限时退出测试）
+  - 托管核心 `BoBo远程.exe --self-test` 全量 **`195/195`** 通过（涵盖 **`SET_DISCONNECT_POLICY` 回执与取消令牌后 `DISCONNECT` 必达**、**非默认端口（含 IPv6）直达与重连锁身份防窜台**、**同名两机不误合并与`待验证`状态诚实化**、**`8 MiB` UDP 缓冲保真不回退**、**`上屏/解码` 双 FPS + `设定/生效/实测` 三元组 HUD + 画面停滞告警**、UDP 6 槽组合键补全与去重、`MainForm` 滚轮防抢焦、`200 Mbps` 全链路预算、UU `1–200M` 滑块、Win10/Win11 下拉滚轮隔离、`78` 枚矢量图标、`SpringSmooth` 缓动及 `BoBo6.2`–`v7.6.10` 全部回归，零 `/warn:4` 警告）
+  - 安装器 `BoBoRemote-Setup-x64.exe --self-test` 与 PowerShell BOM + AST 校验全数通过
+- **GitHub Actions 四端 CI / Release 流水线**：自动跑通 Windows x64（含 CI `--self-test` 失败日志直出）、Android（`testDebugUnitTest` + 固定密钥 `v2+v3` 签名校验 `assembleRelease`）、Apple `BoBoAppleCore` Swift XCTest 与 macOS DMG / iOS IPA 构建并发布 `SHA256SUMS.txt`。（注：上述为本地 AMD/软件模拟与 CI 自动化自检；同条件双 Windows 真机在局域网/手机热点/中转下的 P95 延迟与锁屏/声音实测对比仍待双端物理环境验证。）
 
 ---
 
@@ -303,7 +307,7 @@ BoBo-Remote/
 | **V7.3 (`v7.3.0` – `v7.3.2`)** | **全量 P1 + 商务简约重构、防窥 2ms Z序加固与 120 Hz 微交互动画**：① 标准 AEAD **`AES-128-GCM`**；② **GCC 拥塞控制**与动态 FEC；③ **全四端加密 `UDP+FEC/NACK`**；④ **`AAC-LC 96 kbps`** 音频；⑤ **商务简约分组白卡 UI**、`v7.3.1` **2 ms 防窥突发守卫**与 `v7.3.2` **按需 120 Hz 微交互动效引擎** | ✅ 已完成 |
 | **V7.4 (`v7.4.0`)** | **校园网/热点跨网直连与 2K @ 90 Hz 架构升级**：① 端到端硬件 **`H.265 (HEVC)`** 协商与平滑 H.264 回退；② 内置 `BoBoTsNet` **`:49811` UDP 监听 + `/udp-bridge`** 与 `1060 B` MTU 防分片；③ **IPv6 直连竞速 + 国内 RFC 5389 STUN / ICE-Lite 双向打洞**与路径自动升优；④ **`bobo-relay` UDP `:49811` 盲中转 + 内置 `:49812` STUN 服务**；⑤ 消除 TCP `depth>2 + 1500ms` 僵死并将跨网 ABR 全面开放至 **2K @ 90 Hz / 30 Mbps** | ✅ 已完成 |
 | **V7.5 (`v7.5.0`)** | **跨网低延迟直连穿透、全时抗缓冲膨胀与 90 Hz 解耦管线**：① **Capture+Encode 双线程解耦 + 4 槽 GPU NV12 环形池**与微秒 VBlank 节拍消除 `30 FPS` 半频阶梯；② 固定档位启用 **全时 GCC 抗缓冲膨胀上限模式（保 90 Hz）** + `4ms` 微突发步调；③ **OS 内核路由 IPv6/STUN + 对称 NAT 相邻端口扩展 + `1.4s` 持续打洞与无感升优** + `2–4 MiB` 本地/中继缓冲；④ **`36 帧 / 4 MiB` 高 RTT NACK 恢复与乱序宽限放宽** | ✅ 已完成 |
-| **V7.6 (`v7.6.0` – `v7.6.9`)** | **全键锁灯同步/零抢焦滚轮/断连锁屏加固 (`v7.6.9`) + 200M 自定义滑块 (`v7.6.8`) + 弹簧动效 (`v7.6.7`) + 极简重构/初连容错/高刷跨卡加固**：① **键盘同步、顺滑滚轮与断连锁屏闭环（`v7.6.9`）**：原生流窗禁本地 IME 劫持与 `VK_PROCESSKEY` 恢复、统一左右 `L/R` 修饰键、`Win+L` 抬起拦截、自动同步 `CapsLock`/`NumLock`/`ScrollLock`、UDP 6 槽组合键冗余与关键键双发、全键松开防卡死与顶栏点击即还焦；阻止后台主窗滚轮过滤器抢焦前景远控窗口、消除 `2 ms` 防窥/高频 `SyncInputDesktop` 阻塞并改 `SlimScrollViewport` 为仅重绘滚动条与高精度触控板直滚；修复点 `×`/Alt+F4 漏传锁屏标识并引入 `deferUntilDisconnect`/`clearDeferredLock`、`Shutdown(Send)` 及 `240 ms` 锁屏二次核验；② **体验、高码率与快捷键打通（`v7.6.8`）**：画质菜单新增 UU 风格 `1–200 Mbps` 自定义滑块并放开全链路编码/VBV/Pacer/重传与解码预算；连后悬浮工具球秒级前置弹出（`50 ms` 近边唤醒）；修复 `Win+Shift+S`、`PrtScn`、`Win+L` 与 `Ctrl+Alt+End` (SAS) 系统快捷键同步；「被控断开后动作」升级为「回到桌面 / 自动锁屏 / 保持防窥锁屏」三态并修复 Win11 下拉框滚轮穿透偏移；③ **视觉与动效精雕（`v7.6.7`）**：新增 `SpringSmooth` 物理弹簧滑块、共享滑轨 `SlidingTabStrip`、`SettingRow` 悬停联动、平滑滚轮与折叠箭头过渡；重构 ClearType 无彩边绿点 `在线` 微标签与设备在线角标；落地六级桌面字阶规范与 `78` 枚全界面精准矢量图标（含菜单项）；④ **极简界面与初连自愈（`v7.6.6`）**：重构设备目录与设置整合、点击生成配对码、禁用跨进程句柄继承与备用口释放自动升回 `:49810`、`BoBoTsNet` `/forward-target` 热切、冷启动跨网就绪等待、拦截 `ObjectDisposedException` 并支持初连瞬态自动重试；⑤ **高刷（`120/144 Hz`）超清/原画清晰度与防坍缩（`v7.6.5`）**：分辨率+帧率动态扩档（`80 Mbps` 增至 `200 Mbps`）、`6 MiB` VBV/`MaxQP`、`1 ms` UDP Pacer、发送后渐进重传缓存消融假 NACK、手动档防坍缩地板与 `32 帧/24 MiB` 解码队列；⑥ **NVIDIA ↔ AMD / Intel 跨显卡 & Optimus 双显卡适配**（NVENC `STREAM_CHANGE` 重协商、LUID GPU 上传环、单调 PTS、全 `VPS/SPS/PPS` 补全与 `1088/1472` 填充边裁切 + `IMFSample` 保活）；⑦ 修复单实例管道泄漏 + `16` 实例双监听零空窗 Helper/进程镜像鉴权 + DXGI 释放重连桌面工作线程穿透 `Winlogon` + `16×8` 编码对齐消除绿边；⑧ `%ProgramFiles%\BoBoRemote\Service` ACL 隔离、全 `256` 位 SHA-256/`LoadLibraryExW`、`authorized-peers.dpapi` 绑定证书密封、`BOP7` 无状态打洞、**Wire-Budget-First Pacing** 与 Android `v2+v3` 签名迁移 | ✅ 已完成 |
+| **V7.6 (`v7.6.0` – `v7.6.10`)** | **连接确定性与审查闭环 (`v7.6.10`) + 全键锁灯同步/零抢焦滚轮/断连锁屏加固 (`v7.6.9`) + 200M 滑块 (`v7.6.8`) + 弹簧动效 (`v7.6.7`) + 极简重构/初连容错/高刷跨卡加固**：① **连接闭环、真实出画与 `MFPlat` 并发加固（`v7.6.10`）**：修复关闭流窗取消令牌漏发 `DISCONNECT` 与 `BypassCancellation` 队列冲洗竞态，引入 `SET_DISCONNECT_POLICY` / `DISCONNECT_POLICY_STATE` 实时保存确认与 WASAPI `SetRestoreAudioOnStop`（含初始即时静音），被控端经 `SessionLock`/桌面不可达核验后方显示锁屏完成；全链路留存非默认 TCP 端口并分离 `BoBoTsNet` UDP 转发口（`--udp-forward-target`），授权存档/手动条目诚实标为 `待验证` 且按 `NodeId`/证书指纹/设备码严格合并并保留多端点；首帧 Swapchain 上屏门禁、分统计 `上屏/解码 FPS`、画面停滞告警、断网保窗锁身份重连、清除 `2/4 MiB` 缓冲覆盖并呈现 `设定/生效/实测` 三元组、D3D11 解码帧直出截图，及进程级 `MFStartup` + `ComPtr` 防并发崩溃；② **键盘同步、顺滑滚轮与断连锁屏闭环（`v7.6.9`）**：原生流窗禁本地 IME 劫持与 `VK_PROCESSKEY` 恢复、统一左右 `L/R` 修饰键、`Win+L` 抬起拦截、自动同步 `CapsLock`/`NumLock`/`ScrollLock`、UDP 6 槽组合键冗余与关键键双发、全键松开防卡死与顶栏点击即还焦；阻止后台主窗滚轮过滤器抢焦前景远控窗口、消除 `2 ms` 防窥/高频 `SyncInputDesktop` 阻塞并改 `SlimScrollViewport` 为仅重绘滚动条与高精度触控板直滚；修复点 `×`/Alt+F4 漏传锁屏标识并引入 `deferUntilDisconnect`/`clearDeferredLock`、`Shutdown(Send)` 及 `240 ms` 锁屏二次核验；③ **体验、高码率与快捷键打通（`v7.6.8`）**：画质菜单新增 UU 风格 `1–200 Mbps` 自定义滑块并放开全链路编码/VBV/Pacer/重传与解码预算；连后悬浮工具球秒级前置弹出（`50 ms` 近边唤醒）；修复 `Win+Shift+S`、`PrtScn`、`Win+L` 与 `Ctrl+Alt+End` (SAS) 系统快捷键同步；「被控断开后动作」升级为「回到桌面 / 自动锁屏 / 保持防窥锁屏」三态并修复 Win11 下拉框滚轮穿透偏移；④ **视觉与动效精雕（`v7.6.7`）**：新增 `SpringSmooth` 物理弹簧滑块、共享滑轨 `SlidingTabStrip`、`SettingRow` 悬停联动、平滑滚轮与折叠箭头过渡；重构 ClearType 无彩边绿点 `在线` 微标签与设备在线角标；落地六级桌面字阶规范与 `78` 枚全界面精准矢量图标（含菜单项）；⑤ **极简界面与初连自愈（`v7.6.6`）**：重构设备目录与设置整合、点击生成配对码、禁用跨进程句柄继承与备用口释放自动升回 `:49810`、`BoBoTsNet` `/forward-target` 热切、冷启动跨网就绪等待、拦截 `ObjectDisposedException` 并支持初连瞬态自动重试；⑥ **高刷（`120/144 Hz`）超清/原画清晰度与防坍缩（`v7.6.5`）**：分辨率+帧率动态扩档（`80 Mbps` 增至 `200 Mbps`）、`6 MiB` VBV/`MaxQP`、`1 ms` UDP Pacer、发送后渐进重传缓存消融假 NACK、手动档防坍缩地板与 `32 帧/24 MiB` 解码队列；⑦ **NVIDIA ↔ AMD / Intel 跨显卡 & Optimus 双显卡适配**（NVENC `STREAM_CHANGE` 重协商、LUID GPU 上传环、单调 PTS、全 `VPS/SPS/PPS` 补全与 `1088/1472` 填充边裁切 + `IMFSample` 保活）；⑧ 修复单实例管道泄漏 + `16` 实例双监听零空窗 Helper/进程镜像鉴权 + DXGI 释放重连桌面工作线程穿透 `Winlogon` + `16×8` 编码对齐消除绿边；⑨ `%ProgramFiles%\BoBoRemote\Service` ACL 隔离、全 `256` 位 SHA-256/`LoadLibraryExW`、`authorized-peers.dpapi` 绑定证书密封、`BOP7` 无状态打洞、**Wire-Budget-First Pacing** 与 Android `v2+v3` 签名迁移 | ✅ 已完成 |
 | **V8 / P2** | `AV1` / `H.264 4:4:4` 编码协商（代码/设计极致锐度）、HDR 与高刷新率多屏增强、Android/Apple 原生 HEVC 硬编互通、TURN/TCP 443 穿透、社区公益中继与 Linux 客户端探索 | 🚧 规划 / 演进中 |
 
 ---

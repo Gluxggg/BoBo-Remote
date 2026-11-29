@@ -1174,6 +1174,8 @@ namespace DualRemote
         private const byte OpApplySuperDisplay = 13;
         private const byte OpRestoreSuperDisplay = 14;
         private const byte OpEnumerateMonitors = 15;
+        private const byte OpSetRestoreAudioOnStop = 16;
+        private const byte OpGetActualBitrate = 17;
 
         private const byte OpVideoFrame = 100;
         private const byte OpAudioFrame = 101;
@@ -1182,6 +1184,7 @@ namespace DualRemote
         private const byte OpPong = 105;
         private const byte OpSuperDisplayReply = 106;
         private const byte OpMonitorsReply = 107;
+        private const byte OpBitrateReply = 108;
 
         private static bool WritePipeMessage(Stream stream, object writeLock, byte op, byte[] payload)
         {
@@ -1599,6 +1602,18 @@ namespace DualRemote
                         else if (op == OpSetMuteHost && payload != null && payload.Length >= 1)
                         {
                             lock (hostGate) { if (activeHostHandle != null) activeHostHandle.SetMuteHost(payload[0] != 0); }
+                        }
+                        else if (op == OpSetRestoreAudioOnStop && payload != null && payload.Length >= 1)
+                        {
+                            lock (hostGate) { if (activeHostHandle != null) activeHostHandle.SetRestoreAudioOnStop(payload[0] != 0); }
+                        }
+                        else if (op == OpGetActualBitrate)
+                        {
+                            int actualKbps = 0;
+                            lock (hostGate) { if (activeHostHandle != null) actualKbps = activeHostHandle.ActualBitrateKbps; }
+                            byte[] brep = new byte[4];
+                            WriteInt32LE(brep, 0, actualKbps);
+                            WritePipeMessage(pipe, writeLock, OpBitrateReply, brep);
                         }
                         else if (op == OpInjectInput && payload != null && payload.Length >= 10)
                         {
@@ -2166,6 +2181,19 @@ namespace DualRemote
                 WritePipeMessage(pipe, writeLock, OpSetMuteHost, new byte[] { mute ? (byte)1 : (byte)0 });
             }
 
+            internal void SetRestoreAudioOnStop(bool restore)
+            {
+                WritePipeMessage(pipe, writeLock, OpSetRestoreAudioOnStop, new byte[] { restore ? (byte)1 : (byte)0 });
+            }
+
+            internal int GetActualBitrateKbps()
+            {
+                byte[] rep = SendRpc(OpGetActualBitrate, null, OpBitrateReply, 800);
+                if (rep != null && rep.Length >= 4)
+                    return ReadInt32LE(rep, 0);
+                return 0;
+            }
+
             internal void InjectInput(int monitorIndex, BoBoInputPacket pkt)
             {
                 byte[] req = new byte[10];
@@ -2308,7 +2336,7 @@ namespace DualRemote
                                 try { cb(audio, sr, ch, samples); } catch { }
                             }
                         }
-                        else if (op == OpCreateReply || op == OpAck || op == OpPong || op == OpSuperDisplayReply || op == OpMonitorsReply)
+                        else if (op == OpCreateReply || op == OpAck || op == OpPong || op == OpSuperDisplayReply || op == OpMonitorsReply || op == OpBitrateReply)
                         {
                             lock (rpcStateLock)
                             {
@@ -2387,6 +2415,7 @@ namespace DualRemote
             private int cfgFps;
             private int cfgBitrateKbps;
             private bool cfgMuteHost;
+            private bool cfgRestoreAudioOnStop = true;
             private bool cfgCompositeCursor;
             private bool cfgPreferAac;
             private bool cfgPreferHevc;
@@ -2532,7 +2561,7 @@ namespace DualRemote
                     for (int attempt = 0; attempt < delays.Length && !disposed; attempt++)
                     {
                         int mon, w, h, fps, bps;
-                        bool mute, comp, pAac, pHevc;
+                        bool mute, restoreAudio, comp, pAac, pHevc;
                         Action<byte[], bool, int, int, uint> cbV;
                         Action<byte[], int, int, int> cbA;
                         lock (gate)
@@ -2544,6 +2573,7 @@ namespace DualRemote
                             fps = cfgFps;
                             bps = cfgBitrateKbps;
                             mute = cfgMuteHost;
+                            restoreAudio = cfgRestoreAudioOnStop;
                             comp = cfgCompositeCursor;
                             pAac = cfgPreferAac;
                             pHevc = cfgPreferHevc;
@@ -2559,6 +2589,7 @@ namespace DualRemote
                                 mon, w, h, fps, bps, mute, comp, pAac, pHevc,
                                 cbV, cbA, out helperErr))
                             {
+                                try { nextClient.SetRestoreAudioOnStop(restoreAudio); } catch { }
                                 bool attached = false;
                                 lock (gate)
                                 {
@@ -2674,6 +2705,7 @@ namespace DualRemote
                     cfgFps = fps;
                     cfgBitrateKbps = bitrateKbps;
                     cfgMuteHost = muteHostSpeakers;
+                    cfgRestoreAudioOnStop = true;
                     cfgCompositeCursor = compositeCursor;
                     cfgPreferAac = preferAacAudio;
                     cfgPreferHevc = preferHevcVideo;
@@ -2849,6 +2881,32 @@ namespace DualRemote
                 {
                     BoBoCoreInterop.BoBoHostNativeHandle lh = localHandle;
                     if (lh != null) lh.SetMuteHost(mute);
+                }
+            }
+
+            internal void SetRestoreAudioOnStop(bool restore)
+            {
+                if (disposed) return;
+                lock (gate) { cfgRestoreAudioOnStop = restore; }
+                DesktopHelperClient hc = helperClient;
+                if (hc != null && hc.IsConnected) hc.SetRestoreAudioOnStop(restore);
+                else
+                {
+                    BoBoCoreInterop.BoBoHostNativeHandle lh = localHandle;
+                    if (lh != null) lh.SetRestoreAudioOnStop(restore);
+                }
+            }
+
+            internal int ActualBitrateKbps
+            {
+                get
+                {
+                    if (disposed) return 0;
+                    DesktopHelperClient hc = helperClient;
+                    if (hc != null && hc.IsConnected) return hc.GetActualBitrateKbps();
+                    BoBoCoreInterop.BoBoHostNativeHandle lh = localHandle;
+                    if (lh != null) return lh.ActualBitrateKbps;
+                    return 0;
                 }
             }
 

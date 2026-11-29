@@ -44,7 +44,7 @@ static constexpr int32_t kMaxHostBitrateKbps = 200000;
 struct BoBoHostSession {
     struct StagedCaptureFrame {
         bool pending = false;
-        ID3D11Texture2D* gpuTex = nullptr;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> gpuTex;
         int gpuSlot = -1;
         std::vector<uint8_t> cpuNv12;
         uint32_t width = 0;
@@ -56,7 +56,7 @@ struct BoBoHostSession {
         int32_t bitrateKbps = 14000;
         int32_t fps = 60;
         int32_t monitorIndex = 0;
-        ID3D11Device* zeroCopyDev = nullptr;
+        Microsoft::WRL::ComPtr<ID3D11Device> zeroCopyDev;
     };
 
     std::atomic<bool> running{ false };
@@ -66,6 +66,7 @@ struct BoBoHostSession {
     std::atomic<int32_t> liveBitratePending{ 0 };
     std::atomic<int32_t> liveFpsTarget{ 60 };
     std::atomic<int32_t> activeVideoCodec{ kVideoCodecH264 };
+    std::atomic<int32_t> actualEncoderBitrateKbps{ 0 };
     std::atomic<bool> encoderAllowZeroCopy{ true };
     std::atomic<bool> encoderResetRequested{ false };
     std::atomic<int64_t> sentFrameCount{ 0 };
@@ -150,7 +151,8 @@ struct BoBoHostSession {
 
                 if (encodePauseRequested) {
                     staged.pending = false;
-                    staged.gpuTex = nullptr;
+                    staged.gpuTex.Reset();
+                    staged.zeroCopyDev.Reset();
                     staged.gpuSlot = -1;
                     stagedGpuSlot = -1;
                     lk.unlock();
@@ -178,7 +180,8 @@ struct BoBoHostSession {
 
                 work = std::move(staged);
                 staged.pending = false;
-                staged.gpuTex = nullptr;
+                staged.gpuTex.Reset();
+                staged.zeroCopyDev.Reset();
                 staged.gpuSlot = -1;
                 stagedGpuSlot = -1;
                 encodingGpuSlot = work.gpuSlot;
@@ -211,7 +214,7 @@ struct BoBoHostSession {
                 encoder.Close();
                 encOpen = false;
                 std::string encOpenErr;
-                ID3D11Device* zcDev = (!work.compositeCursor) ? work.zeroCopyDev : nullptr;
+                ID3D11Device* zcDev = (!work.compositeCursor) ? work.zeroCopyDev.Get() : nullptr;
                 int32_t clampedReqBps = (work.bitrateKbps >= 500 && work.bitrateKbps <= kMaxHostBitrateKbps) ? work.bitrateKbps : 14000;
                 if (encoder.Open(work.width, work.height,
                                  reqEncFps,
@@ -229,6 +232,7 @@ struct BoBoHostSession {
                     vfrBoost = 1.0;
                     consecutiveEncodeFailures = 0;
                     activeVideoCodec.store(encoder.IsHevc() ? kVideoCodecHevc : kVideoCodecH264, std::memory_order_release);
+                    actualEncoderBitrateKbps.store(static_cast<int32_t>(encoder.BitrateKbps()), std::memory_order_release);
                     encoderAllowZeroCopy.store(encoder.IsD3D11ZeroCopy(), std::memory_order_release);
                     keyframePending.store(true, std::memory_order_release);
                     work.forceKey = true;
@@ -245,6 +249,7 @@ struct BoBoHostSession {
                 if (effBps < 500) effBps = 500;
                 if (baseBps != encBps || std::abs(effBps - appliedMftBps) >= std::max(200, appliedMftBps / 12)) {
                     encoder.UpdateBitrateLive(static_cast<uint32_t>(effBps));
+                    actualEncoderBitrateKbps.store(static_cast<int32_t>(encoder.BitrateKbps()), std::memory_order_release);
                     encBps = baseBps;
                     appliedMftBps = effBps;
                 }
@@ -263,7 +268,7 @@ struct BoBoHostSession {
             std::string encErr;
             h264Buf.clear();
             bool encOk = useGpuThisFrame
-                ? encoder.EncodeD3D11Texture(work.gpuTex, work.sampleTimeHns, work.forceKey, h264Buf, isKey, encErr)
+                ? encoder.EncodeD3D11Texture(work.gpuTex.Get(), work.sampleTimeHns, work.forceKey, h264Buf, isKey, encErr)
                 : encoder.EncodeNv12(work.cpuNv12.data(), work.cpuNv12.size(), work.sampleTimeHns, work.forceKey, h264Buf, isKey, encErr);
 
             {
@@ -653,6 +658,7 @@ struct BoBoHostSession {
 
 static_assert(sizeof(BoBoClientStats) == 96, "BoBoClientStats ABI size mismatch");
 static_assert(sizeof(BoBoClientStatsEx) == 148, "BoBoClientStatsEx ABI size mismatch");
+static_assert(sizeof(BoBoClientPresentationStats) == 44, "BoBoClientPresentationStats ABI size mismatch");
 
 struct QueuedH264Frame {
     std::vector<uint8_t> data;
@@ -880,7 +886,8 @@ struct BoBoClientSession {
     BoBoClientHotkeyCallback onHotkey = nullptr;
     void* userCtx = nullptr;
 
-    uint64_t framesWindow = 0;
+    uint64_t presentedFramesWindow = 0;
+    uint64_t decodedFramesWindow = 0;
     double decodeMsAccum = 0.0;
     double renderMsAccum = 0.0;
     double queueWaitMsAccum = 0.0;
@@ -888,12 +895,17 @@ struct BoBoClientSession {
     uint64_t timingSamples = 0;
     std::chrono::steady_clock::time_point lastStatsWindow = std::chrono::steady_clock::now();
     double measuredFps = 0.0;
+    double measuredDecodedFps = 0.0;
     double avgDecodeMs = 0.0;
     double avgRenderMs = 0.0;
     double avgQueueWaitMs = 0.0;
     double recentMaxQueueWaitMs = 0.0;
     uint32_t statsVideoW = 1920;
     uint32_t statsVideoH = 1080;
+    std::atomic<uint64_t> totalPresentedFrames{ 0 };
+    std::atomic<uint64_t> totalDecodedFrames{ 0 };
+    std::atomic<uint64_t> lastPresentedTickMs{ 0 };
+    std::atomic<bool> firstFramePresented{ false };
     std::string statsDecoderName;
 
     void RunDecodeLoop();
@@ -2061,15 +2073,27 @@ void BoBoClientSession::RunDecodeLoop() {
         latestFrame = DecodedFrame{};
 
         if (presented > 0 || pulledCount > 0) {
-            bool wasReceived = videoReceived.exchange(true);
-            if (!wasReceived && viewportHwnd && IsWindow(viewportHwnd)) {
-                PostMessageW(viewportHwnd, kMsgRefreshCursor, 0, 0);
+            if (pulledCount > 0) {
+                totalDecodedFrames.fetch_add(static_cast<uint64_t>(pulledCount), std::memory_order_release);
+            }
+            if (presented > 0) {
+                totalPresentedFrames.fetch_add(static_cast<uint64_t>(presented), std::memory_order_release);
+                lastPresentedTickMs.store(GetTickCount64(), std::memory_order_release);
+                bool wasFirst = !firstFramePresented.exchange(true, std::memory_order_acq_rel);
+                bool wasReceived = videoReceived.exchange(true);
+                if (!wasReceived && viewportHwnd && IsWindow(viewportHwnd)) {
+                    PostMessageW(viewportHwnd, kMsgRefreshCursor, 0, 0);
+                }
+                if (wasFirst) {
+                    EmitHotkey(this, 12, 0);
+                }
             }
             auto t1 = std::chrono::steady_clock::now();
             double totalMs = std::chrono::duration<double, std::milli>(t1 - t0).count();
             double decMs = totalMs > renMs ? (totalMs - renMs) : 0.0;
             std::lock_guard<std::mutex> slk(statsMutex);
-            framesWindow += static_cast<uint64_t>(presented > 0 ? presented : pulledCount);
+            presentedFramesWindow += static_cast<uint64_t>(presented);
+            decodedFramesWindow += static_cast<uint64_t>(pulledCount);
             decodeMsAccum += decMs;
             renderMsAccum += renMs;
             queueWaitMsAccum += qWaitMs;
@@ -2582,6 +2606,52 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
               "modResolve=" + std::to_string(modResolveOk ? 1 : 0));
     }
 
+    // 12. WASAPI restore policy flag, presentation stats ABI, encoder bitrate readback & decoded-frame BGRA snapshot
+    {
+        WasapiLoopbackCapturer capPolicy;
+        bool defRestore = capPolicy.RestoreMuteOnStop();
+        capPolicy.SetRestoreMuteOnStop(false);
+        bool clearRestore = !capPolicy.RestoreMuteOnStop();
+        capPolicy.SetRestoreMuteOnStop(true);
+        bool setRestore = capPolicy.RestoreMuteOnStop();
+
+        bool snapOk = true;
+        std::string snapDetail = "headless-skip";
+        if (d3dOk && !nv12.empty()) {
+            WNDCLASSEXW wc = {};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = DefWindowProcW;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.lpszClassName = L"BoBoSelfTestHiddenRender";
+            RegisterClassExW(&wc);
+            HWND tmpHwnd = CreateWindowExW(
+                0, L"BoBoSelfTestHiddenRender", L"", WS_POPUP,
+                0, 0, 640, 360, nullptr, nullptr, wc.hInstance, nullptr);
+            if (tmpHwnd) {
+                D3D11Renderer snapRen;
+                std::string rErr;
+                if (snapRen.InitializeDevice(true, rErr) && snapRen.AttachToHwnd(tmpHwnd, 640, 360, rErr)) {
+                    if (snapRen.PresentNv12CpuBuffer(nv12.data(), 640, 360, 640, rErr)) {
+                        std::vector<uint8_t> bgra;
+                        uint32_t outW = 0, outH = 0;
+                        snapOk = snapRen.CaptureLastFrameBgra(bgra, outW, outH, rErr) &&
+                                 outW == 640 && outH == 360 && bgra.size() == 640u * 360u * 4u &&
+                                 bgra[3] == 0xFFu;
+                        snapDetail = snapOk ? "640x360-BGRA" : rErr;
+                    } else {
+                        snapOk = false;
+                        snapDetail = rErr;
+                    }
+                }
+                DestroyWindow(tmpHwnd);
+            }
+        }
+        check("WASAPI restore policy toggle, presentation stats ABI(44B) & decoded-frame snapshot",
+              defRestore && clearRestore && setRestore && sizeof(BoBoClientPresentationStats) == 44 && snapOk,
+              "restore=" + std::to_string(defRestore ? 1 : 0) + "/" + std::to_string(clearRestore ? 1 : 0) +
+                  " snap=" + snapDetail);
+    }
+
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";
 
     std::string finalReport = log.str();
@@ -2805,6 +2875,20 @@ BOBO_API void __stdcall BoBoHost_RequestKeyframe(void* handle) {
 BOBO_API void __stdcall BoBoHost_SetMuteHost(void* handle, int32_t mute) {
     auto* session = static_cast<BoBoHostSession*>(handle);
     if (session) session->audioCap.SetMuteSpeakers(mute != 0);
+}
+
+BOBO_API void __stdcall BoBoHost_SetRestoreAudioOnStop(void* handle, int32_t restore) {
+    auto* session = static_cast<BoBoHostSession*>(handle);
+    if (session) session->audioCap.SetRestoreMuteOnStop(restore != 0);
+}
+
+BOBO_API int32_t __stdcall BoBoHost_GetActualBitrateKbps(void* handle) {
+    auto* session = static_cast<BoBoHostSession*>(handle);
+    if (!session) return 0;
+    int32_t actual = session->actualEncoderBitrateKbps.load(std::memory_order_acquire);
+    if (actual > 0) return actual;
+    std::lock_guard<std::mutex> lk(session->cfgMutex);
+    return session->bitrateKbps;
 }
 
 BOBO_API void __stdcall BoBoHost_Destroy(void* handle) {
@@ -3664,14 +3748,16 @@ static void PopulateClientStats(BoBoClientSession* st, BoBoClientStats* outBase,
         std::lock_guard<std::mutex> slk(st->statsMutex);
         double elapsed = std::chrono::duration<double>(now - st->lastStatsWindow).count();
         if (elapsed >= 0.35) {
-            st->measuredFps = static_cast<double>(st->framesWindow) / elapsed;
+            st->measuredFps = static_cast<double>(st->presentedFramesWindow) / elapsed;
+            st->measuredDecodedFps = static_cast<double>(st->decodedFramesWindow) / elapsed;
             if (st->timingSamples > 0) {
                 st->avgDecodeMs = st->decodeMsAccum / static_cast<double>(st->timingSamples);
                 st->avgRenderMs = st->renderMsAccum / static_cast<double>(st->timingSamples);
                 st->avgQueueWaitMs = st->queueWaitMsAccum / static_cast<double>(st->timingSamples);
                 st->recentMaxQueueWaitMs = st->maxQueueWaitWindowMs;
             }
-            st->framesWindow = 0;
+            st->presentedFramesWindow = 0;
+            st->decodedFramesWindow = 0;
             st->decodeMsAccum = 0.0;
             st->renderMsAccum = 0.0;
             st->queueWaitMsAccum = 0.0;
@@ -3712,6 +3798,76 @@ BOBO_API void __stdcall BoBoClient_GetStats(void* handle, BoBoClientStats* outSt
 
 BOBO_API void __stdcall BoBoClient_GetStatsEx(void* handle, BoBoClientStatsEx* outStats) {
     PopulateClientStats(static_cast<BoBoClientSession*>(handle), nullptr, outStats);
+}
+
+BOBO_API void __stdcall BoBoClient_GetPresentationStats(void* handle, BoBoClientPresentationStats* outStats) {
+    if (!outStats) return;
+    std::memset(outStats, 0, sizeof(*outStats));
+    auto* st = static_cast<BoBoClientSession*>(handle);
+    if (!st) return;
+
+    {
+        auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> slk(st->statsMutex);
+        double elapsed = std::chrono::duration<double>(now - st->lastStatsWindow).count();
+        if (elapsed >= 0.35) {
+            st->measuredFps = static_cast<double>(st->presentedFramesWindow) / elapsed;
+            st->measuredDecodedFps = static_cast<double>(st->decodedFramesWindow) / elapsed;
+            if (st->timingSamples > 0) {
+                st->avgDecodeMs = st->decodeMsAccum / static_cast<double>(st->timingSamples);
+                st->avgRenderMs = st->renderMsAccum / static_cast<double>(st->timingSamples);
+                st->avgQueueWaitMs = st->queueWaitMsAccum / static_cast<double>(st->timingSamples);
+                st->recentMaxQueueWaitMs = st->maxQueueWaitWindowMs;
+            }
+            st->presentedFramesWindow = 0;
+            st->decodedFramesWindow = 0;
+            st->decodeMsAccum = 0.0;
+            st->renderMsAccum = 0.0;
+            st->queueWaitMsAccum = 0.0;
+            st->maxQueueWaitWindowMs = 0.0;
+            st->timingSamples = 0;
+            st->lastStatsWindow = now;
+        }
+        outStats->presentedFps = st->measuredFps;
+        outStats->decodedFps = st->measuredDecodedFps;
+    }
+    outStats->totalPresentedFrames = st->totalPresentedFrames.load(std::memory_order_acquire);
+    outStats->totalDecodedFrames = st->totalDecodedFrames.load(std::memory_order_acquire);
+    outStats->lastPresentedTickMs = st->lastPresentedTickMs.load(std::memory_order_acquire);
+    outStats->hasPresentedFrame = st->firstFramePresented.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+BOBO_API int32_t __stdcall BoBoClient_CaptureFrameBgra(
+    void* handle, uint8_t* outBuf, int32_t bufBytes, int32_t* outWidth, int32_t* outHeight) {
+    if (outWidth) *outWidth = 0;
+    if (outHeight) *outHeight = 0;
+    auto* st = static_cast<BoBoClientSession*>(handle);
+    if (!st) return 0;
+
+    uint32_t lastW = 0, lastH = 0;
+    if (!st->renderer.GetLastFrameSize(lastW, lastH)) {
+        return 0;
+    }
+    if (outWidth) *outWidth = static_cast<int32_t>(lastW);
+    if (outHeight) *outHeight = static_cast<int32_t>(lastH);
+    uint64_t estBytes = static_cast<uint64_t>(lastW) * static_cast<uint64_t>(lastH) * 4ULL;
+    if (!outBuf || bufBytes <= 0 || static_cast<uint64_t>(bufBytes) < estBytes) {
+        return -1;
+    }
+
+    std::vector<uint8_t> bgra;
+    uint32_t w = 0, h = 0;
+    std::string err;
+    if (!st->renderer.CaptureLastFrameBgra(bgra, w, h, err) || w == 0 || h == 0 || bgra.empty()) {
+        return 0;
+    }
+    if (outWidth) *outWidth = static_cast<int32_t>(w);
+    if (outHeight) *outHeight = static_cast<int32_t>(h);
+    if (bgra.size() > static_cast<size_t>(bufBytes)) {
+        return -1;
+    }
+    std::memcpy(outBuf, bgra.data(), bgra.size());
+    return 1;
 }
 
 BOBO_API void __stdcall BoBoClient_Destroy(void* handle) {

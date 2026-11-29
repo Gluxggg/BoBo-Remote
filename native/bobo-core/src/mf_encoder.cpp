@@ -119,6 +119,15 @@ private:
     std::shared_ptr<AsyncMftEventState> state_;
 };
 
+HRESULT EnsureEncoderMfStartupOnce() {
+    static std::once_flag mfInitOnce;
+    static HRESULT mfInitHr = E_FAIL;
+    std::call_once(mfInitOnce, []() {
+        mfInitHr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    });
+    return mfInitHr;
+}
+
 } // namespace
 
 static std::string WideToUtf8Enc(const wchar_t* wstr) {
@@ -289,10 +298,7 @@ void MfH264Encoder::ResetMediaObjects() {
 
 void MfH264Encoder::Close() {
     ResetMediaObjects();
-    if (mfStarted_) {
-        MFShutdown();
-        mfStarted_ = false;
-    }
+    mfStarted_ = false;
 }
 
 bool MfH264Encoder::Open(uint32_t width, uint32_t height, uint32_t fps, uint32_t bitrateKbps,
@@ -300,7 +306,7 @@ bool MfH264Encoder::Open(uint32_t width, uint32_t height, uint32_t fps, uint32_t
                          bool preferHevc, bool allowH264Fallback) {
     Close();
 
-    HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    HRESULT hr = EnsureEncoderMfStartupOnce();
     if (FAILED(hr)) {
         outError = FormatEncHr("MFStartup failed", hr);
         return false;
@@ -438,7 +444,7 @@ bool MfH264Encoder::Open(uint32_t width, uint32_t height, uint32_t fps, uint32_t
 
 static bool ProbeMfHevcEncodeSupportUncached() {
     HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    HRESULT hrMf = MFStartup(MF_VERSION, MFSTARTUP_LITE);
+    HRESULT hrMf = EnsureEncoderMfStartupOnce();
     if (FAILED(hrMf)) {
         if (SUCCEEDED(hrCo)) CoUninitialize();
         return false;
@@ -461,7 +467,6 @@ static bool ProbeMfHevcEncodeSupportUncached() {
         CoTaskMemFree(acts);
     }
     if (FAILED(ehr) || count == 0) {
-        MFShutdown();
         if (SUCCEEDED(hrCo)) CoUninitialize();
         return false;
     }
@@ -493,7 +498,6 @@ static bool ProbeMfHevcEncodeSupportUncached() {
         }
     }
 
-    MFShutdown();
     if (SUCCEEDED(hrCo)) CoUninitialize();
     return supported;
 }
@@ -507,15 +511,46 @@ bool IsMfHevcEncodeSupported() {
     return supported;
 }
 
+static uint32_t TryReadBackMeanBitrateKbps(ICodecAPI* api, uint32_t fallbackKbps) {
+    if (!api) return fallbackKbps;
+    VARIANT rb = {};
+    VariantInit(&rb);
+    uint32_t outKbps = fallbackKbps;
+    if (SUCCEEDED(api->GetValue(&CODECAPI_AVEncCommonMeanBitRate, &rb))) {
+        uint64_t rawBps = 0;
+        if (rb.vt == VT_UI4) rawBps = static_cast<uint64_t>(rb.ulVal);
+        else if (rb.vt == VT_I4 && rb.lVal > 0) rawBps = static_cast<uint64_t>(rb.lVal);
+        else if (rb.vt == VT_UI8) rawBps = rb.ullVal;
+        uint32_t kbps = static_cast<uint32_t>(rawBps / 1000ULL);
+        if (kbps >= 500u && kbps <= 200000u) {
+            outKbps = kbps;
+        }
+    }
+    VariantClear(&rb);
+    return outKbps;
+}
+
 void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrateKbps) {
     if (!api) return;
+    if (bitrateKbps < 500u) bitrateKbps = 500u;
+    if (bitrateKbps > 200000u) bitrateKbps = 200000u;
     VARIANT v = {};
 
     uint64_t meanBps = static_cast<uint64_t>(bitrateKbps) * 1000ULL;
-    if (meanBps > 200000000ULL) meanBps = 200000000ULL;
     v.vt = VT_UI4;
     v.ulVal = static_cast<ULONG>(meanBps);
-    api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+    HRESULT hrMean = api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+    if (FAILED(hrMean) && bitrateKbps > 80000u) {
+        const uint32_t fallbacks[] = { 150000u, 100000u, 80000u };
+        for (uint32_t fb : fallbacks) {
+            if (bitrateKbps <= fb) continue;
+            bitrateKbps = fb;
+            meanBps = static_cast<uint64_t>(fb) * 1000ULL;
+            v.ulVal = static_cast<ULONG>(meanBps);
+            hrMean = api->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
+            if (SUCCEEDED(hrMean)) break;
+        }
+    }
 
     if (useVbr_) {
         uint64_t maxBps = (meanBps * 120ULL) / 100ULL;
@@ -536,6 +571,8 @@ void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrate
     // Best-effort MaxQP ceiling prevents severe desktop text/UI blur during brief motion spikes.
     v.ulVal = (bitrateKbps >= 60000) ? 32u : ((bitrateKbps >= 20000) ? 36u : ((bitrateKbps >= 12000) ? 39u : 44u));
     api->SetValue(&CODECAPI_AVEncVideoMaxQP, &v);
+
+    bitrateKbps_ = TryReadBackMeanBitrateKbps(api, bitrateKbps);
 }
 
 void MfH264Encoder::ApplyCodecApiLowLatency(ICodecAPI* api, uint32_t fps, uint32_t bitrateKbps) {
@@ -891,7 +928,9 @@ bool MfH264Encoder::ConfigureTransform(IMFTransform* mft, bool isAsync, bool hev
 
     // Re-apply ICodecAPI AFTER SetInputType because some GPU MFTs reset rate control / low-latency on type negotiation
     if (codecApi_) {
-        ApplyCodecApiLowLatency(codecApi_.Get(), fps, bitrateKbps);
+        ApplyCodecApiLowLatency(codecApi_.Get(), fps, safeKbps);
+    } else {
+        bitrateKbps_ = safeKbps;
     }
 
     MFT_OUTPUT_STREAM_INFO osi = {};

@@ -26,6 +26,7 @@ bool WasapiLoopbackCapturer::Start(bool muteSpeakers, bool preferAac, BoBoAudioF
     Stop();
     callback_ = cb;
     userCtx_ = userCtx;
+    restoreMuteOnStop_.store(true, std::memory_order_release);
     desiredMute_.store(muteSpeakers);
     preferAac_.store(preferAac, std::memory_order_release);
     activeCodec_.store(kAudioCodecAdpcm, std::memory_order_release);
@@ -38,6 +39,9 @@ bool WasapiLoopbackCapturer::Start(bool muteSpeakers, bool preferAac, BoBoAudioF
 
     std::unique_lock<std::mutex> lk(startMutex_);
     startCv_.wait_for(lk, std::chrono::milliseconds(150), [this]() { return startReady_; });
+    if (muteSpeakers) {
+        ApplySpeakerMute(true);
+    }
     return true;
 }
 
@@ -53,6 +57,14 @@ void WasapiLoopbackCapturer::SignalStartupComplete(int codecId) {
 void WasapiLoopbackCapturer::SetMuteSpeakers(bool mute) {
     desiredMute_.store(mute);
     ApplySpeakerMute(mute);
+}
+
+void WasapiLoopbackCapturer::SetRestoreMuteOnStop(bool restore) {
+    restoreMuteOnStop_.store(restore, std::memory_order_release);
+}
+
+bool WasapiLoopbackCapturer::RestoreMuteOnStop() const {
+    return restoreMuteOnStop_.load(std::memory_order_acquire);
 }
 
 void WasapiLoopbackCapturer::ApplySpeakerMute(bool mute) {
@@ -82,22 +94,24 @@ void WasapiLoopbackCapturer::Stop() {
     if (worker_.joinable()) {
         worker_.join();
     }
-    // Always restore original host speaker mute state when remote session ends
+    bool shouldRestore = restoreMuteOnStop_.load(std::memory_order_acquire);
     std::lock_guard<std::mutex> lk(muteMutex_);
     if (originalMuteSaved_) {
-        HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        bool needUninit = SUCCEEDED(hrCo);
-        {
-            Microsoft::WRL::ComPtr<IMMDeviceEnumerator> en;
-            Microsoft::WRL::ComPtr<IMMDevice> dev;
-            Microsoft::WRL::ComPtr<IAudioEndpointVolume> epv;
-            if (SUCCEEDED(CoCreateInstance(kClsidMmDevEnum, nullptr, CLSCTX_ALL, kIidMmDevEnum, reinterpret_cast<void**>(en.GetAddressOf()))) &&
-                SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, dev.GetAddressOf())) &&
-                SUCCEEDED(dev->Activate(kIidAudioEndpointVol, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(epv.GetAddressOf())))) {
-                epv->SetMute(originalMuteState_, nullptr);
+        if (shouldRestore) {
+            HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            bool needUninit = SUCCEEDED(hrCo);
+            {
+                Microsoft::WRL::ComPtr<IMMDeviceEnumerator> en;
+                Microsoft::WRL::ComPtr<IMMDevice> dev;
+                Microsoft::WRL::ComPtr<IAudioEndpointVolume> epv;
+                if (SUCCEEDED(CoCreateInstance(kClsidMmDevEnum, nullptr, CLSCTX_ALL, kIidMmDevEnum, reinterpret_cast<void**>(en.GetAddressOf()))) &&
+                    SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, dev.GetAddressOf())) &&
+                    SUCCEEDED(dev->Activate(kIidAudioEndpointVol, CLSCTX_ALL, nullptr, reinterpret_cast<void**>(epv.GetAddressOf())))) {
+                    epv->SetMute(originalMuteState_, nullptr);
+                }
             }
+            if (needUninit) CoUninitialize();
         }
-        if (needUninit) CoUninitialize();
         originalMuteSaved_ = false;
     }
 }

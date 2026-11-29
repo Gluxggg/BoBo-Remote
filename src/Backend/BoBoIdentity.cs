@@ -17,6 +17,8 @@ namespace DualRemote
         internal string DeviceName = "";
         internal string CertThumbprint = "";
         internal string LastHost = "";
+        internal int LastPort = BoBoProtocol.DefaultTcpPort;
+        internal List<string> KnownEndpoints = new List<string>();
         internal string PairedAtUtc = "";
         internal string LastConnectedUtc = "";
     }
@@ -411,18 +413,68 @@ namespace DualRemote
                 if (m == null) continue;
                 string nid = ReadStr(m, "nodeId");
                 string thumb = ReadStr(m, "certThumbprint");
-                if (string.IsNullOrEmpty(nid) || !BoBoProtocol.IsValidHexSha256(thumb)) continue;
+                int lastPort = BoBoProtocol.DefaultTcpPort;
+                object portObj;
+                if (m.TryGetValue("lastPort", out portObj) && portObj != null)
+                {
+                    int pVal;
+                    if (int.TryParse(Convert.ToString(portObj, CultureInfo.InvariantCulture), out pVal) && pVal > 0 && pVal <= 65535)
+                        lastPort = pVal;
+                }
+                var knownEps = new List<string>();
+                object epsObj;
+                if (m.TryGetValue("knownEndpoints", out epsObj))
+                {
+                    object[] epsArr = epsObj as object[];
+                    if (epsArr != null)
+                    {
+                        for (int k = 0; k < epsArr.Length; k++)
+                        {
+                            string ep = epsArr[k] != null ? epsArr[k].ToString().Trim() : "";
+                            if (!string.IsNullOrEmpty(ep)) AddUniqueEndpoint(knownEps, ep);
+                        }
+                    }
+                }
+                string lastHost = ReadStr(m, "lastHost");
+                if (!string.IsNullOrWhiteSpace(lastHost))
+                    AddUniqueEndpoint(knownEps, Engines.FormatHostPort(lastHost, lastPort));
                 peers.Add(new BoBoAuthorizedPeer
                 {
                     NodeId = nid,
                     DeviceCode = ReadStr(m, "deviceCode"),
                     DeviceName = ReadStr(m, "deviceName"),
                     CertThumbprint = thumb,
-                    LastHost = ReadStr(m, "lastHost"),
+                    LastHost = lastHost,
+                    LastPort = lastPort,
+                    KnownEndpoints = knownEps,
                     PairedAtUtc = ReadStr(m, "pairedAtUtc"),
                     LastConnectedUtc = ReadStr(m, "lastConnectedUtc")
                 });
             }
+        }
+
+        private static void AddUniqueEndpoint(List<string> target, string endpoint)
+        {
+            if (target == null || string.IsNullOrWhiteSpace(endpoint)) return;
+            string ep = endpoint.Trim();
+            for (int i = 0; i < target.Count; i++)
+            {
+                if (string.Equals(target[i], ep, StringComparison.OrdinalIgnoreCase)) return;
+            }
+            target.Add(ep);
+        }
+
+        private static void PrependUniqueEndpoint(List<string> target, string endpoint)
+        {
+            if (target == null || string.IsNullOrWhiteSpace(endpoint)) return;
+            string ep = endpoint.Trim();
+            for (int i = target.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(target[i], ep, StringComparison.OrdinalIgnoreCase))
+                    target.RemoveAt(i);
+            }
+            target.Insert(0, ep);
+            while (target.Count > 6) target.RemoveAt(target.Count - 1);
         }
 
         private void LoadPeersUnlocked()
@@ -483,6 +535,9 @@ namespace DualRemote
                     m["deviceName"] = p.DeviceName ?? "";
                     m["certThumbprint"] = p.CertThumbprint ?? "";
                     m["lastHost"] = p.LastHost ?? "";
+                    m["lastPort"] = (p.LastPort > 0 && p.LastPort <= 65535) ? p.LastPort : BoBoProtocol.DefaultTcpPort;
+                    if (p.KnownEndpoints != null && p.KnownEndpoints.Count > 0)
+                        m["knownEndpoints"] = p.KnownEndpoints.ToArray();
                     m["pairedAtUtc"] = p.PairedAtUtc ?? "";
                     m["lastConnectedUtc"] = p.LastConnectedUtc ?? "";
                     list.Add(m);
@@ -570,11 +625,28 @@ namespace DualRemote
                 {
                     if (!string.IsNullOrWhiteSpace(peer.DeviceCode)) existing.DeviceCode = peer.DeviceCode;
                     if (!string.IsNullOrWhiteSpace(peer.DeviceName)) existing.DeviceName = peer.DeviceName;
-                    if (!string.IsNullOrWhiteSpace(peer.LastHost)) existing.LastHost = peer.LastHost;
+                    if (!string.IsNullOrWhiteSpace(peer.LastHost))
+                    {
+                        existing.LastHost = peer.LastHost;
+                        int effPort = (peer.LastPort > 0 && peer.LastPort <= 65535)
+                            ? peer.LastPort
+                            : (existing.LastPort > 0 && existing.LastPort <= 65535 ? existing.LastPort : BoBoProtocol.DefaultTcpPort);
+                        existing.LastPort = effPort;
+                        if (existing.KnownEndpoints == null) existing.KnownEndpoints = new List<string>();
+                        PrependUniqueEndpoint(existing.KnownEndpoints, Engines.FormatHostPort(peer.LastHost, effPort));
+                    }
+                    else if (peer.LastPort > 0 && peer.LastPort <= 65535)
+                    {
+                        existing.LastPort = peer.LastPort;
+                    }
                     existing.LastConnectedUtc = nowIso;
                 }
                 else
                 {
+                    int effPort = (peer.LastPort > 0 && peer.LastPort <= 65535) ? peer.LastPort : BoBoProtocol.DefaultTcpPort;
+                    var eps = new List<string>();
+                    if (!string.IsNullOrWhiteSpace(peer.LastHost))
+                        PrependUniqueEndpoint(eps, Engines.FormatHostPort(peer.LastHost, effPort));
                     peers.Insert(0, new BoBoAuthorizedPeer
                     {
                         NodeId = peer.NodeId,
@@ -582,6 +654,8 @@ namespace DualRemote
                         DeviceName = string.IsNullOrWhiteSpace(peer.DeviceName) ? peer.NodeId : peer.DeviceName,
                         CertThumbprint = peer.CertThumbprint,
                         LastHost = peer.LastHost ?? "",
+                        LastPort = effPort,
+                        KnownEndpoints = eps,
                         PairedAtUtc = string.IsNullOrWhiteSpace(peer.PairedAtUtc) ? nowIso : peer.PairedAtUtc,
                         LastConnectedUtc = nowIso
                     });
@@ -615,6 +689,11 @@ namespace DualRemote
                 for (int i = 0; i < peers.Count; i++)
                 {
                     BoBoAuthorizedPeer p = peers[i];
+                    var eps = new List<string>();
+                    if (p.KnownEndpoints != null)
+                    {
+                        for (int k = 0; k < p.KnownEndpoints.Count; k++) eps.Add(p.KnownEndpoints[k]);
+                    }
                     copy.Add(new BoBoAuthorizedPeer
                     {
                         NodeId = p.NodeId,
@@ -622,11 +701,48 @@ namespace DualRemote
                         DeviceName = p.DeviceName,
                         CertThumbprint = p.CertThumbprint,
                         LastHost = p.LastHost,
+                        LastPort = (p.LastPort > 0 && p.LastPort <= 65535) ? p.LastPort : BoBoProtocol.DefaultTcpPort,
+                        KnownEndpoints = eps,
                         PairedAtUtc = p.PairedAtUtc,
                         LastConnectedUtc = p.LastConnectedUtc
                     });
                 }
                 return copy;
+            }
+        }
+
+        internal BoBoAuthorizedPeer FindPeerByAddress(string hostOrEndpoint)
+        {
+            if (string.IsNullOrWhiteSpace(hostOrEndpoint)) return null;
+            EnsureLoaded();
+            string cleanHost;
+            int unusedPort;
+            string unusedErr;
+            if (!Engines.TryNormalizeHostAndPort(hostOrEndpoint, BoBoProtocol.DefaultTcpPort, out cleanHost, out unusedPort, out unusedErr))
+                cleanHost = hostOrEndpoint.Trim();
+            lock (gate)
+            {
+                for (int i = 0; i < peers.Count; i++)
+                {
+                    BoBoAuthorizedPeer p = peers[i];
+                    if (string.Equals(p.LastHost, cleanHost, StringComparison.OrdinalIgnoreCase))
+                        return p;
+                    if (p.KnownEndpoints != null)
+                    {
+                        for (int k = 0; k < p.KnownEndpoints.Count; k++)
+                        {
+                            string epHost;
+                            int epPort;
+                            string epErr;
+                            if (Engines.TryNormalizeHostAndPort(p.KnownEndpoints[k], BoBoProtocol.DefaultTcpPort, out epHost, out epPort, out epErr) &&
+                                string.Equals(epHost, cleanHost, StringComparison.OrdinalIgnoreCase))
+                            {
+                                return p;
+                            }
+                        }
+                    }
+                }
+                return null;
             }
         }
 
@@ -636,6 +752,10 @@ namespace DualRemote
             EnsureLoaded();
             string normalizedCode = NormalizeDeviceCode(query);
             string trimmed = query.Trim();
+            string qHost;
+            int qPort;
+            string qErr;
+            bool hasHost = Engines.TryNormalizeHostAndPort(trimmed, BoBoProtocol.DefaultTcpPort, out qHost, out qPort, out qErr);
             lock (gate)
             {
                 for (int i = 0; i < peers.Count; i++)
@@ -643,8 +763,28 @@ namespace DualRemote
                     BoBoAuthorizedPeer p = peers[i];
                     if (normalizedCode.Length == 9 && string.Equals(NormalizeDeviceCode(p.DeviceCode), normalizedCode, StringComparison.Ordinal))
                         return p;
-                    if (string.Equals(p.LastHost, trimmed, StringComparison.OrdinalIgnoreCase))
+                    if (string.Equals(p.LastHost, trimmed, StringComparison.OrdinalIgnoreCase) ||
+                        (hasHost && string.Equals(p.LastHost, qHost, StringComparison.OrdinalIgnoreCase)))
                         return p;
+                    if (p.KnownEndpoints != null)
+                    {
+                        for (int k = 0; k < p.KnownEndpoints.Count; k++)
+                        {
+                            if (string.Equals(p.KnownEndpoints[k], trimmed, StringComparison.OrdinalIgnoreCase))
+                                return p;
+                            if (hasHost)
+                            {
+                                string epHost;
+                                int epPort;
+                                string epErr;
+                                if (Engines.TryNormalizeHostAndPort(p.KnownEndpoints[k], BoBoProtocol.DefaultTcpPort, out epHost, out epPort, out epErr) &&
+                                    string.Equals(epHost, qHost, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    return p;
+                                }
+                            }
+                        }
+                    }
                     if (string.Equals(p.DeviceName, trimmed, StringComparison.OrdinalIgnoreCase))
                         return p;
                 }

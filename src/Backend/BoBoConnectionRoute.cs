@@ -130,6 +130,11 @@ namespace DualRemote
                 Kind = BoBoRouteKind.Lan;
         }
 
+        internal void SetTargetPort(int port)
+        {
+            if (port > 0 && port <= 65535) TargetPort = port;
+        }
+
         internal void UpdateCustomRelayPorts(int udpPort, int stunPort)
         {
             if (Kind != BoBoRouteKind.CustomRelay) return;

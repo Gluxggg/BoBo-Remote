@@ -109,6 +109,23 @@ namespace DualRemote
         private bool closingIntentionally;
         private bool switchingQuality;
         private volatile bool remoteSessionConnected;
+        private volatile bool firstFramePresented;
+        private volatile bool hasEverPresentedFrame;
+        private long streamStartedUtcTicks;
+        private long lastPresentedFrameCount;
+        private long lastPresentedAdvanceTicks;
+        private bool stallIdrRequested;
+        private bool stallWarnShown;
+        private bool reconnecting;
+        private CancellationTokenSource reconnectCts;
+        private bool pendingPolicyAckToast;
+        private string pinnedHostNodeId = "";
+        private string pinnedHostThumbprint = "";
+        private List<string> alternateEndpoints = new List<string>();
+        private int lastTargetBitrateKbps;
+        private int lastEncoderBitrateKbps;
+        private int lastMeasuredSendKbps;
+        private int lastMeasuredRecvKbps;
         private bool hasSavedWindowedBounds;
         private Rectangle savedWindowedBounds;
         private string lastErrorMessage = "";
@@ -374,7 +391,11 @@ namespace DualRemote
             RefreshTopBarVisuals();
 
             // 宽敞精美的进入/连接提醒卡片（彻底解决旧版字块太挤、高 DPI 挤压的问题）
-            statusOverlay = new ConnectingOverlayCard(this.hostDisplayName, this.currentModeTag, delegate { DisconnectAndClose(true); });
+            statusOverlay = new ConnectingOverlayCard(
+                this.hostDisplayName,
+                this.currentModeTag,
+                delegate { DisconnectAndClose(true); },
+                delegate { RetryReconnectFromOverlay(); });
             Controls.Add(statusOverlay);
             statusOverlay.BringToFront();
 
@@ -465,10 +486,11 @@ namespace DualRemote
             FormClosing += delegate(object s, FormClosingEventArgs e)
             {
                 CloseTopBarControlCenter();
+                CancelReconnectLoop();
                 if (!closingIntentionally)
                 {
                     closingIntentionally = true;
-                    bool shouldLockRemote = lockHostOnDisconnect && remoteSessionConnected;
+                    bool shouldLockRemote = lockHostOnDisconnect && (remoteSessionConnected || hasEverPresentedFrame);
                     CleanupSessionResources(true, shouldLockRemote, restoreHostAudioOnDisconnect);
                 }
                 try { if (hudOverlay != null && !hudOverlay.IsDisposed) hudOverlay.Close(); } catch { }
@@ -532,6 +554,10 @@ namespace DualRemote
                 DisplayScalePercent = displayScalePercent,
                 ResolutionMode = resolutionMode,
                 BitrateKbps = currentBitrateKbps,
+                TargetBitrateKbps = lastTargetBitrateKbps > 0 ? lastTargetBitrateKbps : currentBitrateKbps,
+                EncoderBitrateKbps = lastEncoderBitrateKbps,
+                MeasuredSendKbps = lastMeasuredSendKbps,
+                MeasuredRecvKbps = lastMeasuredRecvKbps,
                 CustomBitrateKbps = customBitrateKbps,
                 AutoBitrate = autoBitrate,
                 QualityTier = qualityTier,
@@ -683,8 +709,12 @@ namespace DualRemote
                     if (LockHostOnDisconnectPreferenceChanged != null)
                         try { LockHostOnDisconnectPreferenceChanged(on); } catch { }
                     BoBoStreamClient sc = streamClient;
-                    if (sc != null && sc.IsConnected) sc.SendDisconnectLockPreference(on);
-                    ShowToastHint(on ? "已开启：断开远控后被控端将自动锁屏" : "已关闭：断开远控后不自动锁屏");
+                    if (sc != null && sc.IsConnected)
+                    {
+                        pendingPolicyAckToast = true;
+                        sc.SendDisconnectPolicy(lockHostOnDisconnect, restoreHostAudioOnDisconnect);
+                    }
+                    ShowToastHint(on ? "已请求：断开远控后被控端将自动锁屏（等待被控端确认）" : "已关闭：断开远控后不自动锁屏（等待被控端确认）");
                 },
                 OnToggleMuteHostAudio = delegate(bool muteHost)
                 {
@@ -698,7 +728,13 @@ namespace DualRemote
                 OnToggleRestoreHostAudio = delegate(bool on)
                 {
                     restoreHostAudioOnDisconnect = on;
-                    ShowToastHint(on ? "远程结束后将自动恢复被控端音频输出" : "已调整远程结束后的声音恢复选项");
+                    BoBoStreamClient sc = streamClient;
+                    if (sc != null && sc.IsConnected)
+                    {
+                        pendingPolicyAckToast = true;
+                        sc.SendDisconnectPolicy(lockHostOnDisconnect, restoreHostAudioOnDisconnect);
+                    }
+                    ShowToastHint(on ? "已请求：远程结束后恢复被控端音频状态（等待被控端确认）" : "已关闭：远程结束时不自动恢复被控端静音状态（等待被控端确认）");
                 },
                 OnSetRemotePrivacyNow = delegate(bool enable)
                 {
@@ -1038,19 +1074,26 @@ namespace DualRemote
         {
             try
             {
-                if (videoHost == null || videoHost.Width < 16 || videoHost.Height < 16) return;
-                Point topLeft = videoHost.PointToScreen(Point.Empty);
-                string picRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "BoBoRemote");
-                Directory.CreateDirectory(picRoot);
-                string fileName = "BoBo_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + ".png";
-                string fullPath = Path.Combine(picRoot, fileName);
-                using (var bmp = new Bitmap(videoHost.Width, videoHost.Height, PixelFormat.Format32bppArgb))
-                using (var g = Graphics.FromImage(bmp))
+                BoBoCoreInterop.BoBoClientNativeHandle nc = nativeClient;
+                if (nc == null)
                 {
-                    g.CopyFromScreen(topLeft, Point.Empty, videoHost.Size);
-                    bmp.Save(fullPath, ImageFormat.Png);
+                    ShowToastHint("当前尚未建立远端渲染画面，请稍后重试");
+                    return;
                 }
-                ShowToastHint("截屏已保存：图片\\BoBoRemote\\" + fileName);
+                using (Bitmap bmp = nc.TryCaptureDecodedFrameBitmap())
+                {
+                    if (bmp == null || bmp.Width < 16 || bmp.Height < 16)
+                    {
+                        ShowToastHint("当前尚未收到可保存的已解码远端帧，请稍后重试");
+                        return;
+                    }
+                    string picRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "BoBoRemote");
+                    Directory.CreateDirectory(picRoot);
+                    string fileName = "BoBo_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + ".png";
+                    string fullPath = Path.Combine(picRoot, fileName);
+                    bmp.Save(fullPath, ImageFormat.Png);
+                    ShowToastHint("远端原画截屏已保存：图片\\BoBoRemote\\" + fileName);
+                }
             }
             catch
             {
@@ -1133,6 +1176,13 @@ namespace DualRemote
             if (sc != null && sc.IsConnected) sc.SendClipboardText(text);
         }
 
+        internal void SetPinnedPeerIdentity(string nodeId, string thumbprint, List<string> alternates)
+        {
+            pinnedHostNodeId = nodeId ?? "";
+            pinnedHostThumbprint = thumbprint ?? "";
+            alternateEndpoints = alternates != null ? new List<string>(alternates) : new List<string>();
+        }
+
         internal async Task SwitchQualityAsync(int width, int height, int fps, int bitrateKbps, string modeTag)
         {
             if (IsDisposed || closingIntentionally) return;
@@ -1168,6 +1218,7 @@ namespace DualRemote
         internal void DisconnectAndClose(bool cancelRemoteHost)
         {
             CloseTopBarControlCenter();
+            CancelReconnectLoop();
             if (closingIntentionally)
             {
                 if (!IsDisposed)
@@ -1178,7 +1229,7 @@ namespace DualRemote
             }
             closingIntentionally = true;
 
-            bool shouldLockRemote = cancelRemoteHost && lockHostOnDisconnect && remoteSessionConnected;
+            bool shouldLockRemote = cancelRemoteHost && lockHostOnDisconnect && (remoteSessionConnected || hasEverPresentedFrame);
             CleanupSessionResources(cancelRemoteHost, shouldLockRemote, restoreHostAudioOnDisconnect);
             if (!IsDisposed)
             {
@@ -1194,6 +1245,7 @@ namespace DualRemote
         internal async Task SwitchEndpointAsync(string newHost, int newPort, string reasonText)
         {
             if (IsDisposed || closingIntentionally || string.IsNullOrWhiteSpace(newHost)) return;
+            CancelReconnectLoop();
             host = newHost.Trim();
             targetPort = (newPort > 0 && newPort <= 65535) ? newPort : BoBoProtocol.DefaultTcpPort;
             ShowStatusOverlay(
@@ -1205,22 +1257,33 @@ namespace DualRemote
             await StartOrRestartStreamInternalAsync();
         }
 
-        private async Task StartOrRestartStreamInternalAsync()
+        private async Task<Tuple<bool, string, string>> StartOrRestartStreamInternalAsync(bool preserveReconnectLoop = false)
         {
+            if (!preserveReconnectLoop) CancelReconnectLoop();
             int gen = Interlocked.Increment(ref sessionGeneration);
             remoteSessionConnected = false;
+            firstFramePresented = false;
+            streamStartedUtcTicks = 0;
+            lastPresentedFrameCount = 0;
+            lastPresentedAdvanceTicks = 0;
+            stallIdrRequested = false;
+            stallWarnShown = false;
+            pendingPolicyAckToast = false;
             lastErrorMessage = "";
 
             StopCurrentPlayerAndCancelCts(true);
 
-            if (IsDisposed || closingIntentionally) return;
-            ShowStatusOverlay("正在连接 " + hostDisplayName, "正在与对方 BoBo远程 建立 TLS 1.2 双端加密通道（" + currentModeTag + "）…", false);
+            if (IsDisposed || closingIntentionally)
+                return Tuple.Create(false, "CLOSED", "会话窗口已关闭");
+            if (!preserveReconnectLoop)
+                ShowStatusOverlay("正在连接 " + hostDisplayName, "正在与对方 BoBo远程 建立 TLS 1.2 双端加密通道（" + currentModeTag + "）…", false);
 
             string coreErr;
             if (!BoBoCoreInterop.EnsureLoaded(out coreErr))
             {
-                ShowFatalError(coreErr ?? "内置 BoBoCore 原生内核加载失败。");
-                return;
+                if (!preserveReconnectLoop)
+                    ShowFatalError(coreErr ?? "内置 BoBoCore 原生内核加载失败。", false);
+                return Tuple.Create(false, "CORE_LOAD", coreErr ?? "内置 BoBoCore 原生内核加载失败。");
             }
 
             CancellationTokenSource cts = new CancellationTokenSource();
@@ -1246,8 +1309,9 @@ namespace DualRemote
             if (nc == null)
             {
                 client.Dispose();
-                ShowFatalError(nativeErr ?? "初始化进程内 D3D11VA 渲染视口失败。");
-                return;
+                if (!preserveReconnectLoop)
+                    ShowFatalError(nativeErr ?? "初始化进程内 D3D11VA 渲染视口失败。", false);
+                return Tuple.Create(false, "RENDER_INIT", nativeErr ?? "初始化进程内 D3D11VA 渲染视口失败。");
             }
 
             lock (procGate)
@@ -1265,6 +1329,8 @@ namespace DualRemote
             client.StreamStarted += delegate(List<BoBoMonitorDescriptor> mons, int w, int h, int fps)
             {
                 if (gen != sessionGeneration) return;
+                if (!string.IsNullOrEmpty(client.ConnectedHostNodeId)) pinnedHostNodeId = client.ConnectedHostNodeId;
+                if (!string.IsNullOrEmpty(client.ConnectedHostThumbprint)) pinnedHostThumbprint = client.ConnectedHostThumbprint;
                 string remotePlat = client.RemotePlatform ?? BoBoProtocol.PlatformWindows;
                 string remoteCtrlMode = client.RemoteHostControlMode ?? BoBoProtocol.ControlModeFull;
                 bool isViewOnlyRemote = string.Equals(remoteCtrlMode, BoBoProtocol.ControlModeViewOnly, StringComparison.OrdinalIgnoreCase);
@@ -1281,7 +1347,6 @@ namespace DualRemote
                     }
                     actualStreamSize = new Size(w, h);
                     MaybeUpgradeBitrateForActualResolution(w, h, fps);
-                    statusOverlay.SetOverlayVisible(false);
                     if (mobileNavBar != null && !mobileNavBar.IsDisposed)
                     {
                         mobileNavBar.Visible = string.Equals(remotePlat, BoBoProtocol.PlatformAndroid, StringComparison.OrdinalIgnoreCase);
@@ -1291,39 +1356,50 @@ namespace DualRemote
                         ApplyMouseModeSelection(ControlMouseMode.ViewOnly, false);
                     }
                     remoteSessionConnected = true;
-                    if (lockHostOnDisconnect) client.SendDisconnectLockPreference(true);
+                    firstFramePresented = false;
+                    streamStartedUtcTicks = Stopwatch.GetTimestamp();
+                    lastPresentedFrameCount = 0;
+                    lastPresentedAdvanceTicks = streamStartedUtcTicks;
+                    stallIdrRequested = false;
+                    stallWarnShown = false;
+                    client.SendDisconnectPolicy(lockHostOnDisconnect, restoreHostAudioOnDisconnect);
                     SyncChildViewportSize();
                     SendViewportIfChanged();
-                    FocusChildViewport();
-                    SyncLocalLockKeysToRemote();
-                    StartStatsPollingTimer();
-                    if (hudVisible && hudOverlay != null && !hudOverlay.IsDisposed)
-                    {
-                        UpdateHudPosition();
-                        if (!hudOverlay.Visible) hudOverlay.Show(this);
-                    }
                     if (autoRemotePrivacyOnConnect) remotePrivacyActive = true;
-                    if (StreamConnected != null)
+                    ShowStatusOverlay("通道已就绪，正在等待首帧画面",
+                        "控制与安全通道已连通，正在等待首个有效桌面画面渲染上屏（" + currentModeTag + "）…", false);
+                    StartStatsPollingTimer(150);
+
+                    BoBoCoreInterop.BoBoClientNativeHandle ncCheck = nativeClient;
+                    if (ncCheck != null)
                     {
-                        try { StreamConnected(); } catch { }
+                        int liveBps = client.ActiveBitrateKbps > 0 ? client.ActiveBitrateKbps : currentBitrateKbps;
+                        NativeStreamStats preStats = ncCheck.GetStats(client.LatestRttMs, liveBps);
+                        if (preStats.HasPresentedFrame || preStats.TotalPresentedFrames > 0)
+                        {
+                            lastPresentedFrameCount = preStats.TotalPresentedFrames;
+                            MarkFirstFramePresented(gen);
+                        }
                     }
-                    if (PlayerProcessStarted != null)
+                });
+            };
+
+            client.DisconnectPolicyConfirmed += delegate(bool lockConfirmed, bool restoreConfirmed)
+            {
+                if (gen != sessionGeneration || IsDisposed) return;
+                SafeUiInvoke(delegate
+                {
+                    if (gen != sessionGeneration || IsDisposed) return;
+                    lockHostOnDisconnect = lockConfirmed;
+                    restoreHostAudioOnDisconnect = restoreConfirmed;
+                    if (pendingPolicyAckToast)
                     {
-                        try { PlayerProcessStarted(Process.GetCurrentProcess().Id); } catch { }
+                        pendingPolicyAckToast = false;
+                        ShowToastHint("被控端已确认保存："
+                            + (lockConfirmed ? "断开后自动锁屏" : "断开后不锁屏")
+                            + " · "
+                            + (restoreConfirmed ? "断开后恢复声音" : "断开后不恢复声音"));
                     }
-                    if (isViewOnlyRemote)
-                    {
-                        ShowToastHint("已进入仅查看协助模式（对方端仅支持屏幕共享，无法远程注入输入）");
-                    }
-                    else if (string.Equals(remotePlat, BoBoProtocol.PlatformAndroid, StringComparison.OrdinalIgnoreCase))
-                    {
-                        ShowToastHint("已连接 Android 手机被控端 · 可直接点击拖动画面或使用顶部手机导航栏");
-                    }
-                    else if (!freeMouseMode)
-                    {
-                        ShowToastHint("已进入锁鼠模式 · 随时轻按 Ctrl+Alt 释放鼠标并点浮窗 · Ctrl+Alt+Shift+Q 退出");
-                    }
-                    NotifyStatus("已通过 BoBo V6.2 全内置内核接通 " + hostDisplayName + "（" + currentModeTag + "）。");
                 });
             };
 
@@ -1379,14 +1455,20 @@ namespace DualRemote
                 SafeUiInvoke(delegate
                 {
                     if (gen != sessionGeneration || closingIntentionally || switchingQuality || IsDisposed) return;
-                    if (remoteSessionConnected)
+                    if (reconnecting) return;
+                    string effectiveErr = string.IsNullOrEmpty(lastErrorMessage) ? (reason ?? "") : lastErrorMessage;
+                    if ((remoteSessionConnected || hasEverPresentedFrame) && IsRetriableReconnectError(null, effectiveErr))
+                    {
+                        BeginAutoReconnectAsync(string.IsNullOrEmpty(effectiveErr) ? "连接意外中断" : effectiveErr);
+                    }
+                    else if (remoteSessionConnected)
                     {
                         NotifyStatus("远程桌面会话已结束：" + (string.IsNullOrEmpty(reason) ? "对方已断开" : reason));
                         DisconnectAndClose(false);
                     }
                     else
                     {
-                        ShowFatalError(string.IsNullOrEmpty(lastErrorMessage) ? reason : lastErrorMessage);
+                        ShowFatalError(string.IsNullOrEmpty(effectiveErr) ? "连接未能完成" : effectiveErr, IsRetriableReconnectError(null, effectiveErr));
                     }
                 });
             };
@@ -1409,9 +1491,13 @@ namespace DualRemote
                 AutoBitrate = autoBitrate,
                 FreeMouse = freeMouseMode,
                 MuteHostAudio = !hostAudio,
+                LockOnDisconnect = lockHostOnDisconnect,
+                RestoreHostAudio = restoreHostAudioOnDisconnect,
                 PreferCompressedAudio = preferCompressedAudio,
                 PreferHevc = preferHevc,
                 RequestPrivacy = autoRemotePrivacyOnConnect,
+                ExpectedHostNodeId = pinnedHostNodeId,
+                ExpectedHostThumbprint = pinnedHostThumbprint,
                 SuperDisplay = lastSuperDisplayRequestEnabled,
                 ClientWidth = lastRequestedViewport.Width,
                 ClientHeight = lastRequestedViewport.Height,
@@ -1429,19 +1515,21 @@ namespace DualRemote
             }
             catch (OperationCanceledException)
             {
-                return;
+                return Tuple.Create(false, "CANCELED", "连接已取消");
             }
             catch (Exception ex)
             {
-                if (gen == sessionGeneration && !closingIntentionally && !IsDisposed)
-                    ShowFatalError("发起 BoBo V6 加密串流失败：" + ex.Message);
-                return;
+                if (!preserveReconnectLoop && gen == sessionGeneration && !closingIntentionally && !IsDisposed)
+                    ShowFatalError("发起 BoBo V6 加密串流失败：" + ex.Message, true);
+                return Tuple.Create(false, "EXCEPTION", ex.Message);
             }
 
-            if (gen != sessionGeneration || closingIntentionally || IsDisposed) return;
+            if (gen != sessionGeneration || closingIntentionally || IsDisposed)
+                return Tuple.Create(false, "SUPERSEDED", "连接已被新请求替代");
 
             if (!connRes.Item1)
             {
+                if (preserveReconnectLoop) return connRes;
                 if (string.Equals(connRes.Item2, "PAIR_REQUIRED", StringComparison.Ordinal))
                 {
                     NotifyStatus("目标主机尚未授权本机 BoBo 客户端，请输入对方生成的 4 位临时配对码。");
@@ -1450,16 +1538,28 @@ namespace DualRemote
                         try { PairRequired(host); } catch { }
                     }
                     DisconnectAndClose(false);
-                    return;
+                    return connRes;
                 }
-                ShowFatalError(string.IsNullOrEmpty(connRes.Item3) ? "无法连接目标 BoBo远程 主机。" : connRes.Item3);
-                return;
+                bool retriable = IsRetriableReconnectError(connRes.Item2, connRes.Item3);
+                if (!retriable)
+                {
+                    ShowFatalError(string.IsNullOrEmpty(connRes.Item3) ? "无法连接目标 BoBo远程 主机。" : connRes.Item3, false);
+                    return connRes;
+                }
+                if (hasEverPresentedFrame || alternateEndpoints.Count > 0)
+                {
+                    BeginAutoReconnectAsync(connRes.Item3);
+                    return connRes;
+                }
+                ShowFatalError(string.IsNullOrEmpty(connRes.Item3) ? "无法连接目标 BoBo远程 主机。" : connRes.Item3, true);
+                return connRes;
             }
 
-            if (!remoteSessionConnected)
+            if (!firstFramePresented)
             {
-                ShowStatusOverlay("正在加载实时画面", "已完成双端 TLS 身份校验，正在接收首帧视频画面…", false);
+                ShowStatusOverlay("正在加载实时画面", "已完成双端 TLS 身份校验，正在接收并渲染首帧视频画面…", false);
             }
+            return Tuple.Create(true, "OK", "");
         }
 
         internal void SetRouteTransportHints(BoBoConnectionRoute route)
@@ -1489,10 +1589,14 @@ namespace DualRemote
             return string.IsNullOrEmpty(route) ? tr : route + " · " + tr;
         }
 
-        private void StartStatsPollingTimer()
+        private void StartStatsPollingTimer(int intervalMs = 500)
         {
-            if (statsTimer != null) return;
-            statsTimer = new System.Windows.Forms.Timer { Interval = 500 };
+            if (statsTimer != null)
+            {
+                statsTimer.Interval = Math.Max(100, intervalMs);
+                return;
+            }
+            statsTimer = new System.Windows.Forms.Timer { Interval = Math.Max(100, intervalMs) };
             statsTimer.Tick += delegate
             {
                 if (IsDisposed || !remoteSessionConnected) return;
@@ -1508,11 +1612,82 @@ namespace DualRemote
                 stats.NackRecoveredPackets = sc.UdpNackRecoveredPackets;
                 stats.DroppedIncompleteFrames = sc.UdpDroppedFrames;
                 stats.Transport = GetConnectionPath(sc);
+                stats.TargetBitrateKbps = sc.TargetBitrateKbps > 0 ? sc.TargetBitrateKbps : currentBitrateKbps;
+                stats.EncoderBitrateKbps = sc.EncoderBitrateKbps;
+                stats.MeasuredSendKbps = sc.HostMeasuredSendKbps;
+                stats.MeasuredRecvKbps = sc.ClientMeasuredRecvKbps;
+                stats.UdpSendBufBytes = sc.ClientUdpSendBufBytes > 0 ? sc.ClientUdpSendBufBytes : sc.HostUdpSendBufBytes;
+                stats.UdpRecvBufBytes = sc.ClientUdpRecvBufBytes > 0 ? sc.ClientUdpRecvBufBytes : sc.HostUdpRecvBufBytes;
+                lastTargetBitrateKbps = stats.TargetBitrateKbps;
+                lastEncoderBitrateKbps = stats.EncoderBitrateKbps;
+                lastMeasuredSendKbps = stats.MeasuredSendKbps;
+                lastMeasuredRecvKbps = stats.MeasuredRecvKbps;
                 lastRttMs = stats.RttMs;
+
+                long nowTicks = Stopwatch.GetTimestamp();
+                if (!firstFramePresented)
+                {
+                    if (stats.HasPresentedFrame || stats.TotalPresentedFrames > 0)
+                    {
+                        lastPresentedFrameCount = stats.TotalPresentedFrames;
+                        lastPresentedAdvanceTicks = nowTicks;
+                        MarkFirstFramePresented(sessionGeneration);
+                    }
+                    else if (streamStartedUtcTicks > 0)
+                    {
+                        double waitSec = (nowTicks - streamStartedUtcTicks) / (double)Stopwatch.Frequency;
+                        if (waitSec >= 4.0 && !stallIdrRequested)
+                        {
+                            stallIdrRequested = true;
+                            sc.SendRequestKeyframe();
+                            statusOverlay.UpdateDetail("通道已连通，正在向远端请求关键帧以尽快出画…");
+                        }
+                        else if (waitSec >= 15.0 && !reconnecting)
+                        {
+                            BeginAutoReconnectAsync("控制通道已建立但等待首帧上屏超时");
+                            return;
+                        }
+                    }
+                }
+                else
+                {
+                    if (stats.TotalPresentedFrames > lastPresentedFrameCount)
+                    {
+                        lastPresentedFrameCount = stats.TotalPresentedFrames;
+                        lastPresentedAdvanceTicks = nowTicks;
+                        stallIdrRequested = false;
+                        stallWarnShown = false;
+                        stats.VideoStalled = false;
+                    }
+                    else if (lastPresentedAdvanceTicks > 0 && !reconnecting)
+                    {
+                        double stalledSec = (nowTicks - lastPresentedAdvanceTicks) / (double)Stopwatch.Frequency;
+                        if (stalledSec >= 4.0 && !stallIdrRequested)
+                        {
+                            stallIdrRequested = true;
+                            sc.SendRequestKeyframe();
+                        }
+                        if (stalledSec >= 6.5)
+                        {
+                            stats.VideoStalled = true;
+                            if (!stallWarnShown)
+                            {
+                                stallWarnShown = true;
+                                ShowToastHint("检测到远端画面长时间未刷新，正在请求关键帧恢复…");
+                            }
+                        }
+                        if (stalledSec >= 12.5 && sc.IsConnected)
+                        {
+                            BeginAutoReconnectAsync("控制链路在线但画面长时间未刷新");
+                            return;
+                        }
+                    }
+                }
+
                 if (hudVisible && hudOverlay != null && !hudOverlay.IsDisposed)
                 {
                     hudOverlay.UpdateStats(stats, currentModeTag);
-                    if (!hudOverlay.Visible)
+                    if (firstFramePresented && !hudOverlay.Visible)
                     {
                         UpdateHudPosition();
                         hudOverlay.Show(this);
@@ -1521,6 +1696,219 @@ namespace DualRemote
                 RefreshTopBarVisuals();
             };
             statsTimer.Start();
+        }
+
+        private void MarkFirstFramePresented(int gen)
+        {
+            if (gen != sessionGeneration || IsDisposed || closingIntentionally || firstFramePresented) return;
+            firstFramePresented = true;
+            hasEverPresentedFrame = true;
+            reconnecting = false;
+            CancelReconnectLoop();
+            lastPresentedAdvanceTicks = Stopwatch.GetTimestamp();
+            stallIdrRequested = false;
+            stallWarnShown = false;
+            if (statsTimer != null) statsTimer.Interval = 500;
+            statusOverlay.SetOverlayVisible(false);
+
+            BoBoStreamClient sc = streamClient;
+            string remotePlat = sc != null ? (sc.RemotePlatform ?? BoBoProtocol.PlatformWindows) : BoBoProtocol.PlatformWindows;
+            string remoteCtrlMode = sc != null ? (sc.RemoteHostControlMode ?? BoBoProtocol.ControlModeFull) : BoBoProtocol.ControlModeFull;
+            bool isViewOnlyRemote = string.Equals(remoteCtrlMode, BoBoProtocol.ControlModeViewOnly, StringComparison.OrdinalIgnoreCase);
+
+            FocusChildViewport();
+            SyncLocalLockKeysToRemote();
+            if (hudVisible && hudOverlay != null && !hudOverlay.IsDisposed)
+            {
+                UpdateHudPosition();
+                if (!hudOverlay.Visible) hudOverlay.Show(this);
+            }
+            if (StreamConnected != null)
+            {
+                try { StreamConnected(); } catch { }
+            }
+            if (PlayerProcessStarted != null)
+            {
+                try { PlayerProcessStarted(Process.GetCurrentProcess().Id); } catch { }
+            }
+            if (isViewOnlyRemote)
+            {
+                ShowToastHint("已进入仅查看协助模式（对方端仅支持屏幕共享，无法远程注入输入）");
+            }
+            else if (string.Equals(remotePlat, BoBoProtocol.PlatformAndroid, StringComparison.OrdinalIgnoreCase))
+            {
+                ShowToastHint("已连接 Android 手机被控端 · 可直接点击拖动画面或使用顶部手机导航栏");
+            }
+            else if (!freeMouseMode)
+            {
+                ShowToastHint("已进入锁鼠模式 · 随时轻按 Ctrl+Alt 释放鼠标并点浮窗 · Ctrl+Alt+Shift+Q 退出");
+            }
+            NotifyStatus("已通过 BoBo V6.2 全内置内核出画 " + hostDisplayName + "（" + currentModeTag + "）。");
+        }
+
+        private static bool IsRetriableReconnectError(string code, string message)
+        {
+            if (!string.IsNullOrEmpty(code))
+            {
+                if (string.Equals(code, "PEER_IDENTITY_CHANGED", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(code, "CERT_MISMATCH", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(code, "CERT_MISSING", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(code, "PAIR_REQUIRED", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(code, "REJECTED", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(code, "ALLOW_INCOMING_OFF", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(code, "CORE_LOAD", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(code, "RENDER_INIT", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+            }
+            if (!string.IsNullOrEmpty(message))
+            {
+                if (message.IndexOf("指纹", StringComparison.Ordinal) >= 0 ||
+                    message.IndexOf("配对", StringComparison.Ordinal) >= 0 ||
+                    message.IndexOf("设备身份", StringComparison.Ordinal) >= 0 ||
+                    message.IndexOf("不允许被控", StringComparison.Ordinal) >= 0 ||
+                    message.IndexOf("关闭了「允许", StringComparison.Ordinal) >= 0)
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private List<Tuple<string, int>> BuildReconnectCandidates()
+        {
+            var list = new List<Tuple<string, int>>();
+            string curHost = (host ?? "").Trim();
+            int curPort = (targetPort > 0 && targetPort <= 65535) ? targetPort : BoBoProtocol.DefaultTcpPort;
+            if (!string.IsNullOrEmpty(curHost))
+                list.Add(Tuple.Create(curHost, curPort));
+            if (alternateEndpoints != null)
+            {
+                for (int i = 0; i < alternateEndpoints.Count; i++)
+                {
+                    string h;
+                    int p;
+                    string err;
+                    if (!Engines.TryNormalizeHostAndPort(alternateEndpoints[i], BoBoProtocol.DefaultTcpPort, out h, out p, out err))
+                        continue;
+                    bool dup = false;
+                    for (int k = 0; k < list.Count; k++)
+                    {
+                        if (string.Equals(list[k].Item1, h, StringComparison.OrdinalIgnoreCase) && list[k].Item2 == p)
+                        {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) list.Add(Tuple.Create(h, p));
+                }
+            }
+            return list;
+        }
+
+        private void CancelReconnectLoop()
+        {
+            CancellationTokenSource old = reconnectCts;
+            reconnectCts = null;
+            reconnecting = false;
+            if (old != null)
+            {
+                try { old.Cancel(); } catch { }
+                try { old.Dispose(); } catch { }
+            }
+        }
+
+        private void RetryReconnectFromOverlay()
+        {
+            if (IsDisposed || closingIntentionally) return;
+            BeginAutoReconnectAsync("正在重新建立加密连接…", true);
+        }
+
+        private async void BeginAutoReconnectAsync(string reason, bool forceRestart = false)
+        {
+            if (IsDisposed || closingIntentionally) return;
+            if (reconnecting && !forceRestart) return;
+            CancelReconnectLoop();
+
+            var cts = new CancellationTokenSource();
+            reconnectCts = cts;
+            reconnecting = true;
+            try
+            {
+                int[] backoffsMs = new[] { 1000, 2000, 3000, 5000, 5000, 8000, 10000, 12000 };
+                List<Tuple<string, int>> candidates = BuildReconnectCandidates();
+                string lastErr = string.IsNullOrEmpty(reason) ? "网络波动导致连接中断" : reason;
+
+                for (int round = 0; round < backoffsMs.Length; round++)
+                {
+                    if (IsDisposed || closingIntentionally || cts.IsCancellationRequested) return;
+                    if (round > 0)
+                    {
+                        ShowStatusOverlay("网络波动，等待自动重连",
+                            lastErr + "\r\n将在 " + (backoffsMs[round] / 1000) + " 秒后进行第 " + (round + 1) + "/" + backoffsMs.Length + " 次重连（已保留画质与输入设置）…",
+                            false);
+                        try { await Task.Delay(backoffsMs[round], cts.Token); }
+                        catch (OperationCanceledException) { return; }
+                        if (IsDisposed || closingIntentionally || cts.IsCancellationRequested) return;
+                    }
+
+                    for (int ci = 0; ci < candidates.Count; ci++)
+                    {
+                        if (IsDisposed || closingIntentionally || cts.IsCancellationRequested) return;
+                        Tuple<string, int> cand = candidates[ci];
+                        host = cand.Item1;
+                        targetPort = cand.Item2;
+                        ShowStatusOverlay("正在自动重连 " + hostDisplayName,
+                            "尝试通道 " + Engines.FormatHostPort(host, targetPort) + "（第 " + (round + 1) + "/" + backoffsMs.Length + " 轮 · 已锁定原设备身份）…",
+                            false);
+
+                        Tuple<bool, string, string> res = await StartOrRestartStreamInternalAsync(true);
+                        if (IsDisposed || closingIntentionally || cts.IsCancellationRequested) return;
+                        if (res.Item1)
+                        {
+                            if (reconnectCts == cts)
+                            {
+                                reconnecting = false;
+                                reconnectCts = null;
+                                try { cts.Dispose(); } catch { }
+                            }
+                            return;
+                        }
+
+                        if (!string.IsNullOrEmpty(res.Item3)) lastErr = res.Item3;
+                        if (string.Equals(res.Item2, "PAIR_REQUIRED", StringComparison.Ordinal))
+                        {
+                            NotifyStatus("目标主机需要重新配对授权，已退出自动重连。");
+                            if (PairRequired != null)
+                            {
+                                try { PairRequired(host); } catch { }
+                            }
+                            DisconnectAndClose(false);
+                            return;
+                        }
+                        if (!IsRetriableReconnectError(res.Item2, res.Item3))
+                        {
+                            ShowFatalError(lastErr, false);
+                            return;
+                        }
+                    }
+                }
+
+                if (!IsDisposed && !closingIntentionally && !cts.IsCancellationRequested)
+                {
+                    ShowFatalError("已保留当前会话窗口与画质设定，并尝试多轮自动重连，仍未能恢复：\r\n" + lastErr, true);
+                }
+            }
+            finally
+            {
+                if (reconnectCts == cts)
+                {
+                    reconnectCts = null;
+                    reconnecting = false;
+                    try { cts.Dispose(); } catch { }
+                }
+            }
         }
 
         private void HandleNativeHotkey(int hotkeyCode, int gen)
@@ -1579,6 +1967,9 @@ namespace DualRemote
                         SendRemoteKeys(new[] { 0x11, 0x12, 0x2E });
                         ShowToastHint("已向被控端发送安全注意序列 (Ctrl+Alt+Del)");
                         break;
+                    case 12: // First valid desktop frame presented on swapchain
+                        MarkFirstFramePresented(gen);
+                        break;
                 }
             });
         }
@@ -1598,14 +1989,6 @@ namespace DualRemote
                 statsTimer = null;
             }
 
-            CancellationTokenSource oldCts = launchCts;
-            launchCts = null;
-            if (oldCts != null)
-            {
-                try { oldCts.Cancel(); } catch { }
-                try { oldCts.Dispose(); } catch { }
-            }
-
             BoBoStreamClient scToClose;
             BoBoCoreInterop.BoBoClientNativeHandle ncToClose;
             lock (procGate)
@@ -1616,10 +1999,20 @@ namespace DualRemote
                 nativeClient = null;
             }
 
+            // Send DISCONNECT (carrying lock/audio policy with BypassCancellation) BEFORE canceling launchCts
             if (scToClose != null)
             {
                 try { scToClose.Disconnect(lockOnDisconnect, restoreHostAudio); } catch { }
             }
+
+            CancellationTokenSource oldCts = launchCts;
+            launchCts = null;
+            if (oldCts != null)
+            {
+                try { oldCts.Cancel(); } catch { }
+                try { oldCts.Dispose(); } catch { }
+            }
+
             if (ncToClose != null)
             {
                 try { ncToClose.Dispose(); } catch { }
@@ -1839,19 +2232,19 @@ namespace DualRemote
             SafeUiInvoke(delegate
             {
                 if (IsDisposed) return;
-                statusOverlay.SetState(title, detail, currentModeTag, isError);
+                statusOverlay.SetState(title, detail, currentModeTag, isError, false);
                 statusOverlay.SetOverlayVisible(true);
                 CenterStatusOverlay();
                 statusOverlay.BringToFront();
             });
         }
 
-        private void ShowFatalError(string message)
+        private void ShowFatalError(string message, bool allowRetry = false)
         {
             SafeUiInvoke(delegate
             {
                 if (IsDisposed) return;
-                statusOverlay.SetState("连接未能完成", message ?? "未知错误", currentModeTag, true);
+                statusOverlay.SetState("连接未能完成", message ?? "未知错误", currentModeTag, true, allowRetry);
                 statusOverlay.SetOverlayVisible(true);
                 CenterStatusOverlay();
                 statusOverlay.BringToFront();
@@ -1868,6 +2261,16 @@ namespace DualRemote
             int availH = Math.Max(100, ClientSize.Height - topOffset);
             int y = topOffset + Math.Max(0, (availH - statusOverlay.Height) / 2);
             statusOverlay.Location = new Point(x, y);
+        }
+
+        internal static string FormatHudHeaderLine(NativeStreamStats s)
+        {
+            return NativeHudOverlay.FormatHudHeaderLine(s);
+        }
+
+        internal static string FormatHudMetricsLine(NativeStreamStats s)
+        {
+            return NativeHudOverlay.FormatHudMetricsLine(s);
         }
 
         internal static string FormatHudPipelineLine(NativeStreamStats s)
@@ -1981,16 +2384,18 @@ namespace DualRemote
         /// </summary>
         private sealed class ConnectingOverlayCard : Control
         {
+            private readonly Button retryBtn;
             private readonly Button cancelBtn;
             private readonly System.Windows.Forms.Timer animTimer;
             private string titleText;
             private string detailText;
             private string modeTag;
             private bool errorState;
+            private bool canRetry;
             private float progressPhase;
             private float scale = 1f;
 
-            internal ConnectingOverlayCard(string hostName, string modeTag, Action onCancel)
+            internal ConnectingOverlayCard(string hostName, string modeTag, Action onCancel, Action onRetry = null)
             {
                 this.titleText = "正在连接 " + hostName;
                 this.detailText = "正在通过内置加密通道握手…";
@@ -1999,6 +2404,14 @@ namespace DualRemote
                 DoubleBuffered = true;
                 BackColor = Theme.Paper;
                 SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+
+                retryBtn = Theme.Action("立即重试", Theme.ButtonStyle.Primary);
+                retryBtn.Dock = DockStyle.None;
+                retryBtn.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+                retryBtn.TabStop = false;
+                retryBtn.Visible = false;
+                retryBtn.Click += delegate { if (onRetry != null) onRetry(); };
+                Controls.Add(retryBtn);
 
                 cancelBtn = Theme.Action("取消并退出", Theme.ButtonStyle.Secondary);
                 cancelBtn.Dock = DockStyle.None;
@@ -2017,12 +2430,14 @@ namespace DualRemote
                 animTimer.Start();
             }
 
-            internal void SetState(string title, string detail, string tag, bool isError)
+            internal void SetState(string title, string detail, string tag, bool isError, bool allowRetry = false)
             {
                 titleText = title ?? "";
                 detailText = detail ?? "";
                 if (!string.IsNullOrEmpty(tag)) modeTag = tag;
                 errorState = isError;
+                canRetry = isError && allowRetry;
+                retryBtn.Visible = canRetry;
                 cancelBtn.Text = isError ? "关闭窗口" : "取消并退出";
                 cancelBtn.AccessibleName = cancelBtn.Text;
                 if (isError) animTimer.Stop();
@@ -2052,7 +2467,10 @@ namespace DualRemote
 
                 int btnW = (int)Math.Round(132 * scale);
                 int btnH = (int)Math.Round(36 * scale);
-                cancelBtn.SetBounds(w - (int)Math.Round(28 * scale) - btnW, h - (int)Math.Round(22 * scale) - btnH, btnW, btnH);
+                int btnY = h - (int)Math.Round(22 * scale) - btnH;
+                int cancelX = w - (int)Math.Round(28 * scale) - btnW;
+                cancelBtn.SetBounds(cancelX, btnY, btnW, btnH);
+                retryBtn.SetBounds(cancelX - (int)Math.Round(12 * scale) - btnW, btnY, btnW, btnH);
 
                 try
                 {
@@ -2366,14 +2784,50 @@ namespace DualRemote
             private void ApplyHudSize()
             {
                 float scale = Theme.GetDpiScale(this);
-                Size = new Size((int)Math.Round(492 * scale), (int)Math.Round(76 * scale));
+                Size = new Size((int)Math.Round(572 * scale), (int)Math.Round(76 * scale));
+            }
+
+            internal static string FormatHudHeaderLine(NativeStreamStats s)
+            {
+                if (s == null) return "BoBo V6 · 全内置 D3D11VA 硬解";
+                string fpsPart = (s.DecodedFps > 0.5 && Math.Abs(s.DecodedFps - s.Fps) >= 2.0)
+                    ? string.Format(CultureInfo.InvariantCulture, "上屏 {0:F1}/解码 {1:F1} FPS", s.Fps, s.DecodedFps)
+                    : string.Format(CultureInfo.InvariantCulture, "{0:F1} FPS", s.Fps);
+                return string.Format(CultureInfo.InvariantCulture,
+                    "{0} | {1}x{2} {3} | {4} | {5}",
+                    fpsPart, s.Width, s.Height,
+                    string.IsNullOrEmpty(s.Codec) ? "H.264" : s.Codec,
+                    s.Transport ?? "",
+                    string.IsNullOrEmpty(s.Decoder) ? "D3D11VA" : s.Decoder);
+            }
+
+            internal static string FormatHudMetricsLine(NativeStreamStats s)
+            {
+                if (s == null) return "等待网络指标…";
+                int tgtKbps = s.TargetBitrateKbps > 0 ? s.TargetBitrateKbps : s.BitrateKbps;
+                int encKbps = s.EncoderBitrateKbps > 0 ? s.EncoderBitrateKbps : tgtKbps;
+                int measKbps = s.MeasuredRecvKbps > 0 ? s.MeasuredRecvKbps : s.MeasuredSendKbps;
+                string ratePart = (s.EncoderBitrateKbps > 0 || measKbps > 0)
+                    ? string.Format(CultureInfo.InvariantCulture,
+                        "设定 {0:F1}M · 生效 {1:F1}M · 实测 {2:F1}M",
+                        tgtKbps / 1000.0, encKbps / 1000.0, measKbps / 1000.0)
+                    : string.Format(CultureInfo.InvariantCulture, "{0:F1} Mbps", tgtKbps / 1000.0);
+                string tr = s.Transport ?? "";
+                bool isUdp = tr.IndexOf("UDP", StringComparison.OrdinalIgnoreCase) >= 0;
+                return isUdp
+                    ? string.Format(CultureInfo.InvariantCulture,
+                        "RTT {0:F0}ms(±{1:F0}) · 丢包 {2:F1}% · F{3}/N{4} · {5}",
+                        s.RttMs, s.JitterMs, s.PacketLossPct, s.FecRecoveredPackets, s.NackRecoveredPackets, ratePart)
+                    : string.Format(CultureInfo.InvariantCulture,
+                        "RTT {0:F0}ms · 丢包 {1:F1}% · {2}",
+                        s.RttMs, s.PacketLossPct, ratePart);
             }
 
             internal static string FormatHudPipelineLine(NativeStreamStats s)
             {
                 if (s == null) return "帧管线等待首帧…";
                 double totalMs = s.FrameTotalMs > 0.0 ? s.FrameTotalMs : (s.QueueWaitMs + s.DecodeMs + s.RenderMs);
-                var sb = new StringBuilder(96);
+                var sb = new StringBuilder(112);
                 sb.AppendFormat(CultureInfo.InvariantCulture,
                     "帧管线 {0:F1}ms（排队 {1:F1} · 解码 {2:F1} · 渲染 {3:F1}）· 队列 {4}帧",
                     totalMs, s.QueueWaitMs, s.DecodeMs, s.RenderMs, s.QueueDepth);
@@ -2387,30 +2841,20 @@ namespace DualRemote
                 {
                     sb.Append(" · 等待关键帧");
                 }
+                if (s.VideoStalled)
+                {
+                    sb.Append(" · 画面未刷新");
+                }
                 return sb.ToString();
             }
 
             internal void UpdateStats(NativeStreamStats s, string modeTag)
             {
                 if (s == null || IsDisposed) return;
-                double mbps = s.BitrateKbps / 1000.0;
-                string tr = s.Transport ?? "";
-                bool isUdp = tr.IndexOf("UDP", StringComparison.OrdinalIgnoreCase) >= 0;
-                line1 = string.Format(CultureInfo.InvariantCulture,
-                    "{0:F1} FPS | {1}x{2} {3} | {4} | {5}",
-                    s.Fps, s.Width, s.Height,
-                    string.IsNullOrEmpty(s.Codec) ? "H.264" : s.Codec,
-                    tr,
-                    string.IsNullOrEmpty(s.Decoder) ? "D3D11VA" : s.Decoder);
-                line2 = isUdp
-                    ? string.Format(CultureInfo.InvariantCulture,
-                        "网络 RTT {0:F0}ms(±{1:F0}) · 丢包 {2:F1}% · 纠错 F{3}/N{4} · {5:F1} Mbps",
-                        s.RttMs, s.JitterMs, s.PacketLossPct, s.FecRecoveredPackets, s.NackRecoveredPackets, mbps)
-                    : string.Format(CultureInfo.InvariantCulture,
-                        "网络 RTT {0:F0}ms · 丢包 {1:F1}% · {2:F1} Mbps",
-                        s.RttMs, s.PacketLossPct, mbps);
+                line1 = FormatHudHeaderLine(s);
+                line2 = FormatHudMetricsLine(s);
                 line3 = FormatHudPipelineLine(s);
-                line3Warn = s.WaitingForKeyframe || s.QueueDepth >= 6 || s.MaxQueueWaitMs >= 120.0;
+                line3Warn = s.VideoStalled || s.WaitingForKeyframe || s.QueueDepth >= 6 || s.MaxQueueWaitMs >= 120.0;
                 Invalidate();
             }
 

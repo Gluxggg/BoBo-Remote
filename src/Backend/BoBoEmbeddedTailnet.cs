@@ -82,6 +82,7 @@ namespace DualRemote
         private CancellationTokenSource pollCts;
         private Task startTask;
         private int forwardTargetPort = BoBoProtocol.DefaultTcpPort;
+        private int forwardTargetUdpPort = BoBoProtocol.DefaultUdpPort;
         private EmbeddedTailnetSnapshot latestSnapshot = new EmbeddedTailnetSnapshot();
 
         private BoBoEmbeddedTailnet() { }
@@ -151,17 +152,28 @@ namespace DualRemote
         internal int SocksPort { get { lock (gate) { return socksPort; } } }
         internal string SessionToken { get { lock (gate) { return sessionToken; } } }
         internal int ForwardTargetPort { get { lock (gate) { return forwardTargetPort; } } }
+        internal int ForwardTargetUdpPort { get { lock (gate) { return forwardTargetUdpPort; } } }
 
         internal void SetForwardTargetPort(int port)
         {
-            int normalized = (port > 0 && port <= 65535) ? port : BoBoProtocol.DefaultTcpPort;
+            int udpPort = port == BoBoProtocol.DefaultTcpPort ? BoBoProtocol.DefaultUdpPort : Math.Min(65535, Math.Max(1, port + 1));
+            SetForwardTargetPorts(port, udpPort);
+        }
+
+        internal void SetForwardTargetPorts(int tcpPort, int udpPort)
+        {
+            int normalizedTcp = (tcpPort > 0 && tcpPort <= 65535) ? tcpPort : BoBoProtocol.DefaultTcpPort;
+            int normalizedUdp = (udpPort > 0 && udpPort <= 65535)
+                ? udpPort
+                : (normalizedTcp == BoBoProtocol.DefaultTcpPort ? BoBoProtocol.DefaultUdpPort : Math.Min(65535, normalizedTcp + 1));
             bool needUpdate = false;
             int curCtrlPort = 0;
             string curTok = "";
             lock (gate)
             {
-                if (forwardTargetPort == normalized) return;
-                forwardTargetPort = normalized;
+                if (forwardTargetPort == normalizedTcp && forwardTargetUdpPort == normalizedUdp) return;
+                forwardTargetPort = normalizedTcp;
+                forwardTargetUdpPort = normalizedUdp;
                 curCtrlPort = controlPort;
                 curTok = sessionToken;
                 needUpdate = !disposed && childProcess != null && curCtrlPort > 0 && !string.IsNullOrEmpty(curTok);
@@ -177,9 +189,11 @@ namespace DualRemote
                 {
                     try
                     {
+                        string path = "/forward-target?port=" + normalizedTcp.ToString(CultureInfo.InvariantCulture)
+                            + "&udpPort=" + normalizedUdp.ToString(CultureInfo.InvariantCulture);
                         string resp = SendHttpSync(
                             "POST",
-                            "/forward-target?port=" + normalized.ToString(CultureInfo.InvariantCulture),
+                            path,
                             1500,
                             curCtrlPort,
                             curTok);
@@ -273,6 +287,7 @@ namespace DualRemote
                 Arguments = "--state-dir " + Engines.Quote(StateDir)
                     + " --hostname " + Engines.Quote(hostName)
                     + " --forward-target 127.0.0.1:" + ForwardTargetPort.ToString(CultureInfo.InvariantCulture)
+                    + " --udp-forward-target 127.0.0.1:" + ForwardTargetUdpPort.ToString(CultureInfo.InvariantCulture)
                     + " --parent-pid " + Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture)
                     + (HasSavedState ? " --auto-start" : ""),
                 UseShellExecute = false,

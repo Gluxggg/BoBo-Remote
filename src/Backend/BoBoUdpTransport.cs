@@ -2498,9 +2498,24 @@ namespace DualRemote
     {
         internal static void ConfigureLowLatencySocket(Socket sock, int sendBufBytes, int recvBufBytes)
         {
+            int actualSend, actualRecv;
+            ConfigureLowLatencySocket(sock, sendBufBytes, recvBufBytes, out actualSend, out actualRecv);
+        }
+
+        internal static void ConfigureLowLatencySocket(
+            Socket sock,
+            int sendBufBytes,
+            int recvBufBytes,
+            out int actualSendBytes,
+            out int actualRecvBytes)
+        {
+            actualSendBytes = 0;
+            actualRecvBytes = 0;
             if (sock == null) return;
             TrySetSocketBuffer(sock, true, sendBufBytes);
             TrySetSocketBuffer(sock, false, recvBufBytes);
+            try { actualSendBytes = sock.SendBufferSize; } catch { }
+            try { actualRecvBytes = sock.ReceiveBufferSize; } catch { }
             try { sock.SendTimeout = 50; } catch { }
             try
             {

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace bobo {
 
@@ -49,6 +50,8 @@ public:
     void SetScaleMode(int scaleMode);
     int ScaleMode() const;
     RECT GetVideoViewportRect() const;
+    bool GetLastFrameSize(uint32_t& outW, uint32_t& outH) const;
+    bool CaptureLastFrameBgra(std::vector<uint8_t>& outBgra, uint32_t& outW, uint32_t& outH, std::string& outError);
 
     ID3D11Device* Device() const { return device_.Get(); }
     ID3D11DeviceContext* Context() const { return context_.Get(); }
@@ -80,6 +83,12 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> cpuUploadNv12_;
     uint32_t cpuUploadW_ = 0;
     uint32_t cpuUploadH_ = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> lastFrameNv12_;
+    uint32_t lastFrameTexW_ = 0;
+    uint32_t lastFrameTexH_ = 0;
+    uint32_t lastFrameVisW_ = 0;
+    uint32_t lastFrameVisH_ = 0;
+    bool hasLastFrame_ = false;
 
     uint32_t vpSrcW_ = 0;
     uint32_t vpSrcH_ = 0;

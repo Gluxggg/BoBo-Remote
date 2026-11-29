@@ -4,6 +4,12 @@ namespace DualRemote
     internal sealed class NativeStreamStats
     {
         internal double Fps;
+        internal double DecodedFps;
+        internal long TotalPresentedFrames;
+        internal long TotalDecodedFrames;
+        internal ulong LastPresentedTickMs;
+        internal bool HasPresentedFrame;
+        internal bool VideoStalled;
         internal double DecodeMs;
         internal double RenderMs;
         internal double QueueWaitMs;
@@ -21,6 +27,12 @@ namespace DualRemote
         internal int NackRecoveredPackets;
         internal int DroppedIncompleteFrames;
         internal int BitrateKbps;
+        internal int TargetBitrateKbps;
+        internal int EncoderBitrateKbps;
+        internal int MeasuredSendKbps;
+        internal int MeasuredRecvKbps;
+        internal int UdpSendBufBytes;
+        internal int UdpRecvBufBytes;
         internal int Width;
         internal int Height;
         internal string Codec = "H264";

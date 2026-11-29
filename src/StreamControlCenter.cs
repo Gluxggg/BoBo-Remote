@@ -52,6 +52,10 @@ namespace DualRemote
         internal ControlResolutionMode ResolutionMode = ControlResolutionMode.FollowHost;
 
         internal int BitrateKbps = 14000;
+        internal int TargetBitrateKbps = 0;
+        internal int EncoderBitrateKbps = 0;
+        internal int MeasuredSendKbps = 0;
+        internal int MeasuredRecvKbps = 0;
         internal int CustomBitrateKbps = 50000;
         internal bool AutoBitrate = true;
         internal ControlQualityTier QualityTier = ControlQualityTier.Auto;
@@ -399,7 +403,24 @@ namespace DualRemote
 
             // 3. 画质
             int activeMbps = Math.Max(1, (int)Math.Round(m.BitrateKbps / 1000.0));
-            string qualityTag = m.AutoBitrate ? "自动" : ((m.QualityTier == ControlQualityTier.Custom ? "自定义 " : "") + activeMbps + "M");
+            int tgtKbps = m.TargetBitrateKbps > 0 ? m.TargetBitrateKbps : m.BitrateKbps;
+            int encKbps = m.EncoderBitrateKbps;
+            int measKbps = m.MeasuredRecvKbps > 0 ? m.MeasuredRecvKbps : m.MeasuredSendKbps;
+            string qualityTag;
+            if (m.AutoBitrate)
+            {
+                qualityTag = encKbps > 0 ? ("自动(" + Math.Max(1, (int)Math.Round(encKbps / 1000.0)) + "M)") : "自动";
+            }
+            else
+            {
+                string prefix = (m.QualityTier == ControlQualityTier.Custom ? "自定义 " : "") + activeMbps + "M";
+                if (encKbps > 0 && tgtKbps > 0 && Math.Abs(encKbps - tgtKbps) >= Math.Max(3000, tgtKbps / 10))
+                    qualityTag = prefix + "→实" + Math.Max(1, (int)Math.Round(encKbps / 1000.0)) + "M";
+                else if (measKbps > 0 && activeMbps >= 50)
+                    qualityTag = prefix + "(" + (measKbps / 1000.0).ToString("F0", System.Globalization.CultureInfo.InvariantCulture) + "M)";
+                else
+                    qualityTag = prefix;
+            }
             list.Add(new CcMenuItem
             {
                 Icon = CcIcon.Quality,
@@ -665,10 +686,18 @@ namespace DualRemote
             });
             int curCustomMbps = Math.Max(1, Math.Min(200, (int)Math.Round(
                 (activeTier == ControlQualityTier.Custom ? m.BitrateKbps : (m.CustomBitrateKbps > 0 ? m.CustomBitrateKbps : 50000)) / 1000.0)));
+            int tgtShowKbps = m.TargetBitrateKbps > 0 ? m.TargetBitrateKbps : (curCustomMbps * 1000);
+            int encShowKbps = m.EncoderBitrateKbps > 0 ? m.EncoderBitrateKbps : tgtShowKbps;
+            int measShowKbps = m.MeasuredRecvKbps > 0 ? m.MeasuredRecvKbps : m.MeasuredSendKbps;
+            string customSub = (m.EncoderBitrateKbps > 0 || measShowKbps > 0)
+                ? string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                    "设定 {0:F0}M · 编码生效 {1:F0}M · 实测 {2:F1}M Mbps",
+                    tgtShowKbps / 1000.0, encShowKbps / 1000.0, measShowKbps / 1000.0)
+                : "1 – 200 Mbps 自由拖动与快捷选择";
             items.Add(new CcMenuItem
             {
                 Text = activeTier == ControlQualityTier.Custom ? ("自定义码率 (" + curCustomMbps + "M)") : "自定义码率",
-                Subtitle = "1 – 200 Mbps 自由拖动与快捷选择",
+                Subtitle = customSub,
                 RadioSelected = !m.AutoBitrate && activeTier == ControlQualityTier.Custom,
                 IsBitrateSliderSubmenu = true
             });
@@ -1345,7 +1374,7 @@ namespace DualRemote
             }
             if (bitrateSliderMode)
             {
-                Size = new Size(S(344), S(104));
+                Size = new Size(S(344), S(124));
                 sliderTrackRect = new Rectangle(S(18), S(47), S(308), S(6));
                 int gap = S(6);
                 int left = S(16);
@@ -1933,6 +1962,24 @@ namespace DualRemote
                 Theme.Surface(g, presetRects[i], S(6), bg, border, 1f);
                 TextRenderer.DrawText(g, mbps + "M", chipFont, presetRects[i], fg,
                     SingleLineText | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+            }
+
+            if (model != null)
+            {
+                int tgtK = model.TargetBitrateKbps > 0 ? model.TargetBitrateKbps : (pendingCustomMbps * 1000);
+                int encK = model.EncoderBitrateKbps > 0 ? model.EncoderBitrateKbps : tgtK;
+                int measK = model.MeasuredRecvKbps > 0 ? model.MeasuredRecvKbps : model.MeasuredSendKbps;
+                string infoLine = (model.EncoderBitrateKbps > 0 || measK > 0)
+                    ? string.Format(System.Globalization.CultureInfo.InvariantCulture,
+                        "设定 {0:F0}M  ·  编码生效 {1:F0}M  ·  实测 {2:F1} Mbps",
+                        tgtK / 1000.0, encK / 1000.0, measK / 1000.0)
+                    : "拖动滑块实时下发至编码器并回读生效码率";
+                Color infoColor = (model.EncoderBitrateKbps > 0 && tgtK > 0 && model.EncoderBitrateKbps < tgtK * 85 / 100)
+                    ? Theme.Warning
+                    : Theme.Muted;
+                TextRenderer.DrawText(g, infoLine, chipFont,
+                    new Rectangle(S(16), S(96), Width - S(32), S(20)), infoColor,
+                    SingleLineText | TextFormatFlags.VerticalCenter);
             }
         }
 

@@ -30,6 +30,8 @@ public:
     bool Start(bool muteSpeakers, BoBoAudioFrameCallback cb, void* userCtx);
     bool Start(bool muteSpeakers, bool preferAac, BoBoAudioFrameCallback cb, void* userCtx);
     void SetMuteSpeakers(bool mute);
+    void SetRestoreMuteOnStop(bool restore);
+    bool RestoreMuteOnStop() const;
     void Stop();
     int ActiveCodec() const { return activeCodec_.load(std::memory_order_acquire); }
 
@@ -40,6 +42,7 @@ private:
 
     std::atomic<bool> running_{ false };
     std::atomic<bool> desiredMute_{ false };
+    std::atomic<bool> restoreMuteOnStop_{ true };
     std::atomic<bool> preferAac_{ false };
     std::atomic<int> activeCodec_{ kAudioCodecAdpcm };
     std::mutex startMutex_;

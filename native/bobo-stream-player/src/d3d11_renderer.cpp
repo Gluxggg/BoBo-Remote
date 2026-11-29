@@ -23,6 +23,7 @@ static std::string FormatHr(const char* label, HRESULT hr) {
 
 D3D11Renderer::~D3D11Renderer() {
     std::lock_guard<std::mutex> lock(mutex_);
+    lastFrameNv12_.Reset();
     cpuUploadNv12_.Reset();
     gpuCopyNv12_.Reset();
     videoProcessor_.Reset();
@@ -445,6 +446,224 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
 
     hr = swapChain_->Present(0, 0);
     if (FAILED(hr)) { outError = FormatHr("Present failed", hr); return false; }
+
+    // Retain the latest presented remote desktop NV12 texture so screenshots can capture the clean decoded remote frame.
+    if (!lastFrameNv12_ || lastFrameTexW_ != srcDesc.Width || lastFrameTexH_ != srcDesc.Height) {
+        lastFrameNv12_.Reset();
+        lastFrameTexW_ = 0;
+        lastFrameTexH_ = 0;
+        D3D11_TEXTURE2D_DESC sd = {};
+        sd.Width = srcDesc.Width;
+        sd.Height = srcDesc.Height;
+        sd.MipLevels = 1;
+        sd.ArraySize = 1;
+        sd.Format = DXGI_FORMAT_NV12;
+        sd.SampleDesc.Count = 1;
+        sd.Usage = D3D11_USAGE_DEFAULT;
+        const UINT tryBinds[] = {
+            D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+            D3D11_BIND_SHADER_RESOURCE,
+            D3D11_BIND_DECODER,
+            0u
+        };
+        for (UINT bf : tryBinds) {
+            sd.BindFlags = bf;
+            if (SUCCEEDED(device_->CreateTexture2D(&sd, nullptr, lastFrameNv12_.ReleaseAndGetAddressOf())) && lastFrameNv12_) {
+                lastFrameTexW_ = srcDesc.Width;
+                lastFrameTexH_ = srcDesc.Height;
+                break;
+            }
+        }
+    }
+    if (lastFrameNv12_) {
+        context_->CopySubresourceRegion(lastFrameNv12_.Get(), 0, 0, 0, 0, nv12Tex, subresourceIndex, nullptr);
+        lastFrameVisW_ = visW;
+        lastFrameVisH_ = visH;
+        hasLastFrame_ = true;
+    }
+    return true;
+}
+
+static void ConvertNv12Bt709StudioToBgra(
+    const uint8_t* yPlane, uint32_t yPitch,
+    const uint8_t* uvPlane, uint32_t uvPitch,
+    uint32_t w, uint32_t h,
+    std::vector<uint8_t>& outBgra) {
+    outBgra.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+    auto clampU8 = [](int v) -> uint8_t {
+        if (v < 0) return 0;
+        if (v > 255) return 255;
+        return static_cast<uint8_t>(v);
+    };
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* yRow = yPlane + static_cast<size_t>(y) * yPitch;
+        const uint8_t* uvRow = uvPlane + static_cast<size_t>(y / 2u) * uvPitch;
+        uint8_t* dstRow = outBgra.data() + static_cast<size_t>(y) * w * 4u;
+        for (uint32_t x = 0; x < w; ++x) {
+            uint32_t uvIdx = (x & ~1u);
+            int c = static_cast<int>(yRow[x]) - 16;
+            int d = static_cast<int>(uvRow[uvIdx]) - 128;
+            int e = static_cast<int>(uvRow[uvIdx + 1u]) - 128;
+            if (c < 0) c = 0;
+            // Integer BT.709 studio [16..235] -> full [0..255]
+            int yScaled = 298 * c;
+            int r = (yScaled + 459 * e + 128) >> 8;
+            int g = (yScaled - 55 * d - 136 * e + 128) >> 8;
+            int b = (yScaled + 541 * d + 128) >> 8;
+            dstRow[x * 4u + 0u] = clampU8(b);
+            dstRow[x * 4u + 1u] = clampU8(g);
+            dstRow[x * 4u + 2u] = clampU8(r);
+            dstRow[x * 4u + 3u] = 0xFFu;
+        }
+    }
+}
+
+bool D3D11Renderer::GetLastFrameSize(uint32_t& outW, uint32_t& outH) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!hasLastFrame_ || lastFrameVisW_ == 0 || lastFrameVisH_ == 0) {
+        outW = 0;
+        outH = 0;
+        return false;
+    }
+    outW = lastFrameVisW_;
+    outH = lastFrameVisH_;
+    return true;
+}
+
+bool D3D11Renderer::CaptureLastFrameBgra(std::vector<uint8_t>& outBgra, uint32_t& outW, uint32_t& outH, std::string& outError) {
+    outBgra.clear();
+    outW = 0;
+    outH = 0;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!device_ || !context_ || !hasLastFrame_ || !lastFrameNv12_ || lastFrameVisW_ == 0 || lastFrameVisH_ == 0) {
+        outError = "No decoded remote frame available";
+        return false;
+    }
+
+    const uint32_t w = lastFrameVisW_;
+    const uint32_t h = lastFrameVisH_;
+
+    // Path A: Exact GPU VideoProcessor NV12 -> BGRA blit at native remote resolution (preserves full sharpness, zero overlay)
+    if (videoDevice_ && videoContext_) {
+        D3D11_VIDEO_PROCESSOR_CONTENT_DESC vpDesc = {};
+        vpDesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+        vpDesc.InputWidth = lastFrameTexW_;
+        vpDesc.InputHeight = lastFrameTexH_;
+        vpDesc.OutputWidth = w;
+        vpDesc.OutputHeight = h;
+        vpDesc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+        Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> capEnum;
+        Microsoft::WRL::ComPtr<ID3D11VideoProcessor> capVp;
+        if (SUCCEEDED(videoDevice_->CreateVideoProcessorEnumerator(&vpDesc, capEnum.GetAddressOf())) && capEnum &&
+            SUCCEEDED(videoDevice_->CreateVideoProcessor(capEnum.Get(), 0, capVp.GetAddressOf())) && capVp) {
+            D3D11_TEXTURE2D_DESC rtDesc = {};
+            rtDesc.Width = w;
+            rtDesc.Height = h;
+            rtDesc.MipLevels = 1;
+            rtDesc.ArraySize = 1;
+            rtDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            rtDesc.SampleDesc.Count = 1;
+            rtDesc.Usage = D3D11_USAGE_DEFAULT;
+            rtDesc.BindFlags = D3D11_BIND_RENDER_TARGET;
+
+            D3D11_TEXTURE2D_DESC stDesc = rtDesc;
+            stDesc.Usage = D3D11_USAGE_STAGING;
+            stDesc.BindFlags = 0;
+            stDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> rtTex;
+            Microsoft::WRL::ComPtr<ID3D11Texture2D> stagingTex;
+            if (SUCCEEDED(device_->CreateTexture2D(&rtDesc, nullptr, rtTex.GetAddressOf())) && rtTex &&
+                SUCCEEDED(device_->CreateTexture2D(&stDesc, nullptr, stagingTex.GetAddressOf())) && stagingTex) {
+                D3D11_VIDEO_PROCESSOR_COLOR_SPACE inCs = {};
+                inCs.Usage = 0;
+                inCs.RGB_Range = 0;
+                inCs.YCbCr_Matrix = 1;
+                inCs.Nominal_Range = 1;
+                videoContext_->VideoProcessorSetStreamColorSpace(capVp.Get(), 0, &inCs);
+
+                D3D11_VIDEO_PROCESSOR_COLOR_SPACE outCs = {};
+                outCs.Usage = 0;
+                outCs.RGB_Range = 0;
+                outCs.Nominal_Range = 2;
+                videoContext_->VideoProcessorSetOutputColorSpace(capVp.Get(), &outCs);
+
+                RECT srcRect = { 0, 0, static_cast<LONG>(w), static_cast<LONG>(h) };
+                RECT dstRect = { 0, 0, static_cast<LONG>(w), static_cast<LONG>(h) };
+                videoContext_->VideoProcessorSetStreamSourceRect(capVp.Get(), 0, TRUE, &srcRect);
+                videoContext_->VideoProcessorSetStreamDestRect(capVp.Get(), 0, TRUE, &dstRect);
+                videoContext_->VideoProcessorSetOutputTargetRect(capVp.Get(), TRUE, &dstRect);
+
+                D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inViewDesc = {};
+                inViewDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                inViewDesc.Texture2D.ArraySlice = 0;
+                D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outViewDesc = {};
+                outViewDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+
+                Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> inView;
+                Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> outView;
+                if (SUCCEEDED(videoDevice_->CreateVideoProcessorInputView(lastFrameNv12_.Get(), capEnum.Get(), &inViewDesc, inView.GetAddressOf())) &&
+                    SUCCEEDED(videoDevice_->CreateVideoProcessorOutputView(rtTex.Get(), capEnum.Get(), &outViewDesc, outView.GetAddressOf()))) {
+                    D3D11_VIDEO_PROCESSOR_STREAM stream = {};
+                    stream.Enable = TRUE;
+                    stream.pInputSurface = inView.Get();
+                    if (SUCCEEDED(videoContext_->VideoProcessorBlt(capVp.Get(), outView.Get(), 0, 1, &stream))) {
+                        context_->CopyResource(stagingTex.Get(), rtTex.Get());
+                        D3D11_MAPPED_SUBRESOURCE mapped = {};
+                        if (SUCCEEDED(context_->Map(stagingTex.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+                            outBgra.resize(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u);
+                            const size_t rowBytes = static_cast<size_t>(w) * 4u;
+                            for (uint32_t row = 0; row < h; ++row) {
+                                const uint8_t* src = static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(row) * mapped.RowPitch;
+                                uint8_t* dst = outBgra.data() + static_cast<size_t>(row) * rowBytes;
+                                std::memcpy(dst, src, rowBytes);
+                                for (uint32_t x = 0; x < w; ++x) {
+                                    dst[x * 4u + 3u] = 0xFFu;
+                                }
+                            }
+                            context_->Unmap(stagingTex.Get(), 0);
+                            outW = w;
+                            outH = h;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Path B: CPU staging NV12 fallback (e.g. WARP or drivers refusing VideoProcessor views)
+    D3D11_TEXTURE2D_DESC nvDesc = {};
+    nvDesc.Width = lastFrameTexW_;
+    nvDesc.Height = lastFrameTexH_;
+    nvDesc.MipLevels = 1;
+    nvDesc.ArraySize = 1;
+    nvDesc.Format = DXGI_FORMAT_NV12;
+    nvDesc.SampleDesc.Count = 1;
+    nvDesc.Usage = D3D11_USAGE_STAGING;
+    nvDesc.BindFlags = 0;
+    nvDesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> nvStaging;
+    HRESULT hr = device_->CreateTexture2D(&nvDesc, nullptr, nvStaging.GetAddressOf());
+    if (FAILED(hr) || !nvStaging) {
+        outError = FormatHr("CreateTexture2D NV12 staging failed", hr);
+        return false;
+    }
+    context_->CopyResource(nvStaging.Get(), lastFrameNv12_.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped = {};
+    hr = context_->Map(nvStaging.Get(), 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(hr)) {
+        outError = FormatHr("Map NV12 staging failed", hr);
+        return false;
+    }
+    const uint8_t* yPlane = static_cast<const uint8_t*>(mapped.pData);
+    const uint8_t* uvPlane = yPlane + static_cast<size_t>(mapped.RowPitch) * lastFrameTexH_;
+    ConvertNv12Bt709StudioToBgra(yPlane, mapped.RowPitch, uvPlane, mapped.RowPitch, w, h, outBgra);
+    context_->Unmap(nvStaging.Get(), 0);
+    outW = w;
+    outH = h;
     return true;
 }
 

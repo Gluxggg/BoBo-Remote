@@ -62,12 +62,16 @@ namespace DualRemote
         private string quickDeviceName = "";
         private string quickDeviceAddress = "";
         private bool quickDeviceOnline;
+        private DevicePresenceState quickDevicePresence = DevicePresenceState.Offline;
+        private TsPeer quickDevicePeer;
         private string quickDeviceLink = "";
         private bool quickDeviceIsStream = true;
 
         private string detailDeviceName = "";
         private string detailDeviceAddress = "";
         private bool detailDeviceOnline;
+        private DevicePresenceState detailDevicePresence = DevicePresenceState.Offline;
+        private TsPeer detailDevicePeer;
         private string detailDeviceLink = "";
         private bool detailDeviceIsStream = true;
 
@@ -728,43 +732,137 @@ namespace DualRemote
             return link.Contains("android") || link.Contains("ios");
         }
 
-        private static void MergeDedupPeer(
+        internal static void MergeDedupPeer(
             List<TsPeer> targetList,
-            Dictionary<string, int> keyIndexMap,
-            HashSet<string> seenIps,
+            Dictionary<string, int> identityIndexMap,
+            Dictionary<string, int> endpointIndexMap,
             HashSet<string> localIps,
-            string selfMachineKey,
+            string selfNodeId,
+            string selfDeviceCode,
             DeviceCatalogStore catalog,
             TsPeer candidate)
         {
-            if (candidate == null || string.IsNullOrWhiteSpace(candidate.Ip)) return;
+            if (targetList == null || candidate == null || string.IsNullOrWhiteSpace(candidate.Ip)) return;
             string ip = candidate.Ip.Trim();
-            if (localIps != null && localIps.Contains(ip)) return;
+            int port = (candidate.Port > 0 && candidate.Port <= 65535) ? candidate.Port : BoBoProtocol.DefaultTcpPort;
+            candidate.Ip = ip;
+            candidate.Port = port;
+            candidate.AddEndpoint(ip, port);
 
-            string machineKey = DeviceCatalogStore.NormalizePeerKey(candidate.HostName);
-            if (!string.IsNullOrEmpty(selfMachineKey) && string.Equals(machineKey, selfMachineKey, StringComparison.Ordinal))
+            if (localIps != null && localIps.Contains(ip)) return;
+            if (!string.IsNullOrEmpty(selfNodeId) && !string.IsNullOrEmpty(candidate.NodeId) &&
+                string.Equals(candidate.NodeId, selfNodeId, StringComparison.OrdinalIgnoreCase))
+                return;
+            string normSelfCode = BoBoIdentityStore.NormalizeDeviceCode(selfDeviceCode);
+            string normCandCode = BoBoIdentityStore.NormalizeDeviceCode(candidate.DeviceCode);
+            if (normSelfCode.Length == 9 && normCandCode.Length == 9 &&
+                string.Equals(normSelfCode, normCandCode, StringComparison.Ordinal))
                 return;
 
             if (catalog != null && catalog.IsHidden(ip, candidate.HostName))
                 return;
 
-            if (!seenIps.Add(ip)) return;
+            var idKeys = new List<string>(3);
+            if (!string.IsNullOrWhiteSpace(candidate.NodeId))
+                idKeys.Add("node:" + candidate.NodeId.Trim().ToLowerInvariant());
+            if (!string.IsNullOrWhiteSpace(candidate.CertThumbprint))
+                idKeys.Add("cert:" + candidate.CertThumbprint.Trim().ToLowerInvariant());
+            if (normCandCode.Length == 9)
+                idKeys.Add("code:" + normCandCode);
 
-            if (!string.IsNullOrEmpty(machineKey))
+            var epKeys = new List<string>(4);
+            string primaryEp = Engines.FormatHostPort(ip, port).ToLowerInvariant();
+            if (!string.IsNullOrEmpty(primaryEp)) epKeys.Add("ep:" + primaryEp);
+            epKeys.Add("ip:" + ip.ToLowerInvariant());
+            for (int i = 0; i < candidate.Endpoints.Count; i++)
             {
-                int existingIdx;
-                if (keyIndexMap.TryGetValue(machineKey, out existingIdx))
-                {
-                    TsPeer prev = targetList[existingIdx];
-                    if (!prev.Online && candidate.Online)
-                    {
-                        targetList[existingIdx] = candidate;
-                    }
-                    return;
-                }
-                keyIndexMap[machineKey] = targetList.Count;
+                string ep = (candidate.Endpoints[i] ?? "").Trim().ToLowerInvariant();
+                if (ep.Length > 0 && !epKeys.Contains("ep:" + ep)) epKeys.Add("ep:" + ep);
             }
-            targetList.Add(candidate);
+
+            int matchedIdx = -1;
+            if (identityIndexMap != null)
+            {
+                for (int i = 0; i < idKeys.Count && matchedIdx < 0; i++)
+                {
+                    int idx;
+                    if (identityIndexMap.TryGetValue(idKeys[i], out idx)) matchedIdx = idx;
+                }
+            }
+            if (matchedIdx < 0 && endpointIndexMap != null)
+            {
+                for (int i = 0; i < epKeys.Count && matchedIdx < 0; i++)
+                {
+                    int idx;
+                    if (endpointIndexMap.TryGetValue(epKeys[i], out idx)) matchedIdx = idx;
+                }
+            }
+
+            if (matchedIdx < 0)
+            {
+                int newIdx = targetList.Count;
+                targetList.Add(candidate);
+                if (identityIndexMap != null)
+                {
+                    for (int i = 0; i < idKeys.Count; i++) identityIndexMap[idKeys[i]] = newIdx;
+                }
+                if (endpointIndexMap != null)
+                {
+                    for (int i = 0; i < epKeys.Count; i++) endpointIndexMap[epKeys[i]] = newIdx;
+                }
+                return;
+            }
+
+            TsPeer prev = targetList[matchedIdx];
+            for (int i = 0; i < candidate.Endpoints.Count; i++)
+            {
+                string cHost;
+                int cPort;
+                string cErr;
+                if (Engines.TryNormalizeHostAndPort(candidate.Endpoints[i], BoBoProtocol.DefaultTcpPort, out cHost, out cPort, out cErr))
+                    prev.AddEndpoint(cHost, cPort);
+            }
+
+            bool prevOnline = prev.EffectivePresence == DevicePresenceState.Online;
+            bool candOnline = candidate.EffectivePresence == DevicePresenceState.Online;
+            if ((!prevOnline && candOnline) ||
+                (prev.EffectivePresence == DevicePresenceState.Offline && candidate.EffectivePresence == DevicePresenceState.Unverified))
+            {
+                prev.Ip = candidate.Ip;
+                prev.Port = candidate.Port;
+                prev.Online = candidate.Online;
+                prev.ExplicitPresence = candidate.EffectivePresence;
+                if (!string.IsNullOrWhiteSpace(candidate.LinkText)) prev.LinkText = candidate.LinkText;
+            }
+            else if (prev.EffectivePresence == DevicePresenceState.Online && candOnline &&
+                     !BoBoProtocol.IsPrivateLanIp(prev.Ip) && BoBoProtocol.IsPrivateLanIp(candidate.Ip))
+            {
+                // Prefer verified direct LAN address as primary route while keeping Tailnet endpoint in Endpoints
+                prev.Ip = candidate.Ip;
+                prev.Port = candidate.Port;
+                if (!string.IsNullOrWhiteSpace(candidate.LinkText)) prev.LinkText = candidate.LinkText;
+            }
+            if (string.IsNullOrWhiteSpace(prev.HostName) && !string.IsNullOrWhiteSpace(candidate.HostName))
+                prev.HostName = candidate.HostName;
+            if (string.IsNullOrWhiteSpace(prev.DnsName) && !string.IsNullOrWhiteSpace(candidate.DnsName))
+                prev.DnsName = candidate.DnsName;
+            if (string.IsNullOrWhiteSpace(prev.Os) && !string.IsNullOrWhiteSpace(candidate.Os))
+                prev.Os = candidate.Os;
+            if (string.IsNullOrWhiteSpace(prev.NodeId) && !string.IsNullOrWhiteSpace(candidate.NodeId))
+                prev.NodeId = candidate.NodeId;
+            if (string.IsNullOrWhiteSpace(prev.DeviceCode) && !string.IsNullOrWhiteSpace(candidate.DeviceCode))
+                prev.DeviceCode = candidate.DeviceCode;
+            if (string.IsNullOrWhiteSpace(prev.CertThumbprint) && !string.IsNullOrWhiteSpace(candidate.CertThumbprint))
+                prev.CertThumbprint = candidate.CertThumbprint;
+
+            if (identityIndexMap != null)
+            {
+                for (int i = 0; i < idKeys.Count; i++) identityIndexMap[idKeys[i]] = matchedIdx;
+            }
+            if (endpointIndexMap != null)
+            {
+                for (int i = 0; i < epKeys.Count; i++) endpointIndexMap[epKeys[i]] = matchedIdx;
+            }
         }
 
         private async Task RefreshNetworkDevices()
@@ -778,12 +876,13 @@ namespace DualRemote
                 if (IsDisposed) return;
 
                 var merged = new List<TsPeer>();
-                var seenIps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-                var seenMachineKeys = new Dictionary<string, int>(StringComparer.Ordinal);
+                var identityIndexMap = new Dictionary<string, int>(StringComparer.Ordinal);
+                var endpointIndexMap = new Dictionary<string, int>(StringComparer.Ordinal);
                 HashSet<string> localIps = CollectLocalIpSet();
-                string selfMachineKey = DeviceCatalogStore.NormalizePeerKey(Environment.MachineName);
+                string selfNodeId = BoBoIdentityStore.Default.NodeId;
+                string selfDeviceCode = BoBoIdentityStore.Default.DeviceCode;
 
-                // 1. Live LAN auto-discovered BoBo V6 peers (fastest path)
+                // 1. Live LAN auto-discovered BoBo V6 peers (carries verified NodeId + actual listening port)
                 if (boboHostServer != null)
                 {
                     foreach (BoBoDiscoveredPeer lp in boboHostServer.GetDiscoveredLanPeers())
@@ -794,61 +893,109 @@ namespace DualRemote
                         else if (string.Equals(lp.Platform, BoBoProtocol.PlatformAndroid, StringComparison.OrdinalIgnoreCase)) platTag = "Android";
                         else if (string.Equals(lp.Platform, BoBoProtocol.PlatformIOS, StringComparison.OrdinalIgnoreCase)) platTag = "iOS";
                         bool isViewOnly = string.Equals(lp.HostControlMode, BoBoProtocol.ControlModeViewOnly, StringComparison.OrdinalIgnoreCase);
+                        int lpPort = (lp.Port > 0 && lp.Port <= 65535) ? lp.Port : BoBoProtocol.DefaultTcpPort;
+                        string portTag = lpPort != BoBoProtocol.DefaultTcpPort ? (" · 端口 " + lpPort) : "";
                         var lanPeer = new TsPeer
                         {
                             HostName = lp.DeviceName,
                             Ip = lp.Host,
+                            Port = lpPort,
+                            NodeId = lp.NodeId ?? "",
+                            DeviceCode = lp.DeviceCode ?? "",
                             Os = platTag,
                             Online = lp.AllowIncoming,
+                            ExplicitPresence = lp.AllowIncoming ? DevicePresenceState.Online : DevicePresenceState.Offline,
                             LinkText = lp.AllowIncoming
-                                ? (platTag + (isViewOnly ? " · 仅投屏观看" : " · 局域网直连") + " · 码 " + BoBoIdentityStore.FormatDeviceCode(lp.DeviceCode))
-                                : (platTag + " · 局域网 · 对方已关闭被控")
+                                ? (platTag + (isViewOnly ? " · 仅投屏观看" : " · 局域网直连") + portTag + " · 码 " + BoBoIdentityStore.FormatDeviceCode(lp.DeviceCode))
+                                : (platTag + " · 局域网 · 对方已关闭被控" + portTag)
                         };
-                        MergeDedupPeer(merged, seenMachineKeys, seenIps, localIps, selfMachineKey, deviceCatalog, lanPeer);
+                        MergeDedupPeer(merged, identityIndexMap, endpointIndexMap, localIps, selfNodeId, selfDeviceCode, deviceCatalog, lanPeer);
                     }
                 }
 
-                // 2. Tailscale peers (deduplicated across LAN / BoBoTsNet / system Tailscale)
+                // 2. Tailscale peers (enrich verified NodeId/DeviceCode when previously paired at that address)
                 if (result.Ok && result.Peers != null)
                 {
                     foreach (TsPeer tp in result.Peers)
                     {
-                        MergeDedupPeer(merged, seenMachineKeys, seenIps, localIps, selfMachineKey, deviceCatalog, tp);
+                        if (tp == null) continue;
+                        tp.Port = BoBoProtocol.DefaultTcpPort;
+                        tp.ExplicitPresence = tp.Online ? DevicePresenceState.Online : DevicePresenceState.Offline;
+                        BoBoAuthorizedPeer matchedAuth = BoBoIdentityStore.Default.FindPeerByAddress(tp.Ip);
+                        if (matchedAuth != null)
+                        {
+                            if (string.IsNullOrEmpty(tp.NodeId)) tp.NodeId = matchedAuth.NodeId;
+                            if (string.IsNullOrEmpty(tp.DeviceCode)) tp.DeviceCode = matchedAuth.DeviceCode;
+                            if (string.IsNullOrEmpty(tp.CertThumbprint)) tp.CertThumbprint = matchedAuth.CertThumbprint;
+                            if (matchedAuth.LastPort > 0 && matchedAuth.LastPort <= 65535 &&
+                                string.Equals(matchedAuth.LastHost, tp.Ip, StringComparison.OrdinalIgnoreCase))
+                            {
+                                tp.Port = matchedAuth.LastPort;
+                            }
+                        }
+                        MergeDedupPeer(merged, identityIndexMap, endpointIndexMap, localIps, selfNodeId, selfDeviceCode, deviceCatalog, tp);
                     }
                 }
 
-                // 3. Previously authorized BoBo V6 peers with saved IP
+                // 3. Previously authorized BoBo V6 peers: honest Unverified status until live reachability confirmed
                 foreach (BoBoAuthorizedPeer ap in BoBoIdentityStore.Default.ListAuthorizedPeers())
                 {
                     if (string.IsNullOrWhiteSpace(ap.LastHost)) continue;
+                    int apPort = (ap.LastPort > 0 && ap.LastPort <= 65535) ? ap.LastPort : BoBoProtocol.DefaultTcpPort;
+                    string apPortTag = apPort != BoBoProtocol.DefaultTcpPort ? (":" + apPort) : "";
                     var authPeer = new TsPeer
                     {
                         HostName = string.IsNullOrWhiteSpace(ap.DeviceName) ? ap.LastHost : ap.DeviceName,
                         Ip = ap.LastHost,
-                        Online = true,
-                        LinkText = "已授权设备 · 码 " + BoBoIdentityStore.FormatDeviceCode(ap.DeviceCode)
+                        Port = apPort,
+                        NodeId = ap.NodeId ?? "",
+                        DeviceCode = ap.DeviceCode ?? "",
+                        CertThumbprint = ap.CertThumbprint ?? "",
+                        Online = false,
+                        ExplicitPresence = DevicePresenceState.Unverified,
+                        LinkText = "已配对（待验证）· 码 " + BoBoIdentityStore.FormatDeviceCode(ap.DeviceCode) + (apPortTag.Length > 0 ? " · 端口 " + apPort : "")
                     };
-                    MergeDedupPeer(merged, seenMachineKeys, seenIps, localIps, selfMachineKey, deviceCatalog, authPeer);
+                    if (ap.KnownEndpoints != null)
+                    {
+                        for (int k = 0; k < ap.KnownEndpoints.Count; k++)
+                        {
+                            string kh;
+                            int kp;
+                            string ke;
+                            if (Engines.TryNormalizeHostAndPort(ap.KnownEndpoints[k], BoBoProtocol.DefaultTcpPort, out kh, out kp, out ke))
+                                authPeer.AddEndpoint(kh, kp);
+                        }
+                    }
+                    MergeDedupPeer(merged, identityIndexMap, endpointIndexMap, localIps, selfNodeId, selfDeviceCode, deviceCatalog, authPeer);
                 }
 
-                // 4. Manually added devices from DeviceCatalogStore
+                // 4. Manually added devices from DeviceCatalogStore (also Unverified until confirmed online)
                 if (deviceCatalog != null)
                 {
                     for (int i = 0; i < deviceCatalog.ManualDevices.Count; i++)
                     {
                         ManagedDeviceItem m = deviceCatalog.ManualDevices[i];
                         if (string.IsNullOrWhiteSpace(m.Address)) continue;
-                        string resolvedIp = ResolveBoBoHostTarget(m.Address);
-                        if (!string.IsNullOrEmpty(resolvedIp) && seenIps.Contains(resolvedIp)) continue;
+                        string mHost;
+                        int mPort;
+                        List<string> unusedAlt;
+                        string unusedErr;
+                        if (!ResolveBoBoTargetEndpoint(m.Address, null, out mHost, out mPort, out unusedAlt, out unusedErr))
+                        {
+                            mHost = m.Address.Trim();
+                            mPort = BoBoProtocol.DefaultTcpPort;
+                        }
                         var manualPeer = new TsPeer
                         {
                             HostName = string.IsNullOrWhiteSpace(m.Alias) ? m.Address : m.Alias,
-                            Ip = m.Address,
+                            Ip = mHost,
+                            Port = mPort,
                             Os = m.IsMobile ? "ios" : "windows",
-                            Online = true,
-                            LinkText = "手动添加设备"
+                            Online = false,
+                            ExplicitPresence = DevicePresenceState.Unverified,
+                            LinkText = "手动添加（待验证）" + (mPort != BoBoProtocol.DefaultTcpPort ? (" · 端口 " + mPort) : "")
                         };
-                        MergeDedupPeer(merged, seenMachineKeys, seenIps, localIps, selfMachineKey, deviceCatalog, manualPeer);
+                        MergeDedupPeer(merged, identityIndexMap, endpointIndexMap, localIps, selfNodeId, selfDeviceCode, deviceCatalog, manualPeer);
                     }
                 }
 
@@ -888,15 +1035,17 @@ namespace DualRemote
             foreach (var p in cachedPeers)
             {
                 if (string.IsNullOrWhiteSpace(p.Ip)) continue;
-                if (best == null || (p.Online && !best.Online)) best = p;
+                if (best == null || (p.EffectivePresence > best.EffectivePresence)) best = p;
             }
             if (best != null)
             {
                 quickDeviceName = deviceCatalog != null
                     ? deviceCatalog.ResolveDisplayName(best.Ip, best.HostName, PeerName(best))
                     : PeerName(best);
-                quickDeviceAddress = best.Ip;
-                quickDeviceOnline = best.Online;
+                quickDeviceAddress = best.PrimaryEndpoint;
+                quickDevicePresence = best.EffectivePresence;
+                quickDeviceOnline = best.EffectivePresence == DevicePresenceState.Online;
+                quickDevicePeer = best;
                 quickDeviceLink = best.LinkText;
                 quickDeviceIsStream = true;
             }
@@ -907,22 +1056,29 @@ namespace DualRemote
                     ? deviceCatalog.ResolveDisplayName(f.Address, f.Address, f.Address)
                     : f.Address;
                 quickDeviceAddress = f.Address;
-                quickDeviceOnline = true;
-                quickDeviceLink = f.Stream ? "收藏串流主机" : "收藏协助设备";
+                quickDevicePresence = DevicePresenceState.Unverified;
+                quickDeviceOnline = false;
+                quickDevicePeer = null;
+                quickDeviceLink = f.Stream ? "收藏串流主机（待验证）" : "收藏协助设备";
                 quickDeviceIsStream = f.Stream;
             }
             else if (recent.MoonlightHosts.Count > 0)
             {
                 quickDeviceName = recent.MoonlightHosts[0];
                 quickDeviceAddress = recent.MoonlightHosts[0];
-                quickDeviceOnline = true;
-                quickDeviceLink = "最近连接主机";
+                quickDevicePresence = DevicePresenceState.Unverified;
+                quickDeviceOnline = false;
+                quickDevicePeer = null;
+                quickDeviceLink = "最近连接主机（待验证）";
                 quickDeviceIsStream = true;
             }
             else
             {
                 quickDeviceName = "";
                 quickDeviceAddress = "";
+                quickDevicePresence = DevicePresenceState.Offline;
+                quickDeviceOnline = false;
+                quickDevicePeer = null;
             }
 
             if (navQuickDevice != null)
@@ -1077,6 +1233,11 @@ namespace DualRemote
                 ? deviceCatalog.ResolveDisplayName(peer.Ip, peer.HostName, PeerName(peer))
                 : PeerName(peer);
             bool hasLanTag = !string.IsNullOrEmpty(peer.LinkText) && peer.LinkText.IndexOf("局域网", StringComparison.Ordinal) >= 0;
+            DevicePresenceState presence = peer.EffectivePresence;
+            bool isOnline = presence == DevicePresenceState.Online;
+            bool isUnverified = presence == DevicePresenceState.Unverified;
+            bool canConnect = isOnline || isUnverified;
+            string endpoint = peer.PrimaryEndpoint;
 
             var row = Theme.Grid(9);
             Theme.FixedColumn(row, 38);
@@ -1091,30 +1252,33 @@ namespace DualRemote
 
             var icon = new Theme.IconTile(
                 PeerOsGlyph(peer),
-                !peer.Online,
-                peer.Online ? Theme.Accent : Theme.SurfaceSubtle,
-                peer.Online ? Theme.Paper : Theme.Muted,
+                !isOnline,
+                isOnline ? Theme.Accent : Theme.SurfaceSubtle,
+                isOnline ? Theme.Paper : Theme.Muted,
                 8f);
-            icon.Status = peer.Online ? Theme.TileStatus.Online : Theme.TileStatus.Offline;
+            icon.Status = isOnline
+                ? Theme.TileStatus.Online
+                : (isUnverified ? Theme.TileStatus.None : Theme.TileStatus.Offline);
 
-            Theme.PillTone stateTone = peer.Online ? Theme.PillTone.Success : Theme.PillTone.Neutral;
-            string primaryPill = peer.Online ? "在线" : "离线";
-            string secondaryPill = (peer.Online && hasLanTag) ? "局域网" : null;
+            Theme.PillTone stateTone = isOnline ? Theme.PillTone.Success : Theme.PillTone.Neutral;
+            string primaryPill = isOnline ? "在线" : (isUnverified ? "待验证" : "离线");
+            string secondaryPill = (isOnline && hasLanTag) ? "局域网" : null;
             var titleCtrl = new Theme.SelfDeviceTitle(displayName, primaryPill, stateTone, secondaryPill);
             titleCtrl.Cursor = Cursors.Hand;
-            titleCtrl.Click += delegate { OpenDeviceDetail(displayName, peer.Ip, peer.Online, peer.LinkText, true); };
+            titleCtrl.Click += delegate { OpenDeviceDetail(displayName, endpoint, presence, peer.LinkText, true, peer); };
             titleCtrl.DoubleClick += async delegate
             {
-                if (peer.Online) await ConnectToDeviceAsync(peer.Ip, displayName);
+                if (canConnect) await ConnectToDeviceAsync(endpoint, displayName, peer);
             };
-            deviceCardToolTip.SetToolTip(titleCtrl, peer.Ip + " · " + peer.LinkText);
+            deviceCardToolTip.SetToolTip(titleCtrl, endpoint + " · " + peer.LinkText);
 
-            var connectBtn = Theme.Action(peer.Online ? "连接" : "离线",
-                peer.Online ? Theme.ButtonStyle.AccentSoft : Theme.ButtonStyle.Secondary,
-                peer.Online ? Theme.Glyph.Arrow : Theme.Glyph.None);
-            connectBtn.Enabled = peer.Online;
+            var connectBtn = Theme.Action(
+                canConnect ? "连接" : "离线",
+                isOnline ? Theme.ButtonStyle.AccentSoft : Theme.ButtonStyle.Secondary,
+                canConnect ? Theme.Glyph.Arrow : Theme.Glyph.None);
+            connectBtn.Enabled = canConnect;
             connectBtn.Margin = new Padding(0, 3, 0, 3);
-            connectBtn.Click += async delegate { await ConnectToDeviceAsync(peer.Ip, displayName); };
+            connectBtn.Click += async delegate { await ConnectToDeviceAsync(endpoint, displayName, peer); };
 
             var infoBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Info);
             infoBtn.AccessibleName = "管理此设备";
@@ -1124,7 +1288,7 @@ namespace DualRemote
             var detailBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.ChevronRight);
             detailBtn.AccessibleName = "查看设备详情";
             detailBtn.Margin = new Padding(0, 4, 0, 4);
-            detailBtn.Click += delegate { OpenDeviceDetail(displayName, peer.Ip, peer.Online, peer.LinkText, true); };
+            detailBtn.Click += delegate { OpenDeviceDetail(displayName, endpoint, presence, peer.LinkText, true, peer); };
 
             Theme.Row(row, 38, icon, null, titleCtrl, null, connectBtn, null, infoBtn, null, detailBtn);
             card.Controls.Add(row);
@@ -1178,27 +1342,29 @@ namespace DualRemote
         {
             if (peer == null) return;
             var menu = CreateCleanPopupMenu();
-            var infoHeader = new ToolStripMenuItem(peer.Ip + "  ·  " + peer.LinkText) { Enabled = false };
+            string endpoint = peer.PrimaryEndpoint;
+            DevicePresenceState presence = peer.EffectivePresence;
+            var infoHeader = new ToolStripMenuItem(endpoint + "  ·  " + peer.LinkText) { Enabled = false };
             menu.Items.Add(infoHeader);
             menu.Items.Add(new ToolStripSeparator());
 
-            if (peer.Online)
+            if (presence == DevicePresenceState.Online || presence == DevicePresenceState.Unverified)
             {
-                AddPopupItem(menu, "连接远程桌面", async delegate { await ConnectToDeviceAsync(peer.Ip, displayName); }, Theme.Glyph.Arrow);
+                AddPopupItem(menu, "连接远程桌面", async delegate { await ConnectToDeviceAsync(endpoint, displayName, peer); }, Theme.Glyph.Arrow);
             }
             AddPopupItem(menu, "发送文件到此设备", delegate
             {
-                remoteId.Text = peer.Ip;
+                remoteId.Text = endpoint;
                 ShowPage(AssistPage);
                 SelectAssistMode(1);
             }, Theme.Glyph.Send);
             AddPopupItem(menu, "修改备注名称…", delegate { ShowRenameDeviceDialog(peer, displayName); }, Theme.Glyph.Sliders);
-            AddPopupItem(menu, "复制设备地址：" + peer.Ip, delegate { CopyHostAddress("设备地址", peer.Ip); }, Theme.Glyph.Copy);
+            AddPopupItem(menu, "复制设备地址：" + endpoint, delegate { CopyHostAddress("设备地址", endpoint); }, Theme.Glyph.Copy);
 
-            bool isFav = favorites.Exists(f => f.Stream && string.Equals(f.Address, peer.Ip, StringComparison.OrdinalIgnoreCase));
+            bool isFav = favorites.Exists(f => f.Stream && string.Equals(f.Address, endpoint, StringComparison.OrdinalIgnoreCase));
             AddPopupItem(menu, isFav ? "移出收藏设备" : "加入收藏设备", delegate
             {
-                var item = new SavedDevice(true, peer.Ip);
+                var item = new SavedDevice(true, endpoint);
                 if (isFav) favorites.RemoveAll(f => f.SameAs(item));
                 else favorites.Insert(0, item);
                 SaveFavorites();
@@ -1425,7 +1591,7 @@ namespace DualRemote
             detailPreviewCanvas.ConnectRequested += async delegate
             {
                 if (!string.IsNullOrEmpty(detailDeviceAddress))
-                    await ConnectToDeviceAsync(detailDeviceAddress, detailDeviceName);
+                    await ConnectToDeviceAsync(detailDeviceAddress, detailDeviceName, detailDevicePeer);
             };
             detailPreviewCanvas.DisconnectRequested += delegate
             {
@@ -1450,7 +1616,7 @@ namespace DualRemote
             actStream.Click += async delegate
             {
                 if (!string.IsNullOrEmpty(detailDeviceAddress))
-                    await ConnectToDeviceAsync(detailDeviceAddress, detailDeviceName);
+                    await ConnectToDeviceAsync(detailDeviceAddress, detailDeviceName, detailDevicePeer);
             };
 
             var actDesktop = Theme.Action("发送文件", Theme.ButtonStyle.ToolbarAction, Theme.Glyph.Send);
@@ -1557,17 +1723,51 @@ namespace DualRemote
 
         private void OpenDeviceDetail(string name, string address, bool online, string link, bool isStream)
         {
+            TsPeer matched = null;
+            DevicePresenceState state = online ? DevicePresenceState.Online : DevicePresenceState.Offline;
+            if (quickDevicePeer != null && string.Equals(address, quickDeviceAddress, StringComparison.OrdinalIgnoreCase))
+            {
+                matched = quickDevicePeer;
+                state = quickDevicePresence;
+            }
+            else if (!online && cachedPeers != null && !string.IsNullOrEmpty(address))
+            {
+                for (int i = 0; i < cachedPeers.Count; i++)
+                {
+                    if (string.Equals(cachedPeers[i].PrimaryEndpoint, address, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(cachedPeers[i].Ip, address, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matched = cachedPeers[i];
+                        state = matched.EffectivePresence;
+                        break;
+                    }
+                }
+                if (matched == null && !string.IsNullOrEmpty(link) && link.IndexOf("待验证", StringComparison.Ordinal) >= 0)
+                    state = DevicePresenceState.Unverified;
+            }
+            OpenDeviceDetail(name, address, state, link, isStream, matched);
+        }
+
+        private void OpenDeviceDetail(string name, string address, DevicePresenceState presence, string link, bool isStream, TsPeer sourcePeer)
+        {
             detailDeviceName = string.IsNullOrWhiteSpace(name) ? address : name;
             detailDeviceAddress = address ?? "";
-            detailDeviceOnline = online;
+            detailDevicePresence = presence;
+            detailDeviceOnline = presence == DevicePresenceState.Online;
+            detailDevicePeer = sourcePeer;
             detailDeviceLink = link ?? "";
             detailDeviceIsStream = isStream;
 
             if (detailTitleLabel != null) detailTitleLabel.Text = detailDeviceName;
             if (detailStatusBadge != null)
-                detailStatusBadge.UpdateStatus(online ? "在线" : "离线", online ? Theme.PillTone.Success : Theme.PillTone.Neutral);
+            {
+                string pillText = presence == DevicePresenceState.Online ? "在线"
+                    : (presence == DevicePresenceState.Unverified ? "待验证" : "离线");
+                detailStatusBadge.UpdateStatus(pillText,
+                    presence == DevicePresenceState.Online ? Theme.PillTone.Success : Theme.PillTone.Neutral);
+            }
             if (detailPreviewCanvas != null)
-                detailPreviewCanvas.SetDevice(detailDeviceName, detailDeviceAddress, detailDeviceLink, online);
+                detailPreviewCanvas.SetDevice(detailDeviceName, detailDeviceAddress, detailDeviceLink, presence);
             SyncDetailFavoriteButton();
             SyncActiveControlIndicators();
             ShowPage(DeviceDetailPage);
@@ -1603,6 +1803,7 @@ namespace DualRemote
             private string deviceAddress = "";
             private string linkText = "";
             private bool online = true;
+            private DevicePresenceState presence = DevicePresenceState.Offline;
             private bool controlling;
             private bool hovered;
             private bool hoverShuffle;
@@ -1628,10 +1829,16 @@ namespace DualRemote
 
             internal void SetDevice(string name, string address, string link, bool isOnline)
             {
+                SetDevice(name, address, link, isOnline ? DevicePresenceState.Online : DevicePresenceState.Offline);
+            }
+
+            internal void SetDevice(string name, string address, string link, DevicePresenceState state)
+            {
                 deviceName = name ?? "";
                 deviceAddress = address ?? "";
                 linkText = link ?? "";
-                online = isOnline;
+                presence = state;
+                online = state == DevicePresenceState.Online;
                 string key = !string.IsNullOrEmpty(deviceAddress) ? deviceAddress : deviceName;
                 wallpaperIndex = DeviceWallpaperGallery.GetOrAssignIndex(key);
                 Invalidate();
@@ -1795,7 +2002,9 @@ namespace DualRemote
                     }
 
                     // Centered clean CTA pill (connect or exit remote control)
-                    string ctaText = controlling ? "退出远程控制" : (online ? "进入远程桌面" : "设备离线");
+                    string ctaText = controlling ? "退出远程控制"
+                        : (presence == DevicePresenceState.Online ? "进入远程桌面"
+                        : (presence == DevicePresenceState.Unverified ? "连接并验证" : "设备离线"));
                     float ctaH = 42f * scale;
                     float iconSz = (float)Math.Round(16f * scale);
                     float gap = (float)Math.Round(8f * scale);
@@ -1818,6 +2027,12 @@ namespace DualRemote
                         {
                             Color hotAlert = ControlPaint.Dark(Theme.Alert, 0.08f);
                             ctaBg = MixPreviewColor(Theme.Alert, hotAlert, Math.Max(ctaHover, ctaPress));
+                        }
+                        else if (presence == DevicePresenceState.Unverified)
+                        {
+                            Color neutralBase = Color.FromArgb(228, 44, 62, 88);
+                            Color neutralHot = Color.FromArgb(242, 37, 99, 235);
+                            ctaBg = MixPreviewColor(neutralBase, neutralHot, Math.Max(ctaHover, ctaPress));
                         }
                         else if (!online)
                         {
@@ -2233,7 +2448,14 @@ namespace DualRemote
         private static string NormalizeFavoriteTarget(string raw, out string error)
         {
             string code = BoBoIdentityStore.NormalizeDeviceCode(raw);
-            if (code.Length == 0) return Engines.NormalizeHost(raw, out error);
+            if (code.Length == 0)
+            {
+                string cleanHost;
+                int parsedPort;
+                if (!Engines.TryNormalizeHostAndPort(raw, BoBoProtocol.DefaultTcpPort, out cleanHost, out parsedPort, out error))
+                    return null;
+                return Engines.FormatHostPort(cleanHost, parsedPort);
+            }
             error = null;
             return code;
         }

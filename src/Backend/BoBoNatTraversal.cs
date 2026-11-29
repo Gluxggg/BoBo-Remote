@@ -162,20 +162,7 @@ namespace DualRemote
 
         internal static void ConfigureLowLatencyUdpSocket(Socket sock)
         {
-            if (sock == null) return;
-            try
-            {
-                sock.SendBufferSize = 2 * 1024 * 1024;
-                sock.ReceiveBufferSize = 4 * 1024 * 1024;
-            }
-            catch { }
-            try
-            {
-                // Disable Windows SIO_UDP_CONNRESET (ICMP port unreachable throwing SocketException on connected/unconnected recv).
-                const int SIO_UDP_CONNRESET = -1744830452;
-                sock.IOControl(SIO_UDP_CONNRESET, new byte[] { 0, 0, 0, 0 }, null);
-            }
-            catch { }
+            BoBoUdpSocketUtil.ConfigureLowLatencySocket(sock, 8 * 1024 * 1024, 8 * 1024 * 1024);
         }
 
         internal static int SendDualStack(Socket sock, byte[] data, int length, IPEndPoint target)
