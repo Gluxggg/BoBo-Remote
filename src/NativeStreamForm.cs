@@ -109,6 +109,7 @@ namespace DualRemote
         private readonly NativeHudOverlay hudOverlay;
         private readonly StreamHintToast hintToast;
         private StreamControlCenterSession topBarMenuSession;
+        private readonly SmoothWindowDragger windowDragger;
 
         private readonly object procGate = new object();
         private BoBoStreamClient streamClient;
@@ -287,6 +288,7 @@ namespace DualRemote
             KeyPreview = true;
             DoubleBuffered = true;
             StartPosition = FormStartPosition.Manual;
+            windowDragger = new SmoothWindowDragger(this);
 
             float dpi = Theme.GetDpiScale(this);
             int barH = Math.Max(36, (int)Math.Round(40 * dpi));
@@ -2640,9 +2642,6 @@ namespace DualRemote
         [DllImport("user32.dll")]
         private static extern bool ReleaseCapture();
 
-        [DllImport("user32.dll")]
-        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
-
         private void AttachTopBarDrag(Control ctl)
         {
             if (ctl == null) return;
@@ -2657,8 +2656,17 @@ namespace DualRemote
                 if (!windowedMode && !miniWindowMode) return;
                 try
                 {
+                    Point cur = Control.MousePosition;
+                    if (WindowState == FormWindowState.Maximized && windowedMode && !miniWindowMode)
+                    {
+                        double ratioX = Width > 0 ? Math.Max(0.15, Math.Min(0.85, (double)(cur.X - Left) / Width)) : 0.5;
+                        WindowState = FormWindowState.Normal;
+                        int nx = cur.X - (int)Math.Round(Width * ratioX);
+                        int ny = Math.Max(Screen.FromPoint(cur).WorkingArea.Top, cur.Y - 20);
+                        Location = new Point(nx, ny);
+                    }
                     ReleaseCapture();
-                    SendMessage(Handle, 0x00A1, (IntPtr)2, MainForm.PackPointLParam(Control.MousePosition));
+                    windowDragger.BeginDrag(cur);
                 }
                 catch { }
             };
@@ -2746,6 +2754,10 @@ namespace DualRemote
 
         protected override void WndProc(ref Message m)
         {
+            if (windowDragger != null && windowDragger.HandleWndProc(ref m))
+            {
+                return;
+            }
             const int WmMouseWheel = 0x020A;
             const int WmMouseHWheel = 0x020E;
             if ((m.Msg == WmMouseWheel || m.Msg == WmMouseHWheel) &&

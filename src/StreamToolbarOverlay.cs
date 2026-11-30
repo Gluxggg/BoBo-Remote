@@ -42,6 +42,8 @@ namespace DualRemote
         private const uint SwpNoSize = 0x0001;
         private const uint SwpNoZOrder = 0x0004;
         private const uint SwpNoActivate = 0x0010;
+        private const uint SwpNoOwnerZOrder = 0x0200;
+        private const uint SwpNoSendChanging = 0x0400;
         private const uint CursorShowing = 0x00000001;
         private static readonly IntPtr HwndTopMost = new IntPtr(-1);
 
@@ -119,6 +121,7 @@ namespace DualRemote
         private Point dragStartCursor;
         private Point dragGrabOffset;
         private float dragDpiScale = 1f;
+        private long lastDragMoveTicks;
         private int lastRgnW;
         private int lastRgnH;
         private int lastRgnRadius;
@@ -898,6 +901,7 @@ namespace DualRemote
             wasEdgeHiddenOnMouseDown = hiddenAtEdge;
             dragDpiScale = Theme.GetDpiScale(this);
             dragStartCursor = Cursor.Position;
+            lastDragMoveTicks = 0;
             if (Math.Abs(Opacity - 1.0) > 0.01) Opacity = 1.0;
             if (hiddenAtEdge)
             {
@@ -926,11 +930,15 @@ namespace DualRemote
             }
             if (dragMoved)
             {
+                long now = Stopwatch.GetTimestamp();
+                if (lastDragMoveTicks != 0 && ((now - lastDragMoveTicks) * 1000.0 / Stopwatch.Frequency) < 5.0)
+                    return;
                 int nx = cur.X - dragGrabOffset.X;
                 int ny = cur.Y - dragGrabOffset.Y;
                 if (nx != Left || ny != Top)
                 {
-                    SetWindowPos(Handle, IntPtr.Zero, nx, ny, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate);
+                    SetWindowPos(Handle, IntPtr.Zero, nx, ny, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpNoSendChanging | SwpNoOwnerZOrder);
+                    lastDragMoveTicks = now;
                 }
             }
         }
@@ -954,6 +962,11 @@ namespace DualRemote
 
             if (moved)
             {
+                Point cur = Cursor.Position;
+                int nx = cur.X - dragGrabOffset.X;
+                int ny = cur.Y - dragGrabOffset.Y;
+                if (nx != Left || ny != Top)
+                    SetWindowPos(Handle, IntPtr.Zero, nx, ny, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpNoSendChanging | SwpNoOwnerZOrder);
                 SnapToNearestEdge(new Point(Left + Width / 2, Top + Height / 2));
                 edgeHideTimer.Stop();
                 edgeHideTimer.Start();

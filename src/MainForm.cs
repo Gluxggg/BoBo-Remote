@@ -93,9 +93,7 @@ namespace DualRemote
         private const int HtTransparent = -1;
         private const int HtClient = 1;
         private const int HtCaption = 2;
-        private const int HtTop = 12;
-        private const int HtTopLeft = 13;
-        private const int HtTopRight = 14;
+        private const uint MsgFltAllow = 1u;
         private const int WsBorder = 0x00800000;
         private const int WsDlgFrame = 0x00400000;
         private const int WsCaption = 0x00C00000;
@@ -103,7 +101,6 @@ namespace DualRemote
         private const int WsMinimizeBox = 0x00020000;
         private const int WsMaximizeBox = 0x00010000;
         private const int WsSysMenu = 0x00080000;
-        private const int CsDropShadow = 0x00020000;
         private const uint MonitorDefaultToNearest = 2;
 
         private const string MissingStreamEngineMessage = "内置 BoBoCore 原生内核加载异常，请重新安装或更新 BoBo远程。";
@@ -152,6 +149,7 @@ namespace DualRemote
         private Timer onboardingDelayTimer;
         private Timer updateCheckTimer;
         private WindowMessageFilter windowFilter;
+        private SmoothWindowDragger windowDragger;
         private NativeStreamForm activeNativeStreamForm;
         private StreamToolbarOverlay activeStreamToolbar;
         private string activeStreamHost = "";
@@ -248,6 +246,7 @@ namespace DualRemote
             localPairTimer.Tick += delegate { PollLocalPairingTick(); };
 
             Controls.Add(BuildChrome());
+            windowDragger = new SmoothWindowDragger(this, delegate(bool active) { inSizeMoveLoop = active; });
             if (!headlessSelfTest)
             {
                 SetupTrayIcon();
@@ -269,6 +268,16 @@ namespace DualRemote
         {
             if (!initialScaleApplied) return 1f;
             return Math.Max(1f, appliedDpiScale);
+        }
+
+        internal bool IsDirectWindowDragging
+        {
+            get { return windowDragger != null && windowDragger.IsDragging; }
+        }
+
+        internal SmoothWindowDragger WindowDraggerForTest
+        {
+            get { return windowDragger; }
         }
 
         private void SyncAllPagesAfterScale()
@@ -360,15 +369,23 @@ namespace DualRemote
                 catch { wtsRegistered = false; }
             }
 
-            // Hardware GPU DWM shadow on Win10/11 + rounded corners on Win11 (keeps ClientSize == Bounds.Size)
+            // 放行单实例唤醒消息穿透 UIPI，避免管理员权限运行后普通权限快捷方式双击无反应
+            if (Program.WmShowExistingInstance != 0)
+            {
+                try { ChangeWindowMessageFilterEx(Handle, (uint)Program.WmShowExistingInstance, MsgFltAllow, IntPtr.Zero); }
+                catch { }
+            }
+
+            // Win11 (Build >= 22000) 原生支持 DWMWCP_ROUND 硬件圆角与 GPU 阴影，无需 DwmExtendFrameIntoClientArea；
+            // Win10 下跳过 DwmExtendFrameIntoClientArea，消除每次移窗 +50% 的 DWM 玻璃帧合成开销（BorderFramePanel 已绘 1px 清晰边框）。
             try
             {
-                int ncPolicy = 2; // DWMNCRP_ENABLED
-                DwmSetWindowAttribute(Handle, 2, ref ncPolicy, sizeof(int));
-                var margins = new DwmMargins { Left = 0, Right = 0, Top = 0, Bottom = 1 };
-                DwmExtendFrameIntoClientArea(Handle, ref margins);
-                int preference = 2; // DWMWCP_ROUND
-                DwmSetWindowAttribute(Handle, 33, ref preference, sizeof(int));
+                int preference = 2; // DWMWCP_ROUND (Win11+)
+                if (DwmSetWindowAttribute(Handle, 33, ref preference, sizeof(int)) == 0)
+                {
+                    int ncPolicy = 2; // DWMNCRP_ENABLED
+                    DwmSetWindowAttribute(Handle, 2, ref ncPolicy, sizeof(int));
+                }
             }
             catch { }
         }
@@ -435,6 +452,10 @@ namespace DualRemote
                     return;
                 }
             }
+            if (windowDragger != null && windowDragger.HandleWndProc(ref m))
+            {
+                return;
+            }
             if (pendingMaximizedDrag)
             {
                 if (m.Msg == WmMouseMoveMsg)
@@ -479,11 +500,19 @@ namespace DualRemote
                 m.Result = IntPtr.Zero;
                 return;
             }
-            if (m.Msg == WmNcLButtonDown && m.WParam.ToInt32() == HtCaption && WindowState == FormWindowState.Maximized)
+            if (m.Msg == WmNcLButtonDown && m.WParam.ToInt32() == HtCaption)
             {
-                pendingMaximizedDrag = true;
-                maxDragStartScreen = UnpackPointLParam(m.LParam);
-                Capture = true;
+                if (WindowState == FormWindowState.Maximized)
+                {
+                    pendingMaximizedDrag = true;
+                    maxDragStartScreen = UnpackPointLParam(m.LParam);
+                    Capture = true;
+                }
+                else if (windowDragger != null)
+                {
+                    // 直接接管顶栏拖动，按显示器刷新率合并 SetWindowPos，彻底消除高回报率鼠标下 DefWindowProc 拖窗滞后粘滞
+                    windowDragger.BeginDrag(UnpackPointLParam(m.LParam));
+                }
                 m.Result = IntPtr.Zero;
                 return;
             }
@@ -500,18 +529,12 @@ namespace DualRemote
                         if (WindowState == FormWindowState.Normal)
                         {
                             int grip = Math.Max(4, (int)Math.Round(4f * scale));
-                            int corner = Math.Max(8, (int)Math.Round(10f * scale));
                             if (clientPt.Y <= grip)
                             {
                                 int captionZoneW = (int)Math.Round(132f * scale);
                                 bool inTopCaption = clientPt.X >= ClientSize.Width - captionZoneW && clientPt.X <= ClientSize.Width - 3 && clientPt.Y >= 2;
-                                if (!inTopCaption)
-                                {
-                                    if (clientPt.X <= corner) m.Result = new IntPtr(HtTopLeft);
-                                    else if (clientPt.X >= ClientSize.Width - corner) m.Result = new IntPtr(HtTopRight);
-                                    else m.Result = new IntPtr(HtTop);
-                                    return;
-                                }
+                                // 最顶部 4px 保持 HTCLIENT 交由 WindowMessageFilter 平滑处理 8 向拉伸，不返回无 WS_THICKFRAME 的死区 HTTOP
+                                if (!inTopCaption) return;
                             }
                         }
                         m.Result = new IntPtr(HtCaption);
@@ -571,24 +594,7 @@ namespace DualRemote
             int newX = cursor.X - (int)Math.Round(Width * ratioX);
             int newY = Math.Max(Screen.FromPoint(cursor).WorkingArea.Top, cursor.Y - 22);
             Location = new Point(newX, newY);
-            ReleaseCapture();
-            SendMessage(Handle, WmNcLButtonDown, (IntPtr)HtCaption, PackPointLParam(cursor));
-        }
-
-        private void BeginDragWindow()
-        {
-            try
-            {
-                Point cursor = Control.MousePosition;
-                if (WindowState == FormWindowState.Maximized)
-                {
-                    RestoreFromMaximizedAndBeginDrag(cursor);
-                    return;
-                }
-                ReleaseCapture();
-                SendMessage(Handle, WmNcLButtonDown, (IntPtr)HtCaption, PackPointLParam(cursor));
-            }
-            catch { }
+            if (windowDragger != null) windowDragger.BeginDrag(cursor);
         }
 
         private void ToggleWindowMaximize()
@@ -781,6 +787,11 @@ namespace DualRemote
             {
                 Application.RemoveMessageFilter(windowFilter);
                 windowFilter = null;
+            }
+            if (windowDragger != null)
+            {
+                windowDragger.Dispose();
+                windowDragger = null;
             }
             remoteGuardTimer.Stop();
             remoteGuardTimer.Dispose();
@@ -3289,6 +3300,7 @@ namespace DualRemote
             private ResizeEdge activeEdge = ResizeEdge.None;
             private Point dragStartScreen;
             private Rectangle dragStartBounds;
+            private long lastResizeTicks;
             private bool cursorOverrideActive;
 
             internal WindowMessageFilter(MainForm owner) { this.owner = owner; }
@@ -3296,6 +3308,7 @@ namespace DualRemote
             public bool PreFilterMessage(ref Message m)
             {
                 if (owner.IsDisposed || !owner.Visible) return false;
+                if (owner.IsDirectWindowDragging) return false;
 
                 if (m.Msg == WmMouseWheel)
                 {
@@ -3306,12 +3319,12 @@ namespace DualRemote
                 {
                     if (m.Msg == WmMouseMove)
                     {
-                        ApplyResizeDrag(Control.MousePosition);
+                        ApplyResizeDrag(Control.MousePosition, false);
                         return true;
                     }
                     if (m.Msg == WmLButtonUp || m.Msg == WmCaptureChanged)
                     {
-                        EndResizeDrag();
+                        EndResizeDrag(m.Msg == WmLButtonUp);
                         return m.Msg == WmLButtonUp;
                     }
                 }
@@ -3349,6 +3362,7 @@ namespace DualRemote
                         activeEdge = edge;
                         dragStartScreen = Control.MousePosition;
                         dragStartBounds = owner.Bounds;
+                        lastResizeTicks = 0;
                         owner.Capture = true;
                         Cursor.Current = CursorForEdge(edge);
                         return true;
@@ -3370,7 +3384,7 @@ namespace DualRemote
             {
                 Rectangle bounds = owner.Bounds;
                 if (!bounds.Contains(screenPt)) return ResizeEdge.None;
-                float scale = Theme.GetDpiScale(owner);
+                float scale = owner.CurrentDpiScale();
                 int grip = Math.Max(4, (int)Math.Round(5 * scale));
                 int corner = Math.Max(9, (int)Math.Round(10 * scale));
                 int dxL = screenPt.X - bounds.Left;
@@ -3415,11 +3429,16 @@ namespace DualRemote
                 }
             }
 
-            private void ApplyResizeDrag(Point currentScreen)
+            private void ApplyResizeDrag(Point currentScreen, bool force)
             {
-                if ((Control.MouseButtons & MouseButtons.Left) == 0)
+                if (!force && (Control.MouseButtons & MouseButtons.Left) == 0)
                 {
-                    EndResizeDrag();
+                    EndResizeDrag(true);
+                    return;
+                }
+                long now = Stopwatch.GetTimestamp();
+                if (!force && lastResizeTicks != 0 && ((now - lastResizeTicks) * 1000.0 / Stopwatch.Frequency) < 8.0)
+                {
                     return;
                 }
                 int dx = currentScreen.X - dragStartScreen.X;
@@ -3443,14 +3462,18 @@ namespace DualRemote
 
                 int nw = r - l;
                 int nh = b - t;
+                lastResizeTicks = now;
                 if (l == owner.Left && t == owner.Top && nw == owner.Width && nh == owner.Height) return;
                 Cursor.Current = CursorForEdge(activeEdge);
                 owner.SetBounds(l, t, nw, nh);
             }
 
-            private void EndResizeDrag()
+            private void EndResizeDrag(bool flushFinal)
             {
+                if (flushFinal && activeEdge != ResizeEdge.None)
+                    ApplyResizeDrag(Control.MousePosition, true);
                 activeEdge = ResizeEdge.None;
+                lastResizeTicks = 0;
                 if (owner.Capture) owner.Capture = false;
                 ClearResizeCursor();
             }
@@ -3523,9 +3546,6 @@ namespace DualRemote
         }
 
         [StructLayout(LayoutKind.Sequential)]
-        private struct DwmMargins { public int Left, Right, Top, Bottom; }
-
-        [StructLayout(LayoutKind.Sequential)]
         private struct PointStruct { public int X, Y; }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -3562,11 +3582,8 @@ namespace DualRemote
         [DllImport("wtsapi32.dll", SetLastError = true)]
         private static extern bool WTSUnRegisterSessionNotification(IntPtr hWnd);
 
-        [DllImport("user32.dll")]
-        private static extern bool ReleaseCapture();
-
-        [DllImport("user32.dll")]
-        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool ChangeWindowMessageFilterEx(IntPtr hWnd, uint msg, uint action, IntPtr changeInfo);
 
         [DllImport("user32.dll")]
         private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
@@ -3582,9 +3599,6 @@ namespace DualRemote
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
-
-        [DllImport("dwmapi.dll")]
-        private static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref DwmMargins margins);
 
         private sealed class QualityOption
         {

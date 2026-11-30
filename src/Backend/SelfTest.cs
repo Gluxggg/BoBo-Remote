@@ -4063,11 +4063,41 @@ namespace DualRemote
                         int htCaption = SendMessage(mf.Handle, 0x0084, IntPtr.Zero, MainForm.PackPointLParam(topScreen)).ToInt32();
                         int htClient = SendMessage(mf.Handle, 0x0084, IntPtr.Zero, MainForm.PackPointLParam(bodyScreen)).ToInt32();
                         bool dwmDragOk = mf.ClientSize == mf.Bounds.Size && htCaption == 2 && htClient == 1;
-                        Check("MainForm DWM 原生阴影尺寸保真与顶栏 HTCAPTION / 工作区 HTCLIENT 命中通过",
+                        Check("MainForm 尺寸保真与顶栏 HTCAPTION / 工作区 HTCLIENT 命中通过",
                             dwmDragOk,
                             "client=" + mf.ClientSize.Width + "x" + mf.ClientSize.Height
                             + " bounds=" + mf.Bounds.Width + "x" + mf.Bounds.Height
                             + " htCaption=" + htCaption + " htClient=" + htClient);
+
+                        // V7.6.17 SmoothWindowDragger 1000Hz-burst coalescing & exact final pixel snap check
+                        double iv60 = SmoothWindowDragger.ComputeCoalesceIntervalMs(60);
+                        double iv144 = SmoothWindowDragger.ComputeCoalesceIntervalMs(144);
+                        double iv240 = SmoothWindowDragger.ComputeCoalesceIntervalMs(240);
+                        bool ivOk = Math.Abs(iv60 - 8.0) < 0.01 && iv144 > 5.0 && iv144 < 6.5 && iv240 >= 3.5 && iv240 < 4.0;
+                        int startX = mf.Left;
+                        int startY = mf.Top;
+                        SmoothWindowDragger dragger = mf.WindowDraggerForTest;
+                        int hiResBefore = UiTransition.ActiveHighResCount;
+                        dragger.BeginSyntheticDragForTest(new System.Drawing.Point(500, 500), 144);
+                        int hiResDuring = UiTransition.ActiveHighResCount;
+                        for (int step = 1; step <= 120; step++)
+                        {
+                            dragger.StepToCursor(new System.Drawing.Point(500 + step, 500 + (step / 2)), false);
+                        }
+                        dragger.EndSyntheticDragForTest(new System.Drawing.Point(620, 560));
+                        System.Windows.Forms.Application.DoEvents();
+                        int hiResAfter = UiTransition.ActiveHighResCount;
+                        bool dragSnapOk = ivOk
+                            && !dragger.IsDragging
+                            && dragger.LastSessionMoveCount >= 1 && dragger.LastSessionMoveCount <= 10
+                            && mf.Left == startX + 120 && mf.Top == startY + 60
+                            && hiResDuring == hiResBefore + 1
+                            && hiResAfter <= hiResBefore;
+                        Check("V7.6.17 顶栏高回报率合并直拖（120 连发合并、终帧精确贴合、1ms 定时器零泄漏）",
+                            dragSnapOk,
+                            "iv144=" + iv144.ToString("F2") + "ms moves=" + dragger.LastSessionMoveCount
+                            + " delta=(" + (mf.Left - startX) + "," + (mf.Top - startY) + ") hiRes=" + hiResBefore + "->" + hiResDuring + "->" + hiResAfter);
+                        mf.Location = new System.Drawing.Point(startX, startY);
 
                         mf.ApplyUiDesignMode(RemoteTheme.UiDesignMode.CodexInset, false, false);
                         mf.Hide();

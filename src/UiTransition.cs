@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.Drawing;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 
@@ -214,9 +215,8 @@ namespace DualRemote
             }
         }
 
-        private void AcquireHighRes()
+        internal static void AcquireGlobalHighRes()
         {
-            if (highResAcquired) return;
             lock (HighResLock)
             {
                 if (highResRefCount == 0)
@@ -224,17 +224,13 @@ namespace DualRemote
                     try { timeBeginPeriod(1); } catch { }
                 }
                 highResRefCount++;
-                highResAcquired = true;
             }
         }
 
-        private void ReleaseHighRes()
+        internal static void ReleaseGlobalHighRes()
         {
-            if (!highResAcquired) return;
             lock (HighResLock)
             {
-                if (!highResAcquired) return;
-                highResAcquired = false;
                 if (highResRefCount > 0)
                 {
                     highResRefCount--;
@@ -244,6 +240,20 @@ namespace DualRemote
                     }
                 }
             }
+        }
+
+        private void AcquireHighRes()
+        {
+            if (highResAcquired) return;
+            AcquireGlobalHighRes();
+            highResAcquired = true;
+        }
+
+        private void ReleaseHighRes()
+        {
+            if (!highResAcquired) return;
+            highResAcquired = false;
+            ReleaseGlobalHighRes();
         }
 
         private static bool AnimationsEnabled()
@@ -272,6 +282,368 @@ namespace DualRemote
             if (timer != null) timer.Stop();
             ReleaseHighRes();
             Value = target;
+        }
+    }
+
+    /// <summary>
+    /// 面向高回报率鼠标（1000Hz–8000Hz）与多子控件 WinForms 窗体的零粘滞直接拖动器：
+    /// 绕开 DefWindowProc(WM_NCLBUTTONDOWN, HTCAPTION) 同步逐包 MoveWindow 造成的输入队列积压与 4px 起拖死区，
+    /// 改为按显示器真实刷新率合并节拍 + 实时硬件 GetCursorPos + SetWindowPos(SWP_NOSENDCHANGING)，
+    /// 并辅以 1ms 精度尾帧定时器确保停手/松手瞬间 1:1 精确贴合光标。
+    /// </summary>
+    internal sealed class SmoothWindowDragger : IDisposable
+    {
+        private const int WmMouseMove = 0x0200;
+        private const int WmLButtonUp = 0x0202;
+        private const int WmCaptureChanged = 0x0215;
+        private const int WmCancelMode = 0x001F;
+        private const int WmKeyDown = 0x0100;
+        private const int VkLButton = 0x01;
+        private const int VkEscape = 0x1B;
+        private const int LogVRefresh = 116;
+        private const uint SwpNoSize = 0x0001u;
+        private const uint SwpNoZOrder = 0x0004u;
+        private const uint SwpNoActivate = 0x0010u;
+        private const uint SwpNoOwnerZOrder = 0x0200u;
+        private const uint SwpNoSendChanging = 0x0400u;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativePoint { public int X, Y; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeRect { public int Left, Top, Right, Bottom; }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetCursorPos(out NativePoint lpPoint);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetWindowRect(IntPtr hWnd, out NativeRect lpRect);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetCapture(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetCapture();
+
+        [DllImport("user32.dll")]
+        private static extern bool ReleaseCapture();
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+
+        [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
+        private static extern IntPtr CreateDC(string lpszDriver, string lpszDevice, string lpszOutput, IntPtr lpInitData);
+
+        [DllImport("gdi32.dll")]
+        private static extern bool DeleteDC(IntPtr hdc);
+
+        [DllImport("gdi32.dll")]
+        private static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
+
+        private readonly Form owner;
+        private readonly Action<bool> onStateChanged;
+        private Timer flushTimer;
+        private bool isDragging;
+        private bool movePending;
+        private bool highResAcquired;
+        private bool disposed;
+        private int grabOffsetX;
+        private int grabOffsetY;
+        private int lastX;
+        private int lastY;
+        private long lastMoveTicks;
+        private double minMoveIntervalMs = 6.0;
+        private int moveApplyCount;
+
+        internal SmoothWindowDragger(Form owner, Action<bool> onStateChanged = null)
+        {
+            this.owner = owner;
+            this.onStateChanged = onStateChanged;
+            owner.HandleDestroyed += delegate { EndDrag(false); };
+            owner.Disposed += delegate { Dispose(); };
+        }
+
+        internal bool IsDragging { get { return isDragging; } }
+
+        internal int LastSessionMoveCount { get { return moveApplyCount; } }
+
+        internal static double ComputeCoalesceIntervalMs(int displayHz)
+        {
+            int hz = (displayHz >= 30 && displayHz <= 360) ? displayHz : 60;
+            // ~0.85x VBlank so 144Hz never skips a display frame (~5.9ms), capped at 8ms for snappy 60Hz tracking
+            return Math.Max(3.5, Math.Min(8.0, 850.0 / hz));
+        }
+
+        internal static int QueryDisplayRefreshHz(Form form)
+        {
+            IntPtr hdc = IntPtr.Zero;
+            try
+            {
+                string device = null;
+                if (form != null && !form.IsDisposed && form.IsHandleCreated)
+                    device = Screen.FromHandle(form.Handle).DeviceName;
+                if (string.IsNullOrEmpty(device))
+                    device = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.DeviceName : null;
+                if (!string.IsNullOrEmpty(device))
+                    hdc = CreateDC(device, null, null, IntPtr.Zero);
+                if (hdc != IntPtr.Zero)
+                {
+                    int hz = GetDeviceCaps(hdc, LogVRefresh);
+                    if (hz >= 30 && hz <= 360) return hz;
+                }
+            }
+            catch { }
+            finally
+            {
+                if (hdc != IntPtr.Zero)
+                {
+                    try { DeleteDC(hdc); } catch { }
+                }
+            }
+            return 60;
+        }
+
+        internal void BeginDrag(Point fallbackScreenCursor)
+        {
+            if (disposed || owner.IsDisposed || !owner.IsHandleCreated) return;
+            if (isDragging) EndDrag(false);
+
+            try
+            {
+                if (GetForegroundWindow() != owner.Handle) owner.Activate();
+            }
+            catch { }
+
+            NativePoint cur;
+            Point startPt = GetCursorPos(out cur) ? new Point(cur.X, cur.Y) : fallbackScreenCursor;
+            NativeRect wr;
+            int winX, winY;
+            if (GetWindowRect(owner.Handle, out wr))
+            {
+                winX = wr.Left;
+                winY = wr.Top;
+            }
+            else
+            {
+                winX = owner.Left;
+                winY = owner.Top;
+            }
+
+            minMoveIntervalMs = ComputeCoalesceIntervalMs(QueryDisplayRefreshHz(owner));
+            grabOffsetX = startPt.X - winX;
+            grabOffsetY = startPt.Y - winY;
+            lastX = winX;
+            lastY = winY;
+            lastMoveTicks = 0;
+            movePending = false;
+            moveApplyCount = 0;
+            isDragging = true;
+
+            AcquireHighRes();
+            EnsureFlushTimer();
+            flushTimer.Interval = Math.Max(4, (int)Math.Floor(minMoveIntervalMs));
+            flushTimer.Start();
+
+            try { SetCapture(owner.Handle); } catch { }
+            if (onStateChanged != null)
+            {
+                try { onStateChanged(true); } catch { }
+            }
+        }
+
+        internal void BeginSyntheticDragForTest(Point startCursor, int simulatedHz)
+        {
+            if (disposed || owner.IsDisposed || !owner.IsHandleCreated) return;
+            if (isDragging) EndDrag(false);
+            minMoveIntervalMs = ComputeCoalesceIntervalMs(simulatedHz);
+            grabOffsetX = startCursor.X - owner.Left;
+            grabOffsetY = startCursor.Y - owner.Top;
+            lastX = owner.Left;
+            lastY = owner.Top;
+            lastMoveTicks = 0;
+            movePending = false;
+            moveApplyCount = 0;
+            isDragging = true;
+            AcquireHighRes();
+            if (onStateChanged != null)
+            {
+                try { onStateChanged(true); } catch { }
+            }
+        }
+
+        internal bool StepToCursor(Point screenCursor, bool force)
+        {
+            if (!isDragging || disposed || owner.IsDisposed || !owner.IsHandleCreated) return false;
+            long now = Stopwatch.GetTimestamp();
+            if (!force && lastMoveTicks != 0)
+            {
+                double elapsedMs = (now - lastMoveTicks) * 1000.0 / Stopwatch.Frequency;
+                if (elapsedMs < minMoveIntervalMs)
+                {
+                    movePending = true;
+                    return false;
+                }
+            }
+
+            int nx = screenCursor.X - grabOffsetX;
+            int ny = screenCursor.Y - grabOffsetY;
+            lastMoveTicks = now;
+            movePending = false;
+            if (nx == lastX && ny == lastY) return false;
+
+            SetWindowPos(owner.Handle, IntPtr.Zero, nx, ny, 0, 0,
+                SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpNoSendChanging | SwpNoOwnerZOrder);
+            lastX = nx;
+            lastY = ny;
+            moveApplyCount++;
+            return true;
+        }
+
+        internal void EndSyntheticDragForTest(Point finalCursor)
+        {
+            if (!isDragging) return;
+            StepToCursor(finalCursor, true);
+            EndDrag(false);
+        }
+
+        internal bool HandleWndProc(ref Message m)
+        {
+            if (!isDragging) return false;
+
+            if (m.Msg == WmMouseMove)
+            {
+                if ((GetAsyncKeyState(VkLButton) & 0x8000) == 0)
+                {
+                    EndDrag(true);
+                    m.Result = IntPtr.Zero;
+                    return true;
+                }
+                long now = Stopwatch.GetTimestamp();
+                if (lastMoveTicks == 0 || ((now - lastMoveTicks) * 1000.0 / Stopwatch.Frequency) >= minMoveIntervalMs)
+                {
+                    FlushLiveCursor(true);
+                }
+                else
+                {
+                    movePending = true;
+                }
+                m.Result = IntPtr.Zero;
+                return true;
+            }
+
+            if (m.Msg == WmLButtonUp)
+            {
+                EndDrag(true);
+                m.Result = IntPtr.Zero;
+                return true;
+            }
+
+            if (m.Msg == WmCaptureChanged || m.Msg == WmCancelMode)
+            {
+                EndDrag(false);
+                return false;
+            }
+
+            if (m.Msg == WmKeyDown && m.WParam.ToInt32() == VkEscape)
+            {
+                EndDrag(false);
+                m.Result = IntPtr.Zero;
+                return true;
+            }
+
+            return false;
+        }
+
+        internal void EndDrag(bool flushFinal)
+        {
+            if (!isDragging) return;
+            if (flushFinal && !disposed && !owner.IsDisposed && owner.IsHandleCreated)
+            {
+                FlushLiveCursor(true);
+            }
+            isDragging = false;
+            movePending = false;
+            if (flushTimer != null) flushTimer.Stop();
+            ReleaseHighRes();
+            if (!owner.IsDisposed && owner.IsHandleCreated)
+            {
+                try
+                {
+                    if (GetCapture() == owner.Handle) ReleaseCapture();
+                }
+                catch { }
+            }
+            if (onStateChanged != null)
+            {
+                try { onStateChanged(false); } catch { }
+            }
+        }
+
+        private void FlushLiveCursor(bool force)
+        {
+            NativePoint pt;
+            if (!GetCursorPos(out pt)) return;
+            StepToCursor(new Point(pt.X, pt.Y), force);
+        }
+
+        private void EnsureFlushTimer()
+        {
+            if (flushTimer != null) return;
+            flushTimer = new Timer { Interval = 5 };
+            flushTimer.Tick += delegate
+            {
+                if (!isDragging || disposed || owner.IsDisposed || !owner.IsHandleCreated)
+                {
+                    EndDrag(false);
+                    return;
+                }
+                if ((GetAsyncKeyState(VkLButton) & 0x8000) == 0)
+                {
+                    EndDrag(true);
+                    return;
+                }
+                NativePoint pt;
+                if (GetCursorPos(out pt))
+                {
+                    int nx = pt.X - grabOffsetX;
+                    int ny = pt.Y - grabOffsetY;
+                    if (movePending || nx != lastX || ny != lastY)
+                        StepToCursor(new Point(pt.X, pt.Y), true);
+                }
+            };
+        }
+
+        private void AcquireHighRes()
+        {
+            if (highResAcquired) return;
+            UiTransition.AcquireGlobalHighRes();
+            highResAcquired = true;
+        }
+
+        private void ReleaseHighRes()
+        {
+            if (!highResAcquired) return;
+            highResAcquired = false;
+            UiTransition.ReleaseGlobalHighRes();
+        }
+
+        public void Dispose()
+        {
+            if (disposed) return;
+            EndDrag(false);
+            disposed = true;
+            if (flushTimer != null)
+            {
+                flushTimer.Stop();
+                flushTimer.Dispose();
+                flushTimer = null;
+            }
         }
     }
 }

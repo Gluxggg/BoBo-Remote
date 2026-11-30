@@ -157,6 +157,8 @@ namespace DualRemote
 
         private sealed class BorderFramePanel : Panel
         {
+            private int cachedTopBarBottom;
+
             internal BorderFramePanel()
             {
                 Dock = DockStyle.Fill;
@@ -175,8 +177,14 @@ namespace DualRemote
             {
                 if (m.Msg == WmNcHitTest)
                 {
+                    if (cachedTopBarBottom <= 0)
+                    {
+                        var mf = FindForm() as MainForm;
+                        float s = mf != null ? mf.CurrentDpiScale() : Theme.GetDpiScale(this);
+                        cachedTopBarBottom = (int)Math.Round(49f * s);
+                    }
                     Point pt = PointToClient(UnpackPointLParam(m.LParam));
-                    if (pt.Y <= (int)Math.Round(49f * Theme.GetDpiScale(this)))
+                    if (pt.Y <= cachedTopBarBottom)
                     {
                         m.Result = new IntPtr(HtTransparent);
                         return;
@@ -201,12 +209,20 @@ namespace DualRemote
 
         private sealed class CaptionPassThroughGrid : Theme.GridPanel
         {
+            private int cachedTopBarBottom;
+
             protected override void WndProc(ref Message m)
             {
                 if (m.Msg == WmNcHitTest)
                 {
+                    if (cachedTopBarBottom <= 0)
+                    {
+                        var mf = FindForm() as MainForm;
+                        float s = mf != null ? mf.CurrentDpiScale() : Theme.GetDpiScale(this);
+                        cachedTopBarBottom = (int)Math.Round(49f * s);
+                    }
                     Point pt = PointToClient(UnpackPointLParam(m.LParam));
-                    if (pt.Y <= (int)Math.Round(49f * Theme.GetDpiScale(this)))
+                    if (pt.Y <= cachedTopBarBottom)
                     {
                         m.Result = new IntPtr(HtTransparent);
                         return;
