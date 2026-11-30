@@ -1467,7 +1467,7 @@ namespace DualRemote
                     BoBoHostProbeResult direct = null;
                     try
                     {
-                        direct = await BoBoStreamClient.TryResolveDirectLanHostAsync(probe, BoBoIdentityStore.Default, 850, CancellationToken.None);
+                        direct = await BoBoStreamClient.TryResolveDirectLanHostAsync(probe, BoBoIdentityStore.Default, 1200, CancellationToken.None);
                     }
                     catch { }
                     if (IsDisposed || request != connectRequestGeneration) return;

@@ -287,11 +287,15 @@ func (m *tsManager) ensureStarted() (*tsnet.Server, *local.Client, error) {
 type udpBridgeSession struct {
 	localConn  *net.UDPConn
 	remoteConn net.Conn
+	doneCh     chan struct{}
 	closeOnce  sync.Once
 }
 
 func (u *udpBridgeSession) close() {
 	u.closeOnce.Do(func() {
+		if u.doneCh != nil {
+			close(u.doneCh)
+		}
 		if u.localConn != nil {
 			_ = u.localConn.Close()
 		}
@@ -618,9 +622,12 @@ func (m *tsManager) openUdpBridge(ctx context.Context, peerIp string, remotePort
 	tuneLocalUdpConn(localConn)
 	bridgePort := localConn.LocalAddr().(*net.UDPAddr).Port
 	clientAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: localPort}
+	doneCh := make(chan struct{})
+	txCh := make(chan []byte, 32)
 	sess := &udpBridgeSession{
 		localConn:  localConn,
 		remoteConn: remoteConn,
+		doneCh:     doneCh,
 	}
 
 	m.udpMu.Lock()
@@ -653,8 +660,39 @@ func (m *tsManager) openUdpBridge(ctx context.Context, peerIp string, remotePort
 			if n <= 0 || src == nil || !src.IP.IsLoopback() || src.Port != localPort {
 				continue
 			}
-			if _, wErr := remoteConn.Write(buf[:n]); wErr != nil {
+			pkt := make([]byte, n)
+			copy(pkt, buf[:n])
+			select {
+			case txCh <- pkt:
+			default:
+				// Drop oldest queued datagram under tunnel backpressure instead of blocking or bloating DERP buffers
+				select {
+				case <-txCh:
+				default:
+				}
+				select {
+				case txCh <- pkt:
+				default:
+				}
+			}
+		}
+	}()
+
+	go func() {
+		defer cleanup()
+		for {
+			select {
+			case <-doneCh:
 				return
+			case pkt := <-txCh:
+				_ = remoteConn.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
+				if _, wErr := remoteConn.Write(pkt); wErr != nil {
+					var ne net.Error
+					if errors.As(wErr, &ne) && ne.Timeout() {
+						continue
+					}
+					return
+				}
 			}
 		}
 	}()

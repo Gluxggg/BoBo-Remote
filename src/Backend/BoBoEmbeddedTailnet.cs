@@ -553,6 +553,41 @@ namespace DualRemote
             }
         }
 
+        internal bool IsKnownTailnetVirtualIp(IPAddress ip)
+        {
+            if (ip == null) return false;
+            if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+            if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                byte[] b6 = ip.GetAddressBytes();
+                return b6.Length == 16 && b6[0] == 0xfd && b6[1] == 0x7a && b6[2] == 0x11 && b6[3] == 0x5c && b6[4] == 0xa1 && b6[5] == 0xe0;
+            }
+            if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
+            if (!BoBoNatTraversal.IsCgnatIPv4(ip)) return false;
+
+            EmbeddedTailnetSnapshot snap = LatestSnapshot;
+            if (snap != null && string.Equals(snap.BackendState, "Running", StringComparison.OrdinalIgnoreCase) &&
+                (!string.IsNullOrEmpty(snap.SelfIp4) || (snap.Peers != null && snap.Peers.Count > 0)))
+            {
+                string ipStr = ip.ToString();
+                if (!string.IsNullOrEmpty(snap.SelfIp4) && string.Equals(snap.SelfIp4, ipStr, StringComparison.OrdinalIgnoreCase))
+                    return true;
+                if (snap.Peers != null)
+                {
+                    for (int i = 0; i < snap.Peers.Count; i++)
+                    {
+                        EmbeddedTailnetPeer p = snap.Peers[i];
+                        if (p != null && string.Equals(p.Ip4, ipStr, StringComparison.OrdinalIgnoreCase))
+                            return true;
+                    }
+                }
+                return false;
+            }
+
+            // Preserve offline/SSRF test behavior when embedded tailnet is not running
+            return true;
+        }
+
         internal bool ShouldRouteHost(string host)
         {
             if (string.IsNullOrWhiteSpace(host) || !IsRunning) return false;
@@ -575,6 +610,13 @@ namespace DualRemote
                 }
             }
             if (inEmbeddedPeers) return true;
+            IPAddress parsedHostIp;
+            if (IPAddress.TryParse(host, out parsedHostIp) && BoBoNatTraversal.IsCgnatIPv4(parsedHostIp) &&
+                (!string.IsNullOrEmpty(snap.SelfIp4) || snap.Peers.Count > 0))
+            {
+                // Active embedded tailnet lists every Tailscale peer IP; unknown 100.64/10 is campus physical CGNAT.
+                return false;
+            }
             return !Tailscale.IsSystemDaemonRunningCached();
         }
 

@@ -1634,7 +1634,7 @@ namespace DualRemote
                             FrameBucket b = scratchOrdered[bi];
                             if (b.IsComplete) continue;
                             if (awaitingKeyframe && !b.IsKeyframe) continue;
-                            bool rttEligible = b.IsKeyframe ? (baseRtt <= 450.0) : (baseRtt <= 320.0);
+                            bool rttEligible = (b.IsKeyframe ? (baseRtt <= 360.0) : (baseRtt <= 260.0)) && latestLossPct < 20.0;
                             if (!rttEligible) continue;
 
                             double ageMs = (nowTicks - b.CreatedTicks) * 1000.0 / Stopwatch.Frequency;
@@ -2128,7 +2128,8 @@ namespace DualRemote
             lock (gate)
             {
                 long now = Stopwatch.GetTimestamp();
-                if (!enabled)
+                bool severeCollapse = (smoothedRttMs >= 420.0 || smoothedLossPct >= 12.0);
+                if (!enabled && !severeCollapse)
                 {
                     consecutiveManualBackpressures++;
                     if (consecutiveManualBackpressures < 6 && smoothedLossPct < 5.0)
@@ -2139,7 +2140,7 @@ namespace DualRemote
                     }
                 }
                 congestionSignal = BoBoCongestionSignal.Overuse;
-                double cooldownMs = enabled ? 600.0 : 1200.0;
+                double cooldownMs = severeCollapse ? 400.0 : (enabled ? 600.0 : 1200.0);
                 if (lastDecreaseTicks != 0 && ElapsedMs(lastDecreaseTicks, now) < cooldownMs)
                 {
                     newBitrateKbps = currentBitrateKbps;
@@ -2147,8 +2148,8 @@ namespace DualRemote
                     return false;
                 }
 
-                int floorBps = enabled ? 600 : ManualFloorKbps();
-                double factor = enabled ? 0.65 : 0.85;
+                int floorBps = (enabled ? 600 : (severeCollapse ? 1200 : ManualFloorKbps()));
+                double factor = severeCollapse ? 0.55 : (enabled ? 0.65 : 0.85);
                 int reduced = Math.Max(floorBps, ClampBitrate((int)(currentBitrateKbps * factor)));
                 if (reduced < currentBitrateKbps)
                 {
@@ -2156,7 +2157,7 @@ namespace DualRemote
                     lastDecreaseTicks = now;
                     lastIncreaseTicks = now;
                     consecutiveManualBackpressures = 0;
-                    if (enabled && currentBitrateKbps <= 2200 && currentFps > 30)
+                    if ((enabled || severeCollapse) && currentBitrateKbps <= 2200 && currentFps > 30)
                     {
                         currentFps = 30;
                     }
@@ -2269,7 +2270,8 @@ namespace DualRemote
                     consecutiveManualBackpressures = 0;
                 }
 
-                if (lossPct >= 4.0 || queueDelayMs >= (enabled ? 110.0 : 180.0))
+                bool severeCollapse = (rttMs >= 420.0 || queueDelayMs >= 300.0 || lossPct >= 14.0 || smoothedLossPct >= 12.0);
+                if (severeCollapse || lossPct >= 4.0 || queueDelayMs >= (enabled ? 110.0 : 180.0))
                 {
                     congestionSignal = BoBoCongestionSignal.Overuse;
                 }
@@ -2291,7 +2293,27 @@ namespace DualRemote
                 }
 
                 bool changed = false;
-                if (enabled ? (lossPct >= 4.0 || queueDelayMs >= 110.0) : (lossPct >= 6.0 || queueDelayMs >= 180.0))
+                if (severeCollapse)
+                {
+                    if (lastDecreaseTicks == 0 || ElapsedMs(lastDecreaseTicks, now) >= 400.0)
+                    {
+                        int emergencyFloor = enabled ? 600 : 1200;
+                        int next = Math.Max(emergencyFloor, ClampBitrate((int)(currentBitrateKbps * 0.55)));
+                        if (next < currentBitrateKbps)
+                        {
+                            currentBitrateKbps = next;
+                            changed = true;
+                        }
+                        if (currentBitrateKbps <= 2200 && currentFps > 30)
+                        {
+                            currentFps = 30;
+                            changed = true;
+                        }
+                        lastDecreaseTicks = now;
+                        lastIncreaseTicks = now;
+                    }
+                }
+                else if (enabled ? (lossPct >= 4.0 || queueDelayMs >= 110.0) : (lossPct >= 6.0 || queueDelayMs >= 180.0))
                 {
                     if (lastDecreaseTicks == 0 || ElapsedMs(lastDecreaseTicks, now) >= (enabled ? 750.0 : 1200.0))
                     {
@@ -2385,7 +2407,7 @@ namespace DualRemote
                     else
                     {
                         lowBitrateSinceTicks = 0;
-                        if (currentBitrateKbps >= 2500 && currentFps != targetFps)
+                        if (currentBitrateKbps >= 2500 && !severeCollapse && currentFps != targetFps)
                         {
                             currentFps = targetFps;
                             changed = true;

@@ -514,32 +514,48 @@ namespace DualRemote
             return list;
         }
 
-        internal static bool IsLanInterface(NetworkInterface nic)
+        internal static bool IsVirtualOrTunnelNic(NetworkInterface nic)
         {
-            if (nic.OperationalStatus != OperationalStatus.Up ||
+            if (nic == null ||
                 nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
-                nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) return false;
+                nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+            {
+                return true;
+            }
             string name = nic.Name ?? "";
             string description = nic.Description ?? "";
-            return name.IndexOf("WSL", StringComparison.OrdinalIgnoreCase) < 0 &&
-                   name.IndexOf("Tailscale", StringComparison.OrdinalIgnoreCase) < 0 &&
-                   description.IndexOf("Hyper-V", StringComparison.OrdinalIgnoreCase) < 0 &&
-                   description.IndexOf("VirtualBox", StringComparison.OrdinalIgnoreCase) < 0 &&
-                   description.IndexOf("VMware", StringComparison.OrdinalIgnoreCase) < 0 &&
-                   description.IndexOf("Tailscale", StringComparison.OrdinalIgnoreCase) < 0 &&
-                   description.IndexOf("ZeroTier", StringComparison.OrdinalIgnoreCase) < 0 &&
-                   description.IndexOf("WireGuard", StringComparison.OrdinalIgnoreCase) < 0 &&
-                   description.IndexOf("Loopback", StringComparison.OrdinalIgnoreCase) < 0;
+            return name.IndexOf("WSL", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("Tailscale", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("vEthernet", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("Hyper-V", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("vEthernet", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("VirtualBox", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("VMware", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("Tailscale", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("Wintun", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("ZeroTier", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("WireGuard", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("TAP-Windows", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("Loopback", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
+        internal static bool IsLanInterface(NetworkInterface nic)
+        {
+            if (nic == null || nic.OperationalStatus != OperationalStatus.Up) return false;
+            return !IsVirtualOrTunnelNic(nic);
         }
 
         internal static List<string> GetLocalLanIpv4Addresses()
         {
-            var result = new List<string>();
+            var rfc1918 = new List<string>();
+            var cgnatPhysical = new List<string>();
             try
             {
                 foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
                 {
-                    if (!IsLanInterface(nic)) continue;
+                    if (nic == null || nic.OperationalStatus != OperationalStatus.Up) continue;
+                    bool isVirtual = IsVirtualOrTunnelNic(nic);
+                    if (isVirtual) continue;
                     IPInterfaceProperties props = nic.GetIPProperties();
                     if (props == null) continue;
                     foreach (UnicastIPAddressInformation uni in props.UnicastAddresses)
@@ -549,15 +565,23 @@ namespace DualRemote
                         if (b.Length != 4) continue;
                         if (b[0] == 127) continue;
                         if (b[0] == 169 && b[1] == 254) continue;
-                        if (b[0] == 100 && b[1] >= 64 && b[1] <= 127) continue; // Tailscale CGNAT
-                        // Skip Windows Mobile Hotspot virtual 192.168.137.1 unless no other LAN IP exists
                         string ipStr = uni.Address.ToString();
-                        if (!result.Contains(ipStr)) result.Add(ipStr);
+                        if (b[0] == 100 && b[1] >= 64 && b[1] <= 127)
+                        {
+                            // Keep physical Ethernet/Wi-Fi campus CGNAT 100.64.0.0/10 addresses after RFC 1918 LAN IPs
+                            if (!cgnatPhysical.Contains(ipStr)) cgnatPhysical.Add(ipStr);
+                            continue;
+                        }
+                        if (!rfc1918.Contains(ipStr)) rfc1918.Add(ipStr);
                     }
                 }
             }
             catch { }
-            return result;
+            for (int i = 0; i < cgnatPhysical.Count; i++)
+            {
+                if (!rfc1918.Contains(cgnatPhysical[i])) rfc1918.Add(cgnatPhysical[i]);
+            }
+            return rfc1918;
         }
 
         internal static List<IPAddress> GetDirectedBroadcastAddresses()

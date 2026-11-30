@@ -1420,7 +1420,11 @@ namespace DualRemote
                                 try { initRttMs = Convert.ToDouble(initRttObj, CultureInfo.InvariantCulture); } catch { }
                             }
 
-                            bool isLanClient = BoBoProtocol.IsPrivateLanIp(remoteIp) && (initRttMs <= 18.0);
+                            IPAddress remoteIpAddr;
+                            bool isPhysicalCgnat = IPAddress.TryParse(remoteIp ?? "", out remoteIpAddr)
+                                && BoBoNatTraversal.IsCgnatIPv4(remoteIpAddr)
+                                && !BoBoEmbeddedTailnet.Default.IsKnownTailnetVirtualIp(remoteIpAddr);
+                            bool isLanClient = (BoBoProtocol.IsPrivateLanIp(remoteIp) || isPhysicalCgnat) && (initRttMs <= 12.0);
                             wanPixelBudget = isLanClient ? long.MaxValue :
                                 (initRttMs > 110.0 ? 1920L * 1200L : 2560L * 1600L);
 
@@ -2700,7 +2704,7 @@ namespace DualRemote
 
         private static int ResolveRequestedWireBudgetKbps(BoBoAdaptiveBitrateController abr, HostUdpSession udpSess, int reqBps)
         {
-            if (abr != null && !abr.AutoEnabled)
+            if (abr != null && !abr.AutoEnabled && !abr.IsCongestionThrottled && abr.CurrentSignal == BoBoCongestionSignal.Normal)
             {
                 if (udpSess != null) return udpSess.ResolveWireBudgetForEncoderTarget(reqBps);
                 return BoBoUdpFec.ComputeWireBudgetForEncoderTarget(
@@ -3574,6 +3578,7 @@ namespace DualRemote
             private int nextFrameId;
             private int nextCursorSeq;
             private long lastPliTicks;
+            private long lastOverflowPliTicks;
             private double recentLossPct;
             private double recentRttMs;
             private double recentJitterMs;
@@ -3710,6 +3715,13 @@ namespace DualRemote
                 if (retransmitCache != null) retransmitCache.Clear();
             }
 
+            private int CurrentRetransmitWindowCap()
+            {
+                // Cap NACK retransmissions to <= ~25% of current paced wire budget so lossy links never amplify queue bloat
+                int scaled = (pacingBitrateKbps * (int)RetransmitWindowMs) / (8 * 1120 * 4);
+                return Math.Max(2, Math.Min(MaxRetransmitShardsPerWindow, scaled));
+            }
+
             private bool HasRetransmitBudget(long nowTicks)
             {
                 lock (rtxBudgetGate)
@@ -3720,7 +3732,7 @@ namespace DualRemote
                         rtxWindowStartTicks = nowTicks;
                         rtxSentInWindow = 0;
                     }
-                    return rtxSentInWindow < MaxRetransmitShardsPerWindow;
+                    return rtxSentInWindow < CurrentRetransmitWindowCap();
                 }
             }
 
@@ -3734,7 +3746,7 @@ namespace DualRemote
                         rtxWindowStartTicks = nowTicks;
                         rtxSentInWindow = 0;
                     }
-                    if (rtxSentInWindow >= MaxRetransmitShardsPerWindow) return false;
+                    if (rtxSentInWindow >= CurrentRetransmitWindowCap()) return false;
                     rtxSentInWindow++;
                     return true;
                 }
@@ -3955,6 +3967,8 @@ namespace DualRemote
 
                 if (ptype == BoBoUdpPacketType.Nack && nackEnabled && retransmitCache != null && plain != null)
                 {
+                    // High-RTT / severe-loss circuit breaker: skip NACK retransmissions during congestion collapse
+                    if (Volatile.Read(ref recentRttMs) >= 280.0 || Volatile.Read(ref recentLossPct) >= 18.0) return;
                     List<BoBoUdpNackRequest> requests = BoBoUdpNackCodec.Decode(plain);
                     if (requests.Count > 0)
                     {
@@ -4016,18 +4030,16 @@ namespace DualRemote
                         dropUntilKeyframe = false;
                     }
 
-                    // Allow an IDR to span multiple frame intervals while keeping normal P-frame queue latency tight.
+                    // Allow an IDR to span a brief burst while keeping queue latency tightly bounded.
                     bool highRate = pacingBitrateKbps >= 30000;
-                    int maxQueueFrames = highRate ? 48 : 36;
+                    int maxQueueFrames = highRate ? 16 : 10;
                     bool headIsKey = videoQueue.Count > 0 && videoQueue.Peek().IsKey;
-                    long maxQueueAgeMs = headIsKey ? (highRate ? 240L : 180L) : (highRate ? 140L : 110L);
+                    long maxQueueAgeMs = headIsKey ? (highRate ? 160L : 130L) : (highRate ? 90L : 75L);
                     overflow = videoQueue.Count >= maxQueueFrames || (videoQueue.Count > 0 &&
                         now - videoQueue.Peek().EnqueuedTicks >= Stopwatch.Frequency * maxQueueAgeMs / 1000L);
                     if (overflow)
                     {
-                        QueuedVideoFrame first = videoQueue.Peek();
                         videoQueue.Clear();
-                        if (first.IsKey) videoQueue.Enqueue(first);
                         dropUntilKeyframe = true;
                     }
                     else
@@ -4049,7 +4061,15 @@ namespace DualRemote
                 if (overflow)
                 {
                     if (onPacerBackpressure != null) { try { onPacerBackpressure(); } catch { } }
-                    if (onRequestKeyframe != null) { try { onRequestKeyframe(); } catch { } }
+                    double minOverflowPliMs = Math.Max(850.0, Volatile.Read(ref recentRttMs) * 1.6);
+                    long prevOv = Interlocked.Read(ref lastOverflowPliTicks);
+                    double elapsedOvMs = prevOv == 0 ? 10000.0 : ((now - prevOv) * 1000.0 / Stopwatch.Frequency);
+                    if (elapsedOvMs >= minOverflowPliMs &&
+                        Interlocked.CompareExchange(ref lastOverflowPliTicks, now, prevOv) == prevOv)
+                    {
+                        Interlocked.Exchange(ref lastPliTicks, now);
+                        if (onRequestKeyframe != null) { try { onRequestKeyframe(); } catch { } }
+                    }
                 }
             }
 
@@ -4095,11 +4115,13 @@ namespace DualRemote
                         double headroom = Volatile.Read(ref pacingHeadroom);
                         double bytesPerSec = Math.Max(600.0, pacingBitrateKbps * headroom) * 125.0;
                         double ticksPerByte = Stopwatch.Frequency / bytesPerSec;
-                        bool cleanLanFastBurst = activePathRank >= 50
+                        bool cleanLanFastBurst = activePathRank >= 60
                             && !frame.IsKey
-                            && frame.H264.Length <= 65536
-                            && Volatile.Read(ref recentRttMs) < 12.0
-                            && Volatile.Read(ref recentLossPct) < 0.25;
+                            && frame.H264.Length <= 24576
+                            && pacingBitrateKbps >= 12000
+                            && Volatile.Read(ref recentRttMs) < 8.0
+                            && Volatile.Read(ref recentLossPct) < 0.1
+                            && lastCongestionSignal == BoBoCongestionSignal.Normal;
                         int maxBurstBytes = (activePathRank >= 40 && Volatile.Read(ref recentRttMs) < 80.0)
                             ? (pacingBitrateKbps > 80000 ? 196608 : 65536)
                             : 32768;

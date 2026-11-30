@@ -576,7 +576,85 @@ namespace DualRemote
             }
         }
 
-        // Only probe on-link addresses announced by an already-reached BoBo peer.
+        internal static List<IPAddress> BuildOrderedDirectProbeTargets(
+            IPAddress connectedAddress,
+            IEnumerable<string> lanIps,
+            IEnumerable<string> publicIpv6s,
+            IList<IPAddress> tsDirectIps,
+            Func<IPAddress, bool> isOnLocalSubnetFn = null,
+            Func<IPAddress, bool> isKnownTailnetVirtualFn = null)
+        {
+            Func<IPAddress, bool> localSubnetCheck = isOnLocalSubnetFn ?? delegate(IPAddress ip)
+            {
+                return BoBoConnectionRoute.IsOnLocalSubnet(ip, null);
+            };
+            Func<IPAddress, bool> tailnetVirtualCheck = isKnownTailnetVirtualFn ?? delegate(IPAddress ip)
+            {
+                return BoBoEmbeddedTailnet.Default.IsKnownTailnetVirtualIp(ip);
+            };
+
+            var seen = new HashSet<IPAddress>();
+            var orderedTargets = new List<IPAddress>(10);
+            var crossVlanCampusTargets = new List<IPAddress>(6);
+
+            if (lanIps != null)
+            {
+                foreach (string value in lanIps)
+                {
+                    IPAddress candidate;
+                    if (!IPAddress.TryParse(value, out candidate)) continue;
+                    if (candidate.IsIPv4MappedToIPv6) candidate = candidate.MapToIPv4();
+                    if (IPAddress.IsLoopback(candidate) || (connectedAddress != null && candidate.Equals(connectedAddress))) continue;
+                    if (tailnetVirtualCheck(candidate)) continue;
+                    if (!seen.Add(candidate)) continue;
+                    if (localSubnetCheck(candidate))
+                    {
+                        orderedTargets.Add(candidate);
+                    }
+                    else if (BoBoNatTraversal.IsPrivateLanIPv4(candidate) || BoBoNatTraversal.IsCgnatIPv4(candidate))
+                    {
+                        // Campus networks routinely isolate dorms/Wi-Fi/Ethernet into separate routable VLANs or CGNAT 100.64/10
+                        crossVlanCampusTargets.Add(candidate);
+                    }
+                }
+            }
+
+            if (publicIpv6s != null)
+            {
+                foreach (string value6 in publicIpv6s)
+                {
+                    IPAddress cand6;
+                    if (IPAddress.TryParse(value6, out cand6) &&
+                        BoBoNatTraversal.IsUsableGlobalIPv6(cand6) &&
+                        (connectedAddress == null || !cand6.Equals(connectedAddress)) &&
+                        seen.Add(cand6))
+                    {
+                        orderedTargets.Add(cand6);
+                    }
+                }
+            }
+
+            for (int i = 0; i < crossVlanCampusTargets.Count; i++)
+            {
+                orderedTargets.Add(crossVlanCampusTargets[i]);
+            }
+
+            if (tsDirectIps != null)
+            {
+                for (int i = 0; i < tsDirectIps.Count; i++)
+                {
+                    IPAddress tip = tsDirectIps[i];
+                    if (tip == null || IPAddress.IsLoopback(tip)) continue;
+                    if (tip.IsIPv4MappedToIPv6) tip = tip.MapToIPv4();
+                    if ((connectedAddress != null && tip.Equals(connectedAddress)) || tailnetVirtualCheck(tip)) continue;
+                    if (seen.Add(tip)) orderedTargets.Add(tip);
+                }
+            }
+
+            return orderedTargets;
+        }
+
+        // Probe same-subnet LAN, global IPv6, and cross-VLAN campus addresses announced by an already-reached BoBo peer.
         // Changing transport still requires matching the node and its TLS certificate.
         internal static async Task<BoBoHostProbeResult> TryResolveDirectLanHostAsync(
             BoBoHostProbeResult initialProbe, BoBoIdentityStore identityStore, int timeoutMs, CancellationToken ct)
@@ -587,43 +665,18 @@ namespace DualRemote
 
             using (var directCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                var seen = new HashSet<IPAddress>();
-                var orderedTargets = new List<IPAddress>(8);
-                foreach (string value in initialProbe.LanIps)
-                {
-                    IPAddress candidate;
-                    if (IPAddress.TryParse(value, out candidate) &&
-                        BoBoConnectionRoute.IsOnLocalSubnet(candidate, null) &&
-                        seen.Add(candidate))
-                    {
-                        orderedTargets.Add(candidate);
-                    }
-                }
-                foreach (string value6 in initialProbe.PublicIpv6s)
-                {
-                    IPAddress cand6;
-                    if (IPAddress.TryParse(value6, out cand6) &&
-                        BoBoNatTraversal.IsUsableGlobalIPv6(cand6) &&
-                        seen.Add(cand6))
-                    {
-                        orderedTargets.Add(cand6);
-                    }
-                }
                 List<IPAddress> tsDirect = BoBoEmbeddedTailnet.Default.GetPeerDirectCandidateIps(
                     initialProbe.ConnectedAddress.ToString());
-                for (int i = 0; i < tsDirect.Count; i++)
-                {
-                    IPAddress tip = tsDirect[i];
-                    if (tip != null && !Tailscale.IsTailnetAddress(tip.ToString()) && seen.Add(tip))
-                    {
-                        orderedTargets.Add(tip);
-                    }
-                }
+                List<IPAddress> orderedTargets = BuildOrderedDirectProbeTargets(
+                    initialProbe.ConnectedAddress,
+                    initialProbe.LanIps,
+                    initialProbe.PublicIpv6s,
+                    tsDirect);
                 if (orderedTargets.Count == 0) return null;
 
-                var tasks = new List<Task<BoBoHostProbeResult>>(Math.Min(6, orderedTargets.Count));
+                var tasks = new List<Task<BoBoHostProbeResult>>(Math.Min(8, orderedTargets.Count));
                 int directPort = initialProbe.HostListeningTcpPort > 0 ? initialProbe.HostListeningTcpPort : initialProbe.Port;
-                for (int i = 0; i < orderedTargets.Count && tasks.Count < 6; i++)
+                for (int i = 0; i < orderedTargets.Count && tasks.Count < 8; i++)
                 {
                     tasks.Add(ProbeHostAsync(orderedTargets[i].ToString(), directPort, identityStore, timeoutMs, directCts.Token));
                 }
@@ -634,7 +687,8 @@ namespace DualRemote
                     tasks.Remove(finished);
                     BoBoHostProbeResult probe = await finished.ConfigureAwait(false);
                     if (probe == null || !probe.IsBoBoHost || !probe.AllowIncoming || probe.ConnectedAddress == null ||
-                        Tailscale.IsTailnetAddress(probe.ConnectedAddress.ToString()) ||
+                        probe.ConnectedAddress.Equals(initialProbe.ConnectedAddress) ||
+                        BoBoEmbeddedTailnet.Default.IsKnownTailnetVirtualIp(probe.ConnectedAddress) ||
                         !string.Equals(probe.HostNodeId, initialProbe.HostNodeId, StringComparison.OrdinalIgnoreCase) ||
                         !BoBoIdentityStore.FixedTimeEqualsHex(probe.HostThumbprint, initialProbe.HostThumbprint)) continue;
                     directCts.Cancel();

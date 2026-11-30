@@ -73,14 +73,59 @@ namespace DualRemote
         private const ushort AttrMappedAddress = 0x0001;
         private const ushort AttrXorMappedAddress = 0x0020;
 
+        internal static bool IsCgnatIPv4(IPAddress ip)
+        {
+            if (ip == null) return false;
+            if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+            if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
+            byte[] b = ip.GetAddressBytes();
+            return b.Length == 4 && b[0] == 100 && b[1] >= 64 && b[1] <= 127;
+        }
+
+        internal static bool IsOnAnyLocalPhysicalNicSubnet(IPAddress ip)
+        {
+            if (ip == null) return false;
+            if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+            if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
+            byte[] target = ip.GetAddressBytes();
+            if (target.Length != 4) return false;
+            try
+            {
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                for (int i = 0; i < nics.Length; i++)
+                {
+                    NetworkInterface nic = nics[i];
+                    if (!BoBoProtocol.IsLanInterface(nic)) continue;
+                    IPInterfaceProperties props = nic.GetIPProperties();
+                    if (props == null || props.UnicastAddresses == null) continue;
+                    foreach (UnicastIPAddressInformation uni in props.UnicastAddresses)
+                    {
+                        if (uni == null || uni.Address == null || uni.Address.AddressFamily != AddressFamily.InterNetwork || uni.IPv4Mask == null)
+                            continue;
+                        byte[] addrB = uni.Address.GetAddressBytes();
+                        byte[] maskB = uni.IPv4Mask.GetAddressBytes();
+                        if (addrB.Length != 4 || maskB.Length != 4) continue;
+                        if ((target[0] & maskB[0]) == (addrB[0] & maskB[0]) &&
+                            (target[1] & maskB[1]) == (addrB[1] & maskB[1]) &&
+                            (target[2] & maskB[2]) == (addrB[2] & maskB[2]) &&
+                            (target[3] & maskB[3]) == (addrB[3] & maskB[3]))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
         internal static bool IsTailnetIp(IPAddress ip)
         {
             if (ip == null) return false;
             if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
             if (ip.AddressFamily == AddressFamily.InterNetwork)
             {
-                byte[] b = ip.GetAddressBytes();
-                return b[0] == 100 && b[1] >= 64 && b[1] <= 127;
+                return IsCgnatIPv4(ip);
             }
             if (ip.AddressFamily == AddressFamily.InterNetworkV6)
             {
@@ -119,7 +164,7 @@ namespace DualRemote
         {
             if (ip == null) return false;
             if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
-            if (IPAddress.IsLoopback(ip) || IsTailnetIp(ip)) return false;
+            if (IPAddress.IsLoopback(ip) || BoBoEmbeddedTailnet.Default.IsKnownTailnetVirtualIp(ip)) return false;
 
             if (ip.AddressFamily == AddressFamily.InterNetwork)
             {
@@ -215,7 +260,8 @@ namespace DualRemote
                     }
                     return addr;
                 }
-                return IsPrivateLanIPv4(addr) ? addr : null;
+                return (IsPrivateLanIPv4(addr) ||
+                    (IsCgnatIPv4(addr) && !BoBoEmbeddedTailnet.Default.IsKnownTailnetVirtualIp(addr))) ? addr : null;
             }
             catch
             {
@@ -403,8 +449,8 @@ namespace DualRemote
                     NetworkInterface nic = nics[i];
                     if (nic == null || nic.OperationalStatus != OperationalStatus.Up) continue;
                     if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback || nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel) continue;
-                    string desc = (nic.Description ?? "") + " " + (nic.Name ?? "");
-                    if (desc.IndexOf("Loopback", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                    bool isVirtual = BoBoProtocol.IsVirtualOrTunnelNic(nic);
+                    if (isVirtual) continue;
 
                     IPInterfaceProperties props = null;
                     try { props = nic.GetIPProperties(); } catch { continue; }
@@ -422,7 +468,8 @@ namespace DualRemote
                             if (pctIdx > 0) s = s.Substring(0, pctIdx);
                             if (ipv6List.Count < 4) ipv6List.Add(s);
                         }
-                        else if (IsPrivateLanIPv4(addr) && lanList.Count < 4)
+                        else if ((IsPrivateLanIPv4(addr) ||
+                            (IsCgnatIPv4(addr) && !BoBoEmbeddedTailnet.Default.IsKnownTailnetVirtualIp(addr))) && lanList.Count < 4)
                         {
                             lanList.Add(addr.ToString());
                         }

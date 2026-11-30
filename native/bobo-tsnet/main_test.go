@@ -341,6 +341,47 @@ func TestUdpBridgeRelayAndAuth(t *testing.T) {
 		t.Fatalf("udp bridge echo mismatch: got %q want %q", string(got[:n]), string(want))
 	}
 
+	// 2b. Burst excess packets while remote Write temporarily stalls -> bridge bounds queue without deadlocking
+	stallMgr := newTsManager(ctx, cancel, "", "udp-stall", defaultForwardTarget, "tok-udp")
+	var stallRelease = make(chan struct{})
+	stallMgr.udpDialFn = func(_ context.Context, _ string) (net.Conn, error) {
+		d, dErr := net.Dial("udp", echoUdp.LocalAddr().String())
+		if dErr != nil {
+			return nil, dErr
+		}
+		return &slowTimeoutConn{
+			inner:   d,
+			release: stallRelease,
+		}, nil
+	}
+	stallBridgePort, sErr := stallMgr.openUdpBridge(ctx, "100.64.0.12", 49811, clientPort)
+	if sErr != nil {
+		t.Fatal(sErr)
+	}
+	stallAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: stallBridgePort}
+	for i := 0; i < 96; i++ {
+		_, _ = clientUdp.WriteToUDP([]byte(fmt.Sprintf("BURST-%03d", i)), stallAddr)
+	}
+	time.Sleep(80 * time.Millisecond)
+	close(stallRelease)
+	_, _ = clientUdp.WriteToUDP([]byte("AFTER-STALL"), stallAddr)
+	_ = clientUdp.SetReadDeadline(time.Now().Add(2 * time.Second))
+	gotAfterStall := false
+	for tries := 0; tries < 64; tries++ {
+		n2, _, rErr2 := clientUdp.ReadFromUDP(got)
+		if rErr2 != nil {
+			break
+		}
+		if string(got[:n2]) == "AFTER-STALL" {
+			gotAfterStall = true
+			break
+		}
+	}
+	if !gotAfterStall {
+		t.Fatalf("udp bridge stalled or deadlocked after burst overflow")
+	}
+	_ = stallMgr.closeUdpBridge(stallBridgePort)
+
 	// 3. DELETE /udp-bridge closes cleanly
 	delReq, _ := http.NewRequest(http.MethodDelete,
 		fmt.Sprintf("http://%s/udp-bridge?port=%d", ln.Addr().String(), openOut.BridgePort), nil)
@@ -464,3 +505,41 @@ func TestControlMuxForwardTargetUpdate(t *testing.T) {
 		t.Fatalf("unexpected explicit udpPort output: %+v", expOut)
 	}
 }
+
+type timeoutNetErr struct{}
+
+func (timeoutNetErr) Error() string   { return "i/o timeout" }
+func (timeoutNetErr) Timeout() bool   { return true }
+func (timeoutNetErr) Temporary() bool { return true }
+
+type slowTimeoutConn struct {
+	release chan struct{}
+	inner   net.Conn
+}
+
+func (c *slowTimeoutConn) Read(b []byte) (int, error) {
+	return c.inner.Read(b)
+}
+
+func (c *slowTimeoutConn) Write(b []byte) (int, error) {
+	select {
+	case <-c.release:
+		return c.inner.Write(b)
+	default:
+		time.Sleep(15 * time.Millisecond)
+		return 0, timeoutNetErr{}
+	}
+}
+
+func (c *slowTimeoutConn) Close() error {
+	if c.inner != nil {
+		return c.inner.Close()
+	}
+	return nil
+}
+
+func (c *slowTimeoutConn) LocalAddr() net.Addr              { return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1} }
+func (c *slowTimeoutConn) RemoteAddr() net.Addr             { return &net.UDPAddr{IP: net.IPv4(100, 64, 0, 12), Port: 49811} }
+func (c *slowTimeoutConn) SetDeadline(time.Time) error      { return nil }
+func (c *slowTimeoutConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *slowTimeoutConn) SetWriteDeadline(time.Time) error { return nil }

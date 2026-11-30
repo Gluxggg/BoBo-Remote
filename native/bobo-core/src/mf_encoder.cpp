@@ -559,34 +559,43 @@ void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrate
         api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
     }
 
-    // Give high-bitrate/high-FPS encoders sufficient HRD/VBV headroom (~100-200ms up to 2 MiB, or 6 MiB >80 Mbps)
-    // so UI animations and fast motion bursts do not clamp P-frames to QP=51 macroblocks.
-    uint64_t vbvBytes = (bitrateKbps >= 12000) ? ((meanBps / 8ULL) / 5ULL) : ((meanBps / 8ULL) / 10ULL);
-    uint64_t vbvMaxBytes = (bitrateKbps > 80000) ? 6291456ULL : 2097152ULL;
+    // Tighten VBV headroom at low/medium bitrates to prevent 1 MB+ IDR bursts while preserving >16 Mbps headroom
+    // so UI animations and fast motion bursts neither blow past target bitrate nor clamp to blurry blocks.
+    uint64_t vbvBytes = 32768ULL;
+    if (bitrateKbps < 8000u) {
+        vbvBytes = (meanBps / 8ULL) / 12ULL;
+        if (vbvBytes > 262144ULL) vbvBytes = 262144ULL;
+    } else if (bitrateKbps < 20000u) {
+        vbvBytes = (meanBps / 8ULL) / 10ULL;
+        if (vbvBytes > 786432ULL) vbvBytes = 786432ULL;
+    } else {
+        vbvBytes = (meanBps / 8ULL) / 6ULL;
+        uint64_t vbvMaxBytes = (bitrateKbps > 80000u) ? 6291456ULL : 2097152ULL;
+        if (vbvBytes > vbvMaxBytes) vbvBytes = vbvMaxBytes;
+    }
     if (vbvBytes < 32768ULL) vbvBytes = 32768ULL;
-    if (vbvBytes > vbvMaxBytes) vbvBytes = vbvMaxBytes;
     v.ulVal = static_cast<ULONG>(vbvBytes);
     api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
-    // Align MinQP / MaxQP / CommonQuality with quality tiers while keeping QualityVsSpeed in the
-    // real-time low-latency band (18-35) so GPU MFTs stay on fast single-pass presets (<2ms encode).
-    uint32_t minQp = 26u;
-    uint32_t maxQp = 40u;
+    // Relax MaxQP across all tiers so NVENC CBR/VBR never overrides target bitrate with extreme frame bursts,
+    // while keeping QualityVsSpeed in the real-time low-latency band (18-35).
+    uint32_t minQp = 22u;
+    uint32_t maxQp = 51u;
     uint32_t qvs = 18u;
     uint32_t quality = 50u;
-    if (bitrateKbps >= 50000u) {
-        minQp = 6u;
-        maxQp = 16u;
+    if (bitrateKbps >= 45000u) {
+        minQp = 8u;
+        maxQp = 36u;
         qvs = 35u;
         quality = 95u;
-    } else if (bitrateKbps >= 28000u) {
+    } else if (bitrateKbps >= 22000u) {
         minQp = 14u;
-        maxQp = 26u;
+        maxQp = 44u;
         qvs = 28u;
         quality = 80u;
-    } else if (bitrateKbps >= 14000u) {
-        minQp = 20u;
-        maxQp = 34u;
+    } else if (bitrateKbps >= 10000u) {
+        minQp = 18u;
+        maxQp = 48u;
         qvs = 22u;
         quality = 65u;
     }

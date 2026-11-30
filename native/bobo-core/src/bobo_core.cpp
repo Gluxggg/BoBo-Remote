@@ -164,6 +164,10 @@ struct BoBoHostSession {
         bool lastAttemptedHevc = false;
         int consecutiveEncodeFailures = 0;
         uint64_t pendingConfirmSeq = 0;
+        auto rateWinStart = std::chrono::steady_clock::now();
+        uint64_t rateWinBytes = 0;
+        uint32_t rateWinFrames = 0;
+        auto lastOvershootReopen = std::chrono::steady_clock::now() - std::chrono::seconds(10);
 
         while (true) {
             StagedCaptureFrame work;
@@ -252,6 +256,17 @@ struct BoBoHostSession {
                  (!needZeroCopy && encoder.IsD3D11ZeroCopy()));
             bool codecMismatch = encOpen && (wantHevc != lastAttemptedHevc);
             bool forceReopen = forceEncoderReopen.exchange(false, std::memory_order_acq_rel);
+            int32_t desiredBps = (work.bitrateKbps >= 500 && work.bitrateKbps <= kMaxHostBitrateKbps) ? work.bitrateKbps : encBps;
+            if (encOpen && !work.warmupOnly && desiredBps > 0 && encBps > 0 && desiredBps <= (encBps * 55) / 100) {
+                auto nowCheck = std::chrono::steady_clock::now();
+                if (nowCheck - lastOvershootReopen >= std::chrono::milliseconds(2000)) {
+                    forceReopen = true;
+                    lastOvershootReopen = nowCheck;
+                    rateWinBytes = 0;
+                    rateWinFrames = 0;
+                    rateWinStart = nowCheck;
+                }
+            }
             if (!encOpen || encW != work.width || encH != work.height || encFps != reqEncFps ||
                 work.monitorIndex != encMon || zeroCopyMismatch || codecMismatch || forceReopen ||
                 encoderResetRequested.exchange(false)) {
@@ -272,6 +287,9 @@ struct BoBoHostSession {
                     encMon = work.monitorIndex;
                     encBps = clampedReqBps;
                     consecutiveEncodeFailures = 0;
+                    rateWinStart = std::chrono::steady_clock::now();
+                    rateWinBytes = 0;
+                    rateWinFrames = 0;
                     activeVideoCodec.store(encoder.IsHevc() ? kVideoCodecHevc : kVideoCodecH264, std::memory_order_release);
                     actualEncoderBitrateKbps.store(static_cast<int32_t>(encoder.BitrateKbps()), std::memory_order_release);
                     encoderAllowZeroCopy.store(encoder.IsD3D11ZeroCopy(), std::memory_order_release);
@@ -296,6 +314,9 @@ struct BoBoHostSession {
                     encoder.UpdateBitrateLive(static_cast<uint32_t>(baseBps));
                     actualEncoderBitrateKbps.store(static_cast<int32_t>(encoder.BitrateKbps()), std::memory_order_release);
                     encBps = baseBps;
+                    rateWinStart = std::chrono::steady_clock::now();
+                    rateWinBytes = 0;
+                    rateWinFrames = 0;
                 }
             }
 
@@ -341,6 +362,23 @@ struct BoBoHostSession {
                             static_cast<int32_t>(work.height),
                             tsMs,
                             userCtx);
+                    rateWinBytes += h264Buf.size();
+                    ++rateWinFrames;
+                    int64_t elapsedWinMs = std::chrono::duration_cast<std::chrono::milliseconds>(nowClock - rateWinStart).count();
+                    if (elapsedWinMs >= 1200) {
+                        if (encBps > 0 && rateWinFrames >= 18) {
+                            int64_t measuredKbps = static_cast<int64_t>((rateWinBytes * 8ULL) / static_cast<uint64_t>(elapsedWinMs));
+                            int64_t ceilingKbps = std::max<int64_t>((static_cast<int64_t>(encBps) * 185LL) / 100LL,
+                                static_cast<int64_t>(encBps) + 2500LL);
+                            if (measuredKbps > ceilingKbps && (nowClock - lastOvershootReopen >= std::chrono::milliseconds(3500))) {
+                                encoderResetRequested.store(true, std::memory_order_release);
+                                lastOvershootReopen = nowClock;
+                            }
+                        }
+                        rateWinStart = nowClock;
+                        rateWinBytes = 0;
+                        rateWinFrames = 0;
+                    }
                     if (pendingConfirmSeq != 0) {
                         if (pendingConfirmSeq >= latestValidReconfigSeq.load(std::memory_order_acquire)) {
                             CompleteReconfigSeq(pendingConfirmSeq, true);

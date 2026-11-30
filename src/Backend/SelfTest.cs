@@ -650,6 +650,7 @@ namespace DualRemote
             RunV769DisconnectKeyboardAndWheelSelfTests();
             RunV7610AuditClosureSelfTests();
             RunV7611PriorityAuditAndQualitySelfTests();
+            RunV7618CampusAndNvidiaCollapseSelfTests();
             RunDualUiDesignModeSelfTests();
 
             Log("");
@@ -3989,6 +3990,49 @@ namespace DualRemote
                 try { if (!string.IsNullOrEmpty(savedPulledFile) && File.Exists(savedPulledFile)) File.Delete(savedPulledFile); } catch { }
                 try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
             }
+        }
+
+        private static void RunV7618CampusAndNvidiaCollapseSelfTests()
+        {
+            Log("");
+            Log("—— v7.6.18 校园网跨 VLAN/物理 CGNAT 选路与 2000ms 严重拥塞熔断回升自检 ——");
+
+            System.Net.IPAddress tailnetIp = System.Net.IPAddress.Parse("100.88.1.2");
+            List<System.Net.IPAddress> targets = BoBoStreamClient.BuildOrderedDirectProbeTargets(
+                tailnetIp,
+                new[] { "10.21.38.91", "100.68.12.34", "100.88.1.2" },
+                new[] { "240e:3b0::1" },
+                new[] { System.Net.IPAddress.Parse("100.88.1.2"), System.Net.IPAddress.Parse("10.21.38.91") },
+                delegate(System.Net.IPAddress ip) { return ip.ToString().StartsWith("10.21.14.", StringComparison.Ordinal); },
+                delegate(System.Net.IPAddress ip) { return ip.ToString() == "100.88.1.2"; });
+            bool campusRoutingOk = targets.Count == 3
+                && targets[0].ToString() == "240e:3b0::1"
+                && targets[1].ToString() == "10.21.38.91"
+                && targets[2].ToString() == "100.68.12.34";
+
+            var abrCol = new BoBoAdaptiveBitrateController(false, 45000, 144, 12.0, false);
+            long cT0 = Stopwatch.GetTimestamp();
+            int cBps, cFps;
+            abrCol.OnTelemetry(12.0, 0.0, 1.0, cT0, out cBps, out cFps);
+            for (int i = 1; i <= 7; i++)
+            {
+                abrCol.OnTelemetry(2000.0, 35.0, 120.0, cT0 + (Stopwatch.Frequency * (i * 450L)) / 1000L, out cBps, out cFps);
+            }
+            int collapsedBps = abrCol.CurrentBitrateKbps;
+            int collapsedFps = abrCol.CurrentFps;
+            bool collapsedThrottled = abrCol.IsCongestionThrottled && abrCol.CurrentSignal == BoBoCongestionSignal.Overuse;
+
+            long rT = cT0 + Stopwatch.Frequency * 4L;
+            for (int i = 1; i <= 32; i++)
+            {
+                rT += (Stopwatch.Frequency * 700L) / 1000L;
+                abrCol.OnTelemetry(12.0, 0.0, 2.0, rT, out cBps, out cFps);
+            }
+            bool recoveredOk = abrCol.CurrentBitrateKbps == 45000 && abrCol.CurrentFps == 144 && !abrCol.IsCongestionThrottled;
+
+            Check("V7.6.18 校园网跨 VLAN/物理 CGNAT 优先直连探测 + 2000ms 高丢包固定档位紧急降码防雪崩及自动恢复",
+                campusRoutingOk && collapsedThrottled && collapsedBps <= 2000 && collapsedFps == 30 && recoveredOk,
+                "targets=" + targets.Count + " col=" + collapsedBps + "kbps/" + collapsedFps + "fps rec=" + abrCol.CurrentBitrateKbps + "/" + abrCol.CurrentFps);
         }
 
         private static void RunDualUiDesignModeSelfTests()
