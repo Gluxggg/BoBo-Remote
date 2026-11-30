@@ -4016,11 +4016,11 @@ namespace DualRemote
                         dropUntilKeyframe = false;
                     }
 
-                    // Allow an IDR to span multiple frame intervals. Bound queue age as well
-                    // as frame count so a busy desktop cannot keep accumulating latency.
+                    // Allow an IDR to span multiple frame intervals while keeping normal P-frame queue latency tight.
                     bool highRate = pacingBitrateKbps >= 30000;
                     int maxQueueFrames = highRate ? 48 : 36;
-                    long maxQueueAgeMs = (highRate || (videoQueue.Count > 0 && videoQueue.Peek().IsKey)) ? 260L : 165L;
+                    bool headIsKey = videoQueue.Count > 0 && videoQueue.Peek().IsKey;
+                    long maxQueueAgeMs = headIsKey ? (highRate ? 240L : 180L) : (highRate ? 140L : 110L);
                     overflow = videoQueue.Count >= maxQueueFrames || (videoQueue.Count > 0 &&
                         now - videoQueue.Peek().EnqueuedTicks >= Stopwatch.Frequency * maxQueueAgeMs / 1000L);
                     if (overflow)
@@ -4095,31 +4095,47 @@ namespace DualRemote
                         double headroom = Volatile.Read(ref pacingHeadroom);
                         double bytesPerSec = Math.Max(600.0, pacingBitrateKbps * headroom) * 125.0;
                         double ticksPerByte = Stopwatch.Frequency / bytesPerSec;
+                        bool cleanLanFastBurst = activePathRank >= 50
+                            && !frame.IsKey
+                            && frame.H264.Length <= 65536
+                            && Volatile.Read(ref recentRttMs) < 12.0
+                            && Volatile.Read(ref recentLossPct) < 0.25;
                         int maxBurstBytes = (activePathRank >= 40 && Volatile.Read(ref recentRttMs) < 80.0)
                             ? (pacingBitrateKbps > 80000 ? 196608 : 65536)
                             : 32768;
-                        int burstAllowanceBytes = Math.Max(4600, Math.Min(maxBurstBytes, (int)(bytesPerSec * (activePathRank >= 40 ? 0.012 : 0.008))));
+                        int burstAllowanceBytes = Math.Max(4600, Math.Min(maxBurstBytes, (int)(bytesPerSec * (activePathRank >= 40 ? 0.014 : 0.008))));
                         long burstTicks = (long)(burstAllowanceBytes * ticksPerByte);
                         long spinThreshold = ticksPerMs * 3L;
                         for (int i = 0; i < shards.Count && IsActivated; i++)
                         {
-                            long now = Stopwatch.GetTimestamp();
-                            while (nextSendTick - now >= spinThreshold && IsActivated)
+                            if (!cleanLanFastBurst)
                             {
-                                Thread.Sleep(1);
-                                now = Stopwatch.GetTimestamp();
+                                long now = Stopwatch.GetTimestamp();
+                                while (nextSendTick - now >= spinThreshold && IsActivated)
+                                {
+                                    Thread.Sleep(1);
+                                    now = Stopwatch.GetTimestamp();
+                                }
+                                while (nextSendTick > now && IsActivated)
+                                {
+                                    Thread.SpinWait(64);
+                                    now = Stopwatch.GetTimestamp();
+                                }
+                                if (!IsActivated) break;
+                                byte[] pacedShard = shards[i];
+                                SendSealed(BoBoUdpPacketType.VideoShard, pacedShard, 0, pacedShard.Length, ep);
+                                if (retransmitCache != null) retransmitCache.StoreSentShard(fid, pacedShard);
+                                nextSendTick = Math.Max(nextSendTick, now - burstTicks) +
+                                    (long)((pacedShard.Length + packetHeadersBytes) * ticksPerByte);
+                                continue;
                             }
-                            while (nextSendTick > now && IsActivated)
-                            {
-                                Thread.SpinWait(64);
-                                now = Stopwatch.GetTimestamp();
-                            }
-                            if (!IsActivated) break;
                             byte[] shard = shards[i];
                             SendSealed(BoBoUdpPacketType.VideoShard, shard, 0, shard.Length, ep);
                             if (retransmitCache != null) retransmitCache.StoreSentShard(fid, shard);
-                            nextSendTick = Math.Max(nextSendTick, now - burstTicks) +
-                                (long)((shard.Length + packetHeadersBytes) * ticksPerByte);
+                        }
+                        if (cleanLanFastBurst)
+                        {
+                            nextSendTick = Stopwatch.GetTimestamp();
                         }
                     }
                 }

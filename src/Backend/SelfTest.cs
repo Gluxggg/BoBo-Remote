@@ -1573,6 +1573,35 @@ namespace DualRemote
                 inOk,
                 "first=" + rFirst.Count + " second=" + rSecond.Count);
 
+            // 3b. Rapid double-click preservation through BoBoUdpInputCodec (Down -> Up -> Down -> Up + redundant copy)
+            var dblTx = new BoBoUdpInputCodec();
+            var dblRx = new BoBoUdpInputCodec();
+            byte[] dblP1 = dblTx.BuildPacket(true, new BoBoInputPacket { Kind = 1, A = 12000, B = 12000 }, false, 0, 0,
+                new BoBoInputPacket { Kind = 3, Flags = 1, A = 1, B = 0 });
+            byte[] dblP2 = dblTx.BuildPacket(false, new BoBoInputPacket(), false, 0, 0,
+                new BoBoInputPacket { Kind = 3, Flags = 0, A = 1, B = 0 });
+            byte[] dblP3 = dblTx.BuildPacket(true, new BoBoInputPacket { Kind = 1, A = 12000, B = 12000 }, false, 0, 0,
+                new BoBoInputPacket { Kind = 3, Flags = 1, A = 1, B = 0 });
+            byte[] dblP4 = dblTx.BuildPacket(false, new BoBoInputPacket(), false, 0, 0,
+                new BoBoInputPacket { Kind = 3, Flags = 0, A = 1, B = 0 });
+            byte[] dblP4Dup = dblTx.BuildPacket(false, new BoBoInputPacket(), false, 0, 0, null);
+            int dblDowns = 0, dblUps = 0;
+            foreach (byte[] raw in new[] { dblP1, dblP2, dblP3, dblP4, dblP4Dup })
+            {
+                List<BoBoInputPacket> parsed = dblRx.ParseAndDeduplicate(raw);
+                for (int pi = 0; pi < parsed.Count; pi++)
+                {
+                    if (parsed[pi].Kind == 3 && parsed[pi].A == 1)
+                    {
+                        if ((parsed[pi].Flags & 1) != 0) dblDowns++;
+                        else dblUps++;
+                    }
+                }
+            }
+            Check("V7.6.16 UDP 连续双击透传：快速两次左键按下/抬起完整送达且冗余重传不误重复",
+                dblDowns == 2 && dblUps == 2,
+                "downs=" + dblDowns + " ups=" + dblUps);
+
             // 4. Adaptive Bitrate Controller (WAN 2K 90Hz preservation + congestion backoff + high-RTT fallback)
             var abr = new BoBoAdaptiveBitrateController(true, 22000, 90, 45.0, false);
             var highRtt = new BoBoAdaptiveBitrateController(true, 22000, 90, 115.0, false);

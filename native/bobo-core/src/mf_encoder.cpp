@@ -568,25 +568,26 @@ void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrate
     v.ulVal = static_cast<ULONG>(vbvBytes);
     api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
-    // Align MinQP / MaxQP / QualityVsSpeed / CommonQuality with quality tiers so Original/Ultra/HD produce distinct clarity.
+    // Align MinQP / MaxQP / CommonQuality with quality tiers while keeping QualityVsSpeed in the
+    // real-time low-latency band (18-35) so GPU MFTs stay on fast single-pass presets (<2ms encode).
     uint32_t minQp = 26u;
     uint32_t maxQp = 40u;
-    uint32_t qvs = 40u;
+    uint32_t qvs = 18u;
     uint32_t quality = 50u;
     if (bitrateKbps >= 50000u) {
         minQp = 6u;
         maxQp = 16u;
-        qvs = 90u;
+        qvs = 35u;
         quality = 95u;
     } else if (bitrateKbps >= 28000u) {
         minQp = 14u;
         maxQp = 26u;
-        qvs = 70u;
+        qvs = 28u;
         quality = 80u;
     } else if (bitrateKbps >= 14000u) {
         minQp = 20u;
         maxQp = 34u;
-        qvs = 55u;
+        qvs = 22u;
         quality = 65u;
     }
     v.vt = VT_UI4;
@@ -1483,7 +1484,7 @@ bool MfH264Encoder::EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe
                 std::unique_lock<std::mutex> lk(asyncState_->mtx);
                 if (asyncState_->haveOutput == 0 && !asyncState_->fatalError && !asyncState_->closed) {
                     auto shortWait = (asyncState_->needInput > 0)
-                        ? std::chrono::steady_clock::now() + std::chrono::milliseconds(6)
+                        ? std::chrono::steady_clock::now() + std::chrono::milliseconds(2)
                         : deadlineOut;
                     if (shortWait > deadlineOut) shortWait = deadlineOut;
                     asyncState_->cv.wait_until(lk, shortWait, [&]() {

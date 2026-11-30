@@ -30,6 +30,10 @@ D3D11Renderer::~D3D11Renderer() {
 void D3D11Renderer::ResetResourcesLocked() {
     cachedOutViews_.clear();
     cachedOutViewsVpEnum_ = nullptr;
+    cachedInViews_.clear();
+    cachedInViewsVpEnum_ = nullptr;
+    gpuCopyInView_.Reset();
+    gpuCopyInViewVpEnum_ = nullptr;
     lastPresentTickMs_ = 0;
     lastSnapshotTickMs_ = 0;
     lastFrameNv12_.Reset();
@@ -105,6 +109,14 @@ void D3D11Renderer::UpdateCachedViewportRectLocked() {
     cachedVpRight_.store(r.right, std::memory_order_relaxed);
     cachedVpBottom_.store(r.bottom, std::memory_order_relaxed);
     cachedScaleMode_.store(scaleMode_, std::memory_order_release);
+}
+
+void D3D11Renderer::InvalidateInputViewCache() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    cachedInViews_.clear();
+    cachedInViewsVpEnum_ = nullptr;
+    gpuCopyInView_.Reset();
+    gpuCopyInViewVpEnum_ = nullptr;
 }
 
 void D3D11Renderer::SetVideoSourceDimensions(uint32_t videoW, uint32_t videoH) {
@@ -321,9 +333,13 @@ bool D3D11Renderer::ResizeSwapChain(uint32_t width, uint32_t height, std::string
     if (!swapChain_ || width == 0 || height == 0) return true;
     if (swapW_ == width && swapH_ == height) return true;
 
-    bool hadCachedViews = !cachedOutViews_.empty();
+    bool hadCachedViews = !cachedOutViews_.empty() || !cachedInViews_.empty() || (gpuCopyInView_ != nullptr);
     cachedOutViews_.clear();
     cachedOutViewsVpEnum_ = nullptr;
+    cachedInViews_.clear();
+    cachedInViewsVpEnum_ = nullptr;
+    gpuCopyInView_.Reset();
+    gpuCopyInViewVpEnum_ = nullptr;
     context_->ClearState();
     if (hadCachedViews) {
         context_->Flush();
@@ -368,6 +384,10 @@ bool D3D11Renderer::EnsureVideoProcessorLocked(uint32_t srcW, uint32_t srcH, uin
 
     cachedOutViews_.clear();
     cachedOutViewsVpEnum_ = nullptr;
+    cachedInViews_.clear();
+    cachedInViewsVpEnum_ = nullptr;
+    gpuCopyInView_.Reset();
+    gpuCopyInViewVpEnum_ = nullptr;
     HRESULT hr = videoDevice_->CreateVideoProcessorEnumerator(&desc, vpEnum_.ReleaseAndGetAddressOf());
     if (FAILED(hr)) {
         outError = FormatHr("CreateVideoProcessorEnumerator failed", hr);
@@ -618,6 +638,10 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
     videoContext_->VideoProcessorSetOutputTargetRect(videoProcessor_.Get(), TRUE, &targetRect);
 
     auto trySoftwareFallbackOnVpFailure = [&](const char* stage, HRESULT failHr) -> bool {
+        cachedInViews_.clear();
+        cachedInViewsVpEnum_ = nullptr;
+        gpuCopyInView_.Reset();
+        gpuCopyInViewVpEnum_ = nullptr;
         if (SUCCEEDED(device_->GetDeviceRemovedReason())) {
             hwVpFailedFallback_ = true;
             videoProcessor_.Reset();
@@ -637,46 +661,85 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
     HRESULT hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf()));
     if (FAILED(hr)) { outError = FormatHr("GetBuffer failed", hr); return false; }
 
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inDesc = {};
-    inDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-    inDesc.Texture2D.ArraySlice = subresourceIndex;
-    Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> inView;
-    hr = videoDevice_->CreateVideoProcessorInputView(nv12Tex, vpEnum_.Get(), &inDesc, inView.GetAddressOf());
-    if (FAILED(hr)) {
-        // Fallback when NVIDIA/hybrid D3D11VA returns BIND_DECODER-only Texture2DArrays that reject direct VideoProcessor views
-        if (!gpuCopyNv12_ || gpuCopyW_ != srcDesc.Width || gpuCopyH_ != srcDesc.Height) {
-            gpuCopyNv12_.Reset();
-            gpuCopyW_ = 0;
-            gpuCopyH_ = 0;
-            D3D11_TEXTURE2D_DESC cd = {};
-            cd.Width = srcDesc.Width;
-            cd.Height = srcDesc.Height;
-            cd.MipLevels = 1;
-            cd.ArraySize = 1;
-            cd.Format = DXGI_FORMAT_NV12;
-            cd.SampleDesc.Count = 1;
-            cd.Usage = D3D11_USAGE_DEFAULT;
-            const UINT bindTry[] = {
-                D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
-                D3D11_BIND_SHADER_RESOURCE,
-                D3D11_BIND_DECODER
-            };
-            for (UINT bf : bindTry) {
-                cd.BindFlags = bf;
-                if (SUCCEEDED(device_->CreateTexture2D(&cd, nullptr, gpuCopyNv12_.ReleaseAndGetAddressOf())) && gpuCopyNv12_) {
-                    gpuCopyW_ = srcDesc.Width;
-                    gpuCopyH_ = srcDesc.Height;
-                    break;
-                }
+    if (cachedInViewsVpEnum_ != vpEnum_.Get()) {
+        cachedInViews_.clear();
+        cachedInViewsVpEnum_ = vpEnum_.Get();
+    }
+    if (gpuCopyInViewVpEnum_ != vpEnum_.Get()) {
+        gpuCopyInView_.Reset();
+        gpuCopyInViewVpEnum_ = vpEnum_.Get();
+    }
+
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> tempInView;
+    ID3D11VideoProcessorInputView* inViewPtr = nullptr;
+    const bool cacheableArray = (srcDesc.ArraySize > 1u);
+    if (cacheableArray) {
+        for (size_t i = 0; i < cachedInViews_.size(); ++i) {
+            if (cachedInViews_[i].texRaw == nv12Tex && cachedInViews_[i].arraySlice == subresourceIndex) {
+                inViewPtr = cachedInViews_[i].inView.Get();
+                break;
             }
         }
-        if (gpuCopyNv12_) {
-            context_->CopySubresourceRegion(gpuCopyNv12_.Get(), 0, 0, 0, 0, nv12Tex, subresourceIndex, nullptr);
-            inDesc.Texture2D.ArraySlice = 0;
-            hr = videoDevice_->CreateVideoProcessorInputView(gpuCopyNv12_.Get(), vpEnum_.Get(), &inDesc, inView.GetAddressOf());
-        }
-        if (FAILED(hr)) {
-            return trySoftwareFallbackOnVpFailure("CreateVideoProcessorInputView failed", hr);
+    }
+
+    if (!inViewPtr) {
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inDesc = {};
+        inDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        inDesc.Texture2D.ArraySlice = subresourceIndex;
+        hr = videoDevice_->CreateVideoProcessorInputView(nv12Tex, vpEnum_.Get(), &inDesc, tempInView.GetAddressOf());
+        if (SUCCEEDED(hr) && tempInView) {
+            if (cacheableArray) {
+                if (cachedInViews_.size() >= 32) {
+                    cachedInViews_.clear();
+                }
+                cachedInViews_.push_back(CachedDecodedInView{ nv12Tex, subresourceIndex, tempInView });
+            }
+            inViewPtr = tempInView.Get();
+        } else {
+            // Fallback when NVIDIA/hybrid D3D11VA returns BIND_DECODER-only Texture2DArrays that reject direct VideoProcessor views
+            if (!gpuCopyNv12_ || gpuCopyW_ != srcDesc.Width || gpuCopyH_ != srcDesc.Height) {
+                gpuCopyInView_.Reset();
+                gpuCopyNv12_.Reset();
+                gpuCopyW_ = 0;
+                gpuCopyH_ = 0;
+                D3D11_TEXTURE2D_DESC cd = {};
+                cd.Width = srcDesc.Width;
+                cd.Height = srcDesc.Height;
+                cd.MipLevels = 1;
+                cd.ArraySize = 1;
+                cd.Format = DXGI_FORMAT_NV12;
+                cd.SampleDesc.Count = 1;
+                cd.Usage = D3D11_USAGE_DEFAULT;
+                const UINT bindTry[] = {
+                    D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                    D3D11_BIND_SHADER_RESOURCE,
+                    D3D11_BIND_DECODER
+                };
+                for (UINT bf : bindTry) {
+                    cd.BindFlags = bf;
+                    if (SUCCEEDED(device_->CreateTexture2D(&cd, nullptr, gpuCopyNv12_.ReleaseAndGetAddressOf())) && gpuCopyNv12_) {
+                        gpuCopyW_ = srcDesc.Width;
+                        gpuCopyH_ = srcDesc.Height;
+                        break;
+                    }
+                }
+            }
+            if (gpuCopyNv12_) {
+                context_->CopySubresourceRegion(gpuCopyNv12_.Get(), 0, 0, 0, 0, nv12Tex, subresourceIndex, nullptr);
+                if (!gpuCopyInView_) {
+                    inDesc.Texture2D.ArraySlice = 0;
+                    hr = videoDevice_->CreateVideoProcessorInputView(gpuCopyNv12_.Get(), vpEnum_.Get(), &inDesc, gpuCopyInView_.GetAddressOf());
+                    if (SUCCEEDED(hr) && gpuCopyInView_) {
+                        gpuCopyInViewVpEnum_ = vpEnum_.Get();
+                    }
+                } else {
+                    hr = S_OK;
+                }
+                inViewPtr = gpuCopyInView_.Get();
+            }
+            if (!inViewPtr || FAILED(hr)) {
+                return trySoftwareFallbackOnVpFailure("CreateVideoProcessorInputView failed", hr);
+            }
         }
     }
 
@@ -708,11 +771,13 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
 
     D3D11_VIDEO_PROCESSOR_STREAM stream = {};
     stream.Enable = TRUE;
-    stream.pInputSurface = inView.Get();
+    stream.pInputSurface = inViewPtr;
 
     hr = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), cachedOutViewPtr, 0, 1, &stream);
     if (FAILED(hr)) {
         cachedOutViews_.clear();
+        cachedInViews_.clear();
+        gpuCopyInView_.Reset();
         return trySoftwareFallbackOnVpFailure("VideoProcessorBlt failed", hr);
     }
 
@@ -724,7 +789,7 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
     }
     if (FAILED(hr)) { outError = FormatHr("Present failed", hr); return false; }
 
-    // Retain the latest decoded NV12 texture for clean screenshots while throttling 120/144Hz full-frame VRAM copies.
+    // Retain the latest decoded NV12 texture for clean screenshots while avoiding frequent full-frame VRAM copies during active motion.
     uint64_t nowTick = GetTickCount64();
     uint64_t sincePrevPresent = (lastPresentTickMs_ > 0 && nowTick >= lastPresentTickMs_) ? (nowTick - lastPresentTickMs_) : 1000ULL;
     lastPresentTickMs_ = nowTick;
@@ -732,8 +797,8 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
                        lastFrameVisW_ != visW || lastFrameVisH_ != visH;
     bool needSnapshotCopy = sizeChanged ||
                             screenshotRequested_.exchange(false, std::memory_order_acq_rel) ||
-                            (sincePrevPresent >= 25ULL) ||
-                            (lastSnapshotTickMs_ == 0 || nowTick < lastSnapshotTickMs_ || (nowTick - lastSnapshotTickMs_) >= 250ULL);
+                            (sincePrevPresent >= 120ULL) ||
+                            (lastSnapshotTickMs_ == 0 || nowTick < lastSnapshotTickMs_ || (nowTick - lastSnapshotTickMs_) >= 2000ULL);
     if (needSnapshotCopy) {
         if (!lastFrameNv12_ || lastFrameTexW_ != srcDesc.Width || lastFrameTexH_ != srcDesc.Height) {
             lastFrameNv12_.Reset();

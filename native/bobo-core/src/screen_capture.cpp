@@ -391,7 +391,12 @@ bool ScreenCapturer::EnsureColorConverter(uint32_t srcW, uint32_t srcH) {
 
     vp_.Reset();
     vpEnum_.Reset();
-    for (int s = 0; s < kGpuNv12Slots; ++s) nv12GpuTex_[s].Reset();
+    vpInView_.Reset();
+    vpInViewSrcTex_ = nullptr;
+    for (int s = 0; s < kGpuNv12Slots; ++s) {
+        vpOutViews_[s].Reset();
+        nv12GpuTex_[s].Reset();
+    }
     lastProducedGpuTex_ = nullptr;
     lastProducedGpuSlot_ = -1;
     nv12StagingTex_.Reset();
@@ -442,7 +447,18 @@ bool ScreenCapturer::EnsureColorConverter(uint32_t srcW, uint32_t srcH) {
             td.BindFlags = D3D11_BIND_RENDER_TARGET;
             if (FAILED(device_->CreateTexture2D(&td, nullptr, nv12GpuTex_[s].GetAddressOf()))) return false;
         }
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc = {};
+        outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        if (FAILED(videoDevice_->CreateVideoProcessorOutputView(nv12GpuTex_[s].Get(), vpEnum_.Get(), &outDesc, vpOutViews_[s].ReleaseAndGetAddressOf()))) {
+            return false;
+        }
     }
+
+    RECT srcRect = { 0, 0, static_cast<LONG>(srcW), static_cast<LONG>(srcH) };
+    RECT dstRect = { 0, 0, static_cast<LONG>(outW_), static_cast<LONG>(outH_) };
+    videoContext_->VideoProcessorSetStreamSourceRect(vp_.Get(), 0, TRUE, &srcRect);
+    videoContext_->VideoProcessorSetStreamDestRect(vp_.Get(), 0, TRUE, &dstRect);
+    videoContext_->VideoProcessorSetOutputTargetRect(vp_.Get(), TRUE, &dstRect);
 
     D3D11_TEXTURE2D_DESC sd = td;
     sd.Usage = D3D11_USAGE_STAGING;
@@ -467,44 +483,57 @@ bool ScreenCapturer::ConvertBgraTextureToGpuNv12(ID3D11Texture2D* bgraTex, ID3D1
 
     if (!EnsureColorConverter(srcDesc.Width, srcDesc.Height)) return false;
 
-    RECT srcRect = { 0, 0, static_cast<LONG>(srcDesc.Width), static_cast<LONG>(srcDesc.Height) };
-    RECT dstRect = { 0, 0, static_cast<LONG>(outW_), static_cast<LONG>(outH_) };
-    videoContext_->VideoProcessorSetStreamSourceRect(vp_.Get(), 0, TRUE, &srcRect);
-    videoContext_->VideoProcessorSetStreamDestRect(vp_.Get(), 0, TRUE, &dstRect);
-    videoContext_->VideoProcessorSetOutputTargetRect(vp_.Get(), TRUE, &dstRect);
-
     ID3D11Texture2D* vpSrcTex = lastDesktopTex_ ? lastDesktopTex_.Get() : bgraTex;
     int slot = (targetGpuSlot >= 0 && targetGpuSlot < kGpuNv12Slots) ? targetGpuSlot : gpuSlot_;
     ID3D11Texture2D* targetTex = nv12GpuTex_[slot].Get();
+    ID3D11VideoProcessorOutputView* outViewPtr = vpOutViews_[slot].Get();
+    if (!targetTex || !outViewPtr) return false;
 
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inDesc = {};
-    inDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-    Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> inView;
-    if (FAILED(videoDevice_->CreateVideoProcessorInputView(vpSrcTex, vpEnum_.Get(), &inDesc, inView.GetAddressOf()))) {
-        vp_.Reset();
-        vpEnum_.Reset();
-        videoContext_.Reset();
-        videoDevice_.Reset();
-        return false;
-    }
-
-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc = {};
-    outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-    Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> outView;
-    if (FAILED(videoDevice_->CreateVideoProcessorOutputView(targetTex, vpEnum_.Get(), &outDesc, outView.GetAddressOf()))) {
-        vp_.Reset();
-        vpEnum_.Reset();
-        videoContext_.Reset();
-        videoDevice_.Reset();
-        return false;
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> tempInView;
+    ID3D11VideoProcessorInputView* inViewPtr = nullptr;
+    if (lastDesktopTex_ && vpSrcTex == lastDesktopTex_.Get()) {
+        if (!vpInView_ || vpInViewSrcTex_ != vpSrcTex) {
+            vpInView_.Reset();
+            vpInViewSrcTex_ = nullptr;
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inDesc = {};
+            inDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            if (FAILED(videoDevice_->CreateVideoProcessorInputView(vpSrcTex, vpEnum_.Get(), &inDesc, vpInView_.GetAddressOf()))) {
+                vp_.Reset();
+                vpEnum_.Reset();
+                vpInView_.Reset();
+                for (int s = 0; s < kGpuNv12Slots; ++s) vpOutViews_[s].Reset();
+                videoContext_.Reset();
+                videoDevice_.Reset();
+                return false;
+            }
+            vpInViewSrcTex_ = vpSrcTex;
+        }
+        inViewPtr = vpInView_.Get();
+    } else {
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inDesc = {};
+        inDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        if (FAILED(videoDevice_->CreateVideoProcessorInputView(vpSrcTex, vpEnum_.Get(), &inDesc, tempInView.GetAddressOf()))) {
+            vp_.Reset();
+            vpEnum_.Reset();
+            vpInView_.Reset();
+            vpInViewSrcTex_ = nullptr;
+            for (int s = 0; s < kGpuNv12Slots; ++s) vpOutViews_[s].Reset();
+            videoContext_.Reset();
+            videoDevice_.Reset();
+            return false;
+        }
+        inViewPtr = tempInView.Get();
     }
 
     D3D11_VIDEO_PROCESSOR_STREAM stream = {};
     stream.Enable = TRUE;
-    stream.pInputSurface = inView.Get();
-    if (FAILED(videoContext_->VideoProcessorBlt(vp_.Get(), outView.Get(), 0, 1, &stream))) {
+    stream.pInputSurface = inViewPtr;
+    if (FAILED(videoContext_->VideoProcessorBlt(vp_.Get(), outViewPtr, 0, 1, &stream))) {
         vp_.Reset();
         vpEnum_.Reset();
+        vpInView_.Reset();
+        vpInViewSrcTex_ = nullptr;
+        for (int s = 0; s < kGpuNv12Slots; ++s) vpOutViews_[s].Reset();
         videoContext_.Reset();
         videoDevice_.Reset();
         return false;
@@ -613,6 +642,8 @@ bool ScreenCapturer::CaptureFrame(int timeoutMs, bool preferGpuNv12, bool compos
                     D3D11_TEXTURE2D_DESC td = {};
                     desktopTex->GetDesc(&td);
                     if (!lastDesktopTex_ || lastDesktopW_ != td.Width || lastDesktopH_ != td.Height) {
+                        vpInView_.Reset();
+                        vpInViewSrcTex_ = nullptr;
                         lastDesktopTex_.Reset();
                         lastDesktopW_ = 0;
                         lastDesktopH_ = 0;
@@ -787,7 +818,12 @@ bool ScreenCapturer::CaptureFrame(int timeoutMs, bool preferGpuNv12, bool compos
             lastDesktopH_ = 0;
             vp_.Reset();
             vpEnum_.Reset();
-            for (int s = 0; s < kGpuNv12Slots; ++s) nv12GpuTex_[s].Reset();
+            vpInView_.Reset();
+    vpInViewSrcTex_ = nullptr;
+    for (int s = 0; s < kGpuNv12Slots; ++s) {
+        vpOutViews_[s].Reset();
+        nv12GpuTex_[s].Reset();
+    }
             lastProducedGpuTex_ = nullptr;
             lastProducedGpuSlot_ = -1;
             nv12StagingTex_.Reset();
@@ -1185,7 +1221,12 @@ void ScreenCapturer::Shutdown() {
     bgraStagingTex_.Reset();
     bgraStageW_ = 0;
     bgraStageH_ = 0;
-    for (int s = 0; s < kGpuNv12Slots; ++s) nv12GpuTex_[s].Reset();
+    vpInView_.Reset();
+    vpInViewSrcTex_ = nullptr;
+    for (int s = 0; s < kGpuNv12Slots; ++s) {
+        vpOutViews_[s].Reset();
+        nv12GpuTex_[s].Reset();
+    }
     lastProducedGpuTex_ = nullptr;
     lastProducedGpuSlot_ = -1;
     gpuSlot_ = 0;

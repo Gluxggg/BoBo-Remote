@@ -92,6 +92,9 @@ private:
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> vpEnum_;
     Microsoft::WRL::ComPtr<ID3D11VideoProcessor> vp_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> nv12GpuTex_[kGpuNv12Slots];
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> vpOutViews_[kGpuNv12Slots];
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> vpInView_;
+    ID3D11Texture2D* vpInViewSrcTex_ = nullptr;
     int gpuSlot_ = 0;
     ID3D11Texture2D* lastProducedGpuTex_ = nullptr;
     int lastProducedGpuSlot_ = -1;

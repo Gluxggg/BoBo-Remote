@@ -2850,7 +2850,7 @@ namespace DualRemote
             {
                 try
                 {
-                    int pollUs = (udpActive && (assembler.HasPendingBuckets || assembler.IsAwaitingKeyframe)) ? 4000 : 80000;
+                    int pollUs = (udpActive && (assembler.HasPendingBuckets || assembler.IsAwaitingKeyframe)) ? 2000 : 80000;
                     if (!sock.Poll(pollUs, SelectMode.SelectRead))
                     {
                         if (udpActive && (assembler.HasPendingBuckets || assembler.IsAwaitingKeyframe))
@@ -2864,6 +2864,10 @@ namespace DualRemote
                         }
                         continue;
                     }
+
+                    for (int rxBatch = 0; rxBatch < 64 && !ct.IsCancellationRequested && connected; rxBatch++)
+                    {
+                    if (rxBatch > 0 && sock.Available <= 0) break;
 
                     int n = sock.ReceiveFrom(buf, 0, buf.Length, SocketFlags.None, ref remoteEp);
                     if (clientStunSession.TryHandlePacket(buf, n)) continue;
@@ -3032,7 +3036,7 @@ namespace DualRemote
                             double sincePollMs = lastRecoveryPollTicks == 0
                                 ? 100.0
                                 : ((rxNow - lastRecoveryPollTicks) * 1000.0 / Stopwatch.Frequency);
-                            if (isParityShard || sincePollMs >= 6.0)
+                            if (isParityShard || sincePollMs >= 3.0)
                             {
                                 lastRecoveryPollTicks = rxNow;
                                 assembler.PollRecovery(rxNow, latestRttMs, nackRequests, out pollPli);
@@ -3094,6 +3098,7 @@ namespace DualRemote
                         }
                         continue;
                     }
+                    } // end rxBatch
                 }
                 catch
                 {
@@ -3312,7 +3317,7 @@ namespace DualRemote
             {
                 try
                 {
-                    try { await Task.Delay(5).ConfigureAwait(false); } catch { }
+                    try { await Task.Delay(2).ConfigureAwait(false); } catch { }
                     if (!connected || !udpActive) return;
 
                     bool sendAbs = false;
@@ -3458,11 +3463,12 @@ namespace DualRemote
                 }
                 if (uc != null && cr != null && codec != null && ep != null)
                 {
+                    double moveMinMs = (latestRttMs > 0.1 && latestRttMs < 35.0) ? 2.0 : 3.5;
                     if (pkt.Kind == 1)
                     {
                         long now = Stopwatch.GetTimestamp();
                         long prev = Interlocked.Read(ref lastUdpMoveSentTicks);
-                        if (prev != 0 && ((now - prev) * 1000.0 / Stopwatch.Frequency) < 4.0)
+                        if (prev != 0 && ((now - prev) * 1000.0 / Stopwatch.Frequency) < moveMinMs)
                         {
                             lock (udpGate)
                             {
@@ -3484,7 +3490,7 @@ namespace DualRemote
                         if (pkt.A == 0 && pkt.B == 0) return;
                         long now = Stopwatch.GetTimestamp();
                         long prev = Interlocked.Read(ref lastUdpMoveSentTicks);
-                        if (prev != 0 && ((now - prev) * 1000.0 / Stopwatch.Frequency) < 4.0)
+                        if (prev != 0 && ((now - prev) * 1000.0 / Stopwatch.Frequency) < moveMinMs)
                         {
                             lock (udpGate)
                             {

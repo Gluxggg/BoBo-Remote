@@ -44,6 +44,7 @@ public:
     bool PresentClearFrame(float r, float g, float b, std::string& outError);
     bool IsDeviceRemoved() const;
     bool RecoverDevice(std::string& outError);
+    void InvalidateInputViewCache();
 
     void SetVideoSourceDimensions(uint32_t videoW, uint32_t videoH);
     void SetAspectFit(bool fit);
@@ -124,8 +125,17 @@ private:
         ID3D11Texture2D* backBufferRaw = nullptr;
         Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> outView;
     };
+    struct CachedDecodedInView {
+        ID3D11Texture2D* texRaw = nullptr;
+        UINT arraySlice = 0;
+        Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> inView;
+    };
     std::vector<CachedBackBufferOutView> cachedOutViews_;
     ID3D11VideoProcessorEnumerator* cachedOutViewsVpEnum_ = nullptr;
+    std::vector<CachedDecodedInView> cachedInViews_;
+    ID3D11VideoProcessorEnumerator* cachedInViewsVpEnum_ = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> gpuCopyInView_;
+    ID3D11VideoProcessorEnumerator* gpuCopyInViewVpEnum_ = nullptr;
     uint64_t lastPresentTickMs_ = 0;
     uint64_t lastSnapshotTickMs_ = 0;
     std::atomic<bool> screenshotRequested_{ false };

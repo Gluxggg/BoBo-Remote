@@ -1680,7 +1680,9 @@ namespace DualRemote
                                 }
                                 else
                                 {
-                                    double pacerTailGraceMs = Math.Max(14.0, Math.Min(28.0, baseRtt * 0.4));
+                                    double pacerTailGraceMs = b.AnyParitySeen
+                                        ? Math.Max(3.0, Math.Min(12.0, baseRtt * 0.25))
+                                        : Math.Max(6.0, Math.Min(20.0, baseRtt * 0.4));
                                     groupEligible = hasNewerFrame || idleMs >= pacerTailGraceMs;
                                 }
                                 if (!groupEligible) continue;

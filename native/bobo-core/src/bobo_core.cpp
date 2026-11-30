@@ -151,6 +151,7 @@ struct BoBoHostSession {
     }
 
     void RunEncodeLoop() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         MfH264Encoder encoder;
         std::vector<uint8_t> h264Buf;
@@ -379,12 +380,14 @@ struct BoBoHostSession {
         // Bind to the active input desktop BEFORE CoInitializeEx or any D3D11/DXGI/GDI handle is created on this thread.
         (void)SyncThreadToInputDesktop(nullptr);
         SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
         ScopedTimerResolution1ms timerGuard;
         HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         ScreenCapturer capturer;
         std::vector<uint8_t> nv12Buf;
 
         int32_t curMon = -1, curW = 0, curH = 0, curFps = 60, curBps = 14000;
+        uint32_t captureRefreshHz = 0;
         bool curCompositeCursor = true;
         bool initialized = false;
         uint64_t curCapDeviceGen = 0;
@@ -519,6 +522,7 @@ struct BoBoHostSession {
                     bool capOk = capturer.Initialize(curMon, static_cast<uint32_t>(curW), static_cast<uint32_t>(curH), err);
                     if (capOk) {
                         initialized = true;
+                        captureRefreshHz = QueryMonitorRefreshHz(curMon);
                         curCapDeviceGen = capturer.DeviceGeneration();
                         warmupFramesGenerated = 0;
                         sentFrameCount.store(0, std::memory_order_release);
@@ -691,18 +695,26 @@ struct BoBoHostSession {
                 frameCv.notify_one();
             }
 
-            nextDeadline += std::chrono::microseconds(periodUs);
-            auto nowPaced = std::chrono::steady_clock::now();
-            auto maxLag = std::chrono::microseconds(periodUs * 2);
-            if (nextDeadline + maxLag < nowPaced) {
-                nextDeadline = nowPaced;
-            } else if (nextDeadline > nowPaced) {
-                auto waitUs = std::chrono::duration_cast<std::chrono::microseconds>(nextDeadline - nowPaced).count();
-                if (waitUs > 1500) {
-                    sleepPreciseUs(waitUs - 400);
-                }
-                while (running.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < nextDeadline) {
-                    YieldProcessor();
+            // When DXGI drives at or below target FPS, DWM VBlank already paces AcquireNextFrame:
+            // skip the competing software deadline wait to prevent VBlank phase-beating stutter.
+            bool dxgiVblankPaced = capturer.UsingDxgi() && captureRefreshHz >= 30u &&
+                                   curFps >= static_cast<int32_t>(captureRefreshHz);
+            if (dxgiVblankPaced) {
+                nextDeadline = std::chrono::steady_clock::now();
+            } else {
+                nextDeadline += std::chrono::microseconds(periodUs);
+                auto nowPaced = std::chrono::steady_clock::now();
+                auto maxLag = std::chrono::microseconds(periodUs * 2);
+                if (nextDeadline + maxLag < nowPaced) {
+                    nextDeadline = nowPaced;
+                } else if (nextDeadline > nowPaced) {
+                    auto waitUs = std::chrono::duration_cast<std::chrono::microseconds>(nextDeadline - nowPaced).count();
+                    if (waitUs > 1500) {
+                        sleepPreciseUs(waitUs - 400);
+                    }
+                    while (running.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < nextDeadline) {
+                        YieldProcessor();
+                    }
                 }
             }
         }
@@ -815,6 +827,14 @@ struct BoundedVideoDecodeQueue {
 
     bool Empty() const {
         return frames.empty();
+    }
+
+    size_t Size() const {
+        return frames.size();
+    }
+
+    double FrontAgeMs(TimePoint now) const {
+        return frames.empty() ? 0.0 : AgeMs(now, frames.front().enqueueTime);
     }
 
     void ErasePrefix(std::deque<QueuedH264Frame>::iterator endIt) {
@@ -1122,6 +1142,10 @@ static std::atomic<uint64_t> g_lastRemoteKeyInjectMs{ 0 };
 
 static std::mutex g_monCacheMutex;
 static std::vector<BoBoMonitorInfo> g_monCache;
+static int g_monVirtLeft = 0;
+static int g_monVirtTop = 0;
+static int g_monVirtW = 1920;
+static int g_monVirtH = 1080;
 static uint64_t g_monCacheMs = 0;
 
 static void InvalidateHostMonitorCache() {
@@ -1133,17 +1157,54 @@ static std::vector<BoBoMonitorInfo> GetCachedHostMonitors() {
     uint64_t nowMs = GetTickCount64();
     {
         std::lock_guard<std::mutex> lk(g_monCacheMutex);
-        if (!g_monCache.empty() && (nowMs - g_monCacheMs) < 250ULL) {
+        if (!g_monCache.empty() && (nowMs - g_monCacheMs) < 2000ULL) {
             return g_monCache;
         }
     }
     auto fresh = ScreenCapturer::EnumerateMonitors();
+    int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vW = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int vH = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     {
         std::lock_guard<std::mutex> lk(g_monCacheMutex);
         g_monCache = fresh;
+        g_monVirtLeft = vLeft;
+        g_monVirtTop = vTop;
+        g_monVirtW = vW;
+        g_monVirtH = vH;
         g_monCacheMs = nowMs;
     }
     return fresh;
+}
+
+static bool GetCachedHostMonitorRect(int32_t monitorIndex, BoBoMonitorInfo& outMon,
+                                     int& outVLeft, int& outVTop, int& outVW, int& outVH) {
+    uint64_t nowMs = GetTickCount64();
+    {
+        std::lock_guard<std::mutex> lk(g_monCacheMutex);
+        if (!g_monCache.empty() && (nowMs - g_monCacheMs) < 2000ULL) {
+            size_t idx = (monitorIndex >= 0 && static_cast<size_t>(monitorIndex) < g_monCache.size())
+                ? static_cast<size_t>(monitorIndex) : 0u;
+            outMon = g_monCache[idx];
+            outVLeft = g_monVirtLeft;
+            outVTop = g_monVirtTop;
+            outVW = g_monVirtW;
+            outVH = g_monVirtH;
+            return true;
+        }
+    }
+    auto fresh = GetCachedHostMonitors();
+    std::lock_guard<std::mutex> lk(g_monCacheMutex);
+    outVLeft = g_monVirtLeft;
+    outVTop = g_monVirtTop;
+    outVW = g_monVirtW;
+    outVH = g_monVirtH;
+    if (fresh.empty()) return false;
+    size_t idx = (monitorIndex >= 0 && static_cast<size_t>(monitorIndex) < fresh.size())
+        ? static_cast<size_t>(monitorIndex) : 0u;
+    outMon = fresh[idx];
+    return true;
 }
 
 static bool IsCurrentProcessElevated() {
@@ -1896,6 +1957,7 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
             return MA_ACTIVATE;
 
         case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK:
             SetFocus(hwnd);
             if (!st->freeMouse || EmitAbsMouseAtClientPoint(st, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
                 BoBoInputPacket p = { 3, 1, 1, 0 }; EmitInput(st, p);
@@ -1905,6 +1967,7 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
             { BoBoInputPacket p = { 3, 0, 1, 0 }; EmitInput(st, p); }
             return 0;
         case WM_RBUTTONDOWN:
+        case WM_RBUTTONDBLCLK:
             SetFocus(hwnd);
             if (!st->freeMouse || EmitAbsMouseAtClientPoint(st, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
                 BoBoInputPacket p = { 3, 1, 3, 0 }; EmitInput(st, p);
@@ -1914,6 +1977,7 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
             { BoBoInputPacket p = { 3, 0, 3, 0 }; EmitInput(st, p); }
             return 0;
         case WM_MBUTTONDOWN:
+        case WM_MBUTTONDBLCLK:
             SetFocus(hwnd);
             if (!st->freeMouse || EmitAbsMouseAtClientPoint(st, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
                 BoBoInputPacket p = { 3, 1, 2, 0 }; EmitInput(st, p);
@@ -1923,6 +1987,7 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
             { BoBoInputPacket p = { 3, 0, 2, 0 }; EmitInput(st, p); }
             return 0;
         case WM_XBUTTONDOWN:
+        case WM_XBUTTONDBLCLK:
             SetFocus(hwnd);
             if (!st->freeMouse || EmitAbsMouseAtClientPoint(st, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
                 BoBoInputPacket p = { 3, 1, static_cast<int16_t>(GET_XBUTTON_WPARAM(wParam) == XBUTTON1 ? 4 : 5), 0 }; EmitInput(st, p);
@@ -2066,7 +2131,7 @@ static bool RegisterClientViewportClass() {
     if (registered.load()) return true;
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
-    wc.style = CS_DBLCLKS;
+    wc.style = 0; // Do not set CS_DBLCLKS so every rapid remote click delivers WM_*BUTTONDOWN natively
     wc.lpfnWndProc = ClientViewportWndProc;
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.hCursor = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512));
@@ -2097,10 +2162,13 @@ static bool HasFillerNal(const uint8_t* data, size_t len, bool isHevc) {
 }
 
 void BoBoClientSession::RunDecodeLoop() {
+    ScopedTimerResolution1ms timerGuard;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
     HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     auto lastPresentClock = std::chrono::steady_clock::time_point{};
     int consecutiveDecodeOrPresentFailures = 0;
     auto recoverVideoPipeline = [&]() {
+        renderer.InvalidateInputViewCache();
         decoder.CloseCodec();
         decoderOpened = false;
         std::string recErr;
@@ -2140,6 +2208,7 @@ void BoBoClientSession::RunDecodeLoop() {
         uint32_t h = item.height > 0 ? item.height : videoH;
         std::string err;
         if (!decoderOpened || w != videoW || h != videoH || item.codec != activeDecoderCodec) {
+            renderer.InvalidateInputViewCache();
             videoW = w;
             videoH = h;
             renderer.SetVideoSourceDimensions(w, h);
@@ -2185,12 +2254,15 @@ void BoBoClientSession::RunDecodeLoop() {
             f = DecodedFrame{};
         }
 
-        // If more frames are already queued behind us (jitter catch-up), skip Present() to drain backlog,
-        // but cap consecutive skip duration at ~33ms so live display continues updating at >=30 FPS under sustained load.
-        bool skipPresent = moreQueued;
-        if (skipPresent) {
+        // Only skip Present() when genuine backlog exists (>=2 queued frames, or 1 frame already aged >=10ms)
+        // to avoid alternating 0ms/33ms frame-time micro-stutter on harmless 2-packet network bursts,
+        // while still capping consecutive skips at ~33ms so live display keeps updating under heavy load.
+        bool skipPresent = false;
+        if (moreQueued) {
+            auto nowChk = std::chrono::steady_clock::now();
             std::lock_guard<std::mutex> lk(queueMutex);
-            skipPresent = !decodeQueue.Empty();
+            size_t qSize = decodeQueue.Size();
+            skipPresent = (qSize >= 2u) || (qSize == 1u && decodeQueue.FrontAgeMs(nowChk) >= 10.0);
         }
         if (skipPresent) {
             if (lastPresentClock == std::chrono::steady_clock::time_point{}) {
@@ -2958,6 +3030,68 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
               "p95=" + p95Detail + " scale=" + std::to_string(scale0));
     }
 
+    // 14. Client viewport rapid double-click forwarding (no CS_DBLCLKS drop + explicit WM_*BUTTONDBLCLK handling)
+    {
+        struct DblClickCapture {
+            int leftDowns = 0;
+            int leftUps = 0;
+            int rightDowns = 0;
+        } cap = {};
+        bool classOk = RegisterClientViewportClass();
+        bool styleNoDblClks = false;
+        if (classOk) {
+            BoBoClientSession dummySess;
+            dummySess.freeMouse = true;
+            dummySess.viewOnly = false;
+            dummySess.onInput = [](const BoBoInputPacket* p, void* ctx) {
+                auto* c = static_cast<DblClickCapture*>(ctx);
+                if (!p || !c || p->kind != 3) return;
+                if (p->a == 1 && (p->flags & 1)) c->leftDowns++;
+                else if (p->a == 1 && !(p->flags & 1)) c->leftUps++;
+                else if (p->a == 3 && (p->flags & 1)) c->rightDowns++;
+            };
+            dummySess.userCtx = &cap;
+            dummySess.renderer.SetScaleMode(2);
+            dummySess.renderer.SetVideoSourceDimensions(1920, 1080);
+
+            WNDCLASSEXW hostWc = {};
+            hostWc.cbSize = sizeof(hostWc);
+            hostWc.lpfnWndProc = DefWindowProcW;
+            hostWc.hInstance = GetModuleHandleW(nullptr);
+            hostWc.lpszClassName = L"BoBoSelfTestDblClickHost";
+            RegisterClassExW(&hostWc);
+            HWND hostHwnd = CreateWindowExW(0, L"BoBoSelfTestDblClickHost", L"", WS_POPUP,
+                                            0, 0, 640, 360, nullptr, nullptr, hostWc.hInstance, nullptr);
+            if (hostHwnd) {
+                HWND vpHwnd = CreateWindowExW(0, L"BoBoV6InProcViewport", L"", WS_CHILD | WS_VISIBLE,
+                                              0, 0, 640, 360, hostHwnd, nullptr, hostWc.hInstance, &dummySess);
+                if (vpHwnd) {
+                    std::string rErr;
+                    dummySess.renderer.InitializeDevice(true, rErr);
+                    dummySess.renderer.AttachToHwnd(vpHwnd, 640, 360, rErr);
+                    ULONG_PTR clsStyle = GetClassLongPtrW(vpHwnd, GCL_STYLE);
+                    styleNoDblClks = ((clsStyle & CS_DBLCLKS) == 0);
+                    LPARAM pt = MAKELPARAM(160, 120);
+                    SendMessageW(vpHwnd, WM_LBUTTONDOWN, MK_LBUTTON, pt);
+                    SendMessageW(vpHwnd, WM_LBUTTONUP, 0, pt);
+                    SendMessageW(vpHwnd, WM_LBUTTONDBLCLK, MK_LBUTTON, pt);
+                    SendMessageW(vpHwnd, WM_LBUTTONUP, 0, pt);
+                    SendMessageW(vpHwnd, WM_RBUTTONDBLCLK, MK_RBUTTON, pt);
+                    SendMessageW(vpHwnd, WM_RBUTTONUP, 0, pt);
+                    DestroyWindow(vpHwnd);
+                }
+                DestroyWindow(hostHwnd);
+            }
+        }
+        bool dblClickOk = classOk && styleNoDblClks && cap.leftDowns == 2 && cap.leftUps == 2 && cap.rightDowns == 1;
+        check("Client viewport rapid double-click forwarding (no CS_DBLCLKS drop)",
+              dblClickOk,
+              "noDblClks=" + std::to_string(styleNoDblClks ? 1 : 0) +
+                  " lDown=" + std::to_string(cap.leftDowns) +
+                  " lUp=" + std::to_string(cap.leftUps) +
+                  " rDown=" + std::to_string(cap.rightDowns));
+    }
+
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";
 
     std::string finalReport = log.str();
@@ -3336,21 +3470,24 @@ BOBO_API void __stdcall BoBoHost_InjectInput(int32_t monitorIndex, const BoBoInp
     INPUT inp = {};
     switch (pkt->kind) {
         case 1: { // Absolute mouse position on target monitor
-            auto monitors = GetCachedHostMonitors();
-            int monLeft = 0, monTop = 0, monW = GetSystemMetrics(SM_CXSCREEN), monH = GetSystemMetrics(SM_CYSCREEN);
-            if (!monitors.empty()) {
-                int idx = (monitorIndex >= 0 && monitorIndex < static_cast<int>(monitors.size())) ? monitorIndex : 0;
-                monLeft = monitors[static_cast<size_t>(idx)].left;
-                monTop = monitors[static_cast<size_t>(idx)].top;
-                monW = monitors[static_cast<size_t>(idx)].width;
-                monH = monitors[static_cast<size_t>(idx)].height;
+            BoBoMonitorInfo mon = {};
+            int vLeft = 0, vTop = 0, vW = 0, vH = 0;
+            int monLeft = 0, monTop = 0, monW = 1920, monH = 1080;
+            if (GetCachedHostMonitorRect(monitorIndex, mon, vLeft, vTop, vW, vH)) {
+                monLeft = mon.left;
+                monTop = mon.top;
+                monW = mon.width;
+                monH = mon.height;
+            } else {
+                monW = GetSystemMetrics(SM_CXSCREEN);
+                monH = GetSystemMetrics(SM_CYSCREEN);
+                vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                vW = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                vH = GetSystemMetrics(SM_CYVIRTUALSCREEN);
             }
             if (monW <= 1) monW = 1920;
             if (monH <= 1) monH = 1080;
-            int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
-            int vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
-            int vW = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-            int vH = GetSystemMetrics(SM_CYVIRTUALSCREEN);
             if (vW <= 1) vW = monW;
             if (vH <= 1) vH = monH;
 
