@@ -863,11 +863,17 @@ namespace DualRemote
             };
         }
 
-        private sealed class GridPanel : TableLayoutPanel
+        internal class GridPanel : TableLayoutPanel
         {
             internal GridPanel()
             {
                 DoubleBuffered = true;
+            }
+
+            protected override void OnPaintBackground(PaintEventArgs e)
+            {
+                Color bg = BackColor.A == 255 ? BackColor : ResolveSurface(this, Workspace);
+                FillBg(e.Graphics, e.ClipRectangle, bg);
             }
 
             protected override void ScaleControl(SizeF factor, BoundsSpecified specified)
@@ -1046,8 +1052,31 @@ namespace DualRemote
                 return null;
             }
 
+            internal void SyncDropDownWidth()
+            {
+                float scale = GetDpiScale(this);
+                int maxItemW = 0;
+                TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+                for (int i = 0; i < Items.Count; i++)
+                {
+                    string itemText = GetItemText(Items[i]);
+                    if (string.IsNullOrEmpty(itemText)) continue;
+                    Size sz = TextRenderer.MeasureText(itemText, LabelBoldFont, new Size(int.MaxValue, int.MaxValue), flags);
+                    if (sz.Width > maxItemW) maxItemW = sz.Width;
+                }
+                int desired = Math.Max(Math.Max(Width, DropDownWidth), maxItemW + (int)Math.Ceiling(48f * scale));
+                if (IsHandleCreated)
+                {
+                    Screen scr = Screen.FromControl(this);
+                    if (scr != null)
+                        desired = Math.Min(desired, Math.Max(Width, scr.WorkingArea.Width - 32));
+                }
+                DropDownWidth = Math.Max(16, desired);
+            }
+
             protected override void OnDropDown(EventArgs e)
             {
+                SyncDropDownWidth();
                 activeDroppedChoice = this;
                 openTransition.AnimateTo(1f, 170, UiEase.EaseOutQuint);
                 Invalidate();
@@ -1113,6 +1142,7 @@ namespace DualRemote
                 float scale = Math.Max(1f, g.DpiX / 96f);
 
                 Color rowBg = highContrast ? SystemColors.Window : Paper;
+                Color cellBg = rowBg;
                 FillBg(g, e.Bounds, rowBg);
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
@@ -1122,7 +1152,8 @@ namespace DualRemote
                 {
                     if (highContrast)
                     {
-                        FillBg(g, e.Bounds, SystemColors.Highlight);
+                        cellBg = SystemColors.Highlight;
+                        FillBg(g, e.Bounds, cellBg);
                     }
                     else
                     {
@@ -1131,24 +1162,25 @@ namespace DualRemote
                             e.Bounds.Y + 2f * scale,
                             Math.Max(8f, e.Bounds.Width - 8f * scale),
                             Math.Max(8f, e.Bounds.Height - 4f * scale));
-                        Surface(g, pill, 5f * scale, AccentLight, AccentBorder, 1f);
+                        Color pillFill = CurrentMode == UiDesignMode.CodexInset ? NavHover : AccentLight;
+                        Color pillStroke = CurrentMode == UiDesignMode.CodexInset ? StrokeStrong : AccentBorder;
+                        Surface(g, pill, 5f * scale, pillFill, pillStroke, 1f);
+                        cellBg = pillFill;
                     }
                 }
-
-                if (isCurrent && !highContrast)
+                else if (isCurrent && !highContrast && CurrentMode == UiDesignMode.CodexInset)
                 {
-                    float barW = Math.Max(2.5f, 2.5f * scale);
-                    float barH = Math.Min(e.Bounds.Height - 10f * scale, 16f * scale);
-                    if (barH >= 6f)
-                    {
-                        Surface(g,
-                            new RectangleF(e.Bounds.X + 7f * scale, e.Bounds.Y + (e.Bounds.Height - barH) * 0.5f, barW, barH),
-                            barW * 0.5f, Accent, Color.Transparent);
-                    }
+                    var pill = new RectangleF(
+                        e.Bounds.X + 4f * scale,
+                        e.Bounds.Y + 2f * scale,
+                        Math.Max(8f, e.Bounds.Width - 8f * scale),
+                        Math.Max(8f, e.Bounds.Height - 4f * scale));
+                    Surface(g, pill, 5f * scale, SurfaceSubtle, Stroke, 1f);
+                    cellBg = SurfaceSubtle;
                 }
 
-                int leftPad = (int)Math.Round(15f * scale);
-                int rightReserve = isCurrent ? (int)Math.Round(26f * scale) : (int)Math.Round(10f * scale);
+                int leftPad = (int)Math.Round(12f * scale);
+                int rightReserve = isCurrent ? (int)Math.Round(28f * scale) : (int)Math.Round(12f * scale);
                 var textRect = new Rectangle(
                     e.Bounds.X + leftPad,
                     e.Bounds.Y,
@@ -1158,7 +1190,7 @@ namespace DualRemote
                     ? (hot ? SystemColors.HighlightText : SystemColors.WindowText)
                     : (isCurrent ? Accent : Ink);
                 string text = GetItemText(Items[e.Index]);
-                TextRenderer.DrawText(g, text, (isCurrent && !highContrast) ? LabelBoldFont : Font, textRect, fg,
+                TextRenderer.DrawText(g, text, (isCurrent && !highContrast) ? LabelBoldFont : Font, textRect, fg, cellBg,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine
                     | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
 
@@ -1201,7 +1233,7 @@ namespace DualRemote
                 Color fg = highContrast
                     ? (Enabled ? SystemColors.WindowText : SystemColors.GrayText)
                     : (Enabled ? Ink : Muted);
-                TextRenderer.DrawText(g, display, Font, textRect, fg,
+                TextRenderer.DrawText(g, display, Font, textRect, fg, bg,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine
                     | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
 
@@ -1768,22 +1800,49 @@ namespace DualRemote
                 graphics.DrawPath(pen, path);
         }
 
-        private static Color ResolveSurface(Control control, Color fallback)
+        internal static Color ResolveSurface(Control control, Color fallback)
         {
             for (Control current = control.Parent; current != null; current = current.Parent)
             {
                 var row = current as SettingRow;
                 if (row != null) return row.ActiveSurfaceColor();
-                if (current is Card) return Paper;
+                var card = current as Card;
+                if (card != null) return card.ActiveSurfaceColor();
                 if (current is WorkspaceFrame) return Workspace;
                 if (current.BackColor.A == 255) return current.BackColor;
             }
             return fallback;
         }
 
+        private static bool IsInsideScrollingViewport(Control control)
+        {
+            for (Control cur = control != null ? control.Parent : null; cur != null; cur = cur.Parent)
+            {
+                var vp = cur as SlimScrollViewport;
+                if (vp != null) return vp.IsScrolling;
+            }
+            return false;
+        }
+
+        [DllImport("user32.dll")]
+        private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
+        private const uint RdwInvalidate = 0x0001;
+        private const uint RdwAllChildren = 0x0080;
+        private const uint RdwUpdateNow = 0x0100;
+
         /// <summary>纯白圆角工作区容器（支持 Codex 极简四面圆角内嵌画布 与 经典模式左上切角工作区）。</summary>
         internal sealed class WorkspaceFrame : Panel
         {
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    CreateParams cp = base.CreateParams;
+                    cp.Style |= 0x02000000; // WS_CLIPCHILDREN
+                    return cp;
+                }
+            }
+
             internal WorkspaceFrame()
             {
                 Dock = DockStyle.Fill;
@@ -2057,10 +2116,20 @@ namespace DualRemote
                     }
                     else if (style == ButtonStyle.AccentSoft)
                     {
-                        float strength = Math.Max(activeT, press);
-                        background = Mix(Mix(AccentLight, NavHover, hover), NavActive, strength);
-                        stroke = Mix(AccentBorder, Accent, Math.Max(activeT, press * 0.7f));
-                        text = Accent;
+                        if (CurrentMode == UiDesignMode.CodexInset)
+                        {
+                            float t = !Enabled ? 0f : Math.Max(hover, Math.Max(activeT, press));
+                            background = !Enabled ? SurfaceSubtle : Mix(Paper, Accent, t);
+                            stroke = !Enabled ? Stroke : Mix(Mix(StrokeStrong, Accent, 0.14f), Accent, t);
+                            text = !Enabled ? Muted : (t >= 0.45f ? Paper : Ink);
+                        }
+                        else
+                        {
+                            float strength = Math.Max(activeT, press);
+                            background = Mix(Mix(AccentLight, NavHover, hover), NavActive, strength);
+                            stroke = Mix(AccentBorder, Accent, Math.Max(activeT, press * 0.7f));
+                            text = Accent;
+                        }
                     }
                     else if (style == ButtonStyle.WarningSoft || style == ButtonStyle.DangerSoft)
                     {
@@ -2211,7 +2280,8 @@ namespace DualRemote
                     if (style == ButtonStyle.Primary || style == ButtonStyle.DangerPill) glyphColor = text;
 
                     Font drawFont = Font;
-                    if (active && (style == ButtonStyle.UnderlineTab || style == ButtonStyle.Navigation || style == ButtonStyle.Chip))
+                    if ((active && (style == ButtonStyle.UnderlineTab || style == ButtonStyle.Navigation || style == ButtonStyle.Chip))
+                        || (style == ButtonStyle.AccentSoft && CurrentMode == UiDesignMode.CodexInset))
                         drawFont = LabelBoldFont;
 
                     Color effectiveTileFill = TileTracksAccent ? Accent : FilledTileColor;
@@ -2405,13 +2475,27 @@ namespace DualRemote
 
             internal Card()
             {
-                hoverTransition = new UiTransition(this);
+                hoverTransition = new UiTransition(this, 0f, delegate { Invalidate(true); });
                 Padding = new Padding(22, 18, 22, 18);
                 Dock = DockStyle.Fill;
                 Margin = Padding.Empty;
                 BackColor = Paper;
                 ResizeRedraw = true;
                 DoubleBuffered = true;
+            }
+
+            internal Color ActiveSurfaceColor()
+            {
+                return DashedBorder ? Paper : Mix(Paper, SurfaceSubtle, 0.72f * (Interactive ? hoverTransition.Value : 0f));
+            }
+
+            internal void SetHoveredForTest(bool next, bool immediate)
+            {
+                if (!Interactive) return;
+                hovered = next;
+                if (immediate) hoverTransition.SnapTo(next ? 1f : 0f);
+                else hoverTransition.AnimateTo(next ? 1f : 0f, 140, UiEase.EaseOutQuart);
+                Invalidate(true);
             }
 
             internal void AttachInteractiveHover(Control target)
@@ -2437,9 +2521,10 @@ namespace DualRemote
             private void SetHovered(bool next)
             {
                 if (!Interactive || hovered == next) return;
+                if (next && IsInsideScrollingViewport(this)) return;
                 hovered = next;
                 hoverTransition.AnimateTo(next ? 1f : 0f, 140, UiEase.EaseOutQuart);
-                Invalidate();
+                Invalidate(true);
             }
 
             protected override void OnMouseEnter(EventArgs e)
@@ -2486,7 +2571,7 @@ namespace DualRemote
                     return;
                 }
                 float hover = Interactive ? hoverTransition.Value : 0f;
-                Color fillCol = Mix(Paper, SurfaceSubtle, 0.72f * hover);
+                Color fillCol = ActiveSurfaceColor();
                 Color borderCol = Mix(Stroke, CurrentMode == UiDesignMode.CodexInset ? StrokeStrong : AccentBorder, hover);
                 var box = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
                 Surface(e.Graphics, box, radius, fillCol, borderCol, 1f);
@@ -2496,6 +2581,21 @@ namespace DualRemote
         internal sealed class SlimScrollViewport : Panel
         {
             private const int ScrollbarReserve = 14;
+
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    CreateParams cp = base.CreateParams;
+                    cp.Style |= 0x02000000; // WS_CLIPCHILDREN
+                    return cp;
+                }
+            }
+
+            internal bool IsScrolling
+            {
+                get { return scrollTransition.IsRunning || dragging; }
+            }
             private readonly UiTransition thumbEmphasis;
             private readonly UiTransition entranceTransition;
             private readonly UiTransition scrollTransition;
@@ -2550,7 +2650,7 @@ namespace DualRemote
             {
                 long now = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (scrollTransition.IsRunning && lastSmoothPaintTicks != 0 &&
-                    ((now - lastSmoothPaintTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency) < 14.0)
+                    ((now - lastSmoothPaintTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency) < 8.0)
                 {
                     return;
                 }
@@ -2766,6 +2866,8 @@ namespace DualRemote
                 if (content != null) content.Location = new Point(content.Left, -offset + shift);
                 if (thumbHot && !dragging && !IsOverThumb(PointToClient(Cursor.Position))) UpdateThumbState(false);
                 InvalidateScrollbar();
+                if (IsHandleCreated && Visible)
+                    RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero, RdwInvalidate | RdwAllChildren | RdwUpdateNow);
             }
 
             private void GetScrollbarGeometry(out RectangleF track, out RectangleF thumb)
@@ -2983,6 +3085,7 @@ namespace DualRemote
             private void SetHovered(bool next)
             {
                 if (hovered == next) return;
+                if (next && IsInsideScrollingViewport(this)) return;
                 hovered = next;
                 hoverTransition.AnimateTo(next ? 1f : 0f, 150, UiEase.EaseOutCubic);
                 SyncChildSurfaces();

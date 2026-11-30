@@ -138,7 +138,7 @@ namespace DualRemote
 
             protected override void OnPaintBackground(PaintEventArgs e)
             {
-                Theme.FillBg(e.Graphics, e.ClipRectangle, Theme.Paper);
+                Theme.FillBg(e.Graphics, e.ClipRectangle, Theme.ResolveSurface(this, Theme.Paper));
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 float scale = Math.Max(1f, e.Graphics.DpiX / 96f);

@@ -114,6 +114,7 @@ namespace DualRemote
         private BoBoStreamClient streamClient;
         private BoBoCoreInterop.BoBoClientNativeHandle nativeClient;
         private System.Windows.Forms.Timer statsTimer;
+        private Rectangle lastMoveScreenBounds;
         private int sessionGeneration;
         private CancellationTokenSource launchCts;
         private bool closingIntentionally;
@@ -434,6 +435,10 @@ namespace DualRemote
             Controls.Add(mobileNavBar);
 
             Controls.Add(nativeTopBar);
+            AttachTopBarDrag(nativeTopBar);
+            AttachTopBarDrag(leftFlow);
+            AttachTopBarDrag(topBarLogo);
+            AttachTopBarDrag(topBarTitleLabel);
             WireFileDropTarget(nativeTopBar);
             WireFileDropTarget(topBarTitleLabel);
             RefreshTopBarVisuals();
@@ -470,9 +475,14 @@ namespace DualRemote
 
             Move += delegate
             {
-                QueueViewportUpdate();
                 UpdateHudPosition();
-                if (BoundsMoved != null) { try { BoundsMoved(); } catch { } }
+                Screen scr = Screen.FromControl(this);
+                Rectangle sb = scr != null ? scr.Bounds : Rectangle.Empty;
+                if (sb != lastMoveScreenBounds)
+                {
+                    lastMoveScreenBounds = sb;
+                    if (BoundsMoved != null) { try { BoundsMoved(); } catch { } }
+                }
             };
 
             Activated += delegate
@@ -2627,6 +2637,33 @@ namespace DualRemote
         [DllImport("user32.dll")]
         private static extern uint MapVirtualKey(uint uCode, uint uMapType);
 
+        [DllImport("user32.dll")]
+        private static extern bool ReleaseCapture();
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        private void AttachTopBarDrag(Control ctl)
+        {
+            if (ctl == null) return;
+            ctl.MouseDown += delegate(object sender, MouseEventArgs e)
+            {
+                if (e.Button != MouseButtons.Left) return;
+                if (e.Clicks == 2 && windowedMode && !miniWindowMode)
+                {
+                    WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
+                    return;
+                }
+                if (!windowedMode && !miniWindowMode) return;
+                try
+                {
+                    ReleaseCapture();
+                    SendMessage(Handle, 0x00A1, (IntPtr)2, MainForm.PackPointLParam(Control.MousePosition));
+                }
+                catch { }
+            };
+        }
+
         private void FocusChildViewport()
         {
             if (inFocusViewport || IsDisposed) return;
@@ -2787,9 +2824,9 @@ namespace DualRemote
 
         private void UpdateHudPosition()
         {
-            if (hudOverlay == null || hudOverlay.IsDisposed || IsDisposed) return;
+            if (!hudVisible || hudOverlay == null || hudOverlay.IsDisposed || !hudOverlay.Visible || IsDisposed) return;
             Point pt = videoHost.PointToScreen(new Point(14, 14));
-            hudOverlay.Location = pt;
+            if (hudOverlay.Location != pt) hudOverlay.Location = pt;
         }
 
         internal void SyncThemeMode()

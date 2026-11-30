@@ -4029,6 +4029,17 @@ namespace DualRemote
                                 if (c.R < 90 && c.G < 90 && c.B < 90) darkInkCount++;
                             }
 
+                        System.Drawing.Point topScreen = mf.PointToScreen(new System.Drawing.Point(320, 24));
+                        System.Drawing.Point bodyScreen = mf.PointToScreen(new System.Drawing.Point(320, 140));
+                        int htCaption = SendMessage(mf.Handle, 0x0084, IntPtr.Zero, MainForm.PackPointLParam(topScreen)).ToInt32();
+                        int htClient = SendMessage(mf.Handle, 0x0084, IntPtr.Zero, MainForm.PackPointLParam(bodyScreen)).ToInt32();
+                        bool dwmDragOk = mf.ClientSize == mf.Bounds.Size && htCaption == 2 && htClient == 1;
+                        Check("MainForm DWM 原生阴影尺寸保真与顶栏 HTCAPTION / 工作区 HTCLIENT 命中通过",
+                            dwmDragOk,
+                            "client=" + mf.ClientSize.Width + "x" + mf.ClientSize.Height
+                            + " bounds=" + mf.Bounds.Width + "x" + mf.Bounds.Height
+                            + " htCaption=" + htCaption + " htClient=" + htClient);
+
                         mf.ApplyUiDesignMode(RemoteTheme.UiDesignMode.CodexInset, false, false);
                         mf.Hide();
                         System.Windows.Forms.Application.DoEvents();
@@ -4115,6 +4126,87 @@ namespace DualRemote
                 Check("方案一 Codex 单层串流控制浮层（100%~200% DPI 零重叠 + 回调闭环 + 离屏渲染）",
                     ccLayoutOk && tierFired && fpsFired && scaleFired && privFired && exitFired && UiTransition.ActiveHighResCount == 0,
                     ccDetail + " callbacks=" + (tierFired && fpsFired && scaleFired && privFired && exitFired) + " activeTimers=" + UiTransition.ActiveHighResCount);
+
+                // UI visual polish regressions: hovered Card propagation (no white-box cutout), StyledChoiceBox auto-width, right-edge multi-level cascade
+                bool hoverCardSeamless = false;
+                string hoverCardDetail = "";
+                RemoteTheme.ApplyMode(RemoteTheme.UiDesignMode.CodexInset);
+                using (var host = new System.Windows.Forms.Form
+                {
+                    ShowInTaskbar = false,
+                    FormBorderStyle = System.Windows.Forms.FormBorderStyle.None,
+                    StartPosition = System.Windows.Forms.FormStartPosition.Manual,
+                    Location = new System.Drawing.Point(-3200, -3200),
+                    Size = new System.Drawing.Size(540, 110),
+                    BackColor = RemoteTheme.Workspace
+                })
+                {
+                    var card = new RemoteTheme.Card { Padding = new System.Windows.Forms.Padding(16, 10, 14, 10), Interactive = true };
+                    var row = RemoteTheme.Grid(3);
+                    RemoteTheme.FillColumn(row);
+                    RemoteTheme.FixedColumn(row, 84);
+                    RemoteTheme.FixedColumn(row, 32);
+                    var titleCtrl = new RemoteTheme.SelfDeviceTitle("bobo-laptop-test", "在线", RemoteTheme.PillTone.Success);
+                    var connBtn = RemoteTheme.Action("连接", RemoteTheme.ButtonStyle.AccentSoft, RemoteTheme.Glyph.Arrow);
+                    var infoBtn = RemoteTheme.Action("", RemoteTheme.ButtonStyle.IconGhost, RemoteTheme.Glyph.Info);
+                    RemoteTheme.Row(row, 38, titleCtrl, connBtn, infoBtn);
+                    card.Controls.Add(row);
+                    host.Controls.Add(card);
+                    host.Show();
+                    card.SetHoveredForTest(true, true);
+                    System.Windows.Forms.Application.DoEvents();
+
+                    System.Drawing.Color expectedSurface = card.ActiveSurfaceColor();
+                    System.Drawing.Color resolvedTitle = RemoteTheme.ResolveSurface(titleCtrl, RemoteTheme.Paper);
+                    using (var titleBmp = new System.Drawing.Bitmap(Math.Max(12, titleCtrl.Width), Math.Max(12, titleCtrl.Height)))
+                    using (var btnBmp = new System.Drawing.Bitmap(Math.Max(12, infoBtn.Width), Math.Max(12, infoBtn.Height)))
+                    {
+                        titleCtrl.DrawToBitmap(titleBmp, new System.Drawing.Rectangle(0, 0, titleBmp.Width, titleBmp.Height));
+                        infoBtn.DrawToBitmap(btnBmp, new System.Drawing.Rectangle(0, 0, btnBmp.Width, btnBmp.Height));
+                        System.Drawing.Color titleBgPx = titleBmp.GetPixel(titleBmp.Width - 2, 2);
+                        System.Drawing.Color btnCornerPx = btnBmp.GetPixel(1, 1);
+                        bool matchTitle = Math.Abs(titleBgPx.R - expectedSurface.R) <= 2
+                            && Math.Abs(titleBgPx.G - expectedSurface.G) <= 2
+                            && Math.Abs(titleBgPx.B - expectedSurface.B) <= 2;
+                        bool matchBtn = Math.Abs(btnCornerPx.R - expectedSurface.R) <= 2
+                            && Math.Abs(btnCornerPx.G - expectedSurface.G) <= 2
+                            && Math.Abs(btnCornerPx.B - expectedSurface.B) <= 2;
+                        hoverCardSeamless = expectedSurface.ToArgb() != RemoteTheme.Paper.ToArgb()
+                            && resolvedTitle.ToArgb() == expectedSurface.ToArgb()
+                            && matchTitle && matchBtn;
+                        hoverCardDetail = "expected=" + expectedSurface.R + "," + expectedSurface.G + "," + expectedSurface.B
+                            + " title=" + titleBgPx.R + "," + titleBgPx.G + "," + titleBgPx.B
+                            + " btnCorner=" + btnCornerPx.R + "," + btnCornerPx.G + "," + btnCornerPx.B;
+                    }
+                    host.Hide();
+                }
+
+                bool choiceAutoWidenOk = false;
+                int choiceMeasuredW = 0;
+                using (var choice = new RemoteTheme.StyledChoiceBox())
+                {
+                    choice.AccessibleName = "界面风格";
+                    choice.Width = 120;
+                    choice.Items.Add("Codex 极简内嵌画布（推荐）");
+                    choice.Items.Add("经典分组白卡（原版界面）");
+                    choice.SyncDropDownWidth();
+                    choiceMeasuredW = choice.DropDownWidth;
+                    choiceAutoWidenOk = choiceMeasuredW > 180;
+                }
+
+                var waRect = new System.Drawing.Rectangle(0, 0, 1920, 1080);
+                var lvl0Rect = new System.Drawing.Rectangle(1680, 180, 224, 340);
+                var lvl1Rect = new System.Drawing.Rectangle(1450, 220, 224, 240);
+                var itemRect = new System.Drawing.Rectangle(1450, 320, 224, 36);
+                var ancestors = new System.Collections.Generic.List<System.Drawing.Rectangle> { lvl0Rect, lvl1Rect };
+                System.Drawing.Point subPt = StreamControlCenterSession.ComputeSubmenuLocation(
+                    itemRect, new System.Drawing.Size(216, 180), waRect, ancestors, 1);
+                var subRect = new System.Drawing.Rectangle(subPt, new System.Drawing.Size(216, 180));
+                bool cascadeNoOverlap = subRect.Right <= lvl1Rect.Left && !subRect.IntersectsWith(lvl0Rect) && subRect.Left >= 8;
+
+                Check("悬浮卡片底色透传（无白底块）、下拉自动扩宽与右侧多级二级菜单零遮挡通过",
+                    hoverCardSeamless && choiceAutoWidenOk && cascadeNoOverlap,
+                    hoverCardDetail + " choiceW=" + choiceMeasuredW + " cascade=" + subRect);
             }
             finally
             {

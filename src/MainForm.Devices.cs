@@ -1319,11 +1319,11 @@ namespace DualRemote
             menu.Items.Add(new ToolStripSeparator());
 
             string code = BoBoIdentityStore.Default.FormattedDeviceCode;
-            AddPopupItem(menu, "复制本机设备码：" + code, delegate { CopyHostAddress("本机设备码", code); }, Theme.Glyph.None);
+            AddPopupItem(menu, "复制本机设备码：" + code, delegate { CopyHostAddress("本机设备码", code); }, Theme.Glyph.Copy);
             if (!string.IsNullOrEmpty(hostSnapshot.LanIpv4))
-                AddPopupItem(menu, "复制局域网 IP：" + hostSnapshot.LanIpv4, delegate { CopyHostAddress("局域网 IP", hostSnapshot.LanIpv4); }, Theme.Glyph.None);
+                AddPopupItem(menu, "复制局域网 IP：" + hostSnapshot.LanIpv4, delegate { CopyHostAddress("局域网 IP", hostSnapshot.LanIpv4); }, Theme.Glyph.Copy);
             if (!string.IsNullOrEmpty(hostSnapshot.TailscaleIpv4))
-                AddPopupItem(menu, "复制跨网 IP：" + hostSnapshot.TailscaleIpv4, delegate { CopyHostAddress("跨网 IP", hostSnapshot.TailscaleIpv4); }, Theme.Glyph.None);
+                AddPopupItem(menu, "复制跨网 IP：" + hostSnapshot.TailscaleIpv4, delegate { CopyHostAddress("跨网 IP", hostSnapshot.TailscaleIpv4); }, Theme.Glyph.Copy);
             AddPopupItem(menu, "前往「开始协助」生成 4 位配对码", delegate { ShowPage(AssistPage); }, Theme.Glyph.Key);
 
             int hiddenCount = deviceCatalog != null ? deviceCatalog.HiddenKeys.Count : 0;
@@ -1339,8 +1339,7 @@ namespace DualRemote
                 }, Theme.Glyph.Refresh);
             }
 
-            Point pt = anchor.PointToScreen(new Point(0, anchor.Height + DevicePixels(4)));
-            menu.Show(pt);
+            ShowMenuAnchored(menu, anchor);
         }
 
         private void ShowPeerActionMenu(Control anchor, TsPeer peer, string displayName)
@@ -1369,7 +1368,7 @@ namespace DualRemote
                 SelectAssistMode(1);
             }, Theme.Glyph.Send);
             AddPopupItem(menu, "修改备注名称…", delegate { ShowRenameDeviceDialog(peer, displayName); }, Theme.Glyph.Sliders);
-            AddPopupItem(menu, "复制设备地址：" + endpoint, delegate { CopyHostAddress("设备地址", endpoint); }, Theme.Glyph.None);
+            AddPopupItem(menu, "复制设备地址：" + endpoint, delegate { CopyHostAddress("设备地址", endpoint); }, Theme.Glyph.Copy);
 
             bool isFav = favorites.Exists(f => f.Stream && string.Equals(f.Address, endpoint, StringComparison.OrdinalIgnoreCase));
             AddPopupItem(menu, isFav ? "移出收藏设备" : "加入收藏设备", delegate
@@ -1383,7 +1382,27 @@ namespace DualRemote
             menu.Items.Add(new ToolStripSeparator());
             AddPopupItem(menu, "移除 / 隐藏此设备", delegate { RemoveOrHidePeer(peer, displayName); }, Theme.Glyph.Trash, true);
 
-            Point pt = anchor.PointToScreen(new Point(0, anchor.Height + DevicePixels(4)));
+            ShowMenuAnchored(menu, anchor);
+        }
+
+        private void ShowMenuAnchored(ContextMenuStrip menu, Control anchor)
+        {
+            if (menu == null) return;
+            menu.PerformLayout();
+            Size pref = menu.PreferredSize;
+            Point pt = (anchor != null && !anchor.IsDisposed && anchor.Width <= DevicePixels(64))
+                ? anchor.PointToScreen(new Point(anchor.Width - pref.Width, anchor.Height + DevicePixels(4)))
+                : Cursor.Position;
+
+            Screen scr = Screen.FromPoint(pt);
+            if (scr == null) scr = Screen.PrimaryScreen;
+            if (scr != null)
+            {
+                Rectangle wa = scr.WorkingArea;
+                int x = Math.Max(wa.Left + 8, Math.Min(pt.X, Math.Max(wa.Left + 8, wa.Right - pref.Width - 8)));
+                int y = Math.Max(wa.Top + 8, Math.Min(pt.Y, Math.Max(wa.Top + 8, wa.Bottom - pref.Height - 8)));
+                pt = new Point(x, y);
+            }
             menu.Show(pt);
         }
 

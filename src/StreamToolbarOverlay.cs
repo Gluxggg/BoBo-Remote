@@ -29,7 +29,6 @@ namespace DualRemote
         private const int WsExTopMost = 0x00000008;
         private const int WsExToolWindow = 0x00000080;
         private const int WsExNoActivate = 0x08000000;
-        private const int CsDropShadow = 0x00020000;
         private const int WmMouseActivate = 0x0021;
         private const int MaNoActivate = 3;
         private const int WmHotkey = 0x0312;
@@ -41,6 +40,7 @@ namespace DualRemote
         private const uint VkB = 0x42;
         private const uint SwpNoMove = 0x0002;
         private const uint SwpNoSize = 0x0001;
+        private const uint SwpNoZOrder = 0x0004;
         private const uint SwpNoActivate = 0x0010;
         private const uint CursorShowing = 0x00000001;
         private static readonly IntPtr HwndTopMost = new IntPtr(-1);
@@ -84,6 +84,9 @@ namespace DualRemote
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
         private readonly string hostDisplay;
         private readonly Func<bool> getFreeMouseActive;
         private readonly Action onToggleMouseMode;
@@ -114,7 +117,11 @@ namespace DualRemote
         private bool dragging;
         private bool dragMoved;
         private Point dragStartCursor;
-        private Point dragStartLocation;
+        private Point dragGrabOffset;
+        private float dragDpiScale = 1f;
+        private int lastRgnW;
+        private int lastRgnH;
+        private int lastRgnRadius;
 
         private readonly UiTransition hoverTransition;
         private readonly UiTransition pressTransition;
@@ -122,8 +129,8 @@ namespace DualRemote
         private readonly UiTransition dockAnim;
         private Rectangle animStartBounds;
         private Rectangle animTargetBounds;
-        private double animStartOpacity = 0.96;
-        private double animTargetOpacity = 0.96;
+        private double animStartOpacity = 1.0;
+        private double animTargetOpacity = 1.0;
 
         private StreamControlCenterSession activeMenuSession;
         private readonly ContextMenuStrip quickRightMenu = new ContextMenuStrip();
@@ -165,7 +172,7 @@ namespace DualRemote
             StartPosition = FormStartPosition.Manual;
             BackColor = Theme.Paper;
             AccessibleName = "控制中心";
-            Opacity = 0.96;
+            Opacity = 1.0;
             DoubleBuffered = true;
             Cursor = Cursors.Hand;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
@@ -251,7 +258,6 @@ namespace DualRemote
             {
                 CreateParams cp = base.CreateParams;
                 cp.ExStyle |= WsExTopMost | WsExToolWindow | WsExNoActivate;
-                cp.ClassStyle |= CsDropShadow;
                 return cp;
             }
         }
@@ -261,6 +267,12 @@ namespace DualRemote
             base.OnHandleCreated(e);
             try { hotkeyRegistered = RegisterHotKey(Handle, HotkeyShowToolbarId, ModControl | ModAlt | ModShift | ModNoRepeat, VkB); }
             catch { hotkeyRegistered = false; }
+            try
+            {
+                int pref = 2; // DWMWCP_ROUND (Win11 hardware rounded corners)
+                DwmSetWindowAttribute(Handle, 33, ref pref, sizeof(int));
+            }
+            catch { }
             ApplyRoundedRegion();
         }
 
@@ -481,6 +493,9 @@ namespace DualRemote
                 Region = null;
                 r.Dispose();
             }
+            lastRgnW = 0;
+            lastRgnH = 0;
+            lastRgnRadius = 0;
             base.OnFormClosed(e);
             if (onClosed != null)
             {
@@ -653,7 +668,7 @@ namespace DualRemote
             if (scr == null) scr = Screen.PrimaryScreen;
             float scale = Theme.GetDpiScale(this);
             Rectangle r = ComputeDockedSquareBounds(scr.Bounds, dockEdge, dockRatio, hiddenAtEdge && !menuOpen && !dragging, scale);
-            double nextOpacity = (hiddenAtEdge && !hovered && !menuOpen) ? 0.72 : 0.97;
+            double nextOpacity = (hiddenAtEdge && !hovered && !menuOpen && !dragging) ? 0.76 : 1.0;
             if (animate && IsHandleCreated && Visible && UiTransition.AreAnimationsEnabled() && Bounds != r)
             {
                 animStartBounds = Bounds;
@@ -664,8 +679,9 @@ namespace DualRemote
                 return;
             }
             dockAnim.SnapTo(1f);
-            Bounds = r;
-            Opacity = nextOpacity;
+            if (Bounds == r && Math.Abs(Opacity - nextOpacity) < 0.01) return;
+            if (Bounds != r) Bounds = r;
+            if (Math.Abs(Opacity - nextOpacity) >= 0.01) Opacity = nextOpacity;
             ApplyRoundedRegion();
         }
 
@@ -688,12 +704,16 @@ namespace DualRemote
             if (Width <= 2 || Height <= 2) return;
             float scale = Theme.GetDpiScale(this);
             int radius = hiddenAtEdge ? (int)Math.Round(6 * scale) : (int)Math.Round(12 * scale);
+            if (Width == lastRgnW && Height == lastRgnH && radius == lastRgnRadius && Region != null) return;
             try
             {
                 using (var path = Theme.Round(new Rectangle(0, 0, Width, Height), radius))
                 {
                     Region old = Region;
                     Region = new Region(path);
+                    lastRgnW = Width;
+                    lastRgnH = Height;
+                    lastRgnRadius = radius;
                     if (old != null) old.Dispose();
                 }
             }
@@ -838,7 +858,7 @@ namespace DualRemote
             {
                 SetEdgeHidden(false);
             }
-            Opacity = 0.98;
+            if (Math.Abs(Opacity - 1.0) > 0.01) Opacity = 1.0;
             Invalidate();
         }
 
@@ -876,14 +896,14 @@ namespace DualRemote
             dragging = true;
             dragMoved = false;
             wasEdgeHiddenOnMouseDown = hiddenAtEdge;
-            pressed = true;
-            pressTransition.AnimateTo(1f, 55, UiEase.EaseOutQuint);
+            dragDpiScale = Theme.GetDpiScale(this);
             dragStartCursor = Cursor.Position;
+            if (Math.Abs(Opacity - 1.0) > 0.01) Opacity = 1.0;
             if (hiddenAtEdge)
             {
-                SetEdgeHidden(false);
+                hiddenAtEdge = false;
+                ApplyDockedGeometry(false);
             }
-            dragStartLocation = Location;
             Capture = true;
             edgeHideTimer.Stop();
         }
@@ -895,16 +915,23 @@ namespace DualRemote
             Point cur = Cursor.Position;
             int dx = cur.X - dragStartCursor.X;
             int dy = cur.Y - dragStartCursor.Y;
-            float s = Theme.GetDpiScale(this);
-            int threshold = Math.Max(7, (int)Math.Round((wasEdgeHiddenOnMouseDown ? 12 : 8) * s));
+            int threshold = Math.Max(3, (int)Math.Round(4f * dragDpiScale));
             if (!dragMoved && (Math.Abs(dx) >= threshold || Math.Abs(dy) >= threshold))
             {
                 dragMoved = true;
+                dragGrabOffset = new Point(cur.X - Left, cur.Y - Top);
+                hoverTransition.SnapTo(0f);
+                pressTransition.SnapTo(0f);
                 CloseControlCenter();
             }
             if (dragMoved)
             {
-                Location = new Point(dragStartLocation.X + dx, dragStartLocation.Y + dy);
+                int nx = cur.X - dragGrabOffset.X;
+                int ny = cur.Y - dragGrabOffset.Y;
+                if (nx != Left || ny != Top)
+                {
+                    SetWindowPos(Handle, IntPtr.Zero, nx, ny, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate);
+                }
             }
         }
 

@@ -113,7 +113,7 @@ namespace DualRemote
         {
             var outer = new BorderFramePanel();
             borderFrame = outer;
-            var frame = Theme.Grid(1);
+            var frame = new CaptionPassThroughGrid { ColumnCount = 1, RowCount = 0, Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = Padding.Empty };
             Theme.FillColumn(frame);
             frame.BackColor = Theme.ChromeBg;
 
@@ -164,11 +164,61 @@ namespace DualRemote
                 BackColor = Theme.WindowBorder;
                 DoubleBuffered = true;
             }
+
+            protected override void OnPaintBackground(PaintEventArgs e)
+            {
+                using (var b = new SolidBrush(BackColor))
+                    e.Graphics.FillRectangle(b, ClientRectangle);
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == WmNcHitTest)
+                {
+                    Point pt = PointToClient(UnpackPointLParam(m.LParam));
+                    if (pt.Y <= (int)Math.Round(49f * Theme.GetDpiScale(this)))
+                    {
+                        m.Result = new IntPtr(HtTransparent);
+                        return;
+                    }
+                }
+                base.WndProc(ref m);
+            }
+        }
+
+        private sealed class CaptionPassThroughPanel : Panel
+        {
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == WmNcHitTest)
+                {
+                    m.Result = new IntPtr(HtTransparent);
+                    return;
+                }
+                base.WndProc(ref m);
+            }
+        }
+
+        private sealed class CaptionPassThroughGrid : Theme.GridPanel
+        {
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == WmNcHitTest)
+                {
+                    Point pt = PointToClient(UnpackPointLParam(m.LParam));
+                    if (pt.Y <= (int)Math.Round(49f * Theme.GetDpiScale(this)))
+                    {
+                        m.Result = new IntPtr(HtTransparent);
+                        return;
+                    }
+                }
+                base.WndProc(ref m);
+            }
         }
 
         private Control BuildTopBar()
         {
-            var bar = Theme.Grid(17);
+            var bar = new CaptionPassThroughGrid { ColumnCount = 17, RowCount = 0, Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = Padding.Empty };
             topBarGrid = bar;
             Theme.FixedColumn(bar, 212);
             Theme.FillColumn(bar);
@@ -194,10 +244,8 @@ namespace DualRemote
             bar.BackColor = Theme.ChromeBg;
 
             var brand = new BrandHeaderControl();
-            AttachDragHandlers(brand);
 
-            var dragSpace = new Panel { Dock = DockStyle.Fill, BackColor = Theme.ChromeBg, Margin = Padding.Empty };
-            AttachDragHandlers(dragSpace);
+            var dragSpace = new CaptionPassThroughPanel { Dock = DockStyle.Fill, BackColor = Theme.ChromeBg, Margin = Padding.Empty };
 
             topDisconnectBtn = Theme.Action("退出控制", Theme.ButtonStyle.DangerPill, Theme.Glyph.Close);
             topDisconnectBtn.AccessibleName = "退出当前远控控制";
@@ -230,9 +278,8 @@ namespace DualRemote
             topMenuBtn.Margin = new Padding(0, 7, 0, 7);
             topMenuBtn.Click += delegate { ShowTopMenuPopover(); };
 
-            var sepWrap = new Panel { Dock = DockStyle.Fill, BackColor = Theme.ChromeBg, Padding = new Padding(8, 15, 8, 15), Margin = Padding.Empty };
-            sepWrap.Controls.Add(new Panel { Dock = DockStyle.Fill, BackColor = Theme.StrokeStrong });
-            AttachDragHandlers(sepWrap);
+            var sepWrap = new CaptionPassThroughPanel { Dock = DockStyle.Fill, BackColor = Theme.ChromeBg, Padding = new Padding(8, 15, 8, 15), Margin = Padding.Empty };
+            sepWrap.Controls.Add(new CaptionPassThroughPanel { Dock = DockStyle.Fill, BackColor = Theme.StrokeStrong });
 
             var minBtn = Theme.Action("", Theme.ButtonStyle.Caption, Theme.Glyph.Minus);
             minBtn.AccessibleName = "最小化";
@@ -250,18 +297,6 @@ namespace DualRemote
             return bar;
         }
 
-        private void AttachDragHandlers(Control control)
-        {
-            control.MouseDown += delegate(object sender, MouseEventArgs e)
-            {
-                if (e.Button == MouseButtons.Left)
-                {
-                    if (e.Clicks == 2) ToggleWindowMaximize();
-                    else BeginDragWindow();
-                }
-            };
-        }
-
         private sealed class BrandHeaderControl : Control
         {
             internal BrandHeaderControl()
@@ -271,6 +306,16 @@ namespace DualRemote
                 BackColor = Theme.ChromeBg;
                 DoubleBuffered = true;
                 ResizeRedraw = true;
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == WmNcHitTest)
+                {
+                    m.Result = new IntPtr(HtTransparent);
+                    return;
+                }
+                base.WndProc(ref m);
             }
 
             protected override void OnPaint(PaintEventArgs e)
@@ -1334,11 +1379,13 @@ namespace DualRemote
 
             protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
             {
-                var rect = new Rectangle(4, 1, e.Item.Width - 8, e.Item.Height - 2);
+                using (var b = new SolidBrush(Theme.Paper))
+                    e.Graphics.FillRectangle(b, new Rectangle(0, 0, e.Item.Width, e.Item.Height));
                 if (e.Item.Selected && e.Item.Enabled)
+                {
+                    var rect = new Rectangle(4, 1, Math.Max(4, e.Item.Width - 8), Math.Max(4, e.Item.Height - 2));
                     Theme.Surface(e.Graphics, rect, 5f, Theme.SurfaceSubtle, Color.Transparent);
-                else
-                    using (var b = new SolidBrush(Theme.Paper)) e.Graphics.FillRectangle(b, e.Item.ContentRectangle);
+                }
             }
 
             protected override void OnRenderItemImage(ToolStripItemImageRenderEventArgs e)
@@ -1362,6 +1409,16 @@ namespace DualRemote
                 Color rowBg = (e.Item.Selected && e.Item.Enabled) ? Theme.SurfaceSubtle : Theme.Paper;
                 Color textColor = !e.Item.Enabled ? Theme.Muted : e.Item.ForeColor;
                 e.Graphics.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                if (!e.Item.Enabled)
+                {
+                    float scale = Math.Max(1f, e.Graphics.DpiX / 96f);
+                    int padX = (int)Math.Round(12f * scale);
+                    var headerRect = new Rectangle(padX, 0, Math.Max(8, e.Item.Width - padX * 2), e.Item.Height);
+                    TextRenderer.DrawText(e.Graphics, e.Text, Theme.GetFont(Theme.TextSize.Caption), headerRect,
+                        textColor, rowBg, TextFormatFlags.Left | TextFormatFlags.VerticalCenter
+                        | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                    return;
+                }
                 TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, e.TextRectangle, textColor, rowBg,
                     e.TextFormat | TextFormatFlags.NoPrefix);
             }
@@ -2420,13 +2477,22 @@ namespace DualRemote
 
             bool inCard = IsInsideCard(root);
             Color bg = root.BackColor;
-            if (root is Theme.WorkspaceFrame || root is Theme.SlimScrollViewport)
+            if (root is BorderFramePanel)
+            {
+                root.BackColor = Theme.WindowBorder;
+            }
+            else if (root is Theme.WorkspaceFrame || root is Theme.SlimScrollViewport)
             {
                 root.BackColor = Theme.Workspace;
             }
             else if (root is Theme.Card)
             {
                 root.BackColor = Theme.Paper;
+            }
+            else if (root is Theme.StyledChoiceBox)
+            {
+                root.BackColor = root.Enabled ? Theme.Paper : Theme.SurfaceSubtle;
+                root.ForeColor = root.Enabled ? Theme.Ink : Theme.Muted;
             }
             else if (root is Theme.SlidingTabStrip)
             {

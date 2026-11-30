@@ -348,20 +348,15 @@ namespace DualRemote
 
             Screen scr = Screen.FromRectangle(itemScreenRect);
             if (scr == null) scr = Screen.PrimaryScreen;
-            Rectangle wa = scr.Bounds;
+            Rectangle wa = scr != null ? scr.Bounds : new Rectangle(0, 0, 1920, 1080);
 
-            int gap = 6;
-            int x = itemScreenRect.Right + gap;
-            if (x + sub.Width > wa.Right - 8)
-                x = itemScreenRect.Left - sub.Width - gap;
-            if (x < wa.Left + 8) x = wa.Left + 8;
-
-            int y = itemScreenRect.Top - 6;
-            if (y + sub.Height > wa.Bottom - 8)
-                y = Math.Max(wa.Top + 8, wa.Bottom - sub.Height - 8);
-            if (y < wa.Top + 8) y = wa.Top + 8;
-
-            sub.Location = new Point(x, y);
+            var ancestorBounds = new List<Rectangle>(activePopups.Count);
+            for (int i = 0; i < activePopups.Count; i++)
+            {
+                StreamMenuPopupForm f = activePopups[i];
+                ancestorBounds.Add((f != null && !f.IsDisposed) ? f.Bounds : Rectangle.Empty);
+            }
+            sub.Location = ComputeSubmenuLocation(itemScreenRect, sub.Size, wa, ancestorBounds, parentLevel);
             activePopups.Add(sub);
             if (ownerForm != null && !ownerForm.IsDisposed && ownerForm.IsHandleCreated)
                 sub.Show(ownerForm);
@@ -370,6 +365,60 @@ namespace DualRemote
             else
                 sub.Show();
             sub.EnsureTopMost();
+        }
+
+        internal static Point ComputeSubmenuLocation(
+            Rectangle itemScreenRect,
+            Size subSize,
+            Rectangle workArea,
+            List<Rectangle> ancestorBounds,
+            int parentLevel)
+        {
+            int gap = 6;
+            int y = itemScreenRect.Top - 6;
+            if (y + subSize.Height > workArea.Bottom - 8)
+                y = Math.Max(workArea.Top + 8, workArea.Bottom - subSize.Height - 8);
+            if (y < workArea.Top + 8) y = workArea.Top + 8;
+
+            int xRight = itemScreenRect.Right + gap;
+            int xLeft = itemScreenRect.Left - subSize.Width - gap;
+            bool parentCascadedLeft = parentLevel >= 1
+                && ancestorBounds != null
+                && ancestorBounds.Count > parentLevel
+                && !ancestorBounds[parentLevel].IsEmpty
+                && !ancestorBounds[parentLevel - 1].IsEmpty
+                && ancestorBounds[parentLevel].Left < ancestorBounds[parentLevel - 1].Left;
+
+            bool rightOverlapsAncestor = false;
+            if (ancestorBounds != null)
+            {
+                var rightCandidate = new Rectangle(xRight, y, subSize.Width, subSize.Height);
+                int checkLimit = Math.Min(parentLevel, ancestorBounds.Count);
+                for (int i = 0; i < checkLimit; i++)
+                {
+                    if (!ancestorBounds[i].IsEmpty && rightCandidate.IntersectsWith(ancestorBounds[i]))
+                    {
+                        rightOverlapsAncestor = true;
+                        break;
+                    }
+                }
+            }
+
+            int x;
+            if ((parentCascadedLeft || rightOverlapsAncestor || xRight + subSize.Width > workArea.Right - 8)
+                && xLeft >= workArea.Left + 8)
+            {
+                x = xLeft;
+            }
+            else if (xRight + subSize.Width <= workArea.Right - 8)
+            {
+                x = xRight;
+            }
+            else
+            {
+                x = Math.Max(workArea.Left + 8, Math.Min(xLeft >= workArea.Left + 8 ? xLeft : xRight, workArea.Right - subSize.Width - 8));
+            }
+            return new Point(x, y);
         }
 
         internal void CloseFromLevel(int minLevel)
@@ -1844,6 +1893,7 @@ namespace DualRemote
             Graphics g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
             g.Clear(Theme.Paper);
             Theme.Surface(g, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f),
@@ -1873,6 +1923,9 @@ namespace DualRemote
             Font mainFont = Theme.GetFont(Theme.TextSize.Label);
             Font smallFont = Theme.GetFont(Theme.TextSize.Small);
             Font headerFont = Theme.GetFont(Theme.TextSize.LabelBold);
+            Color activeHoverBg = hoverBarInitialized && pillAlpha > 0.01f
+                ? BlendColor(Theme.Paper, hoverBarColor, Math.Min(1f, pillAlpha))
+                : Theme.Paper;
             for (int i = 0; i < items.Count; i++)
             {
                 CcMenuItem item = items[i];
@@ -1887,11 +1940,15 @@ namespace DualRemote
                 if (item.IsHeader)
                 {
                     var header = new Rectangle(row.Left + S(12), row.Top, row.Width - S(24), row.Height);
-                    TextRenderer.DrawText(g, item.Text, headerFont, header, Theme.Muted, MenuText);
+                    TextRenderer.DrawText(g, item.Text, headerFont, header, Theme.Muted, Theme.Paper, MenuText);
                     continue;
                 }
 
                 bool submenuOpen = i == openSubmenuIndex;
+                float rowMidY = row.Top + row.Height * 0.5f;
+                bool pillCoversRow = hoverBarInitialized && pillAlpha > 0.01f
+                    && rowMidY >= hoverBarY.Value && rowMidY <= hoverBarY.Value + hoverBarH.Value;
+                Color rowBg = pillCoversRow ? activeHoverBg : Theme.Paper;
 
                 Color foreground = !item.Enabled ? Theme.Muted : item.IsDanger ? Theme.Alert : Theme.Ink;
                 bool hasSubtitle = !string.IsNullOrEmpty(item.Subtitle);
@@ -1920,11 +1977,11 @@ namespace DualRemote
                 int textLeft = row.Left + S(40);
                 int textWidth = row.Right - TextRightReserve(item, i) - textLeft;
                 var title = new Rectangle(textLeft, row.Top, textWidth, titleHeight);
-                TextRenderer.DrawText(g, item.Text, mainFont, title, foreground, MenuText);
+                TextRenderer.DrawText(g, item.Text, mainFont, title, foreground, rowBg, MenuText);
                 if (hasSubtitle)
                 {
                     var subtitle = new Rectangle(textLeft, title.Bottom, row.Right - S(14) - textLeft, row.Bottom - title.Bottom);
-                    TextRenderer.DrawText(g, item.Subtitle, smallFont, subtitle, Theme.Muted, SubtitleText);
+                    TextRenderer.DrawText(g, item.Subtitle, smallFont, subtitle, Theme.Muted, rowBg, SubtitleText);
                 }
 
                 bool hasSub = item.SubmenuBuilder != null || item.IsVolumeSliderSubmenu || item.IsBitrateSliderSubmenu;
@@ -1933,7 +1990,7 @@ namespace DualRemote
                     int width = shortcutWidths[i];
                     int rightEdge = hasSub ? (row.Right - S(26)) : (row.Right - S(12));
                     var shortcut = new Rectangle(rightEdge - width, row.Top, width, titleHeight);
-                    TextRenderer.DrawText(g, item.Shortcut, smallFont, shortcut, Theme.Muted, MenuText | TextFormatFlags.Right);
+                    TextRenderer.DrawText(g, item.Shortcut, smallFont, shortcut, Theme.Muted, rowBg, MenuText | TextFormatFlags.Right);
                 }
                 if (hasSub)
                 {
@@ -1961,11 +2018,11 @@ namespace DualRemote
                 muted ? Theme.Accent : Theme.BodyInk);
 
             TextRenderer.DrawText(g, "音量", Theme.GetFont(Theme.TextSize.Label),
-                new Rectangle(S(50), 0, S(44), Height), Theme.Ink, MenuText);
+                new Rectangle(S(50), 0, S(44), Height), Theme.Ink, Theme.Paper, MenuText);
             int readoutLeft = sliderTrackRect.Right + S(14);
             var readout = new Rectangle(readoutLeft, 0, Width - readoutLeft - S(12), Height);
             TextRenderer.DrawText(g, volume + "%", Theme.GetFont(Theme.TextSize.Code), readout,
-                Theme.BodyInk, MenuText | TextFormatFlags.Right);
+                Theme.BodyInk, Theme.Paper, MenuText | TextFormatFlags.Right);
 
             Theme.Surface(g, sliderTrackRect, sliderTrackRect.Height / 2f, Theme.StrokeStrong, Color.Transparent);
             int thumbX = SliderThumbX(volumePosition.Value);
@@ -2000,12 +2057,12 @@ namespace DualRemote
             var iconRect = new RectangleF(S(16), S(14), iconSize, iconSize);
             Theme.DrawGlyph(g, Theme.Glyph.Sliders, iconRect, Theme.Accent);
             TextRenderer.DrawText(g, "自定义码率", Theme.GetFont(Theme.TextSize.Label),
-                new Rectangle(S(38), S(8), S(168), S(28)), Theme.Ink, MenuText);
+                new Rectangle(S(38), S(8), S(168), S(28)), Theme.Ink, Theme.Paper, MenuText);
 
             var badgeRect = new Rectangle(Width - S(94), S(11), S(78), S(22));
             Theme.Surface(g, badgeRect, S(6), Theme.AccentLight, Theme.AccentBorder, 1f);
             TextRenderer.DrawText(g, pendingCustomMbps + " Mbps", Theme.GetFont(Theme.TextSize.LabelBold),
-                badgeRect, Theme.Accent, SingleLineText | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                badgeRect, Theme.Accent, Theme.AccentLight, SingleLineText | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
 
             Theme.Surface(g, sliderTrackRect, sliderTrackRect.Height / 2f, Theme.StrokeStrong, Color.Transparent);
             int thumbX = SliderThumbX(bitratePosition != null ? bitratePosition.Value : 0f);
@@ -2043,7 +2100,7 @@ namespace DualRemote
                 Color border = selected ? Theme.AccentBorder : Theme.Stroke;
                 Color fg = selected ? Theme.Accent : Theme.BodyInk;
                 Theme.Surface(g, presetRects[i], S(6), bg, border, 1f);
-                TextRenderer.DrawText(g, mbps + "M", chipFont, presetRects[i], fg,
+                TextRenderer.DrawText(g, mbps + "M", chipFont, presetRects[i], fg, bg,
                     SingleLineText | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
 
@@ -2061,7 +2118,7 @@ namespace DualRemote
                     ? Theme.Warning
                     : Theme.Muted;
                 TextRenderer.DrawText(g, infoLine, chipFont,
-                    new Rectangle(S(16), S(96), Width - S(32), S(20)), infoColor,
+                    new Rectangle(S(16), S(96), Width - S(32), S(20)), infoColor, Theme.Paper,
                     SingleLineText | TextFormatFlags.VerticalCenter);
             }
         }
