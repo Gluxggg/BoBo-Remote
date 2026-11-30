@@ -33,6 +33,7 @@ namespace DualRemote
         private Button localPairEyeButton;
         private bool localPairPinVisible = true;
         private string localPairPin;
+        private Button localCopyShareBtn;
         private BoBoLocalPairSession localPairSession;
         private BoBoHostServer boboHostServer;
         private bool allowIncomingControl = true;
@@ -155,10 +156,11 @@ namespace DualRemote
         private System.Threading.CancellationTokenSource updateCts;
         private ComboBox settingsDefaultProfileCombo;
 
-        internal MainForm() : this(false, null, false) { }
+        internal MainForm() : this(false, null, false, false) { }
 
-        internal MainForm(bool forceTour, string updatedVersion = null, bool serviceUpgradeIncomplete = false)
+        internal MainForm(bool forceTour, string updatedVersion = null, bool serviceUpgradeIncomplete = false, bool headlessSelfTest = false)
         {
+            isHeadlessSelfTest = headlessSelfTest;
             privacyCurtain = new PrivacyCurtainManager(this);
             forceOnboardingOnLaunch = forceTour;
             updatedFromVersion = updatedVersion;
@@ -171,19 +173,11 @@ namespace DualRemote
             ControlBox = false;
             MinimizeBox = true;
             MaximizeBox = true;
-            ClientSize = new Size(1160, 730);
+            ClientSize = new Size(1180, 736);
             MinimumSize = new Size(880, 560);
             Padding = Padding.Empty;
             StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Theme.ChromeBg;
             DoubleBuffered = true;
-
-            try
-            {
-                appIcon = Theme.CreateAppIcon();
-                Icon = appIcon;
-            }
-            catch { }
 
             recent = RecentStore.Load();
             deviceCatalog = DeviceCatalogStore.Load();
@@ -197,6 +191,22 @@ namespace DualRemote
             streamHint.AutoEllipsis = true;
             streamHint.UseMnemonic = false;
             LoadPreferences();
+            Theme.ApplyMode(uiDesignMode);
+            BackColor = Theme.ChromeBg;
+            remoteId.BackColor = streamHost.BackColor = quality.BackColor = Theme.Paper;
+            remoteId.ForeColor = streamHost.ForeColor = quality.ForeColor = Theme.Ink;
+            streamHint.ForeColor = Theme.Muted;
+
+            if (!headlessSelfTest)
+            {
+                try
+                {
+                    appIcon = Theme.CreateAppIcon();
+                    Icon = appIcon;
+                }
+                catch { }
+            }
+
             RestoreRecents(remoteId, recent.RustDeskIds);
             RestoreRecents(streamHost, recent.MoonlightHosts);
             if (fillLastTarget)
@@ -212,17 +222,23 @@ namespace DualRemote
 
             privacyCurtain.StateChanged += OnPrivacyCurtainStateChanged;
             privacyCurtain.LocalEscapeRequested += delegate { TogglePrivacyCurtain(true, false); };
-            SystemEvents.SessionSwitch += OnSessionSwitch;
-            sessionEventsHooked = true;
+            if (!headlessSelfTest)
+            {
+                SystemEvents.SessionSwitch += OnSessionSwitch;
+                sessionEventsHooked = true;
+            }
             remoteGuardTimer.Interval = 350;
             remoteGuardTimer.Tick += async delegate { await PollRemoteGuardTick(); };
             localPairTimer.Interval = 1000;
             localPairTimer.Tick += delegate { PollLocalPairingTick(); };
 
             Controls.Add(BuildChrome());
-            SetupTrayIcon();
-            windowFilter = new WindowMessageFilter(this);
-            Application.AddMessageFilter(windowFilter);
+            if (!headlessSelfTest)
+            {
+                SetupTrayIcon();
+                windowFilter = new WindowMessageFilter(this);
+                Application.AddMessageFilter(windowFilter);
+            }
 
             AutoScaleDimensions = new SizeF(96f, 96f);
             ResumeLayout(false);
@@ -261,6 +277,8 @@ namespace DualRemote
                 if (vp != null) vp.SuspendResponsiveLayout = false;
             }
             SyncNavigationSectionVisibility();
+            SyncCodexInspectorVisibility();
+            SyncUiModeControls();
             SetCustomRelayPanelExpanded(customRelayPanelExpanded);
             SelectAssistMode(activeAssistMode);
             RecalculateDevicesDeskHeight();
@@ -302,27 +320,30 @@ namespace DualRemote
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            try
+            if (!isHeadlessSelfTest)
             {
-                hotkeyRegistered = RegisterHotKey(Handle, HotkeyPrivacyId, ModControl | ModAlt | ModShift | ModNoRepeat, VkP);
-            }
-            catch { hotkeyRegistered = false; }
+                try
+                {
+                    hotkeyRegistered = RegisterHotKey(Handle, HotkeyPrivacyId, ModControl | ModAlt | ModShift | ModNoRepeat, VkP);
+                }
+                catch { hotkeyRegistered = false; }
 
-            try
-            {
-                uint mods = ModControl | ModAlt | ModShift | ModNoRepeat;
-                bool ok1 = RegisterHotKey(Handle, HotkeyPrivacyEnableId, mods, VkF11);
-                bool ok2 = RegisterHotKey(Handle, HotkeyPrivacyDisableId, mods, VkF12);
-                bool ok3 = RegisterHotKey(Handle, HotkeyRemoteLockId, mods, VkF9);
-                remoteHotkeysRegistered = ok1 || ok2 || ok3;
-            }
-            catch { remoteHotkeysRegistered = false; }
+                try
+                {
+                    uint mods = ModControl | ModAlt | ModShift | ModNoRepeat;
+                    bool ok1 = RegisterHotKey(Handle, HotkeyPrivacyEnableId, mods, VkF11);
+                    bool ok2 = RegisterHotKey(Handle, HotkeyPrivacyDisableId, mods, VkF12);
+                    bool ok3 = RegisterHotKey(Handle, HotkeyRemoteLockId, mods, VkF9);
+                    remoteHotkeysRegistered = ok1 || ok2 || ok3;
+                }
+                catch { remoteHotkeysRegistered = false; }
 
-            try
-            {
-                wtsRegistered = WTSRegisterSessionNotification(Handle, NotifyForThisSession);
+                try
+                {
+                    wtsRegistered = WTSRegisterSessionNotification(Handle, NotifyForThisSession);
+                }
+                catch { wtsRegistered = false; }
             }
-            catch { wtsRegistered = false; }
 
             // Windows 11 crisp rounded window corners + native OS drop shadow (gracefully ignored on Win10)
             try
@@ -437,6 +458,7 @@ namespace DualRemote
                 Theme.ChangeGlyph(maxRestoreBtn, maxed ? Theme.Glyph.Restore : Theme.Glyph.Maximize);
                 maxRestoreBtn.AccessibleName = maxed ? "还原" : "最大化";
             }
+            SyncCodexInspectorVisibility();
         }
 
         private void BeginDragWindow()
@@ -466,6 +488,7 @@ namespace DualRemote
         protected override void OnLoad(EventArgs args)
         {
             base.OnLoad(args);
+            if (isHeadlessSelfTest) return;
             ClampMinimumSizeToWorkArea();
             Rectangle area = Screen.FromControl(this).WorkingArea;
             int width = Math.Min(Width, area.Width - 20);
@@ -494,6 +517,7 @@ namespace DualRemote
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            if (isHeadlessSelfTest) return;
             ClampMinimumSizeToWorkArea();
             ResizeToWorkingArea(false);
 
@@ -651,6 +675,12 @@ namespace DualRemote
             remoteGuardTimer.Dispose();
             localPairTimer.Stop();
             localPairTimer.Dispose();
+            if (copyFlashTimer != null)
+            {
+                copyFlashTimer.Stop();
+                copyFlashTimer.Dispose();
+                copyFlashTimer = null;
+            }
             if (onboardingDelayTimer != null)
             {
                 onboardingDelayTimer.Stop();
@@ -719,7 +749,7 @@ namespace DualRemote
             base.OnFormClosed(args);
         }
 
-        // ==================== ASSIST PAGE (UU IMAGE 3 EXACT TWO-CARD LAYOUT) ====================
+        // ==================== ASSIST PAGE (TWO-CARD WORKSPACE LAYOUT) ====================
 
         private Control BuildWorkspace()
         {
@@ -730,13 +760,13 @@ namespace DualRemote
             AddPageHeader(desk, "远程协助", null);
             Theme.Row(desk, 18);
 
-            // Card 1: 本设备 (exact UU Image 3 structure!)
+            // Card 1: 本设备
             var localCard = BuildLocalDeviceAssistCard();
             assistLocalCard = localCard;
             Theme.Row(desk, 208, localCard);
             Theme.Row(desk, 16);
 
-            // Card 2: 远控伙伴设备 (clean UU Image 3 structure; advanced route/quality collapsed by default)
+            // Card 2: 远控伙伴设备（高级线路与画质默认折叠）
             var partnerCard = BuildPartnerDeviceCard();
             assistPartnerCard = partnerCard;
             assistStreamCardRow = desk.RowCount;
@@ -757,14 +787,20 @@ namespace DualRemote
             var root = Theme.Grid(1);
             Theme.FillColumn(root);
 
-            // Card top bar: "本设备" on left, primary pairing controls on right
-            var header = Theme.Grid(5);
+            // Card top bar: "本设备" + 本机设备码 on left, primary pairing controls on right
+            var header = Theme.Grid(6);
             header.Padding = new Padding(22, 12, 22, 12);
+            Theme.FixedColumn(header, 76);
             Theme.FillColumn(header);
             Theme.FixedColumn(header, 12);
             Theme.FixedColumn(header, 128);
             Theme.FixedColumn(header, 8);
             Theme.FixedColumn(header, 84);
+
+            var localCodeHint = Theme.Text("设备码：" + BoBoIdentityStore.Default.FormattedDeviceCode, Theme.TextSize.Code, Theme.Muted);
+            localCodeHint.Cursor = Cursors.Hand;
+            localCodeHint.AccessibleName = "复制本机 9 位设备码";
+            localCodeHint.Click += delegate { CopyHostAddress("本机 BoBo 设备码", BoBoIdentityStore.Default.FormattedDeviceCode); };
 
             localPairGenerateButton = Theme.Action("生成配对码", Theme.ButtonStyle.Primary, Theme.Glyph.Key);
             localPairGenerateButton.Click += async delegate { await LocalPairPrimaryActionAsync(); };
@@ -772,7 +808,7 @@ namespace DualRemote
             localPairCancelButton.Enabled = false;
             localPairCancelButton.Click += delegate { CancelLocalPairing(); };
 
-            Theme.Row(header, 36, Theme.Text("本设备", Theme.TextSize.Section, Theme.Ink), null, localPairGenerateButton, null, localPairCancelButton);
+            Theme.Row(header, 36, Theme.Text("本设备", Theme.TextSize.Section, Theme.Ink), localCodeHint, null, localPairGenerateButton, null, localPairCancelButton);
             Theme.Row(root, 60, header);
             Theme.Row(root, 1, Theme.Rule());
 
@@ -876,12 +912,12 @@ namespace DualRemote
 
             var actionCol = Theme.Grid(1);
             Theme.FillColumn(actionCol);
-            var copyShareBtn = Theme.Action("复制并分享", Theme.ButtonStyle.Secondary, Theme.Glyph.Copy);
-            copyShareBtn.Click += delegate { CopyLocalShareInfo(); };
+            localCopyShareBtn = Theme.Action("复制并分享", Theme.ButtonStyle.Secondary, Theme.Glyph.Copy);
+            localCopyShareBtn.Click += delegate { CopyLocalShareInfo(); };
             var manageAuthBtn = Theme.Action("管理授权", Theme.ButtonStyle.Secondary, Theme.Glyph.Shield);
             manageAuthBtn.Click += delegate { ShowAuthorizedPeersDialog(); };
             Theme.FillRow(actionCol);
-            Theme.Row(actionCol, 36, copyShareBtn);
+            Theme.Row(actionCol, 36, localCopyShareBtn);
             Theme.Row(actionCol, 8);
             Theme.Row(actionCol, 36, manageAuthBtn);
             Theme.FillRow(actionCol);
@@ -978,6 +1014,7 @@ namespace DualRemote
             try
             {
                 Clipboard.SetText(share);
+                TriggerCopyButtonFlash(localCopyShareBtn, "复制并分享");
                 SetStatus(hasPin
                     ? "已将本机 BoBo 设备码、地址与 4 位临时配对码复制到剪贴板。"
                     : "已将本机 BoBo 设备码与连接地址复制到剪贴板。",

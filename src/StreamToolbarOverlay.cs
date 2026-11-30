@@ -17,10 +17,10 @@ namespace DualRemote
     }
 
     /// <summary>
-    /// V5.1 UU远程级「可自由移动、任意贴边自动隐藏的方形小浮窗（悬浮球）」+ 自由鼠标守护：
+    /// 可自由移动、任意贴边自动隐藏的方形小浮窗（悬浮球）+ 自由鼠标守护：
     /// 1. 方形悬浮球（46×46 圆角浅色毛玻璃卡片 + BoBo 徽标 + 实时状态点）：左键按住可拖到屏幕任意位置，
     ///    松手自动吸附最近边缘（左/右/上/下），闲置 2 秒自动贴边半隐藏成纤细把手，鼠标轻触即刻滑出；
-    /// 2. 左键单击直接弹出完整 UU 风格「控制中心」级联菜单；右键提供一键释放鼠标/切全屏/隐藏/退出远控；
+    /// 2. 左键单击直接弹出完整「控制中心」级联菜单；右键提供一键释放鼠标/切全屏/隐藏/退出远控；
     /// 3. 自由鼠标守护与全局紧急快捷键 Ctrl+Alt+Shift+B（锁鼠模式下随时释放鼠标并弹出悬浮球/控制中心）；
     /// 4. 兼容保留 ComputeBarBounds 静态方法供既有自检使用，并新增四边贴边几何计算 ComputeDockedSquareBounds。
     /// </summary>
@@ -125,7 +125,7 @@ namespace DualRemote
         private double animStartOpacity = 0.96;
         private double animTargetOpacity = 0.96;
 
-        private UuControlCenterSession activeMenuSession;
+        private StreamControlCenterSession activeMenuSession;
         private readonly ContextMenuStrip quickRightMenu = new ContextMenuStrip();
         private readonly Timer edgeHideTimer = new Timer();
         private readonly Timer processWatchTimer = new Timer();
@@ -440,7 +440,7 @@ namespace DualRemote
         {
             if (activeMenuSession != null)
             {
-                UuControlCenterSession s = activeMenuSession;
+                StreamControlCenterSession s = activeMenuSession;
                 activeMenuSession = null;
                 s.CloseAll();
             }
@@ -752,7 +752,7 @@ namespace DualRemote
             StreamControlCenterModel model = buildControlCenterModel != null ? buildControlCenterModel() : new StreamControlCenterModel();
             menuOpen = true;
             menuTransition.AnimateTo(1f, 160, UiEase.EaseOutQuint);
-            activeMenuSession = new UuControlCenterSession(model, delegate
+            activeMenuSession = new StreamControlCenterSession(model, delegate
             {
                 menuOpen = false;
                 menuTransition.AnimateTo(0f, 150, UiEase.EaseOutQuint);
@@ -1002,19 +1002,18 @@ namespace DualRemote
             Theme.Surface(g, new RectangleF(0.6f + inset, 0.6f + inset, Math.Max(4f, Width - 1.6f - inset * 2f), Math.Max(4f, Height - 1.6f - inset * 2f)),
                 11f * s, cardFill, cardBorder);
 
-            // Centered BoBo brand logo (or crisp control-center icon fallback)
+            // Centered BoBo cow-cat mascot badge with TileFlipXY anti-aliased edge smoothing
             Bitmap logo = Theme.GetBrandLogoBitmap();
             if (logo != null)
             {
                 int logoSize = (int)Math.Round(28 * s);
                 int lx = (Width - logoSize) / 2;
                 int ly = (Height - logoSize) / 2;
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                 using (var clip = Theme.Round(new Rectangle(lx, ly, logoSize, logoSize), 7f * s))
                 {
                     var state = g.Save();
                     g.SetClip(clip);
-                    g.DrawImage(logo, new Rectangle(lx, ly, logoSize, logoSize));
+                    Theme.DrawBrandMark(g, new RectangleF(lx, ly, logoSize, logoSize));
                     g.Restore(state);
                 }
             }

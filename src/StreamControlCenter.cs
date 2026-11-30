@@ -240,20 +240,24 @@ namespace DualRemote
     }
 
     /// <summary>
-    /// 对齐 UU远程「控制中心」的高清浅色圆角级联菜单宿主（支持悬停多级展开、子标题说明、分组头、
+    /// 串流控制中心高清浅色圆角级联菜单宿主（支持悬停多级展开、子标题说明、分组头、
     /// 实时音量滑块条、高清矢量图标、快捷键提示、DPI 自适应与安全斜向移动防误关闭）。
     /// </summary>
-    internal sealed class UuControlCenterSession : IDisposable
+    internal sealed class StreamControlCenterSession : IDisposable
     {
-        private readonly List<UuMenuPopupForm> activePopups = new List<UuMenuPopupForm>();
+        private readonly List<StreamMenuPopupForm> activePopups = new List<StreamMenuPopupForm>();
+        private CodexStreamCommandForm activeCodexForm;
         private readonly OutsideClickFilter clickFilter;
         private readonly StreamControlCenterModel model;
         private readonly Action onClosed;
         private bool closed = true;
 
-        internal bool IsOpen { get { return !closed && activePopups.Count > 0; } }
+        internal bool IsOpen
+        {
+            get { return !closed && (activePopups.Count > 0 || (activeCodexForm != null && !activeCodexForm.IsDisposed)); }
+        }
 
-        internal UuControlCenterSession(StreamControlCenterModel model, Action onClosed)
+        internal StreamControlCenterSession(StreamControlCenterModel model, Action onClosed)
         {
             this.model = model ?? new StreamControlCenterModel();
             this.onClosed = onClosed;
@@ -264,13 +268,40 @@ namespace DualRemote
         {
             CloseAll();
             closed = false;
-            List<CcMenuItem> rootItems = BuildRootMenuItems(model, this);
-            var root = new UuMenuPopupForm(this, 0, rootItems, false, model);
-            activePopups.Add(root);
 
             Screen scr = Screen.FromRectangle(anchorRect.IsEmpty ? new Rectangle(anchorScreenPoint, new Size(1, 1)) : anchorRect);
             if (scr == null) scr = Screen.PrimaryScreen;
             Rectangle wa = scr.Bounds;
+
+            if (Theme.CurrentMode == Theme.UiDesignMode.CodexInset)
+            {
+                var panel = new CodexStreamCommandForm(this, model);
+                activeCodexForm = panel;
+                int px = anchorScreenPoint.X;
+                int py = anchorScreenPoint.Y;
+                if (px + panel.Width > wa.Right - 8)
+                    px = Math.Max(wa.Left + 8, (anchorRect.IsEmpty ? wa.Right - 8 : anchorRect.Right) - panel.Width);
+                if (px < wa.Left + 8) px = wa.Left + 8;
+                if (py + panel.Height > wa.Bottom - 8)
+                {
+                    int aboveY = (anchorRect.IsEmpty ? anchorScreenPoint.Y : anchorRect.Top) - panel.Height - 6;
+                    py = aboveY >= wa.Top + 8 ? aboveY : Math.Max(wa.Top + 8, wa.Bottom - panel.Height - 8);
+                }
+                if (py < wa.Top + 8) py = wa.Top + 8;
+
+                panel.Location = new Point(px, py);
+                Application.AddMessageFilter(clickFilter);
+                if (ownerForm != null && !ownerForm.IsDisposed && ownerForm.IsHandleCreated)
+                    panel.Show(ownerForm);
+                else
+                    panel.Show();
+                panel.EnsureTopMost();
+                return;
+            }
+
+            List<CcMenuItem> rootItems = BuildRootMenuItems(model, this);
+            var root = new StreamMenuPopupForm(this, 0, rootItems, false, model);
+            activePopups.Add(root);
 
             int x = anchorScreenPoint.X;
             int y = anchorScreenPoint.Y;
@@ -299,20 +330,20 @@ namespace DualRemote
             CloseFromLevel(parentLevel + 1);
             if (item == null || (!item.IsVolumeSliderSubmenu && !item.IsBitrateSliderSubmenu && item.SubmenuBuilder == null)) return;
 
-            UuMenuPopupForm sub;
+            StreamMenuPopupForm sub;
             if (item.IsVolumeSliderSubmenu)
             {
-                sub = new UuMenuPopupForm(this, parentLevel + 1, null, true, false, model);
+                sub = new StreamMenuPopupForm(this, parentLevel + 1, null, true, false, model);
             }
             else if (item.IsBitrateSliderSubmenu)
             {
-                sub = new UuMenuPopupForm(this, parentLevel + 1, null, false, true, model);
+                sub = new StreamMenuPopupForm(this, parentLevel + 1, null, false, true, model);
             }
             else
             {
                 List<CcMenuItem> items = item.SubmenuBuilder();
                 if (items == null || items.Count == 0) return;
-                sub = new UuMenuPopupForm(this, parentLevel + 1, items, false, false, model);
+                sub = new StreamMenuPopupForm(this, parentLevel + 1, items, false, false, model);
             }
 
             Screen scr = Screen.FromRectangle(itemScreenRect);
@@ -347,7 +378,7 @@ namespace DualRemote
             {
                 if (activePopups[i].Level >= minLevel)
                 {
-                    UuMenuPopupForm f = activePopups[i];
+                    StreamMenuPopupForm f = activePopups[i];
                     activePopups.RemoveAt(i);
                     try { if (!f.IsDisposed) f.Close(); } catch { }
                     try { f.Dispose(); } catch { }
@@ -357,9 +388,11 @@ namespace DualRemote
 
         internal bool ContainsScreenPoint(Point screenPt)
         {
+            if (activeCodexForm != null && !activeCodexForm.IsDisposed && activeCodexForm.Visible && activeCodexForm.Bounds.Contains(screenPt))
+                return true;
             for (int i = 0; i < activePopups.Count; i++)
             {
-                UuMenuPopupForm f = activePopups[i];
+                StreamMenuPopupForm f = activePopups[i];
                 if (f != null && !f.IsDisposed && f.Visible && f.Bounds.Contains(screenPt))
                     return true;
             }
@@ -368,10 +401,17 @@ namespace DualRemote
 
         internal void CloseAll()
         {
-            if (closed && activePopups.Count == 0) return;
+            if (closed && activePopups.Count == 0 && activeCodexForm == null) return;
             closed = true;
             try { Application.RemoveMessageFilter(clickFilter); } catch { }
             CloseFromLevel(0);
+            if (activeCodexForm != null)
+            {
+                CodexStreamCommandForm cf = activeCodexForm;
+                activeCodexForm = null;
+                try { if (!cf.IsDisposed) cf.Close(); } catch { }
+                try { cf.Dispose(); } catch { }
+            }
             if (onClosed != null)
             {
                 try { onClosed(); } catch { }
@@ -383,7 +423,7 @@ namespace DualRemote
             CloseAll();
         }
 
-        internal static List<CcMenuItem> BuildRootMenuItems(StreamControlCenterModel m, UuControlCenterSession session)
+        internal static List<CcMenuItem> BuildRootMenuItems(StreamControlCenterModel m, StreamControlCenterSession session)
         {
             var list = new List<CcMenuItem>();
 
@@ -901,7 +941,7 @@ namespace DualRemote
             return items;
         }
 
-        private static List<CcMenuItem> BuildPeripheralSubmenu(StreamControlCenterModel m, UuControlCenterSession session)
+        private static List<CcMenuItem> BuildPeripheralSubmenu(StreamControlCenterModel m, StreamControlCenterSession session)
         {
             var items = new List<CcMenuItem>();
             items.Add(new CcMenuItem { IsHeader = true, Text = "键盘" });
@@ -1185,9 +1225,9 @@ namespace DualRemote
             private const int WmRButtonDown = 0x0204;
             private const int WmNcLButtonDown = 0x00A1;
             private const int WmKeyDown = 0x0100;
-            private readonly UuControlCenterSession session;
+            private readonly StreamControlCenterSession session;
 
-            internal OutsideClickFilter(UuControlCenterSession session)
+            internal OutsideClickFilter(StreamControlCenterSession session)
             {
                 this.session = session;
             }
@@ -1213,9 +1253,9 @@ namespace DualRemote
     }
 
     /// <summary>
-    /// 单个 UU 风格浅色圆角浮层菜单窗口（支持普通列表模式与「声音 → 音量滑块」模式）。
+    /// 单个串流控制中心浅色圆角浮层菜单窗口（支持普通列表模式与「声音 → 音量滑块」模式）。
     /// </summary>
-    internal sealed class UuMenuPopupForm : Form
+    internal sealed class StreamMenuPopupForm : Form
     {
         private const int WsExTopMost = 0x00000008;
         private const int WsExToolWindow = 0x00000080;
@@ -1237,7 +1277,7 @@ namespace DualRemote
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
-        private readonly UuControlCenterSession session;
+        private readonly StreamControlCenterSession session;
         internal readonly int Level;
         private readonly List<CcMenuItem> items;
         private readonly bool volumeSliderMode;
@@ -1271,12 +1311,12 @@ namespace DualRemote
         private int sliderDragOffset;
         private int lastNonZeroVolume = 80;
 
-        internal UuMenuPopupForm(UuControlCenterSession session, int level, List<CcMenuItem> items, bool volumeSliderMode, StreamControlCenterModel model)
+        internal StreamMenuPopupForm(StreamControlCenterSession session, int level, List<CcMenuItem> items, bool volumeSliderMode, StreamControlCenterModel model)
             : this(session, level, items, volumeSliderMode, false, model)
         {
         }
 
-        internal UuMenuPopupForm(UuControlCenterSession session, int level, List<CcMenuItem> items, bool volumeSliderMode, bool bitrateSliderMode, StreamControlCenterModel model)
+        internal StreamMenuPopupForm(StreamControlCenterSession session, int level, List<CcMenuItem> items, bool volumeSliderMode, bool bitrateSliderMode, StreamControlCenterModel model)
         {
             this.session = session;
             this.Level = level;
@@ -2114,6 +2154,853 @@ namespace DualRemote
                 (int)Math.Round(a.R + (b.R - a.R) * t),
                 (int)Math.Round(a.G + (b.G - a.G) * t),
                 (int)Math.Round(a.B + (b.B - a.B) * t));
+        }
+    }
+
+    /// <summary>
+    /// 方案一专属：单层扁平无级联 Codex 串流指挥面板（复刻 Codex Spotlight Command Popover，
+    /// 一屏直达画质档位、1-200M 无级码率滑块、30-144Hz 刷新率、100%-250% 系统 DPI 缩放、音量与快捷动作）。
+    /// </summary>
+    internal sealed class CodexStreamCommandForm : Form
+    {
+        private const int WsExTopMost = 0x00000008;
+        private const int WsExToolWindow = 0x00000080;
+        private const int WsExNoActivate = 0x08000000;
+        private const int CsDropShadow = 0x00020000;
+        private const int WmMouseActivate = 0x0021;
+        private const int MaNoActivate = 3;
+        private const uint SwpNoMove = 0x0002;
+        private const uint SwpNoSize = 0x0001;
+        private const uint SwpNoActivate = 0x0010;
+        private static readonly IntPtr HwndTopMost = new IntPtr(-1);
+        private const TextFormatFlags SingleText = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        private sealed class CommandHotspot
+        {
+            internal string Id;
+            internal Rectangle Rect;
+            internal string Label;
+            internal Theme.Glyph Glyph;
+            internal bool Active;
+            internal bool Danger;
+            internal bool CloseOnClick;
+            internal Action OnClick;
+        }
+
+        private static readonly int[] FpsValues = new[] { 30, 60, 90, 120, 144 };
+        private static readonly int[] ScaleBaseValues = new[] { 100, 125, 150, 175, 200 };
+        private static readonly int[] HighScaleCycle = new[] { 225, 250, 300 };
+        private static readonly ControlQualityTier[] TierValues = new[]
+        {
+            ControlQualityTier.Auto,
+            ControlQualityTier.StandardHd,
+            ControlQualityTier.UltraHd,
+            ControlQualityTier.Original
+        };
+        private static readonly string[] TierLabels = new[] { "自动", "高清", "超清", "原画" };
+
+        private readonly StreamControlCenterSession session;
+        private readonly StreamControlCenterModel model;
+        private readonly float dpiScale;
+        private readonly List<CommandHotspot> hotspots = new List<CommandHotspot>();
+        private readonly UiTransition entranceOpacity;
+        private readonly UiTransition bitratePos;
+        private readonly UiTransition volumePos;
+        private readonly UiTransition bitrateEmphasis;
+        private readonly UiTransition volumeEmphasis;
+
+        private Rectangle bitrateTrackRect;
+        private Rectangle volumeTrackRect;
+        private Rectangle volumeMuteRect;
+        private Rectangle bitrateReadoutRect;
+        private Rectangle volumeReadoutRect;
+        private Rectangle headerLogoRect;
+        private int headerTextLeft;
+        private int headerCloseX;
+        private int tierRowY;
+        private int bitrateRowY;
+        private int fpsRowY;
+        private int scaleRowY;
+        private Rectangle[] yDividers;
+
+        private int hoveredHotspotIndex = -1;
+        private bool hoveringBitrate;
+        private bool hoveringVolume;
+        private bool hoveringMute;
+        private int draggingWhich; // 0=none, 1=bitrate, 2=volume
+        private int pendingMbps;
+        private int lastNonZeroVol = 80;
+
+        internal CodexStreamCommandForm(StreamControlCenterSession session, StreamControlCenterModel model)
+            : this(session, model, ResolveScale())
+        {
+        }
+
+        internal CodexStreamCommandForm(StreamControlCenterSession session, StreamControlCenterModel model, float explicitScale)
+        {
+            this.session = session;
+            this.model = model ?? new StreamControlCenterModel();
+            this.dpiScale = Math.Max(1f, Math.Min(2.5f, explicitScale));
+
+            int initKbps = !this.model.AutoBitrate && this.model.BitrateKbps > 0
+                ? this.model.BitrateKbps
+                : (this.model.CustomBitrateKbps > 0 ? this.model.CustomBitrateKbps : 14000);
+            pendingMbps = Math.Max(1, Math.Min(200, (int)Math.Round(initKbps / 1000.0)));
+            if (this.model.VolumePercent > 0) lastNonZeroVol = this.model.VolumePercent;
+
+            entranceOpacity = new UiTransition(this, 1f, delegate
+            {
+                if (!IsDisposed) Opacity = Math.Max(0.1, Math.Min(1.0, entranceOpacity.Value));
+            });
+            bitratePos = new UiTransition(this, (pendingMbps - 1) / 199f);
+            volumePos = new UiTransition(this, EffectiveVolume / 100f);
+            bitrateEmphasis = new UiTransition(this);
+            volumeEmphasis = new UiTransition(this);
+
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            TopMost = true;
+            BackColor = Theme.Paper;
+            DoubleBuffered = true;
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+
+            BuildLayout();
+        }
+
+        private static float ResolveScale()
+        {
+            try
+            {
+                using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+                    return Math.Max(1f, Math.Min(2.5f, g.DpiX / 96f));
+            }
+            catch { return 1f; }
+        }
+
+        private int S(float px) { return Math.Max(1, (int)Math.Round(px * dpiScale)); }
+
+        private int EffectiveVolume { get { return model.AudioMuted ? 0 : Math.Max(0, Math.Min(100, model.VolumePercent)); } }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= WsExTopMost | WsExToolWindow | WsExNoActivate;
+                cp.ClassStyle |= CsDropShadow;
+                return cp;
+            }
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try
+            {
+                int pref = 2; // DWMWCP_ROUND
+                DwmSetWindowAttribute(Handle, 33, ref pref, sizeof(int));
+            }
+            catch { }
+            ApplyRoundedRegion();
+        }
+
+        protected override void OnShown(EventArgs e)
+        {
+            base.OnShown(e);
+            if (UiTransition.AreAnimationsEnabled() && Left > -2000 && Top > -2000)
+            {
+                Opacity = 0.85;
+                entranceOpacity.RestartFrom(0.85f, 1f, 95, UiEase.EaseOutQuint);
+            }
+            else
+            {
+                Opacity = 1.0;
+                entranceOpacity.SnapTo(1f);
+            }
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WmMouseActivate)
+            {
+                m.Result = new IntPtr(MaNoActivate);
+                return;
+            }
+            base.WndProc(ref m);
+        }
+
+        internal void EnsureTopMost()
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try { SetWindowPos(Handle, HwndTopMost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate); }
+            catch { }
+        }
+
+        private void ApplyRoundedRegion()
+        {
+            if (Width <= 4 || Height <= 4) return;
+            try
+            {
+                using (var path = Theme.Round(new Rectangle(0, 0, Width, Height), S(12)))
+                {
+                    Region old = Region;
+                    Region = new Region(path);
+                    if (old != null) old.Dispose();
+                }
+            }
+            catch { }
+        }
+
+        private void BuildLayout()
+        {
+            hotspots.Clear();
+            int w = S(396);
+            int padX = S(16);
+            int innerW = w - padX * 2;
+            var divList = new List<Rectangle>();
+
+            // Header
+            int y = S(12);
+            headerLogoRect = new Rectangle(padX, y + S(2), S(28), S(28));
+            headerTextLeft = headerLogoRect.Right + S(10);
+            int closeSize = S(26);
+            headerCloseX = w - padX - closeSize;
+            hotspots.Add(new CommandHotspot
+            {
+                Id = "hdr_close",
+                Rect = new Rectangle(headerCloseX, y + S(3), closeSize, closeSize),
+                Glyph = Theme.Glyph.Close,
+                CloseOnClick = true
+            });
+            int hevcW = S(58);
+            hotspots.Add(new CommandHotspot
+            {
+                Id = "hdr_codec",
+                Rect = new Rectangle(headerCloseX - S(6) - hevcW, y + S(3), hevcW, S(24)),
+                Label = model.TrueColor ? "H.265" : "H.264",
+                Active = model.TrueColor,
+                OnClick = delegate
+                {
+                    bool next = !model.TrueColor;
+                    model.TrueColor = next;
+                    if (model.OnSelectTrueColor != null) model.OnSelectTrueColor(next);
+                    BuildLayout();
+                    Invalidate();
+                }
+            });
+            y += S(38);
+            divList.Add(new Rectangle(padX, y, innerW, 1));
+            y += S(10);
+
+            // Row 1: Quality Tier Segmented Pills (自动 / 高清 / 超清 / 原画)
+            int labelColW = S(68);
+            int segLeft = padX + labelColW;
+            int segW = w - padX - segLeft;
+            int segGap = S(5);
+            tierRowY = y;
+            int tierW = (segW - segGap * 3) / 4;
+            for (int i = 0; i < 4; i++)
+            {
+                ControlQualityTier tier = TierValues[i];
+                bool sel = model.QualityTier == tier || (model.AutoBitrate && tier == ControlQualityTier.Auto);
+                hotspots.Add(new CommandHotspot
+                {
+                    Id = "tier_" + tier,
+                    Rect = new Rectangle(segLeft + i * (tierW + segGap), y, tierW, S(26)),
+                    Label = TierLabels[i],
+                    Active = sel,
+                    OnClick = delegate
+                    {
+                        int kbps = tier == ControlQualityTier.Auto
+                            ? 0
+                            : StreamControlCenterModel.ComputeTierBitrateKbps(tier, model.CurrentWidth, model.CurrentHeight, model.Fps);
+                        model.QualityTier = tier;
+                        model.AutoBitrate = tier == ControlQualityTier.Auto;
+                        if (kbps > 0)
+                        {
+                            model.BitrateKbps = kbps;
+                            pendingMbps = Math.Max(1, Math.Min(200, (int)Math.Round(kbps / 1000.0)));
+                            bitratePos.AnimateTo((pendingMbps - 1) / 199f, 140, UiEase.EaseOutQuint);
+                        }
+                        if (model.OnSelectQualityTier != null) model.OnSelectQualityTier(tier, kbps);
+                        BuildLayout();
+                        Invalidate();
+                    }
+                });
+            }
+            y += S(34);
+
+            // Row 2: Bitrate Slider (1 - 200 Mbps)
+            bitrateRowY = y;
+            bitrateReadoutRect = new Rectangle(w - padX - S(74), y, S(74), S(20));
+            bitrateTrackRect = new Rectangle(segLeft, y + S(9), segW - S(78), S(5));
+            y += S(30);
+
+            // Row 3: FPS Segmented Pills (30 / 60 / 90 / 120 / 144)
+            fpsRowY = y;
+            int fpsW = (segW - segGap * 4) / 5;
+            for (int i = 0; i < FpsValues.Length; i++)
+            {
+                int fpsVal = FpsValues[i];
+                hotspots.Add(new CommandHotspot
+                {
+                    Id = "fps_" + fpsVal,
+                    Rect = new Rectangle(segLeft + i * (fpsW + segGap), y, fpsW, S(25)),
+                    Label = fpsVal + "Hz",
+                    Active = model.Fps == fpsVal,
+                    OnClick = delegate
+                    {
+                        model.Fps = fpsVal;
+                        if (model.OnSelectFps != null) model.OnSelectFps(fpsVal);
+                        BuildLayout();
+                        Invalidate();
+                    }
+                });
+            }
+            y += S(33);
+
+            // Row 4: Remote Windows System DPI Scale (100% / 125% / 150% / 175% / 200% / 225%->300% cycle)
+            scaleRowY = y;
+            int scaleW = (segW - segGap * 5) / 6;
+            for (int i = 0; i < ScaleBaseValues.Length; i++)
+            {
+                int pct = ScaleBaseValues[i];
+                hotspots.Add(new CommandHotspot
+                {
+                    Id = "scale_" + pct,
+                    Rect = new Rectangle(segLeft + i * (scaleW + segGap), y, scaleW, S(25)),
+                    Label = pct + "%",
+                    Active = model.DisplayScalePercent == pct,
+                    OnClick = delegate
+                    {
+                        model.DisplayScalePercent = pct;
+                        if (model.OnSelectDisplayScale != null) model.OnSelectDisplayScale(pct);
+                        BuildLayout();
+                        Invalidate();
+                    }
+                });
+            }
+            bool highScaleActive = model.DisplayScalePercent > 200;
+            hotspots.Add(new CommandHotspot
+            {
+                Id = "scale_225plus",
+                Rect = new Rectangle(segLeft + 5 * (scaleW + segGap), y, Math.Max(scaleW, segW - 5 * (scaleW + segGap)), S(25)),
+                Label = highScaleActive ? (model.DisplayScalePercent + "%") : "225%+",
+                Active = highScaleActive,
+                OnClick = delegate
+                {
+                    int idx = Array.IndexOf(HighScaleCycle, model.DisplayScalePercent);
+                    int nextPct = HighScaleCycle[(idx + 1) % HighScaleCycle.Length];
+                    model.DisplayScalePercent = nextPct;
+                    if (model.OnSelectDisplayScale != null) model.OnSelectDisplayScale(nextPct);
+                    BuildLayout();
+                    Invalidate();
+                }
+            });
+            y += S(35);
+            divList.Add(new Rectangle(padX, y, innerW, 1));
+            y += S(10);
+
+            // Row 5: Remote Audio Volume Slider + Mute Button
+            volumeMuteRect = new Rectangle(padX, y, S(26), S(24));
+            volumeReadoutRect = new Rectangle(w - padX - S(46), y, S(46), S(24));
+            volumeTrackRect = new Rectangle(segLeft, y + S(10), segW - S(52), S(5));
+            y += S(34);
+            divList.Add(new Rectangle(padX, y, innerW, 1));
+            y += S(10);
+
+            // Row 6: Quick Control Matrix (4 columns x 3 rows = 12 one-click actions)
+            int actGap = S(6);
+            int actW = (innerW - actGap * 3) / 4;
+            int actH = S(30);
+
+            // Row 6a
+            AddActionSpot(padX + 0 * (actW + actGap), y, actW, actH, "act_privacy",
+                model.RemotePrivacyActive ? "防窥开启" : "物理防窥", Theme.Glyph.Privacy, model.RemotePrivacyActive, false, false,
+                delegate
+                {
+                    bool next = !model.RemotePrivacyActive;
+                    model.RemotePrivacyActive = next;
+                    if (model.OnSetRemotePrivacyNow != null) model.OnSetRemotePrivacyNow(next);
+                    BuildLayout();
+                    Invalidate();
+                });
+
+            AddActionSpot(padX + 1 * (actW + actGap), y, actW, actH, "act_super",
+                model.SuperDisplayActive ? "超级屏开" : "超级屏", Theme.Glyph.Desktop, model.SuperDisplayActive, false, false,
+                delegate
+                {
+                    if (model.OnToggleSuperDisplay != null) model.OnToggleSuperDisplay();
+                    model.SuperDisplayActive = !model.SuperDisplayActive;
+                    BuildLayout();
+                    Invalidate();
+                });
+
+            AddActionSpot(padX + 2 * (actW + actGap), y, actW, actH, "act_mouse",
+                model.MouseMode == ControlMouseMode.Locked ? "锁鼠锁定" : "自由鼠标", Theme.Glyph.Mouse, model.MouseMode == ControlMouseMode.Locked, false, false,
+                delegate
+                {
+                    ControlMouseMode next = model.MouseMode == ControlMouseMode.Locked ? ControlMouseMode.Free : ControlMouseMode.Locked;
+                    model.MouseMode = next;
+                    if (model.OnSelectMouseMode != null) model.OnSelectMouseMode(next);
+                    BuildLayout();
+                    Invalidate();
+                });
+
+            bool multiMon = model.RemoteMonitors != null && model.RemoteMonitors.Count > 1;
+            AddActionSpot(padX + 3 * (actW + actGap), y, actW, actH, "act_disp",
+                multiMon ? ("切屏 " + (model.SelectedMonitorIndex + 1) + "/" + model.RemoteMonitors.Count) : (model.ResolutionMode == ControlResolutionMode.FollowHost ? "原分辨率" : "匹配窗口"),
+                Theme.Glyph.SwitchDisplay, model.ResolutionMode == ControlResolutionMode.FollowHost, false, false,
+                delegate
+                {
+                    if (multiMon && model.OnSwitchNextDisplay != null)
+                    {
+                        model.OnSwitchNextDisplay();
+                    }
+                    else if (model.OnSelectResolution != null)
+                    {
+                        if (model.ResolutionMode == ControlResolutionMode.FollowHost)
+                            model.OnSelectResolution(model.LocalDisplayWidth > 0 ? model.LocalDisplayWidth : 1920,
+                                model.LocalDisplayHeight > 0 ? model.LocalDisplayHeight : 1080, ControlResolutionMode.FollowLocal);
+                        else
+                            model.OnSelectResolution(model.HostNativeWidth > 0 ? model.HostNativeWidth : 1920,
+                                model.HostNativeHeight > 0 ? model.HostNativeHeight : 1080, ControlResolutionMode.FollowHost);
+                    }
+                    BuildLayout();
+                    Invalidate();
+                });
+            y += actH + actGap;
+
+            // Row 6b
+            AddActionSpot(padX + 0 * (actW + actGap), y, actW, actH, "act_send",
+                "发送文件", Theme.Glyph.Send, false, false, true,
+                delegate { if (model.OnSendFilesToRemote != null) model.OnSendFilesToRemote(); });
+
+            AddActionSpot(padX + 1 * (actW + actGap), y, actW, actH, "act_pull",
+                "取回文件", Theme.Glyph.CloudDownload, false, false, true,
+                delegate { if (model.OnPullFilesFromRemote != null) model.OnPullFilesFromRemote(); });
+
+            AddActionSpot(padX + 2 * (actW + actGap), y, actW, actH, "act_shot",
+                "保存截屏", Theme.Glyph.Camera, false, false, true,
+                delegate { if (model.OnCaptureScreenshot != null) model.OnCaptureScreenshot(); });
+
+            AddActionSpot(padX + 3 * (actW + actGap), y, actW, actH, "act_full",
+                model.IsFullscreen ? "退出全屏" : "全屏显示", Theme.Glyph.Expand, model.IsFullscreen, false, true,
+                delegate { if (model.OnToggleFullscreen != null) model.OnToggleFullscreen(); });
+            y += actH + actGap;
+
+            // Row 6c
+            AddActionSpot(padX + 0 * (actW + actGap), y, actW, actH, "act_osd",
+                model.ShowNetworkStats ? "关闭监测" : "性能浮层", Theme.Glyph.Activity, model.ShowNetworkStats, false, false,
+                delegate
+                {
+                    bool next = !model.ShowNetworkStats;
+                    model.ShowNetworkStats = next;
+                    if (model.OnToggleNetworkStats != null) model.OnToggleNetworkStats(next);
+                    BuildLayout();
+                    Invalidate();
+                });
+
+            AddActionSpot(padX + 1 * (actW + actGap), y, actW, actH, "act_cad",
+                "Ctrl+Alt+Del", Theme.Glyph.Keyboard, false, false, true,
+                delegate { if (model.OnSendRemoteKeys != null) model.OnSendRemoteKeys(new[] { 0x11, 0x12, 0x2E }); });
+
+            AddActionSpot(padX + 2 * (actW + actGap), y, actW, actH, "act_mini",
+                model.MiniWindowMode ? "还原窗口" : "置顶小窗", Theme.Glyph.Window, model.MiniWindowMode, false, true,
+                delegate { if (model.OnToggleMiniWindow != null) model.OnToggleMiniWindow(); });
+
+            AddActionSpot(padX + 3 * (actW + actGap), y, actW, actH, "act_disclock",
+                "断开锁屏", Theme.Glyph.ScreenLock, model.LockHostOnDisconnect, false, false,
+                delegate
+                {
+                    bool next = !model.LockHostOnDisconnect;
+                    model.LockHostOnDisconnect = next;
+                    if (model.OnToggleLockHostOnDisconnect != null) model.OnToggleLockHostOnDisconnect(next);
+                    BuildLayout();
+                    Invalidate();
+                });
+            y += actH + S(10);
+            divList.Add(new Rectangle(padX, y, innerW, 1));
+            y += S(10);
+
+            // Footer: [主界面] [快捷键] ... [退出远控]
+            int btnH = S(30);
+            AddActionSpot(padX, y, S(86), btnH, "ftr_home", "主界面", Theme.Glyph.Layers, false, false, true,
+                delegate { if (model.OnRestoreMainWindow != null) model.OnRestoreMainWindow(); });
+            AddActionSpot(padX + S(92), y, S(82), btnH, "ftr_keys", "快捷键", Theme.Glyph.Help, false, false, true,
+                delegate { StreamControlCenterSession.ShowShortcutsHelpDialog(); });
+            AddActionSpot(w - padX - S(98), y, S(98), btnH, "ftr_exit", "退出远控", Theme.Glyph.Exit, false, true, true,
+                delegate { if (model.OnDisconnect != null) model.OnDisconnect(); });
+
+            y += btnH + S(12);
+            yDividers = divList.ToArray();
+            Size = new Size(w, y);
+            if (IsHandleCreated) ApplyRoundedRegion();
+        }
+
+        private void AddActionSpot(int x, int y, int w, int h, string id, string label, Theme.Glyph glyph,
+            bool active, bool danger, bool closeOnClick, Action onClick)
+        {
+            hotspots.Add(new CommandHotspot
+            {
+                Id = id,
+                Rect = new Rectangle(x, y, w, h),
+                Label = label,
+                Glyph = glyph,
+                Active = active,
+                Danger = danger,
+                CloseOnClick = closeOnClick,
+                OnClick = onClick
+            });
+        }
+
+        private int HitHotspot(Point pt)
+        {
+            for (int i = 0; i < hotspots.Count; i++)
+            {
+                if (hotspots[i].Rect.Contains(pt)) return i;
+            }
+            return -1;
+        }
+
+        private bool IsOverBitrate(Point pt) { return Rectangle.Inflate(bitrateTrackRect, S(10), S(11)).Contains(pt); }
+        private bool IsOverVolume(Point pt) { return Rectangle.Inflate(volumeTrackRect, S(10), S(11)).Contains(pt); }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            if (draggingWhich == 1)
+            {
+                UpdateBitrateFromX(e.X, false);
+                return;
+            }
+            if (draggingWhich == 2)
+            {
+                UpdateVolumeFromX(e.X, false);
+                return;
+            }
+
+            int hit = HitHotspot(e.Location);
+            bool bitHot = IsOverBitrate(e.Location);
+            bool volHot = IsOverVolume(e.Location);
+            bool muteHot = volumeMuteRect.Contains(e.Location);
+            if (hit != hoveredHotspotIndex || bitHot != hoveringBitrate || volHot != hoveringVolume || muteHot != hoveringMute)
+            {
+                hoveredHotspotIndex = hit;
+                hoveringBitrate = bitHot;
+                hoveringVolume = volHot;
+                hoveringMute = muteHot;
+                bitrateEmphasis.AnimateTo(bitHot ? 1f : 0f, 110, UiEase.EaseOutExpo);
+                volumeEmphasis.AnimateTo(volHot ? 1f : 0f, 110, UiEase.EaseOutExpo);
+                Invalidate();
+            }
+            Cursor = (hit >= 0 || bitHot || volHot || muteHot) ? Cursors.Hand : Cursors.Default;
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (draggingWhich != 0) return;
+            hoveredHotspotIndex = -1;
+            hoveringBitrate = false;
+            hoveringVolume = false;
+            hoveringMute = false;
+            bitrateEmphasis.AnimateTo(0f, 110, UiEase.EaseOutExpo);
+            volumeEmphasis.AnimateTo(0f, 110, UiEase.EaseOutExpo);
+            Invalidate();
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+
+            if (IsOverBitrate(e.Location))
+            {
+                draggingWhich = 1;
+                Capture = true;
+                bitrateEmphasis.AnimateTo(1f, 80, UiEase.EaseOutCubic);
+                UpdateBitrateFromX(e.X, true);
+                return;
+            }
+            if (IsOverVolume(e.Location))
+            {
+                draggingWhich = 2;
+                Capture = true;
+                volumeEmphasis.AnimateTo(1f, 80, UiEase.EaseOutCubic);
+                UpdateVolumeFromX(e.X, true);
+                return;
+            }
+            if (volumeMuteRect.Contains(e.Location))
+            {
+                int next = EffectiveVolume == 0 ? Math.Max(15, lastNonZeroVol) : 0;
+                ApplyVolume(next, true);
+                return;
+            }
+
+            int hit = HitHotspot(e.Location);
+            if (hit >= 0 && hit < hotspots.Count)
+            {
+                CommandHotspot hs = hotspots[hit];
+                Action act = hs.OnClick;
+                if (hs.CloseOnClick && session != null) session.CloseAll();
+                if (act != null)
+                {
+                    try { act(); } catch { }
+                }
+            }
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (draggingWhich == 0 || e.Button != MouseButtons.Left) return;
+            int ended = draggingWhich;
+            draggingWhich = 0;
+            Capture = false;
+            if (ended == 1) CommitCustomBitrate(pendingMbps, true);
+            else if (ended == 2) ApplyVolume(EffectiveVolume, true);
+            Invalidate();
+        }
+
+        protected override void OnMouseWheel(MouseEventArgs e)
+        {
+            base.OnMouseWheel(e);
+            if (IsOverBitrate(e.Location) || (hoveredHotspotIndex >= 0 && hotspots[hoveredHotspotIndex].Id.StartsWith("tier_")))
+            {
+                int next = Math.Max(1, Math.Min(200, pendingMbps + (e.Delta >= 0 ? 5 : -5)));
+                CommitCustomBitrate(next, true);
+            }
+            else if (IsOverVolume(e.Location) || volumeMuteRect.Contains(e.Location))
+            {
+                ApplyVolume(EffectiveVolume + (e.Delta >= 0 ? 5 : -5), true);
+            }
+        }
+
+        private void UpdateBitrateFromX(int x, bool animate)
+        {
+            float ratio = Math.Max(0f, Math.Min(1f, (float)(x - bitrateTrackRect.Left) / Math.Max(1, bitrateTrackRect.Width)));
+            pendingMbps = 1 + (int)Math.Round(ratio * 199f);
+            bitratePos.MoveTo((pendingMbps - 1) / 199f, animate ? 90 : 0);
+            Invalidate();
+        }
+
+        private void CommitCustomBitrate(int mbps, bool animate)
+        {
+            pendingMbps = Math.Max(1, Math.Min(200, mbps));
+            bitratePos.MoveTo((pendingMbps - 1) / 199f, animate ? 120 : 0);
+            int kbps = pendingMbps * 1000;
+            model.QualityTier = ControlQualityTier.Custom;
+            model.AutoBitrate = false;
+            model.BitrateKbps = kbps;
+            model.CustomBitrateKbps = kbps;
+            if (model.OnSelectQualityTier != null) model.OnSelectQualityTier(ControlQualityTier.Custom, kbps);
+            else if (model.OnSelectBitrate != null) model.OnSelectBitrate(kbps, false);
+            BuildLayout();
+            Invalidate();
+        }
+
+        private void UpdateVolumeFromX(int x, bool animate)
+        {
+            float ratio = Math.Max(0f, Math.Min(1f, (float)(x - volumeTrackRect.Left) / Math.Max(1, volumeTrackRect.Width)));
+            ApplyVolume((int)Math.Round(ratio * 100f), animate);
+        }
+
+        private void ApplyVolume(int percent, bool animate)
+        {
+            int p = Math.Max(0, Math.Min(100, percent));
+            bool muted = p == 0;
+            volumePos.MoveTo(p / 100f, animate ? 110 : 0);
+            model.VolumePercent = p;
+            model.AudioMuted = muted;
+            if (p > 0) lastNonZeroVol = p;
+            if (model.OnVolumeChanged != null) model.OnVolumeChanged(p, muted);
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            Graphics g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            g.Clear(Theme.Paper);
+            Theme.Surface(g, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), S(12), Theme.Paper, Theme.StrokeStrong, 1f);
+
+            // Dividers
+            if (yDividers != null)
+            {
+                using (var pen = new Pen(Theme.Divider, 1f))
+                {
+                    for (int i = 0; i < yDividers.Length; i++)
+                        g.DrawLine(pen, yDividers[i].Left, yDividers[i].Top, yDividers[i].Right, yDividers[i].Top);
+                }
+            }
+
+            // Header: cow-cat badge + host title + live stats
+            Theme.DrawBrandMark(g, headerLogoRect);
+            int maxTitleW = Math.Max(40, headerCloseX - headerTextLeft - S(70));
+            TextRenderer.DrawText(g, model.HostDisplayName ?? "远程桌面", Theme.GetFont(Theme.TextSize.LabelBold),
+                new Rectangle(headerTextLeft, S(10), maxTitleW, S(18)), Theme.Ink, Theme.Paper, SingleText | TextFormatFlags.EndEllipsis);
+
+            string fpsStat = model.MeasuredFps > 0.5
+                ? (model.MeasuredFps.ToString("F0", System.Globalization.CultureInfo.InvariantCulture) + "fps")
+                : (model.Fps + "Hz");
+            string subStat = (model.CurrentWidth > 0 ? (model.CurrentWidth + "x" + model.CurrentHeight) : "")
+                + " · " + fpsStat + (model.HostDisplayHz > 0 ? ("/" + model.HostDisplayHz + "Hz") : "");
+            TextRenderer.DrawText(g, subStat, Theme.GetFont(Theme.TextSize.Small),
+                new Rectangle(headerTextLeft, S(27), maxTitleW, S(15)), Theme.Muted, Theme.Paper, SingleText | TextFormatFlags.EndEllipsis);
+
+            // Row captions aligned cleanly from BuildLayout coordinates
+            int padX = S(16);
+            int capW = S(64);
+            Font labelFont = Theme.GetFont(Theme.TextSize.Label);
+            TextRenderer.DrawText(g, "画质", labelFont, new Rectangle(padX, tierRowY, capW, S(26)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "码率", labelFont, new Rectangle(padX, bitrateRowY, capW, S(20)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "帧率", labelFont, new Rectangle(padX, fpsRowY, capW, S(25)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "系统缩放", labelFont, new Rectangle(padX, scaleRowY, capW, S(25)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
+
+            // Bitrate Slider & Readout
+            PaintSlider(g, bitrateTrackRect, bitratePos.Value, bitrateEmphasis.Value, draggingWhich == 1);
+            string bpsText = model.AutoBitrate ? ("自动 " + Math.Max(1, (int)Math.Round(model.BitrateKbps / 1000.0)) + "M") : (pendingMbps + " Mbps");
+            TextRenderer.DrawText(g, bpsText, Theme.GetFont(Theme.TextSize.CodeBold), bitrateReadoutRect,
+                Theme.Ink, Theme.Paper, SingleText | TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+
+            // Volume Mute + Slider + Readout
+            bool muted = EffectiveVolume == 0;
+            Color muteBg = muted ? Theme.AccentLight : (hoveringMute ? Theme.NavHover : Theme.SurfaceSubtle);
+            Theme.Surface(g, volumeMuteRect, S(6), muteBg, Theme.Stroke, 1f);
+            int spDim = S(14);
+            Theme.DrawGlyph(g, muted ? Theme.Glyph.VolumeOff : Theme.Glyph.Volume,
+                new RectangleF(volumeMuteRect.X + (volumeMuteRect.Width - spDim) * 0.5f, volumeMuteRect.Y + (volumeMuteRect.Height - spDim) * 0.5f, spDim, spDim),
+                muted ? Theme.Alert : Theme.BodyInk);
+            PaintSlider(g, volumeTrackRect, volumePos.Value, volumeEmphasis.Value, draggingWhich == 2);
+            TextRenderer.DrawText(g, EffectiveVolume + "%", Theme.GetFont(Theme.TextSize.CodeBold), volumeReadoutRect,
+                Theme.Ink, Theme.Paper, SingleText | TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+
+            // All Hotspot Pills
+            Font chipRegular = Theme.GetFont(Theme.TextSize.Small);
+            Font chipBold = Theme.GetFont(Theme.TextSize.Caption);
+            for (int i = 0; i < hotspots.Count; i++)
+            {
+                CommandHotspot hs = hotspots[i];
+                bool hot = i == hoveredHotspotIndex;
+                Color bg = hs.Danger
+                    ? (hot ? Theme.Alert : Theme.AlertLight)
+                    : hs.Active
+                        ? (hot ? Theme.AccentHover : Theme.Accent)
+                        : (hot ? Theme.NavHover : Theme.SurfaceSubtle);
+                Color border = hs.Danger
+                    ? Theme.AlertBorder
+                    : hs.Active ? Theme.Accent : Theme.Stroke;
+                Color fg = hs.Danger
+                    ? (hot ? Theme.Paper : Theme.Alert)
+                    : hs.Active ? Theme.Paper : (hot ? Theme.Ink : Theme.BodyInk);
+
+                Theme.Surface(g, hs.Rect, S(7), bg, border, 1f);
+
+                if (hs.Glyph != Theme.Glyph.None && string.IsNullOrEmpty(hs.Label))
+                {
+                    float gSz = S(13);
+                    Theme.DrawGlyph(g, hs.Glyph,
+                        new RectangleF(hs.Rect.X + (hs.Rect.Width - gSz) * 0.5f, hs.Rect.Y + (hs.Rect.Height - gSz) * 0.5f, gSz, gSz), fg);
+                    continue;
+                }
+
+                if (hs.Glyph != Theme.Glyph.None)
+                {
+                    float gSz = S(13);
+                    float gap = S(4);
+                    Font drawF = hs.Active || hs.Danger ? chipBold : chipRegular;
+                    Size txtSz = TextRenderer.MeasureText(g, hs.Label, drawF, new Size(hs.Rect.Width, hs.Rect.Height), SingleText);
+                    float totalW = gSz + gap + txtSz.Width;
+                    float sx = Math.Max(hs.Rect.X + S(5), hs.Rect.X + (hs.Rect.Width - totalW) * 0.5f);
+                    Theme.DrawGlyph(g, hs.Glyph, new RectangleF(sx, hs.Rect.Y + (hs.Rect.Height - gSz) * 0.5f, gSz, gSz), fg);
+                    var txtBox = new Rectangle((int)Math.Round(sx + gSz + gap), hs.Rect.Y, Math.Max(8, hs.Rect.Right - (int)Math.Round(sx + gSz + gap) - S(4)), hs.Rect.Height);
+                    TextRenderer.DrawText(g, hs.Label, drawF, txtBox, fg, bg, SingleText | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                }
+                else
+                {
+                    Font drawF = hs.Active ? chipBold : chipRegular;
+                    TextRenderer.DrawText(g, hs.Label, drawF, hs.Rect, fg, bg, SingleText | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                }
+            }
+        }
+
+        private void PaintSlider(Graphics g, Rectangle track, float pos, float emphasis, bool dragging)
+        {
+            float clamped = Math.Max(0f, Math.Min(1f, pos));
+            Theme.Surface(g, track, track.Height * 0.5f, Theme.SwitchOffTrack, Color.Transparent);
+            int thumbX = track.Left + (int)Math.Round(track.Width * clamped);
+            int fillW = thumbX - track.Left;
+            if (fillW > 0)
+            {
+                var fillRect = new Rectangle(track.Left, track.Top, fillW, track.Height);
+                Theme.Surface(g, fillRect, track.Height * 0.5f, Theme.Accent, Color.Transparent);
+            }
+            float cy = track.Top + track.Height * 0.5f;
+            float r = (6.5f + emphasis * 0.8f) * dpiScale;
+            if (emphasis > 0.01f)
+            {
+                float halo = r + 2.4f * dpiScale;
+                using (var hb = new SolidBrush(Color.FromArgb((int)Math.Round(34f * emphasis), Theme.Accent)))
+                    g.FillEllipse(hb, thumbX - halo, cy - halo, halo * 2f, halo * 2f);
+            }
+            using (var fill = new SolidBrush(Theme.Paper))
+            using (var ring = new Pen(dragging ? Theme.AccentPressed : Theme.Accent, 1.7f * dpiScale))
+            {
+                var thumb = new RectangleF(thumbX - r, cy - r, r * 2f, r * 2f);
+                g.FillEllipse(fill, thumb);
+                g.DrawEllipse(ring, thumb);
+            }
+        }
+
+        internal bool ValidateLayoutAndHitTest(out string detail)
+        {
+            var client = new Rectangle(0, 0, Width, Height);
+            for (int i = 0; i < hotspots.Count; i++)
+            {
+                Rectangle r = hotspots[i].Rect;
+                if (r.Width <= 4 || r.Height <= 4 || !client.Contains(r))
+                {
+                    detail = "out-of-bounds: " + hotspots[i].Id + " " + r + " in " + Size;
+                    return false;
+                }
+                for (int j = i + 1; j < hotspots.Count; j++)
+                {
+                    if (r.IntersectsWith(hotspots[j].Rect))
+                    {
+                        detail = "overlap: " + hotspots[i].Id + " vs " + hotspots[j].Id;
+                        return false;
+                    }
+                }
+            }
+            detail = "spots=" + hotspots.Count + " size=" + Width + "x" + Height;
+            return hotspots.Count >= 26;
+        }
+
+        internal bool TriggerHotspotForTest(string id)
+        {
+            for (int i = 0; i < hotspots.Count; i++)
+            {
+                if (string.Equals(hotspots[i].Id, id, StringComparison.Ordinal))
+                {
+                    Action act = hotspots[i].OnClick;
+                    if (act != null) act();
+                    return true;
+                }
+            }
+            return false;
         }
     }
 }

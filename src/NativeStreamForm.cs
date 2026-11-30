@@ -23,8 +23,8 @@ namespace DualRemote
     }
 
     /// <summary>
-    /// BoBo Remote V5.1 原生一体化远程控制窗口（对齐 UU远程 交互体验）：
-    /// - 窗口模式配备浅色 UU 风格顶栏（静音按钮 +「控制中心」级联菜单按钮 + 醒目红色「退出远控」）；
+    /// BoBo Remote 原生一体化远程控制窗口：
+    /// - 窗口模式配备简约浅色顶栏（静音按钮 +「控制中心」级联菜单按钮 + 醒目红色「退出远控」）；
     /// - 全屏模式自动交由可移动四边贴边隐藏方形悬浮球（StreamToolbarOverlay）承载同一套「控制中心」；
     /// - 锁鼠游戏模式下随时轻按 Ctrl+Alt 即可瞬间释放鼠标并唤出浮窗，支持 Ctrl+Alt+F/U/G/M/→ 等全套快捷键；
     /// - 宽敞 DPI 自适应连接中提醒卡片（含 BoBo 徽标、丝滑进度条、快捷键提示区与取消按钮）+ 顶部状态轻提示条；
@@ -54,7 +54,7 @@ namespace DualRemote
         private bool freeMouseMode;
         private bool hudVisible;
 
-        // Extended UU Control Center live session state
+        // Stream Control Center live session state
         private int hostNativeWidth;
         private int hostNativeHeight;
         private int hostDisplayHz;
@@ -108,7 +108,7 @@ namespace DualRemote
         private readonly ConnectingOverlayCard statusOverlay;
         private readonly NativeHudOverlay hudOverlay;
         private readonly StreamHintToast hintToast;
-        private UuControlCenterSession topBarMenuSession;
+        private StreamControlCenterSession topBarMenuSession;
 
         private readonly object procGate = new object();
         private BoBoStreamClient streamClient;
@@ -951,7 +951,7 @@ namespace DualRemote
             }
             Engines.ReleaseCursorClip();
             StreamControlCenterModel model = BuildControlCenterModel();
-            topBarMenuSession = new UuControlCenterSession(model, delegate
+            topBarMenuSession = new StreamControlCenterSession(model, delegate
             {
                 SafeUiInvoke(delegate
                 {
@@ -969,7 +969,7 @@ namespace DualRemote
         {
             if (topBarMenuSession != null)
             {
-                UuControlCenterSession s = topBarMenuSession;
+                StreamControlCenterSession s = topBarMenuSession;
                 topBarMenuSession = null;
                 s.CloseAll();
             }
@@ -2790,6 +2790,28 @@ namespace DualRemote
             if (hudOverlay == null || hudOverlay.IsDisposed || IsDisposed) return;
             Point pt = videoHost.PointToScreen(new Point(14, 14));
             hudOverlay.Location = pt;
+        }
+
+        internal void SyncThemeMode()
+        {
+            SafeUiInvoke(delegate
+            {
+                if (IsDisposed) return;
+                BackColor = Theme.VideoBackdrop;
+                if (videoHost != null && !videoHost.IsDisposed) videoHost.BackColor = Theme.VideoBackdrop;
+                if (nativeTopBar != null && !nativeTopBar.IsDisposed)
+                {
+                    nativeTopBar.BackColor = Theme.ChromeBg;
+                    nativeTopBar.Invalidate(true);
+                }
+                if (topBarTitleLabel != null && !topBarTitleLabel.IsDisposed) topBarTitleLabel.ForeColor = Theme.Ink;
+                if (mobileNavBar != null && !mobileNavBar.IsDisposed)
+                {
+                    mobileNavBar.BackColor = Theme.ChromeBg;
+                    mobileNavBar.Invalidate(true);
+                }
+                if (statusOverlay != null && !statusOverlay.IsDisposed) statusOverlay.Invalidate();
+            });
         }
 
         private void RefreshTopBarVisuals()

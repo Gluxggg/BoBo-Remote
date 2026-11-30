@@ -486,7 +486,7 @@ static LRESULT CALLBACK ViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
                 st->ctrlAltSoloActive = false;
             }
 
-            // Built-in emergency & UU-aligned local shortcuts (always intercepted even in locked mouse / view-only mode)
+            // Built-in emergency & local session shortcuts (always intercepted even in locked mouse / view-only mode)
             if (ctrl && alt && shift && vk == 'Q') {
                 ApplyMouseMode(st, true);
                 if (st->bridge) st->bridge->ReleaseAllModifiers();

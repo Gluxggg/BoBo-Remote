@@ -24,4 +24,4 @@ BoBo Remote 的项目源码、安装器、构建脚本和文档以 [MIT](LICENSE
 
 旧版二进制再分发适用各自的许可证及对应源码要求，Foundation Sunshine 的随附驱动和专有组件适用其上游清单。各版本的下载地址、字节数、SHA-256 和源码获取方式见历史记录。 [第三方组件记录](THIRD-PARTY.md)
 
-RustDesk、Moonlight、Moonlight V+、Foundation Sunshine 和网易 UU 远程的名称与商标归各自所有者。
+RustDesk、Moonlight、Moonlight V+ 和 Foundation Sunshine 的名称与商标归各自所有者。

@@ -11,65 +11,253 @@ namespace DualRemote
 {
     internal static class RemoteTheme
     {
-        internal static readonly Color ChromeBg = Color.FromArgb(243, 245, 248);
-        internal static readonly Color Rail = ChromeBg;
-        internal static readonly Color Workspace = Color.FromArgb(248, 249, 252);
-        internal static readonly Color Paper = Color.FromArgb(255, 255, 255);
-        internal static readonly Color SurfaceSubtle = Color.FromArgb(242, 244, 248);
-        internal static readonly Color NavHover = Color.FromArgb(232, 236, 243);
-        internal static readonly Color NavActive = Color.FromArgb(226, 236, 253);
+        internal enum UiDesignMode
+        {
+            CodexInset = 0,
+            ClassicCard = 1
+        }
 
-        internal static readonly Color Ink = Color.FromArgb(17, 24, 39);
-        internal static readonly Color BodyInk = Color.FromArgb(55, 65, 81);
-        internal static readonly Color CaptionInk = Color.FromArgb(71, 85, 105);
-        internal static readonly Color Muted = Color.FromArgb(100, 116, 139);
-        internal static readonly Color Placeholder = Color.FromArgb(148, 163, 184);
+        internal static UiDesignMode CurrentMode { get; private set; }
+        internal static event EventHandler ModeChanged;
 
-        internal static readonly Color Stroke = Color.FromArgb(231, 235, 242);
-        internal static readonly Color StrokeStrong = Color.FromArgb(203, 213, 225);
-        internal static readonly Color Divider = Color.FromArgb(236, 239, 244);
-        internal static readonly Color WindowBorder = StrokeStrong;
+        private static Color _chromeBg;
+        private static Color _workspace;
+        private static Color _paper;
+        private static Color _surfaceSubtle;
+        private static Color _navHover;
+        private static Color _navActive;
 
-        internal static readonly Color Accent = Color.FromArgb(37, 99, 235);
-        internal static readonly Color AccentHover = Color.FromArgb(29, 78, 216);
-        internal static readonly Color AccentPressed = Color.FromArgb(30, 64, 175);
-        internal static readonly Color AccentLight = Color.FromArgb(239, 246, 255);
-        internal static readonly Color AccentBorder = Color.FromArgb(191, 219, 254);
-        internal static readonly Color AccentSky = Color.FromArgb(134, 159, 198);
+        private static Color _ink;
+        private static Color _bodyInk;
+        private static Color _captionInk;
+        private static Color _muted;
+        private static Color _placeholder;
 
-        internal static readonly Color DisabledBg = Color.FromArgb(230, 233, 239);
-        internal static readonly Color DisabledText = Muted;
+        private static Color _stroke;
+        private static Color _strokeStrong;
+        private static Color _divider;
 
-        internal static readonly Color Success = Color.FromArgb(4, 120, 87);
-        internal static readonly Color SuccessDot = Color.FromArgb(16, 185, 129);
-        internal static readonly Color SuccessLight = Color.FromArgb(236, 253, 245);
-        internal static readonly Color SuccessBorder = Color.FromArgb(167, 243, 208);
-        internal static readonly Color Warning = Color.FromArgb(180, 83, 9);
-        internal static readonly Color WarningDot = Color.FromArgb(245, 158, 11);
-        internal static readonly Color WarningLight = Color.FromArgb(255, 251, 235);
-        internal static readonly Color WarningBorder = Color.FromArgb(253, 230, 138);
-        internal static readonly Color Alert = Color.FromArgb(185, 28, 28);
-        internal static readonly Color AlertDot = Color.FromArgb(239, 68, 68);
-        internal static readonly Color AlertLight = Color.FromArgb(254, 242, 242);
-        internal static readonly Color AlertBorder = Color.FromArgb(254, 202, 202);
-        internal static readonly Color SwitchOffTrack = Color.FromArgb(220, 227, 237);
-        internal static readonly Color SwitchOffHover = Color.FromArgb(203, 213, 225);
-        internal static readonly Color VideoBackdrop = Color.FromArgb(19, 24, 34);
-        internal static readonly Color OverlaySurface = Color.FromArgb(35, 44, 59);
-        internal static readonly Color OverlayInk = Color.FromArgb(242, 245, 250);
-        internal static readonly Color OverlayMuted = Color.FromArgb(189, 201, 222);
+        private static Color _accent;
+        private static Color _accentHover;
+        private static Color _accentPressed;
+        private static Color _accentLight;
+        private static Color _accentBorder;
+        private static Color _accentSky;
 
-        private static readonly Font BodyFont = new Font("Microsoft YaHei UI", 9.75f, FontStyle.Regular);
+        private static Color _disabledBg;
+        private static Color _disabledText;
+
+        private static Color _success;
+        private static Color _successDot;
+        private static Color _successLight;
+        private static Color _successBorder;
+        private static Color _warning;
+        private static Color _warningDot;
+        private static Color _warningLight;
+        private static Color _warningBorder;
+        private static Color _alert;
+        private static Color _alertDot;
+        private static Color _alertLight;
+        private static Color _alertBorder;
+        private static Color _switchOffTrack;
+        private static Color _switchOffHover;
+        private static Color _videoBackdrop;
+        private static Color _overlaySurface;
+        private static Color _overlayInk;
+        private static Color _overlayMuted;
+
+        internal static Color ChromeBg { get { return _chromeBg; } }
+        internal static Color Rail { get { return _chromeBg; } }
+        internal static Color Workspace { get { return _workspace; } }
+        internal static Color Paper { get { return _paper; } }
+        internal static Color SurfaceSubtle { get { return _surfaceSubtle; } }
+        internal static Color NavHover { get { return _navHover; } }
+        internal static Color NavActive { get { return _navActive; } }
+
+        internal static Color Ink { get { return _ink; } }
+        internal static Color BodyInk { get { return _bodyInk; } }
+        internal static Color CaptionInk { get { return _captionInk; } }
+        internal static Color Muted { get { return _muted; } }
+        internal static Color Placeholder { get { return _placeholder; } }
+
+        internal static Color Stroke { get { return _stroke; } }
+        internal static Color StrokeStrong { get { return _strokeStrong; } }
+        internal static Color Divider { get { return _divider; } }
+        internal static Color WindowBorder { get { return _strokeStrong; } }
+
+        internal static Color Accent { get { return _accent; } }
+        internal static Color AccentHover { get { return _accentHover; } }
+        internal static Color AccentPressed { get { return _accentPressed; } }
+        internal static Color AccentLight { get { return _accentLight; } }
+        internal static Color AccentBorder { get { return _accentBorder; } }
+        internal static Color AccentSky { get { return _accentSky; } }
+
+        internal static Color DisabledBg { get { return _disabledBg; } }
+        internal static Color DisabledText { get { return _disabledText; } }
+
+        internal static Color Success { get { return _success; } }
+        internal static Color SuccessDot { get { return _successDot; } }
+        internal static Color SuccessLight { get { return _successLight; } }
+        internal static Color SuccessBorder { get { return _successBorder; } }
+        internal static Color Warning { get { return _warning; } }
+        internal static Color WarningDot { get { return _warningDot; } }
+        internal static Color WarningLight { get { return _warningLight; } }
+        internal static Color WarningBorder { get { return _warningBorder; } }
+        internal static Color Alert { get { return _alert; } }
+        internal static Color AlertDot { get { return _alertDot; } }
+        internal static Color AlertLight { get { return _alertLight; } }
+        internal static Color AlertBorder { get { return _alertBorder; } }
+        internal static Color SwitchOffTrack { get { return _switchOffTrack; } }
+        internal static Color SwitchOffHover { get { return _switchOffHover; } }
+        internal static Color VideoBackdrop { get { return _videoBackdrop; } }
+        internal static Color OverlaySurface { get { return _overlaySurface; } }
+        internal static Color OverlayInk { get { return _overlayInk; } }
+        internal static Color OverlayMuted { get { return _overlayMuted; } }
+
+        private static readonly string MonoFamilyName = ResolveMonoFamily();
+        private static readonly Font BodyFont = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Regular);
         private static readonly Font SmallFont = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Regular);
         private static readonly Font CaptionFont = new Font("Microsoft YaHei UI", 9.0f, FontStyle.Bold);
-        private static readonly Font LabelFont = new Font("Microsoft YaHei UI", 9.75f, FontStyle.Regular);
-        private static readonly Font LabelBoldFont = new Font("Microsoft YaHei UI", 9.75f, FontStyle.Bold);
+        private static readonly Font LabelFont = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Regular);
+        private static readonly Font LabelBoldFont = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
         private static readonly Font SectionFont = new Font("Microsoft YaHei UI", 11.0f, FontStyle.Bold);
         private static readonly Font TitleFont = new Font("Microsoft YaHei UI", 16.25f, FontStyle.Bold);
-        private static readonly Font CodeFont = new Font("Segoe UI", 9.5f, FontStyle.Regular);
-        private static readonly Font BigCodeFont = new Font("Segoe UI", 17.0f, FontStyle.Bold);
+        private static readonly Font CodeFont = new Font(MonoFamilyName, 9.5f, FontStyle.Regular);
+        private static readonly Font CodeBoldFont = new Font(MonoFamilyName, 9.75f, FontStyle.Bold);
+        private static readonly Font BigCodeFont = new Font(MonoFamilyName, 16.5f, FontStyle.Bold);
 
-        internal enum TextSize { Small, Caption, Body, Label, LabelBold, Section, Title, Code, BigCode }
+        static RemoteTheme()
+        {
+            ApplyMode(UiDesignMode.CodexInset);
+        }
+
+        internal static void ApplyMode(UiDesignMode mode)
+        {
+            CurrentMode = mode;
+            if (mode == UiDesignMode.CodexInset)
+            {
+                _chromeBg = Color.FromArgb(245, 245, 243);
+                _workspace = Color.FromArgb(255, 255, 255);
+                _paper = Color.FromArgb(255, 255, 255);
+                _surfaceSubtle = Color.FromArgb(248, 248, 246);
+                _navHover = Color.FromArgb(236, 236, 231);
+                _navActive = Color.FromArgb(229, 229, 223);
+
+                _ink = Color.FromArgb(20, 20, 19);
+                _bodyInk = Color.FromArgb(58, 58, 55);
+                _captionInk = Color.FromArgb(108, 108, 103);
+                _muted = Color.FromArgb(120, 120, 114);
+                _placeholder = Color.FromArgb(163, 163, 157);
+
+                _stroke = Color.FromArgb(229, 229, 224);
+                _strokeStrong = Color.FromArgb(212, 212, 206);
+                _divider = Color.FromArgb(238, 238, 234);
+
+                _accent = Color.FromArgb(24, 24, 23);
+                _accentHover = Color.FromArgb(44, 44, 42);
+                _accentPressed = Color.FromArgb(10, 10, 9);
+                _accentLight = Color.FromArgb(242, 242, 238);
+                _accentBorder = Color.FromArgb(206, 206, 200);
+                _accentSky = Color.FromArgb(148, 148, 142);
+
+                _disabledBg = Color.FromArgb(235, 235, 230);
+                _disabledText = Color.FromArgb(148, 148, 142);
+
+                _success = Color.FromArgb(21, 128, 61);
+                _successDot = Color.FromArgb(22, 163, 74);
+                _successLight = Color.FromArgb(240, 253, 244);
+                _successBorder = Color.FromArgb(187, 247, 208);
+                _warning = Color.FromArgb(180, 83, 9);
+                _warningDot = Color.FromArgb(217, 119, 6);
+                _warningLight = Color.FromArgb(255, 251, 235);
+                _warningBorder = Color.FromArgb(253, 230, 138);
+                _alert = Color.FromArgb(185, 28, 28);
+                _alertDot = Color.FromArgb(220, 38, 38);
+                _alertLight = Color.FromArgb(254, 242, 242);
+                _alertBorder = Color.FromArgb(254, 202, 202);
+                _switchOffTrack = Color.FromArgb(220, 220, 214);
+                _switchOffHover = Color.FromArgb(202, 202, 196);
+                _videoBackdrop = Color.FromArgb(18, 18, 17);
+                _overlaySurface = Color.FromArgb(34, 34, 32);
+                _overlayInk = Color.FromArgb(245, 245, 243);
+                _overlayMuted = Color.FromArgb(184, 184, 178);
+            }
+            else
+            {
+                _chromeBg = Color.FromArgb(243, 245, 248);
+                _workspace = Color.FromArgb(248, 249, 252);
+                _paper = Color.FromArgb(255, 255, 255);
+                _surfaceSubtle = Color.FromArgb(242, 244, 248);
+                _navHover = Color.FromArgb(232, 236, 243);
+                _navActive = Color.FromArgb(226, 236, 253);
+
+                _ink = Color.FromArgb(17, 24, 39);
+                _bodyInk = Color.FromArgb(55, 65, 81);
+                _captionInk = Color.FromArgb(71, 85, 105);
+                _muted = Color.FromArgb(100, 116, 139);
+                _placeholder = Color.FromArgb(148, 163, 184);
+
+                _stroke = Color.FromArgb(231, 235, 242);
+                _strokeStrong = Color.FromArgb(203, 213, 225);
+                _divider = Color.FromArgb(236, 239, 244);
+
+                _accent = Color.FromArgb(37, 99, 235);
+                _accentHover = Color.FromArgb(29, 78, 216);
+                _accentPressed = Color.FromArgb(30, 64, 175);
+                _accentLight = Color.FromArgb(239, 246, 255);
+                _accentBorder = Color.FromArgb(191, 219, 254);
+                _accentSky = Color.FromArgb(134, 159, 198);
+
+                _disabledBg = Color.FromArgb(230, 233, 239);
+                _disabledText = _muted;
+
+                _success = Color.FromArgb(4, 120, 87);
+                _successDot = Color.FromArgb(16, 185, 129);
+                _successLight = Color.FromArgb(236, 253, 245);
+                _successBorder = Color.FromArgb(167, 243, 208);
+                _warning = Color.FromArgb(180, 83, 9);
+                _warningDot = Color.FromArgb(245, 158, 11);
+                _warningLight = Color.FromArgb(255, 251, 235);
+                _warningBorder = Color.FromArgb(253, 230, 138);
+                _alert = Color.FromArgb(185, 28, 28);
+                _alertDot = Color.FromArgb(239, 68, 68);
+                _alertLight = Color.FromArgb(254, 242, 242);
+                _alertBorder = Color.FromArgb(254, 202, 202);
+                _switchOffTrack = Color.FromArgb(220, 227, 237);
+                _switchOffHover = Color.FromArgb(203, 213, 225);
+                _videoBackdrop = Color.FromArgb(19, 24, 34);
+                _overlaySurface = Color.FromArgb(35, 44, 59);
+                _overlayInk = Color.FromArgb(242, 245, 250);
+                _overlayMuted = Color.FromArgb(189, 201, 222);
+            }
+            EventHandler handler = ModeChanged;
+            if (handler != null) handler(null, EventArgs.Empty);
+        }
+
+        private static string ResolveMonoFamily()
+        {
+            try
+            {
+                using (var fc = new InstalledFontCollection())
+                {
+                    bool hasConsolas = false;
+                    FontFamily[] fams = fc.Families;
+                    for (int i = 0; i < fams.Length; i++)
+                    {
+                        string name = fams[i].Name;
+                        if (string.Equals(name, "Cascadia Mono", StringComparison.OrdinalIgnoreCase))
+                            return "Cascadia Mono";
+                        if (string.Equals(name, "Consolas", StringComparison.OrdinalIgnoreCase))
+                            hasConsolas = true;
+                    }
+                    if (hasConsolas) return "Consolas";
+                }
+            }
+            catch { }
+            return "Segoe UI";
+        }
+
+        internal enum TextSize { Small, Caption, Body, Label, LabelBold, Section, Title, Code, CodeBold, BigCode }
 
         internal enum ButtonStyle
         {
@@ -171,7 +359,8 @@ namespace DualRemote
             Clipboard,
             Exit,
             Search,
-            WarningMark
+            WarningMark,
+            LayoutSwitch
         }
 
         internal enum PillTone { Neutral, Success, Warning, Alert, Info }
@@ -292,6 +481,7 @@ namespace DualRemote
                 case TextSize.Section: return SectionFont;
                 case TextSize.Title: return TitleFont;
                 case TextSize.Code: return CodeFont;
+                case TextSize.CodeBold: return CodeBoldFont;
                 case TextSize.BigCode: return BigCodeFont;
                 default: return BodyFont;
             }
@@ -309,6 +499,8 @@ namespace DualRemote
             private TextSize titleSize;
             private Color titleColor;
             private Color subtitleColor;
+            private readonly bool titleFollowsInk;
+            private readonly bool subtitleFollowsMuted;
             private Color? surfaceOverride;
 
             internal TwoLineText(string title, string subtitle, TextSize titleFontKind = TextSize.Label,
@@ -317,6 +509,8 @@ namespace DualRemote
                 this.titleText = title ?? "";
                 this.subtitleText = subtitle ?? "";
                 this.titleSize = titleFontKind;
+                this.titleFollowsInk = !customTitleColor.HasValue || customTitleColor.Value == Ink;
+                this.subtitleFollowsMuted = !customSubtitleColor.HasValue || customSubtitleColor.Value == Muted;
                 this.titleColor = customTitleColor.HasValue ? customTitleColor.Value : Ink;
                 this.subtitleColor = customSubtitleColor.HasValue ? customSubtitleColor.Value : Muted;
                 Dock = DockStyle.Fill;
@@ -358,6 +552,8 @@ namespace DualRemote
                 g.Clear(bg);
                 g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
+                Color effectiveTitleCol = titleFollowsInk ? Ink : titleColor;
+                Color effectiveSubCol = subtitleFollowsMuted ? Muted : subtitleColor;
                 float scale = Math.Max(1f, g.DpiX / 96f);
                 Font fTitle = GetFont(titleSize);
                 Font fSub = SmallFont;
@@ -373,7 +569,7 @@ namespace DualRemote
                 {
                     int h1 = szTitle.Height + (int)Math.Ceiling(4f * scale);
                     var r1 = new Rectangle(0, (Height - h1) / 2, availW, h1);
-                    TextRenderer.DrawText(g, titleText, fTitle, r1, titleColor, bg, drawFlags);
+                    TextRenderer.DrawText(g, titleText, fTitle, r1, effectiveTitleCol, bg, drawFlags);
                     return;
                 }
 
@@ -386,13 +582,13 @@ namespace DualRemote
 
                 var rectTitle = new Rectangle(0, startY, availW, row1H);
                 var rectSub = new Rectangle(0, startY + row1H + gap, availW, row2H);
-                TextRenderer.DrawText(g, titleText, fTitle, rectTitle, titleColor, bg, drawFlags);
-                TextRenderer.DrawText(g, subtitleText, fSub, rectSub, subtitleColor, bg, drawFlags);
+                TextRenderer.DrawText(g, titleText, fTitle, rectTitle, effectiveTitleCol, bg, drawFlags);
+                TextRenderer.DrawText(g, subtitleText, fSub, rectSub, effectiveSubCol, bg, drawFlags);
             }
         }
 
         /// <summary>
-        /// 设备名称 + UU 风格状态微标签（支持在线呼吸绿点、本机/局域网与离线胶囊，传入真实填充底色消除 ClearType 彩边）。
+        /// 设备名称 + 状态微标签（支持在线呼吸绿点、本机/局域网与离线胶囊，传入真实填充底色消除 ClearType 彩边）。
         /// </summary>
         internal sealed class SelfDeviceTitle : Control
         {
@@ -472,7 +668,7 @@ namespace DualRemote
                 g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
                 float scale = Math.Max(1f, g.DpiX / 96f);
-                Font nameFont = LabelFont;
+                Font nameFont = LabelBoldFont;
                 TextFormatFlags measureFlags = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
 
                 bool hasPill1 = !string.IsNullOrEmpty(pillText);
@@ -591,6 +787,9 @@ namespace DualRemote
             var action = button as ActionButton;
             if (action == null) return;
             action.CustomGlyphColor = tint;
+            action.GlyphTracksAccent = tint == Accent;
+            action.GlyphTracksBodyInk = tint == BodyInk;
+            action.GlyphTracksMuted = tint == Muted;
             action.Invalidate();
         }
 
@@ -608,6 +807,7 @@ namespace DualRemote
             if (action == null) return;
             action.ShowIndicatorDot = show;
             action.IndicatorDotColor = color;
+            action.IndicatorDotTracksAccent = color == Accent;
             action.Invalidate();
         }
 
@@ -618,7 +818,9 @@ namespace DualRemote
             action.LeadingDotVisible = hasDevice;
             action.LeadingDotColor = online ? SuccessDot : StrokeStrong;
             action.FilledTileColor = hasDevice ? (online ? Accent : Placeholder) : Color.Empty;
+            action.TileTracksAccent = hasDevice && online;
             action.CustomGlyphColor = hasDevice ? Paper : Muted;
+            action.GlyphTracksMuted = !hasDevice;
             action.ShowIndicatorDot = false;
             action.Invalidate();
         }
@@ -1353,7 +1555,7 @@ namespace DualRemote
             return cachedBrandLogo;
         }
 
-        /// <summary>绘制 BoBo远程 专属圆形徽章 Logo（优先加载内嵌高分 BoBo-Remote 资源，高 DPI 抗锯齿缩放）。</summary>
+        /// <summary>绘制 BoBo远程 专属奶牛猫徽章 Logo（优先加载内嵌高分资源，TileFlipXY 抗锯齿消除透明缩放杂边）。</summary>
         internal static void DrawBrandMark(Graphics g, RectangleF area)
         {
             if (area.Width < 2f || area.Height < 2f) return;
@@ -1366,13 +1568,18 @@ namespace DualRemote
             Bitmap logo = GetBrandLogoBitmap();
             if (logo != null)
             {
-                g.DrawImage(logo, area);
+                using (var attrib = new System.Drawing.Imaging.ImageAttributes())
+                {
+                    attrib.SetWrapMode(WrapMode.TileFlipXY);
+                    Rectangle destRect = Rectangle.Round(area);
+                    g.DrawImage(logo, destRect, 0, 0, logo.Width, logo.Height, GraphicsUnit.Pixel, attrib);
+                }
                 g.Restore(state);
                 return;
             }
 
             // Fallback crisp circular monogram if compiled without embedded logo resource
-            Surface(g, area, area.Width * 0.5f, Paper, StrokeStrong, 1f);
+            Surface(g, area, area.Width * 0.24f, Paper, StrokeStrong, 1f);
             using (var pen = new Pen(Ink, Math.Max(1.4f, area.Width * 0.08f)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
             {
                 float r = area.Width * 0.24f;
@@ -1574,17 +1781,34 @@ namespace DualRemote
             return fallback;
         }
 
-        /// <summary>UU 风格纯白圆角工作区容器（左上角柔和切角接入 #F3F5F8 窗口骨架）。</summary>
+        /// <summary>纯白圆角工作区容器（支持 Codex 极简四面圆角内嵌画布 与 经典模式左上切角工作区）。</summary>
         internal sealed class WorkspaceFrame : Panel
         {
             internal WorkspaceFrame()
             {
                 Dock = DockStyle.Fill;
                 Margin = Padding.Empty;
-                Padding = new Padding(1, 1, 0, 0);
                 BackColor = Workspace;
                 DoubleBuffered = true;
                 ResizeRedraw = true;
+                SyncModeMetrics();
+            }
+
+            internal void SyncModeMetrics()
+            {
+                if (CurrentMode == UiDesignMode.CodexInset)
+                {
+                    float scale = GetDpiScale(this);
+                    int outer = Math.Max(6, (int)Math.Round(8f * scale));
+                    Padding = new Padding(4, 4, outer + 4, outer + 4);
+                }
+                else
+                {
+                    Padding = new Padding(1, 1, 0, 0);
+                }
+                BackColor = Workspace;
+                PerformLayout();
+                Invalidate();
             }
 
             protected override void OnPaintBackground(PaintEventArgs e)
@@ -1596,8 +1820,19 @@ namespace DualRemote
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 float scale = g.DpiX / 96f;
                 float radius = 10f * scale;
-                var rect = new RectangleF(0.5f, 0.5f, Width, Height);
-                using (var path = RoundTopLeft(rect, radius))
+                if (CurrentMode == UiDesignMode.CodexInset)
+                {
+                    float outer = (float)Math.Round(8f * scale);
+                    var rect = new RectangleF(0.5f, 0.5f, Math.Max(8f, Width - outer - 1f), Math.Max(8f, Height - outer - 1f));
+                    using (var path = Round(rect, radius))
+                    {
+                        using (var fill = new SolidBrush(Workspace)) g.FillPath(fill, path);
+                        using (var pen = new Pen(Stroke, 1f)) g.DrawPath(pen, path);
+                    }
+                    return;
+                }
+                var classicRect = new RectangleF(0.5f, 0.5f, Width, Height);
+                using (var path = RoundTopLeft(classicRect, radius))
                 {
                     using (var fill = new SolidBrush(Workspace)) g.FillPath(fill, path);
                     using (var pen = new Pen(Stroke, 1f)) g.DrawPath(pen, path);
@@ -1622,12 +1857,17 @@ namespace DualRemote
             internal Glyph Icon;
             internal bool Active { get { return active; } set { SetActive(value); } }
             internal Color CustomGlyphColor = Color.Empty;
+            internal bool GlyphTracksAccent;
+            internal bool GlyphTracksBodyInk;
+            internal bool GlyphTracksMuted;
             internal int NavIndent = 0;
             internal bool ShowIndicatorDot;
             internal Color IndicatorDotColor = SuccessDot;
+            internal bool IndicatorDotTracksAccent;
             internal bool LeadingDotVisible;
             internal Color LeadingDotColor = SuccessDot;
             internal Color FilledTileColor = Color.Empty;
+            internal bool TileTracksAccent;
             internal bool AnimateGroupChevron;
 
             internal ActionButton(ButtonStyle style, Glyph icon)
@@ -1832,9 +2072,18 @@ namespace DualRemote
                     }
                     else if (style == ButtonStyle.Chip)
                     {
-                        background = Mix(Mix(Mix(Paper, SurfaceSubtle, hover), AccentLight, activeT), NavActive, press * 0.45f);
-                        stroke = Mix(Mix(StrokeStrong, AccentBorder, hover), Accent, Math.Max(activeT, press * 0.6f));
-                        text = Mix(Ink, Accent, activeT);
+                        if (CurrentMode == UiDesignMode.CodexInset)
+                        {
+                            background = Mix(Mix(Mix(Paper, SurfaceSubtle, hover), Accent, activeT), AccentHover, press * 0.45f);
+                            stroke = Mix(Mix(Stroke, StrokeStrong, hover), Accent, Math.Max(activeT, press * 0.6f));
+                            text = Mix(BodyInk, Paper, activeT);
+                        }
+                        else
+                        {
+                            background = Mix(Mix(Mix(Paper, SurfaceSubtle, hover), AccentLight, activeT), NavActive, press * 0.45f);
+                            stroke = Mix(Mix(StrokeStrong, AccentBorder, hover), Accent, Math.Max(activeT, press * 0.6f));
+                            text = Mix(Ink, Accent, activeT);
+                        }
                     }
                     else if (style == ButtonStyle.UnderlineTab)
                     {
@@ -1921,8 +2170,8 @@ namespace DualRemote
                         }
                     }
 
-                    // Inset accent marker for the active page (animated vertical spring reveal)
-                    if (style == ButtonStyle.Navigation && activeT > 0.01f)
+                    // Inset accent marker for the active page (classic mode uses crisp blue left bar; Codex mode uses clean pill fill + bold ink)
+                    if (style == ButtonStyle.Navigation && CurrentMode != UiDesignMode.CodexInset && activeT > 0.01f)
                     {
                         float barW = Math.Max(2.5f, 2.5f * scale);
                         float maxBarH = Math.Min(Height - 14f * scale, 18f * scale);
@@ -1954,15 +2203,19 @@ namespace DualRemote
                         FocusOutline(g, new RectangleF(1.5f, 1.5f, Width - 3f, Height - 3f), Math.Max(2f, radius - 1f),
                             SystemInformation.HighContrast || style == ButtonStyle.Primary || style == ButtonStyle.DangerPill ? text : Accent, 1.5f);
 
-                    glyphColor = CustomGlyphColor.IsEmpty || SystemInformation.HighContrast ? text : CustomGlyphColor;
-                    if (style == ButtonStyle.Navigation && Enabled && CustomGlyphColor == Accent && FilledTileColor.IsEmpty)
-                        glyphColor = Mix(BodyInk, Accent, activeT);
+                    Color resolvedCustomGlyph = GlyphTracksAccent ? Accent : (GlyphTracksBodyInk ? BodyInk : (GlyphTracksMuted ? Muted : CustomGlyphColor));
+                    glyphColor = resolvedCustomGlyph.IsEmpty || SystemInformation.HighContrast ? text : resolvedCustomGlyph;
+                    if (style == ButtonStyle.Navigation && Enabled && GlyphTracksAccent && FilledTileColor.IsEmpty)
+                        glyphColor = CurrentMode == UiDesignMode.CodexInset ? Mix(CaptionInk, Ink, activeT) : Mix(BodyInk, Accent, activeT);
                     if (!Enabled && FilledTileColor.IsEmpty) glyphColor = text;
                     if (style == ButtonStyle.Primary || style == ButtonStyle.DangerPill) glyphColor = text;
 
                     Font drawFont = Font;
-                    if (style == ButtonStyle.UnderlineTab && active)
+                    if (active && (style == ButtonStyle.UnderlineTab || style == ButtonStyle.Navigation || style == ButtonStyle.Chip))
                         drawFont = LabelBoldFont;
+
+                    Color effectiveTileFill = TileTracksAccent ? Accent : FilledTileColor;
+                    Color effectiveIndDot = IndicatorDotTracksAccent ? Accent : IndicatorDotColor;
 
                     if (style == ButtonStyle.Navigation || style == ButtonStyle.NavSection)
                     {
@@ -1983,11 +2236,11 @@ namespace DualRemote
                                 g.FillEllipse(db, x, dotY, dot, dot);
                             x += dot + (float)Math.Round(8f * scale);
                         }
-                        if (!FilledTileColor.IsEmpty)
+                        if (!effectiveTileFill.IsEmpty)
                         {
                             float tileSide = (float)Math.Round(20f * scale);
                             var tileBox = new RectangleF(x, (float)Math.Round((Height - tileSide) * 0.5f), tileSide, tileSide);
-                            Surface(g, tileBox, 5f * scale, FilledTileColor, Color.Transparent);
+                            Surface(g, tileBox, 5f * scale, effectiveTileFill, Color.Transparent);
                             float innerSz = (float)Math.Round(12.5f * scale);
                             DrawAnimatedGlyph(g, Icon, new RectangleF(tileBox.X + (tileSide - innerSz) * 0.5f, tileBox.Y + (tileSide - innerSz) * 0.5f, innerSz, innerSz),
                                 Paper, hover, press, scale);
@@ -2013,7 +2266,7 @@ namespace DualRemote
                             float dot = Math.Max(6f, 6.5f * scale);
                             float dotX = Width - (float)Math.Round(12f * scale) - dot;
                             float dotY = (Height - dot) * 0.5f;
-                            using (var db = new SolidBrush(IndicatorDotColor))
+                            using (var db = new SolidBrush(effectiveIndDot))
                                 g.FillEllipse(db, dotX, dotY, dot, dot);
                         }
 
@@ -2036,7 +2289,7 @@ namespace DualRemote
                         if (ShowIndicatorDot)
                         {
                             float dot = 6.5f * scale;
-                            using (var db = new SolidBrush(IndicatorDotColor))
+                            using (var db = new SolidBrush(effectiveIndDot))
                                 g.FillEllipse(db, Width / 2f + 4f * scale, Height / 2f - 9f * scale, dot, dot);
                         }
                         return;
@@ -2142,7 +2395,7 @@ namespace DualRemote
             }
         }
 
-        /// <summary>浅色内容卡片（支持 UU 风格悬停边线与轻量微升过渡动画）。</summary>
+        /// <summary>浅色内容卡片（支持柔和悬停边线与轻量微升过渡动画）。</summary>
         internal sealed class Card : Panel
         {
             private readonly UiTransition hoverTransition;
@@ -2233,8 +2486,8 @@ namespace DualRemote
                     return;
                 }
                 float hover = Interactive ? hoverTransition.Value : 0f;
-                Color fillCol = Mix(Paper, Color.FromArgb(250, 252, 255), hover);
-                Color borderCol = Mix(Stroke, AccentBorder, hover);
+                Color fillCol = Mix(Paper, SurfaceSubtle, 0.72f * hover);
+                Color borderCol = Mix(Stroke, CurrentMode == UiDesignMode.CodexInset ? StrokeStrong : AccentBorder, hover);
                 var box = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
                 Surface(e.Graphics, box, radius, fillCol, borderCol, 1f);
             }
@@ -2243,8 +2496,6 @@ namespace DualRemote
         internal sealed class SlimScrollViewport : Panel
         {
             private const int ScrollbarReserve = 14;
-            private static readonly Color ThumbIdle = Color.FromArgb(158, 167, 180);
-            private static readonly Color ThumbHover = Color.FromArgb(104, 117, 136);
             private readonly UiTransition thumbEmphasis;
             private readonly UiTransition entranceTransition;
             private readonly UiTransition scrollTransition;
@@ -2432,7 +2683,9 @@ namespace DualRemote
                 RectangleF track;
                 RectangleF thumb;
                 GetScrollbarGeometry(out track, out thumb);
-                Color color = dragging ? BodyInk : Mix(ThumbIdle, ThumbHover, thumbEmphasis.Value);
+                Color idleThumb = Color.FromArgb(148, StrokeStrong);
+                Color hoverThumb = Muted;
+                Color color = dragging ? BodyInk : Mix(idleThumb, hoverThumb, thumbEmphasis.Value);
                 thumb.Y = (float)Math.Round(thumb.Y);
                 Surface(e.Graphics, thumb, thumb.Width * 0.5f, color, Color.Transparent);
             }
@@ -2580,10 +2833,12 @@ namespace DualRemote
 
         internal sealed class IconTile : Control
         {
+            private enum SemanticPalette { None, AccentFill, SoftAccent, SoftSubtle }
             private readonly Glyph glyph;
             private readonly bool soft;
             private Color customBg;
             private Color customFg;
+            private SemanticPalette semanticPalette;
             private readonly bool hasCustom;
             private readonly float customRadius;
             private float hoverProgress;
@@ -2607,12 +2862,19 @@ namespace DualRemote
                 customFg = fg;
                 hasCustom = true;
                 customRadius = radius;
+                if (bg == Accent && fg == Paper) semanticPalette = SemanticPalette.AccentFill;
+                else if (bg == AccentLight && fg == Accent) semanticPalette = SemanticPalette.SoftAccent;
+                else if (bg == SurfaceSubtle && fg == BodyInk) semanticPalette = SemanticPalette.SoftSubtle;
             }
 
             internal void SetColors(Color bg, Color fg)
             {
                 customBg = bg;
                 customFg = fg;
+                if (bg == Accent && fg == Paper) semanticPalette = SemanticPalette.AccentFill;
+                else if (bg == AccentLight && fg == Accent) semanticPalette = SemanticPalette.SoftAccent;
+                else if (bg == SurfaceSubtle && fg == BodyInk) semanticPalette = SemanticPalette.SoftSubtle;
+                else semanticPalette = SemanticPalette.None;
                 Invalidate();
             }
 
@@ -2636,8 +2898,13 @@ namespace DualRemote
                 float side = Math.Min(Width - 2f, Height - 2f);
                 if (side < 8f) return;
                 var box = new RectangleF((float)Math.Round((Width - side) / 2f), (float)Math.Round((Height - side) / 2f), (float)Math.Round(side), (float)Math.Round(side));
-                Color fill = hasCustom ? customBg : (soft ? SurfaceSubtle : Accent);
-                Color fg = hasCustom ? customFg : (soft ? Accent : Paper);
+                Color resolvedBg = customBg;
+                Color resolvedFg = customFg;
+                if (semanticPalette == SemanticPalette.AccentFill) { resolvedBg = Accent; resolvedFg = Paper; }
+                else if (semanticPalette == SemanticPalette.SoftAccent) { resolvedBg = AccentLight; resolvedFg = Accent; }
+                else if (semanticPalette == SemanticPalette.SoftSubtle) { resolvedBg = SurfaceSubtle; resolvedFg = BodyInk; }
+                Color fill = hasCustom ? resolvedBg : (soft ? SurfaceSubtle : Accent);
+                Color fg = hasCustom ? resolvedFg : (soft ? Accent : Paper);
                 if (soft && hoverProgress > 0.005f)
                 {
                     fill = Mix(fill, AccentLight, hoverProgress);
@@ -2730,7 +2997,7 @@ namespace DualRemote
             private Color CurrentRowColor()
             {
                 float t = hoverTransition != null ? hoverTransition.Value : 0f;
-                return Mix(Paper, Color.FromArgb(247, 250, 254), t);
+                return Mix(Paper, SurfaceSubtle, 0.72f * t);
             }
 
             private void SyncChildSurfaces()
@@ -2935,7 +3202,7 @@ namespace DualRemote
             }
         }
 
-        /// <summary>UU 远程风格微边框呼吸圆点状态标签（传入纯色背景消除 GDI ClearType 彩边）。</summary>
+        /// <summary>微边框呼吸圆点状态标签（传入纯色背景消除 GDI ClearType 彩边）。</summary>
         internal sealed class Badge : Label
         {
             private readonly UiTransition toneTransition;
@@ -3038,7 +3305,7 @@ namespace DualRemote
             }
         }
 
-        /// <summary>UU 风格共享滑块选项卡条（单条底部滑轨在各标签间物理弹簧飞跃，带图标与悬停高光）。</summary>
+        /// <summary>共享滑块选项卡条（单条底部滑轨在各标签间物理弹簧飞跃，带图标与悬停高光）。</summary>
         internal sealed class SlidingTabStrip : Control
         {
             private readonly TabEntry[] tabs;
@@ -3922,6 +4189,15 @@ namespace DualRemote
                     case Glyph.Send:
                         g.DrawPolygon(p, new[] { new PointF(20.4f, 4.2f), new PointF(13.2f, 20f), new PointF(10.6f, 13.4f), new PointF(4f, 10.8f) });
                         g.DrawLine(p, 20.4f, 4.2f, 10.6f, 13.4f);
+                        break;
+                    case Glyph.LayoutSwitch:
+                        using (var frame = Round(new RectangleF(3.2f, 4.4f, 17.6f, 15.2f), 2.2f))
+                            g.DrawPath(p, frame);
+                        g.DrawLine(p, 9.2f, 4.6f, 9.2f, 19.4f);
+                        using (var dot = Round(new RectangleF(5.1f, 7.6f, 2.2f, 2.2f), 0.7f))
+                            g.FillPath(fill, dot);
+                        using (var bar = Round(new RectangleF(11.6f, 7.4f, 6.4f, 9.2f), 1.1f))
+                            g.DrawPath(p, bar);
                         break;
                 }
             }

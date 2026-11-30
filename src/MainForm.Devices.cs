@@ -58,7 +58,7 @@ namespace DualRemote
         private bool hasMobilePeers;
         private Label devicesHintLabel;
 
-        // Quick-access sidebar device & Detail Page state (UU Image 1)
+        // Quick-access sidebar device & Detail Page state
         private string quickDeviceName = "";
         private string quickDeviceAddress = "";
         private bool quickDeviceOnline;
@@ -87,7 +87,7 @@ namespace DualRemote
         private int detailHeroCardRow = -1;
         private Control detailHeroCard;
 
-        // Favorites Page state (UU Image 4)
+        // Favorites Page state
         private TableLayoutPanel favoritesDesk;
         private Control addFavoriteCard;
         private int addFavoriteRow = -1;
@@ -120,7 +120,7 @@ namespace DualRemote
             AddPageHeader(desk, "全部设备", null, headActions, 200);
             Theme.Row(desk, 16);
 
-            // Clean UU-Remote-style single dismissible guide / cross-net banner card
+            // Single dismissible onboarding / cross-net banner card
             var guideCard = BuildDevicesGuideCard();
             devicesGuideRow = desk.RowCount;
             Theme.Row(desk, DevicesGuideCardHeight(), guideCard);
@@ -183,7 +183,7 @@ namespace DualRemote
             DrawPeerRows(null);
             RecalculateDevicesDeskHeight();
 
-            Shown += async delegate { await RefreshDashboardAsync(); };
+            if (!isHeadlessSelfTest) Shown += async delegate { await RefreshDashboardAsync(); };
             return viewport;
         }
 
@@ -1548,7 +1548,7 @@ namespace DualRemote
             }
         }
 
-        // ==================== DEVICE DETAIL PAGE (UU IMAGE 1 STYLE) ====================
+        // ==================== DEVICE DETAIL PAGE ====================
 
         private Control BuildDeviceDetailPage()
         {
@@ -1590,7 +1590,7 @@ namespace DualRemote
             Theme.Row(desk, 44, head);
             Theme.Row(desk, 18);
 
-            // Hero Preview Card with attached clean bottom toolbar (EXACT UU Image 1!)
+            // Hero Preview Card with attached bottom toolbar
             var heroCard = new Theme.Card { Padding = new Padding(0) };
             detailHeroCard = heroCard;
             var hc = Theme.Grid(1);
@@ -1658,7 +1658,7 @@ namespace DualRemote
             Theme.Row(desk, 282, heroCard);
             Theme.Row(desk, 24);
 
-            // Quick-launch quality presets section (matches UU Image 1 "快速启动" below card)
+            // Quick-launch quality presets section
             Theme.Row(desk, 26, Theme.Text("快速启动画质档位", Theme.TextSize.Caption, Theme.CaptionInk));
             Theme.Row(desk, 10);
 
@@ -2090,7 +2090,7 @@ namespace DualRemote
             }
         }
 
-        // ==================== FAVORITES PAGE (UU IMAGE 4 STYLE) ====================
+        // ==================== FAVORITES PAGE ====================
 
         private Control BuildFavoritesPage()
         {
@@ -2340,7 +2340,7 @@ namespace DualRemote
             favoritesDesk.PerformLayout();
         }
 
-        /// <summary>UU Image 4 同款「暂无收藏」轻蓝简约空态插画。</summary>
+        /// <summary>「暂无收藏」轻蓝简约空态插画。</summary>
         private sealed class EmptyFavoritesCanvas : Control
         {
             internal EmptyFavoritesCanvas()

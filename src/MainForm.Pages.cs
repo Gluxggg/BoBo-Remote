@@ -30,9 +30,18 @@ namespace DualRemote
         private TableLayoutPanel topBarGrid;
         private BorderFramePanel borderFrame;
         private Theme.WorkspaceFrame workspaceFrame;
+        private TableLayoutPanel bodySplitGrid;
+        private int codexInspectorCol = -1;
+        private Control codexInspectorPanel;
+        private LocalHostNavPill navHostCard;
+        private int navHostCardRow = -1;
         private Button topDisconnectBtn;
         private int topDisconnectCol = -1;
         private int topDisconnectGapCol = -1;
+        private Button topUiModeBtn;
+        private int topUiModeCol = -1;
+        private int topUiModeGapCol = -1;
+        private ComboBox settingsUiModeCombo;
         private Button topGuideBtn;
         private Button topPrivacyBtn;
         private Button topStatusBtn;
@@ -46,6 +55,26 @@ namespace DualRemote
         private OnboardingOverlayForm activeOnboardingTour;
         private bool forceOnboardingOnLaunch;
         private bool onboardingScheduled;
+        private bool isHeadlessSelfTest;
+        private Theme.UiDesignMode uiDesignMode = Theme.UiDesignMode.CodexInset;
+        private bool suppressUiModeSync;
+        private bool suppressHostPermSync;
+        private CheckBox settingsIncomingSwitch;
+        private CheckBox settingsFileReadSwitch;
+        private CheckBox settingsFileWriteSwitch;
+        private CheckBox settingsFullDriveSwitch;
+        private CheckBox inspectorIncomingSwitch;
+        private CheckBox inspectorFileReadSwitch;
+        private CheckBox inspectorFileWriteSwitch;
+        private CheckBox inspectorFullDriveSwitch;
+        private Theme.Badge inspectorHostBadge;
+        private Label inspectorCodeValueLabel;
+        private Button inspectorCopyCodeBtn;
+        private Label inspectorPortLabel;
+        private Theme.TwoLineText inspectorTailnetText;
+        private Button inspectorTailnetBtn;
+        private Theme.TwoLineText inspectorServiceText;
+        private Timer copyFlashTimer;
 
         private bool navDevicesExpanded = true;
         private bool navAssistExpanded = true;
@@ -90,9 +119,12 @@ namespace DualRemote
 
             Theme.Row(frame, 48, BuildTopBar());
 
-            var body = Theme.Grid(2);
+            var body = Theme.Grid(3);
+            bodySplitGrid = body;
             Theme.FixedColumn(body, 212);
             Theme.FillColumn(body);
+            codexInspectorCol = body.ColumnStyles.Count;
+            Theme.FixedColumn(body, 0);
             Theme.FillRow(body);
             body.BackColor = Theme.ChromeBg;
             body.Controls.Add(BuildNavigation(), 0, 0);
@@ -114,6 +146,10 @@ namespace DualRemote
             ShowPage(AllDevicesPage);
             body.Controls.Add(workspace, 1, 0);
 
+            codexInspectorPanel = BuildCodexInspectorPanel();
+            codexInspectorPanel.Visible = false;
+            body.Controls.Add(codexInspectorPanel, 2, 0);
+
             Theme.FillRow(frame, body);
             outer.Controls.Add(frame);
             return outer;
@@ -132,7 +168,7 @@ namespace DualRemote
 
         private Control BuildTopBar()
         {
-            var bar = Theme.Grid(15);
+            var bar = Theme.Grid(17);
             topBarGrid = bar;
             Theme.FixedColumn(bar, 212);
             Theme.FillColumn(bar);
@@ -140,6 +176,10 @@ namespace DualRemote
             Theme.FixedColumn(bar, 0);
             topDisconnectGapCol = bar.ColumnStyles.Count;
             Theme.FixedColumn(bar, 0);
+            topUiModeCol = bar.ColumnStyles.Count;
+            Theme.FixedColumn(bar, 102);
+            topUiModeGapCol = bar.ColumnStyles.Count;
+            Theme.FixedColumn(bar, 8);
             Theme.FixedColumn(bar, 36);
             Theme.FixedColumn(bar, 4);
             Theme.FixedColumn(bar, 36);
@@ -164,6 +204,11 @@ namespace DualRemote
             topDisconnectBtn.Margin = new Padding(0, 9, 0, 9);
             topDisconnectBtn.Visible = false;
             topDisconnectBtn.Click += delegate { DisconnectAllRemoteSessionsFromUi(); };
+
+            topUiModeBtn = Theme.Action("极简画布", Theme.ButtonStyle.Chip, Theme.Glyph.LayoutSwitch);
+            topUiModeBtn.AccessibleName = "切换桌面端前端风格（Codex 极简内嵌画布 / 经典分组白卡）";
+            topUiModeBtn.Margin = new Padding(0, 10, 0, 10);
+            topUiModeBtn.Click += delegate { ToggleUiDesignMode(); };
 
             topGuideBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Compass);
             topGuideBtn.AccessibleName = "新手使用引导";
@@ -201,7 +246,7 @@ namespace DualRemote
             closeBtn.AccessibleName = "关闭";
             closeBtn.Click += delegate { Close(); };
 
-            Theme.Row(bar, 48, brand, dragSpace, topDisconnectBtn, null, topGuideBtn, null, topPrivacyBtn, null, topStatusBtn, null, topMenuBtn, sepWrap, minBtn, maxRestoreBtn, closeBtn);
+            Theme.Row(bar, 48, brand, dragSpace, topDisconnectBtn, null, topUiModeBtn, null, topGuideBtn, null, topPrivacyBtn, null, topStatusBtn, null, topMenuBtn, sepWrap, minBtn, maxRestoreBtn, closeBtn);
             return bar;
         }
 
@@ -236,17 +281,43 @@ namespace DualRemote
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
                 float scale = g.DpiX / 96f;
-                float iconSize = (float)Math.Round(26f * scale);
-                float left = (float)Math.Round(16f * scale);
+                float iconSize = (float)Math.Round(28f * scale);
+                float left = (float)Math.Round(14f * scale);
                 float top = (float)Math.Round((Height - iconSize) / 2f);
-                Theme.DrawBrandMark(g, new RectangleF(left, top, iconSize, iconSize));
+                var markRect = new RectangleF(left, top, iconSize, iconSize);
+                Theme.DrawBrandMark(g, markRect);
+                if (Theme.CurrentMode == Theme.UiDesignMode.CodexInset)
+                {
+                    using (var path = Theme.Round(RectangleF.Inflate(markRect, 0.5f, 0.5f), 7f * scale))
+                    using (var pen = new Pen(Color.FromArgb(24, Theme.Ink), 1f))
+                        g.DrawPath(pen, path);
+                }
 
                 int textLeft = (int)Math.Round(left + iconSize + 9f * scale);
-                var textRect = new Rectangle(textLeft, 0, Math.Max(10, Width - textLeft - 8), Height);
+                var titleTextRect = new Rectangle(textLeft, 0, Math.Max(10, Width - textLeft - 8), Height);
                 using (var titleFont = new Font("Microsoft YaHei UI", 10.25f, FontStyle.Bold))
                 {
-                    TextRenderer.DrawText(g, "BoBo远程", titleFont, textRect, Theme.Ink,
+                    TextRenderer.DrawText(g, "BoBo远程", titleFont, titleTextRect, Theme.Ink, Theme.ChromeBg,
                         TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    if (Theme.CurrentMode == Theme.UiDesignMode.CodexInset)
+                    {
+                        Size titleSz = TextRenderer.MeasureText(g, "BoBo远程", titleFont, new Size(int.MaxValue, Height),
+                            TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                        string ver = "v" + AppUpdater.CurrentVersion;
+                        Font verFont = Theme.GetFont(Theme.TextSize.Code);
+                        Size verSz = TextRenderer.MeasureText(g, ver, verFont, new Size(int.MaxValue, Height),
+                            TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                        int pillW = verSz.Width + (int)Math.Round(10 * scale);
+                        int pillH = Math.Max((int)Math.Round(18 * scale), verSz.Height + (int)Math.Round(2 * scale));
+                        int pillX = textLeft + titleSz.Width + (int)Math.Round(7 * scale);
+                        if (pillX + pillW + 4 < Width)
+                        {
+                            var pillBox = new RectangleF(pillX, (Height - pillH) * 0.5f, pillW, pillH);
+                            Theme.Surface(g, pillBox, 5f * scale, Theme.SurfaceSubtle, Theme.Stroke, 1f);
+                            TextRenderer.DrawText(g, ver, verFont, Rectangle.Round(pillBox), Theme.Muted, Theme.SurfaceSubtle,
+                                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                        }
+                    }
                 }
             }
         }
@@ -256,8 +327,18 @@ namespace DualRemote
             var rail = Theme.Grid(1);
             Theme.FillColumn(rail);
             rail.BackColor = Theme.Rail;
-            rail.Padding = new Padding(10, 8, 10, 10);
+            rail.Padding = new Padding(10, 6, 10, 10);
             navRail = rail;
+
+            navHostCard = new LocalHostNavPill();
+            navHostCard.Click += delegate
+            {
+                ShowPage(AssistPage);
+                CopyHostAddress("本机 BoBo 设备码", BoBoIdentityStore.Default.FormattedDeviceCode);
+            };
+            navHostCardRow = rail.RowCount;
+            Theme.Row(rail, Theme.CurrentMode == Theme.UiDesignMode.CodexInset ? 56 : 0, navHostCard);
+            navHostCard.Visible = Theme.CurrentMode == Theme.UiDesignMode.CodexInset;
 
             // Group 1: 我的设备
             var devicesGroup = Theme.Action("我的设备", Theme.ButtonStyle.NavSection, Theme.Glyph.Devices);
@@ -311,7 +392,7 @@ namespace DualRemote
 
             Theme.FillRow(rail);
 
-            // Bottom pinned divider + clean Settings entry (matches UU Remote Image 4)
+            // Bottom pinned divider + clean Settings entry
             Theme.Row(rail, 1, Theme.Rule());
             Theme.Row(rail, 8);
             var settingsBtn = MakePageButton(SettingsPage, Theme.Glyph.Gear, "设置");
@@ -327,8 +408,14 @@ namespace DualRemote
             float scale = CurrentDpiScale();
             float itemH = 38f * scale;
             bool showQuick = navDevicesExpanded && !string.IsNullOrEmpty(quickDeviceAddress);
+            bool showHostCard = Theme.CurrentMode == Theme.UiDesignMode.CodexInset;
 
             navRail.SuspendLayout();
+            if (navHostCardRow >= 0 && navHostCard != null)
+            {
+                navRail.RowStyles[navHostCardRow].Height = showHostCard ? (56f * scale) : 0f;
+                navHostCard.Visible = showHostCard;
+            }
             if (navQuickDeviceRow >= 0)
             {
                 navRail.RowStyles[navQuickDeviceRow].Height = showQuick ? itemH : 0;
@@ -399,6 +486,11 @@ namespace DualRemote
                     if (switched) vp.AnimateEntrance();
                 }
             }
+            if (selected == AssistPage)
+            {
+                if (streamHost != null && streamHost.IsHandleCreated && !streamHost.Focused) streamHost.SelectionLength = 0;
+                if (remoteId != null && remoteId.IsHandleCreated && !remoteId.Focused) remoteId.SelectionLength = 0;
+            }
             if (selected == AllDevicesPage || selected == FavoritesPage) RefreshSavedDevices();
         }
 
@@ -453,7 +545,7 @@ namespace DualRemote
             Theme.Row(grid, headerH, heading);
         }
 
-        // ==================== SETTINGS PAGE (UU EXACT SINGLE-COLUMN STYLE) ====================
+        // ==================== SETTINGS PAGE (SINGLE-COLUMN GROUPED STYLE) ====================
 
         private Control BuildSettingsPage()
         {
@@ -544,7 +636,24 @@ namespace DualRemote
             var basicList = Theme.Grid(1);
             Theme.FillColumn(basicList);
 
-            AddGroupedSettingRow(basicList, false, Theme.Glyph.Power, "开机自动启动",
+            settingsUiModeCombo = Theme.Choice("桌面端界面风格", false);
+            settingsUiModeCombo.DropDownWidth = 280;
+            settingsUiModeCombo.Items.Add("Codex 极简内嵌画布（推荐）");
+            settingsUiModeCombo.Items.Add("经典分组白卡（原版界面）");
+            settingsUiModeCombo.SelectedIndex = uiDesignMode == Theme.UiDesignMode.ClassicCard ? 1 : 0;
+            settingsUiModeCombo.SelectedIndexChanged += delegate
+            {
+                if (suppressUiModeSync) return;
+                Theme.UiDesignMode next = settingsUiModeCombo.SelectedIndex == 1
+                    ? Theme.UiDesignMode.ClassicCard
+                    : Theme.UiDesignMode.CodexInset;
+                ApplyUiDesignMode(next, true, true);
+            };
+            AddGroupedSettingRow(basicList, false, Theme.Glyph.LayoutSwitch, "界面视觉风格",
+                "在 Codex 极简画布与经典分组白卡之间即时切换",
+                Theme.WrapInput(settingsUiModeCombo), 248);
+
+            AddGroupedSettingRow(basicList, true, Theme.Glyph.Power, "开机自动启动",
                 "登录后自动在后台待命",
                 SystemToggle("开机自动启动", WindowsSession.StartsAtSignIn(), WindowsSession.TrySetStartAtSignIn));
 
@@ -748,38 +857,45 @@ namespace DualRemote
                 "DXGI / MF / D3D11 / WASAPI 单文件全内置",
                 BuildEngineActionRow(BoBoCoreInterop.IsLoaded, "运行自检", delegate { RunNativeCoreSelfTestDialog(); }), 186);
 
+            settingsIncomingSwitch = BuildToggle("允许本机被控", allowIncomingControl);
+            settingsIncomingSwitch.CheckedChanged += delegate
+            {
+                if (suppressHostPermSync) return;
+                SetIncomingControlPermission(settingsIncomingSwitch.Checked);
+            };
             AddGroupedSettingRow(list, true, Theme.Glyph.Shield, "允许本机被控 (:49810)",
                 "TLS 1.2 + AES-128-GCM 实时加密传输",
-                PreferenceToggle("允许本机被控", allowIncomingControl, delegate(bool value)
-                {
-                    allowIncomingControl = value;
-                    if (boboHostServer != null) boboHostServer.AllowIncomingControl = value;
-                    ApplyHostSnapshotToUi();
-                }));
+                settingsIncomingSwitch);
 
+            settingsFileReadSwitch = BuildToggle("允许远程读取共享文件", allowRemoteFileRead);
+            settingsFileReadSwitch.CheckedChanged += delegate
+            {
+                if (suppressHostPermSync) return;
+                SetRemoteFileReadPermission(settingsFileReadSwitch.Checked);
+            };
             AddGroupedSettingRow(list, true, Theme.Glyph.CloudDownload, "允许远程读取共享文件",
                 "允许已授权主控端浏览共享目录并拉取文件",
-                PreferenceToggle("允许远程读取共享文件", allowRemoteFileRead, delegate(bool value)
-                {
-                    allowRemoteFileRead = value;
-                    if (boboHostServer != null) boboHostServer.AllowRemoteFileRead = value;
-                }));
+                settingsFileReadSwitch);
 
+            settingsFileWriteSwitch = BuildToggle("允许接收远程文件", allowRemoteFileWrite);
+            settingsFileWriteSwitch.CheckedChanged += delegate
+            {
+                if (suppressHostPermSync) return;
+                SetRemoteFileWritePermission(settingsFileWriteSwitch.Checked);
+            };
             AddGroupedSettingRow(list, true, Theme.Glyph.Send, "允许接收远程文件",
                 "允许已授权主控端向本机「下载\\BoBoRemote」发送文件",
-                PreferenceToggle("允许接收远程文件", allowRemoteFileWrite, delegate(bool value)
-                {
-                    allowRemoteFileWrite = value;
-                    if (boboHostServer != null) boboHostServer.AllowRemoteFileWrite = value;
-                }));
+                settingsFileWriteSwitch);
 
+            settingsFullDriveSwitch = BuildToggle("允许浏览全部本地磁盘", allowFullDriveBrowse);
+            settingsFullDriveSwitch.CheckedChanged += delegate
+            {
+                if (suppressHostPermSync) return;
+                SetFullDriveBrowsePermission(settingsFullDriveSwitch.Checked);
+            };
             AddGroupedSettingRow(list, true, Theme.Glyph.Folder, "允许浏览全部本地磁盘",
                 "关闭时仅共享「桌面 / 下载 / 文档」目录（更安全）",
-                PreferenceToggle("允许浏览全部本地磁盘", allowFullDriveBrowse, delegate(bool value)
-                {
-                    allowFullDriveBrowse = value;
-                    if (boboHostServer != null) boboHostServer.AllowFullDriveBrowse = value;
-                }));
+                settingsFullDriveSwitch);
 
             AddGroupedSettingRow(list, true, Theme.Glyph.Key, "本机设备码：" + BoBoIdentityStore.Default.FormattedDeviceCode,
                 "管理本机已授权的远控设备名单",
@@ -959,39 +1075,83 @@ namespace DualRemote
             diagDetailsLabel.Text = "已授权设备 " + peerCount + " 台 · 控制口 TCP " + actualPort + " (TLS 1.2)"
                 + (serverUp && boboHostServer.IsUsingFallbackPort ? "（49810 被旧进程占用，已自动切换）" : "") + "\r\n"
                 + "媒体流 UDP+AES-128-GCM+FEC/NACK · 局域网发现 UDP " + BoBoProtocol.DiscoveryUdpPort;
+
+            if (navHostCard != null)
+            {
+                string stLabel = allowing ? ("被控就绪 :" + actualPort) : (serverUp ? "已暂停被控" : "待启动");
+                navHostCard.UpdateState(Environment.MachineName, BoBoIdentityStore.Default.FormattedDeviceCode, allowing, stLabel);
+            }
+            if (inspectorHostBadge != null)
+            {
+                inspectorHostBadge.UpdateStatus(allowing ? "就绪" : (serverUp ? "已暂停" : "待机"),
+                    allowing ? Theme.PillTone.Success : Theme.PillTone.Warning);
+            }
+            if (inspectorPortLabel != null)
+            {
+                inspectorPortLabel.Text = "端口 " + actualPort + " · 已授权 " + peerCount + " 台";
+            }
+            UpdateInspectorServiceStatus();
         }
 
         private void SyncSettingsCrossNetRow(EmbeddedTailnetSnapshot snap)
         {
-            if (settingsCrossNetText == null || settingsCrossNetBtn == null) return;
-            string st = snap != null ? (snap.BackendState ?? "Stopped") : "Stopped";
-            bool running = string.Equals(st, "Running", StringComparison.OrdinalIgnoreCase);
-            bool waiting = !running && snap != null && !string.IsNullOrEmpty(snap.AuthUrl);
-            if (running)
+            if (settingsCrossNetText != null && settingsCrossNetBtn != null)
             {
-                string acct = !string.IsNullOrEmpty(snap.DisplayName) ? snap.DisplayName
-                    : (!string.IsNullOrEmpty(snap.LoginName) ? snap.LoginName : "已登录");
-                settingsCrossNetText.TitleText = "跨网账号 · " + acct;
-                settingsCrossNetText.SubtitleText = string.IsNullOrEmpty(snap.SelfIp4)
-                    ? "跨网通道在线 · 已自动对接本地被控端口"
-                    : ("跨网 IP：" + snap.SelfIp4 + " · 发现 " + (snap.Peers != null ? snap.Peers.Count : 0) + " 台设备");
-                settingsCrossNetBtn.Text = "退出账号";
+                string st = snap != null ? (snap.BackendState ?? "Stopped") : "Stopped";
+                bool running = string.Equals(st, "Running", StringComparison.OrdinalIgnoreCase);
+                bool waiting = !running && snap != null && !string.IsNullOrEmpty(snap.AuthUrl);
+                if (running)
+                {
+                    string acct = !string.IsNullOrEmpty(snap.DisplayName) ? snap.DisplayName
+                        : (!string.IsNullOrEmpty(snap.LoginName) ? snap.LoginName : "已登录");
+                    settingsCrossNetText.TitleText = "跨网账号 · " + acct;
+                    settingsCrossNetText.SubtitleText = string.IsNullOrEmpty(snap.SelfIp4)
+                        ? "跨网通道在线 · 已自动对接本地被控端口"
+                        : ("跨网 IP：" + snap.SelfIp4 + " · 发现 " + (snap.Peers != null ? snap.Peers.Count : 0) + " 台设备");
+                    settingsCrossNetBtn.Text = "退出账号";
+                }
+                else if (waiting)
+                {
+                    settingsCrossNetText.TitleText = "跨网账号 · 等待浏览器授权";
+                    settingsCrossNetText.SubtitleText = "点击右侧按钮继续在浏览器完成 Tailscale 登录";
+                    settingsCrossNetBtn.Text = "打开登录页";
+                }
+                else
+                {
+                    settingsCrossNetText.TitleText = "内置跨网账号 (Tailscale)";
+                    settingsCrossNetText.SubtitleText = "免装虚拟网卡 · 双端同账号即可异地直连";
+                    settingsCrossNetBtn.Text = "一键登录";
+                }
             }
-            else if (waiting)
+            if (inspectorTailnetText != null && inspectorTailnetBtn != null)
             {
-                settingsCrossNetText.TitleText = "跨网账号 · 等待浏览器授权";
-                settingsCrossNetText.SubtitleText = "点击右侧按钮继续在浏览器完成 Tailscale 登录";
-                settingsCrossNetBtn.Text = "打开登录页";
-            }
-            else
-            {
-                settingsCrossNetText.TitleText = "内置跨网账号 (Tailscale)";
-                settingsCrossNetText.SubtitleText = "免装虚拟网卡 · 双端同账号即可异地直连";
-                settingsCrossNetBtn.Text = "一键登录";
+                string st = snap != null ? (snap.BackendState ?? "Stopped") : "Stopped";
+                bool running = string.Equals(st, "Running", StringComparison.OrdinalIgnoreCase);
+                bool waiting = !running && snap != null && !string.IsNullOrEmpty(snap.AuthUrl);
+                if (running)
+                {
+                    string acct = !string.IsNullOrEmpty(snap.DisplayName) ? snap.DisplayName
+                        : (!string.IsNullOrEmpty(snap.LoginName) ? snap.LoginName : "已连接");
+                    inspectorTailnetText.TitleText = acct;
+                    inspectorTailnetText.SubtitleText = string.IsNullOrEmpty(snap.SelfIp4) ? "跨网通道在线" : snap.SelfIp4;
+                    inspectorTailnetBtn.Text = "复制 IP";
+                }
+                else if (waiting)
+                {
+                    inspectorTailnetText.TitleText = "等待完成登录";
+                    inspectorTailnetText.SubtitleText = "在浏览器完成授权";
+                    inspectorTailnetBtn.Text = "打开授权";
+                }
+                else
+                {
+                    inspectorTailnetText.TitleText = "Tailscale 未登录";
+                    inspectorTailnetText.SubtitleText = "异地组网与跨网直连";
+                    inspectorTailnetBtn.Text = "一键登录";
+                }
             }
         }
 
-        // ==================== TOP BAR POPOVERS (UU IMAGE 9 & 10 STYLE) ====================
+        // ==================== TOP BAR POPOVERS ====================
 
         private void ShowTopMenuPopover()
         {
@@ -1007,6 +1167,9 @@ namespace DualRemote
                 menu.Items.Add(new ToolStripSeparator());
             }
             AddPopupItem(menu, "刷新全部设备与本机状态", delegate { var _ = RefreshDashboardAsync(); }, Theme.Glyph.Refresh);
+            AddPopupItem(menu,
+                uiDesignMode == Theme.UiDesignMode.CodexInset ? "切换界面风格：经典分组白卡（原版）" : "切换界面风格：Codex 极简内嵌画布",
+                delegate { ToggleUiDesignMode(); }, Theme.Glyph.LayoutSwitch);
             AddPopupItem(menu, "切换防窥屏壁纸 (Ctrl+Alt+Shift+P)", delegate { TogglePrivacyCurtain(false); }, Theme.Glyph.Privacy);
             AddPopupItem(menu, "新手引导使用教程", delegate { StartOnboardingTour(false); }, Theme.Glyph.Compass);
             AddPopupItem(menu, "检查软件更新（当前 v" + AppUpdater.CurrentVersion + "）", delegate
@@ -1811,6 +1974,11 @@ namespace DualRemote
                     allowRemoteFileRead = ReadFlag(lines, 25, true);
                     allowRemoteFileWrite = ReadFlag(lines, 26, true);
                     allowFullDriveBrowse = ReadFlag(lines, 27, false);
+                    int uiModeVal;
+                    if (lines.Length > 28 && int.TryParse(lines[28], out uiModeVal) && uiModeVal == (int)Theme.UiDesignMode.ClassicCard)
+                        uiDesignMode = Theme.UiDesignMode.ClassicCard;
+                    else
+                        uiDesignMode = Theme.UiDesignMode.CodexInset;
                 }
                 else
                 {
@@ -1866,7 +2034,8 @@ namespace DualRemote
                     customBitrateKbps.ToString(),
                     WriteFlag(allowRemoteFileRead),
                     WriteFlag(allowRemoteFileWrite),
-                    WriteFlag(allowFullDriveBrowse)
+                    WriteFlag(allowFullDriveBrowse),
+                    ((int)uiDesignMode).ToString()
                 });
                 ShowSettingsBanner("设置已自动保存到本机。", Theme.PillTone.Success);
             }
@@ -1912,6 +2081,494 @@ namespace DualRemote
                 if (i + 1 < pin.Length) chars[i * 2 + 1] = ' ';
             }
             return new string(chars);
+        }
+
+        // ==================== CODEX TELEMETRY INSPECTOR & LIVE UI MODE SWITCHER ====================
+
+        private Control BuildCodexInspectorPanel()
+        {
+            var outer = new Panel
+            {
+                Dock = DockStyle.Fill,
+                Margin = Padding.Empty,
+                Padding = new Padding(0, 0, 8, 8),
+                BackColor = Theme.ChromeBg
+            };
+
+            var card = new Theme.Card { Padding = new Padding(14, 14, 14, 14) };
+            var stack = Theme.Grid(1);
+            Theme.FillColumn(stack);
+
+            // Header: 本机宿主 + Live Badge
+            var headRow = Theme.Grid(3);
+            Theme.FillColumn(headRow);
+            Theme.FixedColumn(headRow, 6);
+            Theme.FixedColumn(headRow, 76);
+            inspectorHostBadge = new Theme.Badge("就绪", Theme.PillTone.Success);
+            inspectorHostBadge.AlignRight = true;
+            Theme.Row(headRow, 24, Theme.Text("本机宿主", Theme.TextSize.Caption, Theme.CaptionInk), null, inspectorHostBadge);
+            Theme.Row(stack, 24, headRow);
+            Theme.Row(stack, 8);
+
+            // Device code box
+            var codeCard = new Panel
+            {
+                Dock = DockStyle.Fill,
+                Margin = Padding.Empty,
+                Padding = new Padding(10, 7, 8, 7),
+                BackColor = Theme.SurfaceSubtle
+            };
+            var codeGrid = Theme.Grid(3);
+            Theme.FillColumn(codeGrid);
+            Theme.FixedColumn(codeGrid, 6);
+            Theme.FixedColumn(codeGrid, 64);
+            inspectorCodeValueLabel = Theme.Text(BoBoIdentityStore.Default.FormattedDeviceCode, Theme.TextSize.CodeBold, Theme.Ink);
+            inspectorCopyCodeBtn = Theme.Action("复制", Theme.ButtonStyle.Secondary, Theme.Glyph.Copy);
+            inspectorCopyCodeBtn.Click += delegate
+            {
+                CopyHostAddress("本机 BoBo 设备码", BoBoIdentityStore.Default.FormattedDeviceCode);
+                TriggerCopyButtonFlash(inspectorCopyCodeBtn, "复制");
+            };
+            Theme.Row(codeGrid, 28, inspectorCodeValueLabel, null, inspectorCopyCodeBtn);
+            codeCard.Controls.Add(codeGrid);
+            Theme.Row(stack, 42, codeCard);
+            Theme.Row(stack, 6);
+
+            inspectorPortLabel = Theme.Text("端口 49810 · 已授权 0 台", Theme.TextSize.Small, Theme.Muted);
+            Theme.Row(stack, 18, inspectorPortLabel);
+            Theme.Row(stack, 12);
+            Theme.Row(stack, 1, Theme.Rule());
+            Theme.Row(stack, 12);
+
+            // Cross-net status
+            Theme.Row(stack, 20, Theme.Text("跨网通道", Theme.TextSize.Caption, Theme.CaptionInk));
+            Theme.Row(stack, 6);
+            inspectorTailnetText = new Theme.TwoLineText("Tailscale 未登录", "异地组网与跨网直连", Theme.TextSize.Label, Theme.Ink, Theme.Muted);
+            inspectorTailnetBtn = Theme.Action("一键登录", Theme.ButtonStyle.AccentSoft);
+            inspectorTailnetBtn.Click += async delegate { await HandleCrossNetCardClickAsync(); };
+            var tsRow = Theme.Grid(3);
+            Theme.FillColumn(tsRow);
+            Theme.FixedColumn(tsRow, 8);
+            Theme.FixedColumn(tsRow, 76);
+            Theme.Row(tsRow, 36, inspectorTailnetText, null, inspectorTailnetBtn);
+            Theme.Row(stack, 38, tsRow);
+            Theme.Row(stack, 12);
+            Theme.Row(stack, 1, Theme.Rule());
+            Theme.Row(stack, 12);
+
+            // Granular host security permissions (synced 1:1 with Settings -> 网络与服务)
+            Theme.Row(stack, 20, Theme.Text("被控与文件权限", Theme.TextSize.Caption, Theme.CaptionInk));
+            Theme.Row(stack, 6);
+
+            inspectorIncomingSwitch = BuildToggle("允许被控", allowIncomingControl);
+            inspectorIncomingSwitch.CheckedChanged += delegate
+            {
+                if (suppressHostPermSync) return;
+                SetIncomingControlPermission(inspectorIncomingSwitch.Checked);
+            };
+            AddInspectorSwitchRow(stack, "允许本机被控", inspectorIncomingSwitch);
+
+            inspectorFileReadSwitch = BuildToggle("共享目录读取", allowRemoteFileRead);
+            inspectorFileReadSwitch.CheckedChanged += delegate
+            {
+                if (suppressHostPermSync) return;
+                SetRemoteFileReadPermission(inspectorFileReadSwitch.Checked);
+            };
+            AddInspectorSwitchRow(stack, "共享目录读取", inspectorFileReadSwitch);
+
+            inspectorFileWriteSwitch = BuildToggle("允许接收文件", allowRemoteFileWrite);
+            inspectorFileWriteSwitch.CheckedChanged += delegate
+            {
+                if (suppressHostPermSync) return;
+                SetRemoteFileWritePermission(inspectorFileWriteSwitch.Checked);
+            };
+            AddInspectorSwitchRow(stack, "允许接收文件", inspectorFileWriteSwitch);
+
+            inspectorFullDriveSwitch = BuildToggle("整盘浏览", allowFullDriveBrowse);
+            inspectorFullDriveSwitch.CheckedChanged += delegate
+            {
+                if (suppressHostPermSync) return;
+                SetFullDriveBrowsePermission(inspectorFullDriveSwitch.Checked);
+            };
+            AddInspectorSwitchRow(stack, "允许整盘浏览", inspectorFullDriveSwitch);
+
+            Theme.Row(stack, 10);
+            Theme.Row(stack, 1, Theme.Rule());
+            Theme.Row(stack, 12);
+
+            // System service & kernel summary
+            inspectorServiceText = new Theme.TwoLineText("锁屏穿透与内核", "BoBoCore v" + AppUpdater.CurrentVersion, Theme.TextSize.Label, Theme.Ink, Theme.Muted);
+            var svcLink = Theme.Action("网络设置", Theme.ButtonStyle.Link, Theme.Glyph.ChevronRight);
+            svcLink.Click += delegate
+            {
+                ShowPage(SettingsPage);
+                SelectSettingsTab(3);
+            };
+            Theme.Row(stack, 38, inspectorServiceText);
+            Theme.Row(stack, 4);
+            Theme.Row(stack, 24, svcLink);
+            Theme.FillRow(stack);
+
+            card.Controls.Add(stack);
+            outer.Controls.Add(card);
+            UpdateInspectorServiceStatus();
+            SyncSettingsCrossNetRow(BoBoEmbeddedTailnet.Default.LatestSnapshot);
+            return outer;
+        }
+
+        private static void AddInspectorSwitchRow(TableLayoutPanel stack, string title, CheckBox sw)
+        {
+            var row = Theme.Grid(3);
+            Theme.FillColumn(row);
+            Theme.FixedColumn(row, 8);
+            Theme.FixedColumn(row, 48);
+            Theme.Row(row, 30, Theme.Text(title, Theme.TextSize.Label, Theme.BodyInk), null, sw);
+            Theme.Row(stack, 32, row);
+        }
+
+        private void UpdateInspectorServiceStatus()
+        {
+            if (inspectorServiceText == null) return;
+            bool svcInst, svcRun, svcSec;
+            string svcExe, svcVer;
+            BoBoSystemService.InspectInstalledService(out svcInst, out svcRun, out svcSec, out svcExe, out svcVer);
+            string svcSummary = svcRun ? "SYSTEM 穿透运行中" : (svcInst ? "穿透服务未启动" : "仅当前用户会话");
+            inspectorServiceText.SubtitleText = "HEVC 144Hz · " + svcSummary;
+        }
+
+        private void SetIncomingControlPermission(bool value)
+        {
+            allowIncomingControl = value;
+            if (boboHostServer != null) boboHostServer.AllowIncomingControl = value;
+            suppressHostPermSync = true;
+            if (settingsIncomingSwitch != null) settingsIncomingSwitch.Checked = value;
+            if (inspectorIncomingSwitch != null) inspectorIncomingSwitch.Checked = value;
+            suppressHostPermSync = false;
+            SavePreferences();
+            ApplyHostSnapshotToUi();
+        }
+
+        private void SetRemoteFileReadPermission(bool value)
+        {
+            allowRemoteFileRead = value;
+            if (boboHostServer != null) boboHostServer.AllowRemoteFileRead = value;
+            suppressHostPermSync = true;
+            if (settingsFileReadSwitch != null) settingsFileReadSwitch.Checked = value;
+            if (inspectorFileReadSwitch != null) inspectorFileReadSwitch.Checked = value;
+            suppressHostPermSync = false;
+            SavePreferences();
+        }
+
+        private void SetRemoteFileWritePermission(bool value)
+        {
+            allowRemoteFileWrite = value;
+            if (boboHostServer != null) boboHostServer.AllowRemoteFileWrite = value;
+            suppressHostPermSync = true;
+            if (settingsFileWriteSwitch != null) settingsFileWriteSwitch.Checked = value;
+            if (inspectorFileWriteSwitch != null) inspectorFileWriteSwitch.Checked = value;
+            suppressHostPermSync = false;
+            SavePreferences();
+        }
+
+        private void SetFullDriveBrowsePermission(bool value)
+        {
+            allowFullDriveBrowse = value;
+            if (boboHostServer != null) boboHostServer.AllowFullDriveBrowse = value;
+            suppressHostPermSync = true;
+            if (settingsFullDriveSwitch != null) settingsFullDriveSwitch.Checked = value;
+            if (inspectorFullDriveSwitch != null) inspectorFullDriveSwitch.Checked = value;
+            suppressHostPermSync = false;
+            SavePreferences();
+        }
+
+        private void TriggerCopyButtonFlash(Button btn, string restoreText)
+        {
+            if (btn == null || btn.IsDisposed || isHeadlessSelfTest) return;
+            if (copyFlashTimer == null)
+            {
+                copyFlashTimer = new Timer { Interval = 1200 };
+            }
+            copyFlashTimer.Stop();
+            EventHandler resetHandler = null;
+            resetHandler = delegate
+            {
+                if (copyFlashTimer != null)
+                {
+                    copyFlashTimer.Stop();
+                    copyFlashTimer.Tick -= resetHandler;
+                }
+                if (btn != null && !btn.IsDisposed)
+                {
+                    btn.Text = restoreText;
+                    Theme.ChangeGlyph(btn, Theme.Glyph.Copy);
+                }
+            };
+            copyFlashTimer.Tick += resetHandler;
+            btn.Text = "已复制";
+            Theme.ChangeGlyph(btn, Theme.Glyph.Check);
+            copyFlashTimer.Start();
+        }
+
+        private void SyncCodexInspectorVisibility()
+        {
+            if (bodySplitGrid == null || codexInspectorPanel == null || codexInspectorCol < 0) return;
+            float scale = CurrentDpiScale();
+            int inspectorW = Math.Max(216, (int)Math.Round(236 * scale));
+            bool wideEnough = ClientSize.Width >= (int)Math.Round(1060 * scale);
+            bool show = Theme.CurrentMode == Theme.UiDesignMode.CodexInset && wideEnough;
+            if (codexInspectorPanel.Visible != show || Math.Abs(bodySplitGrid.ColumnStyles[codexInspectorCol].Width - (show ? inspectorW : 0)) > 1f)
+            {
+                bodySplitGrid.SuspendLayout();
+                bodySplitGrid.ColumnStyles[codexInspectorCol].Width = show ? inspectorW : 0;
+                codexInspectorPanel.Visible = show;
+                bodySplitGrid.ResumeLayout(true);
+            }
+        }
+
+        private void SyncUiModeControls()
+        {
+            bool codex = uiDesignMode == Theme.UiDesignMode.CodexInset;
+            if (topUiModeBtn != null)
+            {
+                topUiModeBtn.Text = codex ? "极简画布" : "经典界面";
+                Theme.Highlight(topUiModeBtn, codex);
+            }
+            if (settingsUiModeCombo != null)
+            {
+                suppressUiModeSync = true;
+                settingsUiModeCombo.SelectedIndex = codex ? 0 : 1;
+                suppressUiModeSync = false;
+            }
+        }
+
+        internal void ToggleUiDesignMode()
+        {
+            Theme.UiDesignMode next = uiDesignMode == Theme.UiDesignMode.CodexInset
+                ? Theme.UiDesignMode.ClassicCard
+                : Theme.UiDesignMode.CodexInset;
+            ApplyUiDesignMode(next, true, true);
+        }
+
+        internal void ApplyUiDesignMode(Theme.UiDesignMode nextMode, bool save, bool animate)
+        {
+            uiDesignMode = nextMode;
+            Color prevChrome = Theme.ChromeBg;
+            Color prevWorkspace = Theme.Workspace;
+            Color prevPaper = Theme.Paper;
+            Color prevDivider = Theme.Divider;
+            Color prevStroke = Theme.Stroke;
+            Color prevStrokeStrong = Theme.StrokeStrong;
+            Color prevAccent = Theme.Accent;
+            Color prevMuted = Theme.Muted;
+            Color prevBodyInk = Theme.BodyInk;
+            Color prevCaptionInk = Theme.CaptionInk;
+            Color prevInk = Theme.Ink;
+
+            Theme.ApplyMode(nextMode);
+            if (borderFrame != null) borderFrame.BackColor = Theme.WindowBorder;
+            BackColor = Theme.ChromeBg;
+
+            RefreshControlTreeTheme(this, prevChrome, prevWorkspace, prevPaper, prevDivider, prevStroke, prevStrokeStrong,
+                prevAccent, prevMuted, prevBodyInk, prevCaptionInk, prevInk);
+
+            if (workspaceFrame != null) workspaceFrame.SyncModeMetrics();
+            SyncNavigationSectionVisibility();
+            SyncCodexInspectorVisibility();
+            SyncUiModeControls();
+            RefreshLocalPairPinDisplay();
+            ApplyHostSnapshotToUi();
+
+            if (pages != null)
+            {
+                for (int i = 0; i < pages.Length; i++)
+                {
+                    var vp = pages[i] as Theme.SlimScrollViewport;
+                    if (vp == null) continue;
+                    vp.BackColor = Theme.Workspace;
+                    vp.RefreshLayout();
+                    if (animate && vp.Visible) vp.AnimateEntrance();
+                }
+            }
+            if (activeNativeStreamForm != null && !activeNativeStreamForm.IsDisposed)
+                activeNativeStreamForm.SyncThemeMode();
+
+            if (save) SavePreferences();
+            ShowSettingsBanner(nextMode == Theme.UiDesignMode.CodexInset
+                ? "已切换至 Codex 极简内嵌画布风格。"
+                : "已切换至经典分组白卡（原版）风格。", Theme.PillTone.Success);
+            Invalidate(true);
+            Update();
+        }
+
+        private static bool IsInsideCard(Control c)
+        {
+            for (Control cur = c != null ? c.Parent : null; cur != null; cur = cur.Parent)
+            {
+                if (cur is Theme.Card) return true;
+                if (cur is Theme.SlimScrollViewport || cur is Theme.WorkspaceFrame) return false;
+            }
+            return false;
+        }
+
+        private static void RefreshControlTreeTheme(
+            Control root,
+            Color prevChrome, Color prevWorkspace, Color prevPaper, Color prevDivider,
+            Color prevStroke, Color prevStrokeStrong, Color prevAccent, Color prevMuted,
+            Color prevBodyInk, Color prevCaptionInk, Color prevInk)
+        {
+            if (root == null || root.IsDisposed) return;
+
+            bool inCard = IsInsideCard(root);
+            Color bg = root.BackColor;
+            if (root is Theme.WorkspaceFrame || root is Theme.SlimScrollViewport)
+            {
+                root.BackColor = Theme.Workspace;
+            }
+            else if (root is Theme.Card)
+            {
+                root.BackColor = Theme.Paper;
+            }
+            else if (root is Theme.SlidingTabStrip)
+            {
+                root.BackColor = inCard ? Theme.Paper : Theme.Workspace;
+            }
+            else if (inCard || root is TextBoxBase || root is ComboBox)
+            {
+                if (bg == prevPaper || bg == prevWorkspace)
+                    root.BackColor = Theme.Paper;
+                else if (bg == Color.FromArgb(248, 248, 246) || bg == Color.FromArgb(242, 244, 248))
+                    root.BackColor = Theme.SurfaceSubtle;
+                else if (bg == prevDivider)
+                    root.BackColor = Theme.Divider;
+                else if (bg == prevStroke)
+                    root.BackColor = Theme.Stroke;
+            }
+            else if (bg == prevChrome)
+            {
+                root.BackColor = Theme.ChromeBg;
+            }
+            else if (bg == prevWorkspace)
+            {
+                root.BackColor = Theme.Workspace;
+            }
+            else if (bg == prevPaper)
+            {
+                root.BackColor = Theme.Paper;
+            }
+            else if (bg == prevDivider)
+            {
+                root.BackColor = Theme.Divider;
+            }
+            else if (bg == prevStrokeStrong)
+            {
+                root.BackColor = Theme.StrokeStrong;
+            }
+            else if (bg == prevStroke)
+            {
+                root.BackColor = Theme.Stroke;
+            }
+            else if (bg == Color.FromArgb(248, 248, 246) || bg == Color.FromArgb(242, 244, 248))
+            {
+                root.BackColor = Theme.SurfaceSubtle;
+            }
+
+            Color fg = root.ForeColor;
+            if (fg == prevInk) root.ForeColor = Theme.Ink;
+            else if (fg == prevBodyInk) root.ForeColor = Theme.BodyInk;
+            else if (fg == prevCaptionInk) root.ForeColor = Theme.CaptionInk;
+            else if (fg == prevMuted) root.ForeColor = Theme.Muted;
+            else if (fg == prevAccent) root.ForeColor = Theme.Accent;
+
+            root.Invalidate();
+            foreach (Control child in root.Controls)
+            {
+                RefreshControlTreeTheme(child, prevChrome, prevWorkspace, prevPaper, prevDivider, prevStroke, prevStrokeStrong,
+                    prevAccent, prevMuted, prevBodyInk, prevCaptionInk, prevInk);
+            }
+        }
+
+        private sealed class LocalHostNavPill : Control
+        {
+            private readonly UiTransition hoverTransition;
+            private bool hovered;
+            private string machineName = Environment.MachineName;
+            private string codeText = BoBoIdentityStore.Default.FormattedDeviceCode;
+            private bool hostReady = true;
+            private string statusHint = "就绪";
+
+            internal LocalHostNavPill()
+            {
+                hoverTransition = new UiTransition(this);
+                Dock = DockStyle.Fill;
+                Margin = new Padding(0, 2, 0, 6);
+                Cursor = Cursors.Hand;
+                DoubleBuffered = true;
+                ResizeRedraw = true;
+                AccessibleName = "本机宿主状态与设备码（点击前往或复制）";
+            }
+
+            internal void UpdateState(string host, string code, bool ready, string hint)
+            {
+                machineName = string.IsNullOrEmpty(host) ? Environment.MachineName : host;
+                codeText = code ?? "";
+                hostReady = ready;
+                statusHint = hint ?? "";
+                Invalidate();
+            }
+
+            protected override void OnMouseEnter(EventArgs e)
+            {
+                hovered = true;
+                hoverTransition.AnimateTo(1f, 110, UiEase.EaseOutExpo);
+                Invalidate();
+                base.OnMouseEnter(e);
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                hovered = false;
+                hoverTransition.AnimateTo(0f, 110, UiEase.EaseOutExpo);
+                Invalidate();
+                base.OnMouseLeave(e);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                g.Clear(Theme.Rail);
+                if (Width < 12 || Height < 12) return;
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+                float scale = Math.Max(1f, g.DpiX / 96f);
+                float t = hovered || hoverTransition.IsRunning ? hoverTransition.Value : 0f;
+                Color bg = Color.FromArgb(
+                    255,
+                    (int)Math.Round(Theme.Paper.R + (Theme.NavHover.R - Theme.Paper.R) * (t * 0.45f)),
+                    (int)Math.Round(Theme.Paper.G + (Theme.NavHover.G - Theme.Paper.G) * (t * 0.45f)),
+                    (int)Math.Round(Theme.Paper.B + (Theme.NavHover.B - Theme.Paper.B) * (t * 0.45f)));
+                Theme.Surface(g, new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f), 8f * scale, bg, Theme.Stroke, 1f);
+
+                float dot = Math.Max(6f, 6.5f * scale);
+                float dotX = 11f * scale;
+                float dotY = 12f * scale;
+                Color dotCol = hostReady ? Theme.SuccessDot : Theme.WarningDot;
+                using (var halo = new SolidBrush(Color.FromArgb(42, dotCol)))
+                    g.FillEllipse(halo, dotX - 2f * scale, dotY - 2f * scale, dot + 4f * scale, dot + 4f * scale);
+                using (var db = new SolidBrush(dotCol))
+                    g.FillEllipse(db, dotX, dotY, dot, dot);
+
+                int textLeft = (int)Math.Round(dotX + dot + 7 * scale);
+                var titleRect = new Rectangle(textLeft, (int)Math.Round(5 * scale), Math.Max(8, Width - textLeft - (int)Math.Round(8 * scale)), (int)Math.Round(20 * scale));
+                TextRenderer.DrawText(g, machineName, Theme.GetFont(Theme.TextSize.LabelBold), titleRect, Theme.Ink, bg,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+
+                var subRect = new Rectangle((int)Math.Round(dotX), (int)Math.Round(25 * scale), Math.Max(8, Width - (int)Math.Round(dotX + 8 * scale)), (int)Math.Round(18 * scale));
+                string sub = string.IsNullOrEmpty(codeText) ? statusHint : ("码 " + codeText + " · " + statusHint);
+                TextRenderer.DrawText(g, sub, Theme.GetFont(Theme.TextSize.Small), subRect, Theme.Muted, bg,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+            }
         }
     }
 }

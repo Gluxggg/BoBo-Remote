@@ -431,7 +431,7 @@ namespace DualRemote
                 "sqR=" + sqRight + " hidR=" + sqRightHid + " hidL=" + sqLeftHid + " hidT=" + sqTopHid + " hidB=" + sqBotHid);
 
             var ccModel = new StreamControlCenterModel { HostDisplayName = "测试主机", HostNativeWidth = 2880, HostNativeHeight = 1800, LocalDisplayWidth = 2560, LocalDisplayHeight = 1440 };
-            var ccItems = UuControlCenterSession.BuildRootMenuItems(ccModel, null);
+            var ccItems = StreamControlCenterSession.BuildRootMenuItems(ccModel, null);
             bool hasDisplay = false, hasQuality = false, hasWindow = false, hasSound = false, hasSec = false, hasPeriph = false, hasMore = false, hasExit = false;
             foreach (var ci in ccItems)
             {
@@ -444,7 +444,7 @@ namespace DualRemote
                 if (ci.Text == "更多" && ci.SubmenuBuilder != null) hasMore = ci.SubmenuBuilder().Count >= 2;
                 if (ci.Text == "退出远控" && ci.IsDanger) hasExit = true;
             }
-            Check("V5.1 UU 风格控制中心级联菜单：显示屏/画质/窗口/音量滑块/安全/外设/更多/红色退出完整齐备",
+            Check("V5.1 串流控制中心级联菜单：显示屏/画质/窗口/音量滑块/安全/外设/更多/红色退出完整齐备",
                 hasDisplay && hasQuality && hasWindow && hasSound && hasSec && hasPeriph && hasMore && hasExit,
                 "count=" + ccItems.Count);
 
@@ -650,6 +650,7 @@ namespace DualRemote
             RunV769DisconnectKeyboardAndWheelSelfTests();
             RunV7610AuditClosureSelfTests();
             RunV7611PriorityAuditAndQualitySelfTests();
+            RunDualUiDesignModeSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -771,7 +772,7 @@ namespace DualRemote
             }
             Check("UI 全量矢量 Glyph 图标渲染（共 " + glyphCount + " 枚）均非空且无 GDI+ 异常", glyphsOk, badGlyph);
 
-            // UU 风格在线微标签 / 滑动选项卡 / 在线角标设备块离屏渲染自检
+            // 在线微标签 / 滑动选项卡 / 在线角标设备块离屏渲染自检
             using (var badge = new RemoteTheme.Badge("在线", RemoteTheme.PillTone.Success) { Size = new System.Drawing.Size(72, 26) })
             using (var tabs = new RemoteTheme.SlidingTabStrip(
                 new RemoteTheme.TabEntry("常规设置", RemoteTheme.Glyph.Sliders),
@@ -786,7 +787,7 @@ namespace DualRemote
                 tabs.DrawToBitmap(rowBmp, new System.Drawing.Rectangle(0, 0, 320, 40));
                 tile.DrawToBitmap(rowBmp, new System.Drawing.Rectangle(0, 0, 38, 38));
             }
-            Check("UU 风格在线徽标 / 滑动选项卡 / 设备在线角标离屏渲染通过", true, "ok");
+            Check("在线徽标 / 滑动选项卡 / 设备在线角标离屏渲染通过", true, "ok");
 
             Check("V7.3.2 前端高刷动效：闲置状态下高精度计时器引用计数严格归零",
                 UiTransition.ActiveHighResCount == 0,
@@ -2998,7 +2999,7 @@ namespace DualRemote
                 QualityTier = ControlQualityTier.UltraHd,
                 BitrateKbps = ultra1440p144
             };
-            List<CcMenuItem> rootItems = UuControlCenterSession.BuildRootMenuItems(ccModel, null);
+            List<CcMenuItem> rootItems = StreamControlCenterSession.BuildRootMenuItems(ccModel, null);
             List<CcMenuItem> qualityItems = null;
             foreach (CcMenuItem item in rootItems)
             {
@@ -3089,7 +3090,7 @@ namespace DualRemote
                 && inferOk,
                 "abr=" + abr200.CurrentBitrateKbps + " enc200=" + enc200 + " rtxCap=" + BoBoUdpRetransmitCache.MaxCachedBytes + " infer=" + inferOk);
 
-            // 2. UU-style 1-200M slider submenu & remote screenshot tools menu
+            // 2. Custom 1-200M slider submenu & remote screenshot tools menu
             var cc200 = new StreamControlCenterModel
             {
                 CurrentWidth = 2560,
@@ -3100,7 +3101,7 @@ namespace DualRemote
                 BitrateKbps = 160000,
                 CustomBitrateKbps = 160000
             };
-            List<CcMenuItem> root = UuControlCenterSession.BuildRootMenuItems(cc200, null);
+            List<CcMenuItem> root = StreamControlCenterSession.BuildRootMenuItems(cc200, null);
             List<CcMenuItem> qItems = null;
             List<CcMenuItem> toolItems = null;
             foreach (CcMenuItem item in root)
@@ -3112,11 +3113,11 @@ namespace DualRemote
             bool hasRemoteShot = toolItems != null && toolItems.Any(t => t.Shortcut == "Win+Shift+S");
             bool hasWinLock = toolItems != null && toolItems.Any(t => t.Shortcut == "Win+L");
             bool popupBuiltOk = false;
-            using (var bitratePopup = new UuMenuPopupForm(null, 1, null, false, true, cc200))
+            using (var bitratePopup = new StreamMenuPopupForm(null, 1, null, false, true, cc200))
             {
                 popupBuiltOk = bitratePopup.Width >= 300 && bitratePopup.Height >= 90;
             }
-            Check("UU 风格自定义 1-200M 滑块子菜单与默认系统快捷键/远端截图工具完整",
+            Check("自定义 1-200M 滑块子菜单与默认系统快捷键/远端截图工具完整",
                 cc200.SendSystemShortcuts && hasSliderItem && popupBuiltOk && hasRemoteShot && hasWinLock,
                 "sysKeys=" + cc200.SendSystemShortcuts + " slider=" + hasSliderItem + " popup=" + popupBuiltOk + " shot=" + hasRemoteShot);
 
@@ -3378,10 +3379,10 @@ namespace DualRemote
                 EncoderBitrateKbps = 120000,
                 MeasuredRecvKbps = 114500
             };
-            List<CcMenuItem> ccRoot = UuControlCenterSession.BuildRootMenuItems(ccLive, null);
+            List<CcMenuItem> ccRoot = StreamControlCenterSession.BuildRootMenuItems(ccLive, null);
             CcMenuItem qItem = ccRoot.FirstOrDefault(x => x.Text == "画质");
             int sliderPopupH = 0;
-            using (var sp = new UuMenuPopupForm(null, 1, null, false, true, ccLive))
+            using (var sp = new StreamMenuPopupForm(null, 1, null, false, true, ccLive))
             {
                 sliderPopupH = sp.Height;
             }
@@ -3596,7 +3597,7 @@ namespace DualRemote
             bool migrateUdp = BoBoRelayScheduler.ShouldMigrateActiveRelay(sC, sH, BoBoRelaySelectionMode.DynamicLoadBalanced);
 
             var ccCheckModel = new StreamControlCenterModel { CurrentWidth = 2560, CurrentHeight = 1440, Fps = 120, TrueColor = true, HostDisplayHz = 60, MeasuredFps = 60.0 };
-            List<CcMenuItem> ccRootItems = UuControlCenterSession.BuildRootMenuItems(ccCheckModel, null);
+            List<CcMenuItem> ccRootItems = StreamControlCenterSession.BuildRootMenuItems(ccCheckModel, null);
             CcMenuItem dispMenu = ccRootItems.FirstOrDefault(x => x.Icon == CcIcon.Monitor);
             CcMenuItem qualMenu = ccRootItems.FirstOrDefault(x => x.Text == "画质");
             CcMenuItem fileMenu = ccRootItems.FirstOrDefault(x => x.Text == "文件传输");
@@ -3958,6 +3959,147 @@ namespace DualRemote
                 try { if (!string.IsNullOrEmpty(savedResumeFile) && File.Exists(savedResumeFile)) File.Delete(savedResumeFile); } catch { }
                 try { if (!string.IsNullOrEmpty(savedPulledFile) && File.Exists(savedPulledFile)) File.Delete(savedPulledFile); } catch { }
                 try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
+            }
+        }
+
+        private static void RunDualUiDesignModeSelfTests()
+        {
+            RemoteTheme.UiDesignMode savedMode = RemoteTheme.CurrentMode;
+            try
+            {
+                RemoteTheme.ApplyMode(RemoteTheme.UiDesignMode.CodexInset);
+                bool codexColorsOk = RemoteTheme.Workspace.ToArgb() == System.Drawing.Color.White.ToArgb()
+                    && RemoteTheme.Accent.R <= 30 && RemoteTheme.Accent.G <= 30 && RemoteTheme.Accent.B <= 30;
+                RemoteTheme.ApplyMode(RemoteTheme.UiDesignMode.ClassicCard);
+                bool classicColorsOk = RemoteTheme.Accent.B >= 200 && RemoteTheme.Workspace.ToArgb() != System.Drawing.Color.White.ToArgb();
+                RemoteTheme.ApplyMode(RemoteTheme.UiDesignMode.CodexInset);
+
+                var fCode = RemoteTheme.GetFont(RemoteTheme.TextSize.Code);
+                var fCodeBold = RemoteTheme.GetFont(RemoteTheme.TextSize.CodeBold);
+                bool fontOk = fCode != null && fCodeBold != null && fCodeBold.Bold && !fCode.Bold;
+
+                bool brandDrawnOk = false;
+                using (var logoBmp = new System.Drawing.Bitmap(36, 36))
+                using (var lg = System.Drawing.Graphics.FromImage(logoBmp))
+                {
+                    lg.Clear(System.Drawing.Color.Transparent);
+                    RemoteTheme.DrawBrandMark(lg, new System.Drawing.RectangleF(2, 2, 32, 32));
+                    for (int y = 0; y < 36 && !brandDrawnOk; y++)
+                        for (int x = 0; x < 36; x++)
+                            if (logoBmp.GetPixel(x, y).A > 20) { brandDrawnOk = true; break; }
+                }
+
+                Check("双 UI 模式调色板（Codex 极简内嵌 vs 经典蓝白卡）、等宽字重与奶牛猫徽章绘制通过",
+                    codexColorsOk && classicColorsOk && fontOk && brandDrawnOk,
+                    "codex=" + codexColorsOk + " classic=" + classicColorsOk + " font=" + fontOk + " brand=" + brandDrawnOk);
+
+                // Offscreen MainForm live switching verification (visible offscreen for real child rendering, zero tray/net/disk impact)
+                bool mainSwitchOk = false;
+                string mainDetail = "";
+                using (var mf = new MainForm(false, null, false, true))
+                {
+                    mf.ShowInTaskbar = false;
+                    mf.StartPosition = System.Windows.Forms.FormStartPosition.Manual;
+                    mf.Location = new System.Drawing.Point(-3200, -3200);
+                    mf.Size = new System.Drawing.Size(1180, 736);
+                    mf.Show();
+                    mf.ApplyUiDesignMode(RemoteTheme.UiDesignMode.CodexInset, false, false);
+                    mf.PerformLayout();
+                    System.Windows.Forms.Application.DoEvents();
+                    using (var bmpCodex = new System.Drawing.Bitmap(1180, 736))
+                    using (var bmpClassic = new System.Drawing.Bitmap(1180, 736))
+                    {
+                        mf.DrawToBitmap(bmpCodex, new System.Drawing.Rectangle(0, 0, 1180, 736));
+                        System.Drawing.Color chromeCodex = bmpCodex.GetPixel(10, 10);
+                        System.Drawing.Color wsCodex = bmpCodex.GetPixel(232, 62);
+                        bool hasCodexContrast = wsCodex.ToArgb() != chromeCodex.ToArgb();
+
+                        mf.ApplyUiDesignMode(RemoteTheme.UiDesignMode.ClassicCard, false, false);
+                        mf.PerformLayout();
+                        System.Windows.Forms.Application.DoEvents();
+                        mf.DrawToBitmap(bmpClassic, new System.Drawing.Rectangle(0, 0, 1180, 736));
+                        System.Drawing.Color chromeClassic = bmpClassic.GetPixel(10, 10);
+                        System.Drawing.Color wsClassic = bmpClassic.GetPixel(232, 62);
+
+                        int darkInkCount = 0;
+                        for (int y = 56; y < 420; y += 4)
+                            for (int x = 230; x < 900; x += 4)
+                            {
+                                System.Drawing.Color c = bmpCodex.GetPixel(x, y);
+                                if (c.R < 90 && c.G < 90 && c.B < 90) darkInkCount++;
+                            }
+
+                        mf.ApplyUiDesignMode(RemoteTheme.UiDesignMode.CodexInset, false, false);
+                        mf.Hide();
+                        System.Windows.Forms.Application.DoEvents();
+
+                        mainSwitchOk = RemoteTheme.CurrentMode == RemoteTheme.UiDesignMode.CodexInset
+                            && chromeCodex.ToArgb() != chromeClassic.ToArgb()
+                            && hasCodexContrast
+                            && wsCodex.ToArgb() != wsClassic.ToArgb()
+                            && darkInkCount >= 60;
+                        mainDetail = "codex=" + chromeCodex.R + "," + chromeCodex.G + "," + chromeCodex.B
+                            + "/ws=" + wsCodex.R + "," + wsCodex.G + "," + wsCodex.B
+                            + " classic=" + chromeClassic.R + "," + chromeClassic.G + "," + chromeClassic.B
+                            + "/ws=" + wsClassic.R + "," + wsClassic.G + "," + wsClassic.B
+                            + " inkPx=" + darkInkCount;
+                    }
+                }
+                Check("MainForm 实时 UI 模式切换与双模式子控件实景离屏渲染（不写入磁盘、不弹托盘）", mainSwitchOk, mainDetail);
+
+                // CodexStreamCommandForm multi-DPI layout, callbacks & offscreen rendering check
+                bool ccLayoutOk = true;
+                string ccDetail = "ok";
+                bool tierFired = false, fpsFired = false, scaleFired = false, privFired = false, exitFired = false;
+                float[] checkScales = new[] { 1.0f, 1.5f, 2.0f };
+                foreach (float sc in checkScales)
+                {
+                    var ccModel = new StreamControlCenterModel
+                    {
+                        HostDisplayName = "测试工作站",
+                        HostDisplayHz = 144,
+                        Fps = 120,
+                        MeasuredFps = 119.4,
+                        DisplayScalePercent = 150,
+                        QualityTier = ControlQualityTier.UltraHd,
+                        AutoBitrate = false,
+                        BitrateKbps = 38000,
+                        OnSelectQualityTier = delegate { tierFired = true; },
+                        OnSelectFps = delegate(int f) { fpsFired = (f == 144); },
+                        OnSelectDisplayScale = delegate(int s) { scaleFired = (s == 225); },
+                        OnSetRemotePrivacyNow = delegate(bool on) { privFired = on; },
+                        OnDisconnect = delegate { exitFired = true; }
+                    };
+                    using (var cf = new CodexStreamCommandForm(null, ccModel, sc))
+                    {
+                        string layoutMsg;
+                        if (!cf.ValidateLayoutAndHitTest(out layoutMsg))
+                        {
+                            ccLayoutOk = false;
+                            ccDetail = "scale=" + sc + " " + layoutMsg;
+                            break;
+                        }
+                        cf.CreateControl();
+                        using (var cfBmp = new System.Drawing.Bitmap(cf.Width, cf.Height))
+                            cf.DrawToBitmap(cfBmp, new System.Drawing.Rectangle(0, 0, cf.Width, cf.Height));
+                        if (Math.Abs(sc - 1.0f) < 0.05f)
+                        {
+                            cf.TriggerHotspotForTest("tier_Original");
+                            cf.TriggerHotspotForTest("fps_144");
+                            cf.TriggerHotspotForTest("scale_225plus");
+                            cf.TriggerHotspotForTest("act_privacy");
+                            cf.TriggerHotspotForTest("ftr_exit");
+                        }
+                        ccDetail = layoutMsg;
+                    }
+                }
+                Check("方案一 Codex 单层串流控制浮层（100%~200% DPI 零重叠 + 回调闭环 + 离屏渲染）",
+                    ccLayoutOk && tierFired && fpsFired && scaleFired && privFired && exitFired && UiTransition.ActiveHighResCount == 0,
+                    ccDetail + " callbacks=" + (tierFired && fpsFired && scaleFired && privFired && exitFired) + " activeTimers=" + UiTransition.ActiveHighResCount);
+            }
+            finally
+            {
+                RemoteTheme.ApplyMode(savedMode);
             }
         }
 

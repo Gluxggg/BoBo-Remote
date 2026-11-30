@@ -737,7 +737,7 @@ private fun StreamScreen(
             }
         }
 
-        // Draggable Edge-Snapping Square Floating Ball (UU-style)
+        // Draggable Edge-Snapping Square Floating Ball
         Surface(
             shape = RoundedCornerShape(14.dp),
             color = Color(0xE01E293B),
