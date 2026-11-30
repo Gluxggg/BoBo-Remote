@@ -275,7 +275,7 @@ namespace DualRemote
 
             if (Theme.CurrentMode == Theme.UiDesignMode.CodexInset)
             {
-                var panel = new CodexStreamCommandForm(this, model);
+                var panel = new CodexStreamCommandForm(this, model, wa.Height);
                 activeCodexForm = panel;
                 int px = anchorScreenPoint.X;
                 int py = anchorScreenPoint.Y;
@@ -2238,15 +2238,40 @@ namespace DualRemote
         private int lastNonZeroVol = 80;
 
         internal CodexStreamCommandForm(StreamControlCenterSession session, StreamControlCenterModel model)
-            : this(session, model, ResolveScale())
+            : this(session, model, ResolveScale(), 0)
+        {
+        }
+
+        internal CodexStreamCommandForm(StreamControlCenterSession session, StreamControlCenterModel model, int maxDisplayHeight)
+            : this(session, model, ResolveScale(), maxDisplayHeight)
         {
         }
 
         internal CodexStreamCommandForm(StreamControlCenterSession session, StreamControlCenterModel model, float explicitScale)
+            : this(session, model, explicitScale, 0)
+        {
+        }
+
+        internal CodexStreamCommandForm(StreamControlCenterSession session, StreamControlCenterModel model, float explicitScale, int maxDisplayHeight)
         {
             this.session = session;
             this.model = model ?? new StreamControlCenterModel();
-            this.dpiScale = Math.Max(1f, Math.Min(2.5f, explicitScale));
+
+            // Prevent Win32 SM_CYMAXTRACK clipping on compact screens (e.g. 1024x768 / 1366x768 at high DPI).
+            int availH = maxDisplayHeight > 0
+                ? maxDisplayHeight
+                : (Screen.PrimaryScreen != null ? Screen.PrimaryScreen.Bounds.Height : 1080);
+            int trackMaxH = SystemInformation.MaxWindowTrackSize.Height;
+            if (trackMaxH > 200 && trackMaxH - 20 < availH)
+                availH = trackMaxH - 20;
+            int availW = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.Bounds.Width : 1920;
+            int trackMaxW = SystemInformation.MaxWindowTrackSize.Width;
+            if (trackMaxW > 200 && trackMaxW - 16 < availW)
+                availW = trackMaxW - 16;
+            float fitScale = Math.Min(Math.Max(320, availW - 16) / 400f, Math.Max(360, availH - 24) / 424f);
+            float clampedReq = Math.Max(1f, Math.Min(2.5f, explicitScale));
+            float minAllowed = fitScale < 1f ? 0.82f : 1f;
+            this.dpiScale = Math.Max(minAllowed, Math.Min(clampedReq, fitScale));
 
             int initKbps = !this.model.AutoBitrate && this.model.BitrateKbps > 0
                 ? this.model.BitrateKbps

@@ -4093,6 +4093,25 @@ namespace DualRemote
                         ccDetail = layoutMsg;
                     }
                 }
+                if (ccLayoutOk)
+                {
+                    using (var cfCompact = new CodexStreamCommandForm(null, new StreamControlCenterModel(), 2.0f, 768))
+                    {
+                        string compactMsg;
+                        if (!cfCompact.ValidateLayoutAndHitTest(out compactMsg) || cfCompact.Height > 748)
+                        {
+                            ccLayoutOk = false;
+                            ccDetail = "compact768 " + compactMsg + " h=" + cfCompact.Height;
+                        }
+                        else
+                        {
+                            cfCompact.CreateControl();
+                            using (var cfBmp = new System.Drawing.Bitmap(cfCompact.Width, cfCompact.Height))
+                                cfCompact.DrawToBitmap(cfBmp, new System.Drawing.Rectangle(0, 0, cfCompact.Width, cfCompact.Height));
+                            ccDetail += " 768p=" + cfCompact.Height + "px";
+                        }
+                    }
+                }
                 Check("方案一 Codex 单层串流控制浮层（100%~200% DPI 零重叠 + 回调闭环 + 离屏渲染）",
                     ccLayoutOk && tierFired && fpsFired && scaleFired && privFired && exitFired && UiTransition.ActiveHighResCount == 0,
                     ccDetail + " callbacks=" + (tierFired && fpsFired && scaleFired && privFired && exitFired) + " activeTimers=" + UiTransition.ActiveHighResCount);
