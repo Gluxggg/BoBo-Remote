@@ -337,6 +337,32 @@ namespace DualRemote
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
 
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetWindowDpiAwarenessContext(IntPtr hwnd);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
+
+        private IntPtr EnterOwnerDpiContext()
+        {
+            if (disposed || owner == null || owner.IsDisposed || !owner.IsHandleCreated) return IntPtr.Zero;
+            try
+            {
+                IntPtr ctx = GetWindowDpiAwarenessContext(owner.Handle);
+                if (ctx != IntPtr.Zero) return SetThreadDpiAwarenessContext(ctx);
+            }
+            catch (EntryPointNotFoundException) { }
+            catch { }
+            return IntPtr.Zero;
+        }
+
+        private static void RestoreDpiContext(IntPtr prev)
+        {
+            if (prev == IntPtr.Zero) return;
+            try { SetThreadDpiAwarenessContext(prev); }
+            catch { }
+        }
+
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
         private struct DevModeW
         {
@@ -439,19 +465,28 @@ namespace DualRemote
             }
             catch { }
 
-            NativePoint cur;
-            Point startPt = GetCursorPos(out cur) ? new Point(cur.X, cur.Y) : fallbackScreenCursor;
-            NativeRect wr;
+            IntPtr oldDpiCtx = EnterOwnerDpiContext();
+            Point startPt;
             int winX, winY;
-            if (GetWindowRect(owner.Handle, out wr))
+            try
             {
-                winX = wr.Left;
-                winY = wr.Top;
+                NativePoint cur;
+                startPt = GetCursorPos(out cur) ? new Point(cur.X, cur.Y) : fallbackScreenCursor;
+                NativeRect wr;
+                if (GetWindowRect(owner.Handle, out wr))
+                {
+                    winX = wr.Left;
+                    winY = wr.Top;
+                }
+                else
+                {
+                    winX = owner.Left;
+                    winY = owner.Top;
+                }
             }
-            else
+            finally
             {
-                winX = owner.Left;
-                winY = owner.Top;
+                RestoreDpiContext(oldDpiCtx);
             }
 
             minMoveIntervalMs = ComputeCoalesceIntervalMs(QueryDisplayRefreshHz(owner));
@@ -518,8 +553,16 @@ namespace DualRemote
             movePending = false;
             if (nx == lastX && ny == lastY) return false;
 
-            SetWindowPos(owner.Handle, IntPtr.Zero, nx, ny, 0, 0,
-                SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpNoOwnerZOrder | SwpNoCopyBits);
+            IntPtr oldDpiCtx = EnterOwnerDpiContext();
+            try
+            {
+                SetWindowPos(owner.Handle, IntPtr.Zero, nx, ny, 0, 0,
+                    SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpNoOwnerZOrder | SwpNoCopyBits);
+            }
+            finally
+            {
+                RestoreDpiContext(oldDpiCtx);
+            }
             lastX = nx;
             lastY = ny;
             moveApplyCount++;
@@ -611,7 +654,11 @@ namespace DualRemote
         private void FlushLiveCursor(bool force)
         {
             NativePoint pt;
-            if (!GetCursorPos(out pt)) return;
+            IntPtr oldDpiCtx = EnterOwnerDpiContext();
+            bool got;
+            try { got = GetCursorPos(out pt); }
+            finally { RestoreDpiContext(oldDpiCtx); }
+            if (!got) return;
             StepToCursor(new Point(pt.X, pt.Y), force);
         }
 
@@ -662,7 +709,11 @@ namespace DualRemote
                     return;
                 }
                 NativePoint pt;
-                if (GetCursorPos(out pt))
+                IntPtr oldDpiCtx = EnterOwnerDpiContext();
+                bool got;
+                try { got = GetCursorPos(out pt); }
+                finally { RestoreDpiContext(oldDpiCtx); }
+                if (got)
                 {
                     int nx = pt.X - grabOffsetX;
                     int ny = pt.Y - grabOffsetY;

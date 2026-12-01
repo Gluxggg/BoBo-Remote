@@ -66,6 +66,7 @@ namespace DualRemote
         private bool trueColor;
         private bool hdrEnabled;
         private bool preserveNativeResolution;
+        private bool preserveTierResolution;
         private int scaleMode = 1;
         private bool superDisplayMode;
         private bool lastSuperDisplayRequestEnabled;
@@ -73,6 +74,7 @@ namespace DualRemote
         private Size lastRequestedViewport;
         private bool lastRequestedFullscreen;
         private bool lastRequestedPreserveNative;
+        private bool lastRequestedPreserveTier;
         private Size actualStreamSize;
         private BoBoDisplayState displayState;
         private readonly System.Windows.Forms.Timer superDisplayResizeTimer;
@@ -149,6 +151,8 @@ namespace DualRemote
         private bool lastConfirmedTrueColor;
         private bool lastConfirmedPreferHevc;
         private bool lastConfirmedPreserveNative;
+        private bool lastConfirmedPreserveTier;
+        private bool showReconfigureResultToast;
         private string lastConfirmedModeTag = "";
         private bool pendingPolicyAckToast;
         private string pinnedHostNodeId = "";
@@ -261,6 +265,10 @@ namespace DualRemote
             this.preferHevc = preferHevc;
             this.trueColor = preferHevc && BoBoCoreInterop.IsHevcDecodeSupported();
             this.preserveNativeResolution = forcePreserveNative || (this.qualityTier == ControlQualityTier.Original);
+            this.preserveTierResolution = !this.autoBitrate &&
+                (this.qualityTier == ControlQualityTier.StandardHd ||
+                 this.qualityTier == ControlQualityTier.UltraHd ||
+                 this.qualityTier == ControlQualityTier.Original);
             this.preferCompressedAudio = preferCompressedAudio;
             this.autoRemotePrivacyOnConnect = autoRemotePrivacy;
             this.lockHostOnDisconnect = lockHostOnDisconnect;
@@ -672,15 +680,23 @@ namespace DualRemote
 
                 OnSelectResolution = async delegate(int w, int h, ControlResolutionMode mode)
                 {
+                    if (remoteSessionConnected && streamClient != null && streamClient.IsConnected && !reconfigurePending)
+                    {
+                        SaveConfirmedReconfigureSnapshot();
+                    }
                     resolutionMode = mode;
-                    SetSuperDisplayMode(false, false);
+                    superDisplayMode = false;
+                    lastSuperDisplayRequestEnabled = false;
+                    preserveTierResolution = true;
                     preserveNativeResolution = (mode == ControlResolutionMode.FollowHost && qualityTier == ControlQualityTier.Original);
+                    lastRequestedPreserveNative = preserveNativeResolution;
+                    lastRequestedPreserveTier = preserveTierResolution;
                     int nextBps = qualityTier == ControlQualityTier.Custom
                         ? currentBitrateKbps
                         : StreamControlCenterModel.ComputeTierBitrateKbps(qualityTier, w, h, currentFps);
                     string tag = h + "p" + currentFps + " · " + (nextBps / 1000) + "M";
                     ShowToastHint("正在切换分辨率至 " + w + " × " + h + "（" + (nextBps / 1000) + " Mbps）…");
-                    await SwitchQualityAsync(w, h, currentFps, nextBps, tag);
+                    await SwitchQualityAsync(w, h, currentFps, nextBps, tag, false);
                 },
                 OnSelectDisplayScale = delegate(int pct)
                 {
@@ -724,9 +740,11 @@ namespace DualRemote
                     int targetH = currentHeight;
                     if (tier == ControlQualityTier.Original)
                     {
-                        targetW = baseW;
-                        targetH = baseH;
+                        Size origSize = StreamControlCenterModel.ResolveQualityTierSize(ControlQualityTier.Original, baseW, baseH);
+                        targetW = origSize.Width;
+                        targetH = origSize.Height;
                         preserveNativeResolution = true;
+                        preserveTierResolution = true;
                         if (BoBoCoreInterop.IsHevcDecodeSupported())
                         {
                             preferHevc = true;
@@ -735,24 +753,34 @@ namespace DualRemote
                     }
                     else if (tier == ControlQualityTier.StandardHd)
                     {
-                        Size hdSize = FitResolutionBox(baseW, baseH, 1920, 1200);
+                        Size hdSize = StreamControlCenterModel.ResolveQualityTierSize(ControlQualityTier.StandardHd, baseW, baseH);
                         targetW = hdSize.Width;
                         targetH = hdSize.Height;
                         preserveNativeResolution = false;
+                        preserveTierResolution = true;
                         preferHevc = false;
                         trueColor = false;
                     }
                     else if (tier == ControlQualityTier.UltraHd || tier == ControlQualityTier.Auto)
                     {
-                        Size ultraSize = FitResolutionBox(baseW, baseH, 2880, 1800);
+                        Size ultraSize = StreamControlCenterModel.ResolveQualityTierSize(tier, baseW, baseH);
                         targetW = ultraSize.Width;
                         targetH = ultraSize.Height;
                         preserveNativeResolution = false;
+                        preserveTierResolution = (tier == ControlQualityTier.UltraHd);
+                        if (BoBoCoreInterop.IsHevcDecodeSupported())
+                        {
+                            preferHevc = true;
+                            trueColor = true;
+                        }
                     }
                     else
                     {
                         preserveNativeResolution = false;
+                        preserveTierResolution = true;
                     }
+                    lastRequestedPreserveNative = preserveNativeResolution;
+                    lastRequestedPreserveTier = preserveTierResolution;
                     int clampedCustom = Math.Max(1000, Math.Min(BoBoUdpFec.MaxEncoderBitrateKbps, kbps));
                     int targetBps = tier == ControlQualityTier.Custom
                         ? clampedCustom
@@ -773,13 +801,31 @@ namespace DualRemote
                     {
                         SaveConfirmedReconfigureSnapshot();
                     }
-                    int effW = actualStreamSize.Width > 0 ? actualStreamSize.Width : currentWidth;
-                    int effH = actualStreamSize.Height > 0 ? actualStreamSize.Height : currentHeight;
+                    int baseW = hostNativeWidth > 0 ? hostNativeWidth : (actualStreamSize.Width > 0 ? actualStreamSize.Width : currentWidth);
+                    int baseH = hostNativeHeight > 0 ? hostNativeHeight : (actualStreamSize.Height > 0 ? actualStreamSize.Height : currentHeight);
+                    int reqW = currentWidth;
+                    int reqH = currentHeight;
+                    if (qualityTier == ControlQualityTier.StandardHd ||
+                        qualityTier == ControlQualityTier.UltraHd ||
+                        qualityTier == ControlQualityTier.Original)
+                    {
+                        Size tierSize = StreamControlCenterModel.ResolveQualityTierSize(qualityTier, baseW, baseH);
+                        reqW = tierSize.Width;
+                        reqH = tierSize.Height;
+                        preserveTierResolution = true;
+                        preserveNativeResolution = (qualityTier == ControlQualityTier.Original);
+                    }
+                    int effW = (reqW > 0 && (qualityTier == ControlQualityTier.StandardHd || qualityTier == ControlQualityTier.UltraHd || qualityTier == ControlQualityTier.Original))
+                        ? reqW
+                        : (actualStreamSize.Width > 0 ? actualStreamSize.Width : currentWidth);
+                    int effH = (reqH > 0 && (qualityTier == ControlQualityTier.StandardHd || qualityTier == ControlQualityTier.UltraHd || qualityTier == ControlQualityTier.Original))
+                        ? reqH
+                        : (actualStreamSize.Height > 0 ? actualStreamSize.Height : currentHeight);
                     int targetBps = qualityTier == ControlQualityTier.Custom
                         ? currentBitrateKbps
                         : StreamControlCenterModel.ComputeTierBitrateKbps(qualityTier, effW, effH, fps);
-                    ShowToastHint("正在切换帧率至 " + fps + " 帧（码率 " + (targetBps / 1000) + " Mbps）…");
-                    await SwitchQualityAsync(currentWidth, currentHeight, fps, targetBps, effH + "p" + fps + " · " + (targetBps / 1000) + "M");
+                    ShowToastHint("正在切换帧率至 " + fps + " 帧（" + effW + "×" + effH + " · 码率 " + (targetBps / 1000) + " Mbps）…");
+                    await SwitchQualityAsync(reqW, reqH, fps, targetBps, effH + "p" + fps + " · " + (targetBps / 1000) + "M");
                 },
                 OnSelectTrueColor = async delegate(bool tc)
                 {
@@ -1137,7 +1183,7 @@ namespace DualRemote
             BoBoMonitorDescriptor m = remoteMonitors[index];
             int reqId = ++latestReconfigureRequestId;
             BeginReconfigureAckWait();
-            sc.SendReconfigure(index, currentWidth, currentHeight, currentFps, currentBitrateKbps, autoBitrate, preferHevc, preserveNativeResolution, reqId);
+            sc.SendReconfigure(index, currentWidth, currentHeight, currentFps, currentBitrateKbps, autoBitrate, preferHevc, preserveNativeResolution, reqId, preserveTierResolution);
             ShowToastHint("正在切换至显示屏 " + (index + 1) + "（" + m.Name + "）…");
         }
 
@@ -1153,6 +1199,7 @@ namespace DualRemote
             lastConfirmedTrueColor = trueColor;
             lastConfirmedPreferHevc = preferHevc;
             lastConfirmedPreserveNative = preserveNativeResolution;
+            lastConfirmedPreserveTier = preserveTierResolution;
             lastConfirmedModeTag = currentModeTag ?? "";
         }
 
@@ -1177,6 +1224,7 @@ namespace DualRemote
             trueColor = lastConfirmedTrueColor;
             preferHevc = lastConfirmedPreferHevc;
             preserveNativeResolution = lastConfirmedPreserveNative;
+            preserveTierResolution = lastConfirmedPreserveTier;
             currentModeTag = string.IsNullOrEmpty(lastConfirmedModeTag)
                 ? (currentWidth + "x" + currentHeight + "@" + currentFps)
                 : lastConfirmedModeTag;
@@ -1399,7 +1447,7 @@ namespace DualRemote
             alternateEndpoints = alternates != null ? new List<string>(alternates) : new List<string>();
         }
 
-        internal async Task SwitchQualityAsync(int width, int height, int fps, int bitrateKbps, string modeTag)
+        internal async Task SwitchQualityAsync(int width, int height, int fps, int bitrateKbps, string modeTag, bool? superDisplayOverride = null)
         {
             if (IsDisposed || closingIntentionally) return;
             BoBoStreamClient scLive = streamClient;
@@ -1423,8 +1471,12 @@ namespace DualRemote
             {
                 // V6 热切换：原连接无缝调整分辨率/帧率/码率，零黑屏不断连
                 int reqId = ++latestReconfigureRequestId;
+                showReconfigureResultToast = true;
                 BeginReconfigureAckWait();
-                sc.SendReconfigure(activeMonitorIndex, currentWidth, currentHeight, currentFps, currentBitrateKbps, autoBitrate, preferHevc, preserveNativeResolution, reqId);
+                sc.SendReconfigure(
+                    activeMonitorIndex, currentWidth, currentHeight, currentFps, currentBitrateKbps,
+                    autoBitrate, preferHevc, preserveNativeResolution, reqId,
+                    preserveTierResolution, superDisplayOverride);
                 return;
             }
 
@@ -1638,6 +1690,11 @@ namespace DualRemote
                         hostNativeWidth = mons[idx].Width;
                         hostNativeHeight = mons[idx].Height;
                     }
+                    if (client.InitialNativeDesktopWidth > 0 && client.InitialNativeDesktopHeight > 0)
+                    {
+                        hostNativeWidth = client.InitialNativeDesktopWidth;
+                        hostNativeHeight = client.InitialNativeDesktopHeight;
+                    }
                     if (client.InitialDisplayScalePercent > 0)
                         displayScalePercent = client.InitialDisplayScalePercent;
                     if (client.InitialHostDisplayHz > 0)
@@ -1735,6 +1792,11 @@ namespace DualRemote
                 {
                     if (gen != sessionGeneration || IsDisposed) return;
                     if (state.RequestId != displayRequestId || (state.MonitorIndex >= 0 && state.MonitorIndex != activeMonitorIndex)) return;
+                    if (state.NativeDesktopWidth > 0 && state.NativeDesktopHeight > 0)
+                    {
+                        hostNativeWidth = state.NativeDesktopWidth;
+                        hostNativeHeight = state.NativeDesktopHeight;
+                    }
                     if (state.StreamWidth > 0 && state.StreamHeight > 0)
                     {
                         actualStreamSize = new Size(state.StreamWidth, state.StreamHeight);
@@ -1759,6 +1821,7 @@ namespace DualRemote
                     StopReconfigureAckWait();
                     if (!res.Ok)
                     {
+                        showReconfigureResultToast = false;
                         RestoreConfirmedReconfigureSnapshot();
                         string errText = string.IsNullOrEmpty(res.Error) ? "画质或屏幕切换失败，已保持原档位" : res.Error;
                         ShowToastHint(errText);
@@ -1773,6 +1836,11 @@ namespace DualRemote
                             hostNativeWidth = m.Width;
                             hostNativeHeight = m.Height;
                         }
+                    }
+                    if (res.NativeDesktopWidth > 0 && res.NativeDesktopHeight > 0)
+                    {
+                        hostNativeWidth = res.NativeDesktopWidth;
+                        hostNativeHeight = res.NativeDesktopHeight;
                     }
                     if (res.Width > 0 && res.Height > 0)
                     {
@@ -1795,7 +1863,16 @@ namespace DualRemote
                     RefreshTopBarVisuals();
                     if (!string.IsNullOrEmpty(res.Notice))
                     {
+                        showReconfigureResultToast = false;
                         ShowToastHint(res.Notice);
+                    }
+                    else if (showReconfigureResultToast)
+                    {
+                        showReconfigureResultToast = false;
+                        int effShowW = res.Width > 0 ? res.Width : actualStreamSize.Width;
+                        int effShowH = res.Height > 0 ? res.Height : actualStreamSize.Height;
+                        ShowToastHint("已生效：" + effShowW + "×" + effShowH + " · " + currentFps + " 帧 · " +
+                            (preferHevc ? "H.265" : "H.264") + " · " + (currentBitrateKbps / 1000) + " Mbps");
                     }
                 });
             };
@@ -1852,6 +1929,7 @@ namespace DualRemote
             lastRequestedViewport = GetPhysicalVideoViewport();
             lastRequestedFullscreen = !windowedMode && !miniWindowMode;
             lastRequestedPreserveNative = preserveNativeResolution;
+            lastRequestedPreserveTier = preserveTierResolution;
             lastSuperDisplayRequestEnabled = superDisplayMode && CanAdaptViewport(lastRequestedViewport);
             displayRequestId = 0;
             displayState = null;
@@ -1874,6 +1952,7 @@ namespace DualRemote
                 PreferHevc = preferHevc,
                 RequestPrivacy = autoRemotePrivacyOnConnect,
                 PreserveNativeResolution = preserveNativeResolution,
+                PreserveTierResolution = preserveTierResolution,
                 ExpectedHostNodeId = pinnedHostNodeId,
                 ExpectedHostThumbprint = pinnedHostThumbprint,
                 SuperDisplay = lastSuperDisplayRequestEnabled,
@@ -2533,11 +2612,32 @@ namespace DualRemote
             }
         }
 
+        protected override void CreateHandle()
+        {
+            IntPtr oldCtx = IntPtr.Zero;
+            try
+            {
+                oldCtx = SetThreadDpiAwarenessContext(new IntPtr(-4));
+                if (oldCtx == IntPtr.Zero) oldCtx = SetThreadDpiAwarenessContext(new IntPtr(-3));
+            }
+            catch (EntryPointNotFoundException) { }
+            try
+            {
+                base.CreateHandle();
+            }
+            finally
+            {
+                if (oldCtx != IntPtr.Zero)
+                {
+                    try { SetThreadDpiAwarenessContext(oldCtx); } catch { }
+                }
+            }
+        }
+
         private void ApplyWindowStyle(bool windowed, bool initial)
         {
-            Screen screen = Screen.FromControl(this);
-            if (screen == null) screen = Screen.PrimaryScreen;
-            Rectangle wa = screen.WorkingArea;
+            Rectangle monBounds, wa;
+            GetPhysicalMonitorBounds(out monBounds, out wa);
 
             if (windowed)
             {
@@ -2564,7 +2664,7 @@ namespace DualRemote
                 WindowState = FormWindowState.Normal;
                 FormBorderStyle = FormBorderStyle.None;
                 TopMost = false;
-                Bounds = screen.Bounds;
+                Bounds = monBounds;
             }
         }
 
@@ -2604,12 +2704,15 @@ namespace DualRemote
             bool enable = superDisplayMode && CanAdaptViewport(viewport);
             if (superDisplayMode && !enable && (fullscreen || !lastRequestedFullscreen)) return;
             if (lastSuperDisplayRequestEnabled == enable &&
-                (!enable || (viewport == lastRequestedViewport && fullscreen == lastRequestedFullscreen && lastRequestedPreserveNative == preserveNativeResolution))) return;
+                (!enable || (viewport == lastRequestedViewport && fullscreen == lastRequestedFullscreen &&
+                             lastRequestedPreserveNative == preserveNativeResolution &&
+                             lastRequestedPreserveTier == preserveTierResolution))) return;
             lastSuperDisplayRequestEnabled = enable;
             lastRequestedViewport = viewport;
             lastRequestedFullscreen = fullscreen;
             lastRequestedPreserveNative = preserveNativeResolution;
-            client.SendSetSuperDisplay(enable, viewport.Width, viewport.Height, fullscreen, ++displayRequestId, preserveNativeResolution);
+            lastRequestedPreserveTier = preserveTierResolution;
+            client.SendSetSuperDisplay(enable, viewport.Width, viewport.Height, fullscreen, ++displayRequestId, preserveNativeResolution, preserveTierResolution);
         }
 
         private static bool CanAdaptViewport(Size viewport)
@@ -2637,10 +2740,71 @@ namespace DualRemote
             }
         }
 
+        private void GetPhysicalMonitorBounds(out Rectangle monitorBounds, out Rectangle workArea)
+        {
+            IntPtr oldContext = IntPtr.Zero;
+            try
+            {
+                oldContext = SetThreadDpiAwarenessContext(new IntPtr(-4));
+                if (oldContext == IntPtr.Zero) oldContext = SetThreadDpiAwarenessContext(new IntPtr(-3));
+            }
+            catch (EntryPointNotFoundException) { }
+            try
+            {
+                IntPtr hMon = IntPtr.Zero;
+                if (IsHandleCreated)
+                {
+                    hMon = MonitorFromWindow(Handle, 2u);
+                }
+                else
+                {
+                    var pt = new NativePoint();
+                    GetPhysicalCursorPos(out pt);
+                    hMon = MonitorFromPoint(pt, 2u);
+                }
+                if (hMon != IntPtr.Zero)
+                {
+                    var mi = new NativeMonitorInfo { cbSize = Marshal.SizeOf(typeof(NativeMonitorInfo)) };
+                    if (GetMonitorInfoW(hMon, ref mi))
+                    {
+                        monitorBounds = Rectangle.FromLTRB(mi.rcMonitor.Left, mi.rcMonitor.Top, mi.rcMonitor.Right, mi.rcMonitor.Bottom);
+                        workArea = Rectangle.FromLTRB(mi.rcWork.Left, mi.rcWork.Top, mi.rcWork.Right, mi.rcWork.Bottom);
+                        return;
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (oldContext != IntPtr.Zero)
+                {
+                    try { SetThreadDpiAwarenessContext(oldContext); } catch { }
+                }
+            }
+            Screen scr = (IsHandleCreated ? Screen.FromControl(this) : Screen.FromPoint(Cursor.Position)) ?? Screen.PrimaryScreen;
+            monitorBounds = scr != null ? scr.Bounds : new Rectangle(0, 0, 1920, 1080);
+            workArea = scr != null ? scr.WorkingArea : monitorBounds;
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         private struct NativeRect
         {
             internal int Left, Top, Right, Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativePoint
+        {
+            internal int X, Y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NativeMonitorInfo
+        {
+            internal int cbSize;
+            internal NativeRect rcMonitor;
+            internal NativeRect rcWork;
+            internal uint dwFlags;
         }
 
         [DllImport("user32.dll")]
@@ -2648,6 +2812,18 @@ namespace DualRemote
 
         [DllImport("user32.dll")]
         private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr MonitorFromPoint(NativePoint pt, uint dwFlags);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool GetMonitorInfoW(IntPtr hMonitor, ref NativeMonitorInfo lpmi);
+
+        [DllImport("user32.dll")]
+        private static extern bool GetPhysicalCursorPos(out NativePoint pt);
 
         [DllImport("user32.dll")]
         private static extern uint MapVirtualKey(uint uCode, uint uMapType);
@@ -2792,10 +2968,28 @@ namespace DualRemote
         {
             const int WmNcLButtonDown = 0x00A1;
             const int WmNcLButtonDblClk = 0x00A3;
+            const int WmDpiChanged = 0x02E0;
             const int WmMouseMoveMsg = 0x0200;
             const int WmLButtonUpMsg = 0x0202;
             const int WmCaptureChangedMsg = 0x0215;
             const int HtCaption = 2;
+
+            if (m.Msg == WmDpiChanged)
+            {
+                if (windowedMode && !miniWindowMode && m.LParam != IntPtr.Zero)
+                {
+                    NativeRect suggested = (NativeRect)Marshal.PtrToStructure(m.LParam, typeof(NativeRect));
+                    if (suggested.Right - suggested.Left >= 320 && suggested.Bottom - suggested.Top >= 240)
+                    {
+                        Bounds = Rectangle.FromLTRB(suggested.Left, suggested.Top, suggested.Right, suggested.Bottom);
+                    }
+                }
+                CenterStatusOverlay();
+                UpdateHudPosition();
+                SyncChildViewportSize();
+                m.Result = IntPtr.Zero;
+                return;
+            }
 
             if (windowDragger != null && windowDragger.HandleWndProc(ref m))
             {
@@ -3016,7 +3210,7 @@ namespace DualRemote
                 if (sc != null && sc.IsConnected)
                 {
                     int reqId = ++latestReconfigureRequestId;
-                    sc.SendReconfigure(activeMonitorIndex, currentWidth, currentHeight, currentFps, currentBitrateKbps, autoBitrate, preferHevc, preserveNativeResolution, reqId);
+                    sc.SendReconfigure(activeMonitorIndex, currentWidth, currentHeight, currentFps, currentBitrateKbps, autoBitrate, preferHevc, preserveNativeResolution, reqId, preserveTierResolution);
                 }
             }
         }

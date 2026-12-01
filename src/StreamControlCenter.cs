@@ -140,6 +140,42 @@ namespace DualRemote
         internal Action OnToggleFullscreen;
         internal Action OnDisconnect;
 
+        internal static Size FitTierBox(int srcW, int srcH, int maxW, int maxH)
+        {
+            int w = srcW > 0 ? srcW : 1920;
+            int h = srcH > 0 ? srcH : 1080;
+            if (w <= maxW && h <= maxH)
+            {
+                return new Size(Math.Max(640, w & ~1), Math.Max(360, h & ~1));
+            }
+            double scale = Math.Min((double)maxW / w, (double)maxH / h);
+            int fitW = Math.Max(640, ((int)Math.Round(w * scale)) & ~1);
+            int fitH = Math.Max(360, ((int)Math.Round(h * scale)) & ~1);
+            return new Size(fitW, fitH);
+        }
+
+        internal static Size ResolveQualityTierSize(ControlQualityTier tier, int baseWidth, int baseHeight)
+        {
+            int w = baseWidth > 0 ? baseWidth : 1920;
+            int h = baseHeight > 0 ? baseHeight : 1080;
+            if (tier == ControlQualityTier.Original)
+            {
+                return FitTierBox(w, h, 3840, 2400);
+            }
+            if (tier == ControlQualityTier.UltraHd || tier == ControlQualityTier.Auto)
+            {
+                return FitTierBox(w, h, 2880, 1800);
+            }
+            if (tier == ControlQualityTier.StandardHd)
+            {
+                bool hostIs1080pOrLower = (Math.Max(w, h) <= 1920 && Math.Min(w, h) <= 1200);
+                return hostIs1080pOrLower
+                    ? FitTierBox(w, h, 1280, 800)
+                    : FitTierBox(w, h, 1920, 1200);
+            }
+            return new Size(Math.Max(640, w & ~1), Math.Max(360, h & ~1));
+        }
+
         internal static int ComputeTierBitrateKbps(ControlQualityTier tier, int width, int height, int fps)
         {
             double pixels = Math.Max(1280.0 * 720.0, (double)Math.Max(320, width) * Math.Max(240, height));
@@ -740,9 +776,17 @@ namespace DualRemote
 
         private static List<CcMenuItem> BuildQualitySubmenu(StreamControlCenterModel m)
         {
-            int hdKbps = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.StandardHd, m.CurrentWidth, m.CurrentHeight, m.Fps);
-            int ultraKbps = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.UltraHd, m.CurrentWidth, m.CurrentHeight, m.Fps);
-            int origKbps = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.Original, m.CurrentWidth, m.CurrentHeight, m.Fps);
+            bool hasHostNative = m.HostNativeWidth > 0 && m.HostNativeHeight > 0 &&
+                !(m.HostNativeWidth == 1920 && m.HostNativeHeight == 1080 && (long)m.CurrentWidth * m.CurrentHeight > 1920L * 1080L);
+            int refW = hasHostNative ? m.HostNativeWidth : m.CurrentWidth;
+            int refH = hasHostNative ? m.HostNativeHeight : m.CurrentHeight;
+            Size hdSize = hasHostNative ? StreamControlCenterModel.ResolveQualityTierSize(ControlQualityTier.StandardHd, refW, refH) : new Size(refW, refH);
+            Size ultraSize = hasHostNative ? StreamControlCenterModel.ResolveQualityTierSize(ControlQualityTier.UltraHd, refW, refH) : new Size(refW, refH);
+            Size origSize = hasHostNative ? StreamControlCenterModel.ResolveQualityTierSize(ControlQualityTier.Original, refW, refH) : new Size(refW, refH);
+
+            int hdKbps = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.StandardHd, hdSize.Width, hdSize.Height, m.Fps);
+            int ultraKbps = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.UltraHd, ultraSize.Width, ultraSize.Height, m.Fps);
+            int origKbps = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.Original, origSize.Width, origSize.Height, m.Fps);
             ControlQualityTier activeTier = m.AutoBitrate
                 ? ControlQualityTier.Auto
                 : (m.QualityTier == ControlQualityTier.Auto
@@ -753,6 +797,7 @@ namespace DualRemote
             items.Add(new CcMenuItem
             {
                 Text = "自动 (超清)",
+                Subtitle = "按当前网络动态调节分辨率与码率",
                 RadioSelected = m.AutoBitrate || activeTier == ControlQualityTier.Auto,
                 OnClick = delegate
                 {
@@ -763,6 +808,7 @@ namespace DualRemote
             items.Add(new CcMenuItem
             {
                 Text = "原画 " + (origKbps / 1000) + "M",
+                Subtitle = origSize.Width + "×" + origSize.Height + " · 原生像素峰值码率",
                 RadioSelected = !m.AutoBitrate && activeTier == ControlQualityTier.Original,
                 OnClick = delegate
                 {
@@ -773,6 +819,7 @@ namespace DualRemote
             items.Add(new CcMenuItem
             {
                 Text = "超清 " + (ultraKbps / 1000) + "M",
+                Subtitle = ultraSize.Width + "×" + ultraSize.Height + " · 锐利高帧",
                 RadioSelected = !m.AutoBitrate && activeTier == ControlQualityTier.UltraHd,
                 OnClick = delegate
                 {
@@ -783,6 +830,7 @@ namespace DualRemote
             items.Add(new CcMenuItem
             {
                 Text = "高清 " + (hdKbps / 1000) + "M",
+                Subtitle = hdSize.Width + "×" + hdSize.Height + " · 清晰流畅省流",
                 RadioSelected = !m.AutoBitrate && activeTier == ControlQualityTier.StandardHd,
                 OnClick = delegate
                 {
@@ -2509,9 +2557,14 @@ namespace DualRemote
                     Active = sel,
                     OnClick = delegate
                     {
+                        bool hasCustomRef = model.HostNativeWidth > 0 && model.HostNativeHeight > 0 &&
+                            !(model.HostNativeWidth == 1920 && model.HostNativeHeight == 1080 && (long)model.CurrentWidth * model.CurrentHeight > 1920L * 1080L);
+                        int refW = hasCustomRef ? model.HostNativeWidth : model.CurrentWidth;
+                        int refH = hasCustomRef ? model.HostNativeHeight : model.CurrentHeight;
+                        Size tierSz = StreamControlCenterModel.ResolveQualityTierSize(tier, refW, refH);
                         int kbps = tier == ControlQualityTier.Auto
                             ? 0
-                            : StreamControlCenterModel.ComputeTierBitrateKbps(tier, model.CurrentWidth, model.CurrentHeight, model.Fps);
+                            : StreamControlCenterModel.ComputeTierBitrateKbps(tier, tierSz.Width, tierSz.Height, model.Fps);
                         model.QualityTier = tier;
                         model.AutoBitrate = tier == ControlQualityTier.Auto;
                         if (kbps > 0)

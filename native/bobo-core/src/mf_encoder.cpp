@@ -530,10 +530,11 @@ static uint32_t TryReadBackMeanBitrateKbps(ICodecAPI* api, uint32_t fallbackKbps
     return outKbps;
 }
 
-void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrateKbps) {
+void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrateKbps, uint32_t tierBitrateKbps) {
     if (!api) return;
     if (bitrateKbps < 500u) bitrateKbps = 500u;
     if (bitrateKbps > 200000u) bitrateKbps = 200000u;
+    uint32_t qpTierKbps = (tierBitrateKbps >= 500u && tierBitrateKbps <= 200000u) ? tierBitrateKbps : bitrateKbps;
     VARIANT v = {};
 
     uint64_t meanBps = static_cast<uint64_t>(bitrateKbps) * 1000ULL;
@@ -553,7 +554,7 @@ void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrate
     }
 
     if (useVbr_) {
-        uint64_t maxBps = (meanBps * 135ULL) / 100ULL;
+        uint64_t maxBps = (qpTierKbps >= 36000u) ? ((meanBps * 150ULL) / 100ULL) : ((meanBps * 135ULL) / 100ULL);
         if (maxBps > 240000000ULL) maxBps = 240000000ULL;
         v.ulVal = static_cast<ULONG>(maxBps);
         api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
@@ -564,10 +565,10 @@ void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrate
     if (bitrateKbps < 8000u) {
         vbvBytes = (meanBps / 8ULL) / 12ULL;
         if (vbvBytes > 262144ULL) vbvBytes = 262144ULL;
-    } else if (bitrateKbps < 22000u) {
+    } else if (bitrateKbps < 15000u) {
         vbvBytes = (meanBps / 8ULL) / 8ULL;
         if (vbvBytes > 1310720ULL) vbvBytes = 1310720ULL;
-    } else if (bitrateKbps < 40000u) {
+    } else if (bitrateKbps < 36000u) {
         vbvBytes = (meanBps / 8ULL) / 5ULL;
         if (vbvBytes > 4194304ULL) vbvBytes = 4194304ULL;
     } else {
@@ -579,30 +580,30 @@ void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrate
     api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
     // Enforce distinct MinQP / MaxQP / QualityVsSpeed across Standard-HD, Ultra-HD, and Original tiers.
-    uint32_t minQp = 16u;
+    uint32_t minQp = 18u;
     uint32_t maxQp = 51u;
     uint32_t qvs = 28u;
     uint32_t quality = 62u;
-    if (bitrateKbps >= 40000u) {
+    if (qpTierKbps >= 36000u) {
         minQp = 2u;
-        maxQp = 24u;
-        qvs = 72u;
+        maxQp = 20u;
+        qvs = 75u;
         quality = 100u;
-    } else if (bitrateKbps >= 22000u) {
+    } else if (qpTierKbps >= 15000u) {
         minQp = 6u;
-        maxQp = 30u;
+        maxQp = 27u;
         qvs = 58u;
         quality = 97u;
-    } else if (bitrateKbps >= 10000u) {
-        minQp = 12u;
-        maxQp = 40u;
-        qvs = 40u;
-        quality = 88u;
-    } else if (bitrateKbps >= 4500u) {
+    } else if (qpTierKbps >= 8000u) {
         minQp = 14u;
-        maxQp = 46u;
-        qvs = 34u;
-        quality = 78u;
+        maxQp = 40u;
+        qvs = 38u;
+        quality = 84u;
+    } else if (qpTierKbps >= 4500u) {
+        minQp = 16u;
+        maxQp = 45u;
+        qvs = 32u;
+        quality = 76u;
     }
     v.vt = VT_UI4;
     v.ulVal = quality;
@@ -617,8 +618,9 @@ void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrate
     bitrateKbps_ = TryReadBackMeanBitrateKbps(api, bitrateKbps);
 }
 
-void MfH264Encoder::ApplyCodecApiLowLatency(ICodecAPI* api, uint32_t fps, uint32_t bitrateKbps) {
+void MfH264Encoder::ApplyCodecApiLowLatency(ICodecAPI* api, uint32_t fps, uint32_t bitrateKbps, uint32_t tierBitrateKbps) {
     if (!api) return;
+    uint32_t qpTierKbps = (tierBitrateKbps >= 500u && tierBitrateKbps <= 200000u) ? tierBitrateKbps : bitrateKbps;
     VARIANT v = {};
 
     v.vt = VT_BOOL;
@@ -626,10 +628,10 @@ void MfH264Encoder::ApplyCodecApiLowLatency(ICodecAPI* api, uint32_t fps, uint32
     api->SetValue(&CODECAPI_AVLowLatencyMode, &v);
     api->SetValue(&CODECAPI_AVEncCommonRealTime, &v);
 
-    // High-bitrate Original tiers (>=40M) prefer PeakConstrainedVBR for burst text clarity; others use CBR (filler stripped).
+    // Ultra-HD & Original tiers (>=15M) prefer PeakConstrainedVBR for text/detail sharpness; lower tiers use CBR (filler stripped).
     useVbr_ = false;
     v.vt = VT_UI4;
-    if (bitrateKbps >= 40000u) {
+    if (qpTierKbps >= 15000u) {
         v.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
         if (SUCCEEDED(api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v))) {
             useVbr_ = true;
@@ -647,7 +649,7 @@ void MfH264Encoder::ApplyCodecApiLowLatency(ICodecAPI* api, uint32_t fps, uint32
         }
     }
 
-    ApplyRateControlBufferAndQp(api, bitrateKbps);
+    ApplyRateControlBufferAndQp(api, bitrateKbps, qpTierKbps);
 
     v.vt = VT_UI4;
     v.ulVal = 0; // Zero B-frames for zero reordering delay
@@ -674,27 +676,36 @@ void MfH264Encoder::ApplyCodecApiLowLatency(ICodecAPI* api, uint32_t fps, uint32
 bool MfH264Encoder::UpdateBitrateLive(uint32_t bitrateKbps) {
     if (bitrateKbps < 500) bitrateKbps = 500;
     if (bitrateKbps > 200000) bitrateKbps = 200000;
+    uint32_t mftKbps = bitrateKbps;
+    if (targetFps_ > fps_ && fps_ > 0u) {
+        mftKbps = std::max<uint32_t>(500u, static_cast<uint32_t>((static_cast<uint64_t>(bitrateKbps) * fps_) / targetFps_));
+    }
     bitrateKbps_ = bitrateKbps;
     if (!codecApi_) return false;
 
-    uint64_t meanBps = static_cast<uint64_t>(bitrateKbps) * 1000ULL;
+    uint64_t meanBps = static_cast<uint64_t>(mftKbps) * 1000ULL;
     VARIANT v = {};
     v.vt = VT_UI4;
     v.ulVal = static_cast<ULONG>(meanBps);
     HRESULT hr = codecApi_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-    if (FAILED(hr) && bitrateKbps > 80000u) {
+    if (FAILED(hr) && mftKbps > 80000u) {
         const uint32_t fallbacks[] = { 150000u, 100000u, 80000u };
         for (uint32_t fb : fallbacks) {
-            if (bitrateKbps <= fb) continue;
-            bitrateKbps = fb;
+            if (mftKbps <= fb) continue;
+            mftKbps = fb;
             v.ulVal = static_cast<ULONG>(static_cast<uint64_t>(fb) * 1000ULL);
             hr = codecApi_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
             if (SUCCEEDED(hr)) break;
         }
-        bitrateKbps_ = bitrateKbps;
     }
 
-    ApplyRateControlBufferAndQp(codecApi_.Get(), bitrateKbps);
+    ApplyRateControlBufferAndQp(codecApi_.Get(), mftKbps, bitrateKbps);
+    if (targetFps_ > fps_ && fps_ > 0u) {
+        uint64_t effBps = (static_cast<uint64_t>(bitrateKbps_) * targetFps_) / fps_;
+        if (effBps > 200000ULL) effBps = 200000ULL;
+        if (effBps < 500ULL) effBps = 500ULL;
+        bitrateKbps_ = static_cast<uint32_t>(effBps);
+    }
     return SUCCEEDED(hr);
 }
 
@@ -952,7 +963,7 @@ bool MfH264Encoder::ConfigureTransform(IMFTransform* mft, bool isAsync, bool hev
         }
     }
     if (FAILED(hr) && effFps > 60u) {
-        const uint32_t fpsSteps[] = { 144u, 120u, 60u };
+        const uint32_t fpsSteps[] = { 180u, 144u, 120u, 90u, 60u };
         for (uint32_t stepFps : fpsSteps) {
             if (stepFps >= effFps) continue;
             effFps = stepFps;
@@ -965,8 +976,17 @@ bool MfH264Encoder::ConfigureTransform(IMFTransform* mft, bool isAsync, bool hev
         outError = FormatEncHr(hevc ? "SetOutputType(HEVC) failed" : "SetOutputType(H264) failed", hr);
         return false;
     }
+    targetFps_ = fps;
     fps_ = effFps;
     frameDurationHns_ = 10000000LL / static_cast<int64_t>(effFps);
+    uint32_t mftKbps = safeKbps;
+    if (effFps < fps && effFps > 0u && fps > 0u) {
+        mftKbps = std::max<uint32_t>(500u, static_cast<uint32_t>((static_cast<uint64_t>(safeKbps) * effFps) / fps));
+        if (mftKbps != safeKbps) {
+            outMt->SetUINT32(MF_MT_AVG_BITRATE, mftKbps * 1000u);
+            mft->SetOutputType(outStreamId_, outMt.Get(), 0);
+        }
+    }
 
     // Input type: NV12 progressive
     Microsoft::WRL::ComPtr<IMFMediaType> inMt;
@@ -997,7 +1017,8 @@ bool MfH264Encoder::ConfigureTransform(IMFTransform* mft, bool isAsync, bool hev
 
     // Re-apply ICodecAPI AFTER SetInputType because some GPU MFTs reset rate control / low-latency on type negotiation
     if (codecApi_) {
-        ApplyCodecApiLowLatency(codecApi_.Get(), effFps, safeKbps);
+        ApplyCodecApiLowLatency(codecApi_.Get(), effFps, mftKbps, safeKbps);
+        bitrateKbps_ = safeKbps;
     } else {
         bitrateKbps_ = safeKbps;
     }

@@ -272,7 +272,8 @@ struct BoBoHostSession {
             }
 
             int32_t reqFpsRaw = (work.fps >= 15 && work.fps <= 240) ? work.fps : 60;
-            if (!encOpen || work.monitorIndex != encMon || reqFpsRaw != lastReqFpsRaw) {
+            bool forceReopen = forceEncoderReopen.exchange(false, std::memory_order_acq_rel);
+            if (!encOpen || work.monitorIndex != encMon || reqFpsRaw != lastReqFpsRaw || forceReopen) {
                 hostRefreshHz = QueryMonitorRefreshHz(work.monitorIndex);
                 lastReqFpsRaw = reqFpsRaw;
             }
@@ -288,7 +289,6 @@ struct BoBoHostSession {
                 ((needZeroCopy && !encoder.IsD3D11ZeroCopy() && encoderAllowZeroCopy.load(std::memory_order_acquire)) ||
                  (!needZeroCopy && encoder.IsD3D11ZeroCopy()));
             bool codecMismatch = encOpen && (wantHevc != lastAttemptedHevc);
-            bool forceReopen = forceEncoderReopen.exchange(false, std::memory_order_acq_rel);
             int32_t desiredBps = (work.bitrateKbps >= 500 && work.bitrateKbps <= kMaxHostBitrateKbps) ? work.bitrateKbps : encBps;
             if (encOpen && !work.warmupOnly && desiredBps > 0 && openedEncBps > 0 &&
                 (desiredBps <= (openedEncBps * 55) / 100 ||
@@ -460,7 +460,7 @@ struct BoBoHostSession {
         ScreenCapturer capturer;
         std::vector<uint8_t> nv12Buf;
 
-        int32_t curMon = -1, curW = 0, curH = 0, curFps = 60, curBps = 14000;
+        int32_t curMon = -1, curW = 0, curH = 0, curFps = 60, curBps = 14000, lastQueriedFps = 0;
         uint32_t captureRefreshHz = 0;
         bool curCompositeCursor = true;
         bool initialized = false;
@@ -513,6 +513,7 @@ struct BoBoHostSession {
 
         auto nextDeadline = std::chrono::steady_clock::now();
         uint64_t activeReconfigSeq = 0;
+        std::chrono::steady_clock::time_point activeReconfigDeadline{};
         int64_t lastMotionFrameMs = 0;
         int settlePassesSent = 3;
 
@@ -549,6 +550,7 @@ struct BoBoHostSession {
                 uint64_t pendingSeq = reconfigSeqPending.exchange(0, std::memory_order_acq_rel);
                 if (pendingSeq >= latestValidReconfigSeq.load(std::memory_order_acquire) && pendingSeq > activeReconfigSeq) {
                     activeReconfigSeq = pendingSeq;
+                    activeReconfigDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1650);
                 }
                 nextDeadline = std::chrono::steady_clock::now();
             }
@@ -599,6 +601,7 @@ struct BoBoHostSession {
                     if (capOk) {
                         initialized = true;
                         captureRefreshHz = QueryMonitorRefreshHz(curMon);
+                        lastQueriedFps = curFps;
                         curCapDeviceGen = capturer.DeviceGeneration();
                         warmupFramesGenerated = 0;
                         sentFrameCount.store(0, std::memory_order_release);
@@ -607,17 +610,21 @@ struct BoBoHostSession {
                         nextDeadline = std::chrono::steady_clock::now();
                     } else {
                         initialized = false;
-                        if (activeReconfigSeq != 0) {
+                        if (activeReconfigSeq != 0 && std::chrono::steady_clock::now() >= activeReconfigDeadline) {
                             CompleteReconfigSeq(activeReconfigSeq, false);
                             activeReconfigSeq = 0;
                         }
                         resumeEncode();
-                        Sleep(40);
+                        Sleep(25);
                         continue;
                     }
                     resumeEncode();
                 } else {
                     (void)reqHevc;
+                    if (reconfigTriggered) {
+                        captureRefreshHz = QueryMonitorRefreshHz(curMon);
+                        lastQueriedFps = curFps;
+                    }
                 }
             } else {
                 curCompositeCursor = wantComposite;
@@ -630,6 +637,10 @@ struct BoBoHostSession {
             int32_t targetFpsNow = liveFpsTarget.load(std::memory_order_acquire);
             if (targetFpsNow >= 15 && targetFpsNow <= 240) {
                 curFps = targetFpsNow;
+            }
+            if (initialized && curFps != lastQueriedFps) {
+                captureRefreshHz = QueryMonitorRefreshHz(curMon);
+                lastQueriedFps = curFps;
             }
 
             bool reqHevcNow = false;
@@ -644,6 +655,9 @@ struct BoBoHostSession {
             int capWaitMs = capturer.UsingDxgi()
                 ? std::max(4, static_cast<int>((periodUs + 2500LL) / 1000LL))
                 : std::max(2, static_cast<int>((periodUs + 999LL) / 1000LL));
+            if (activeReconfigSeq != 0 && capWaitMs < 35) {
+                capWaitMs = 35;
+            }
 
             bool forceKey = keyframePending.exchange(false, std::memory_order_acq_rel);
             if (activeReconfigSeq != 0) forceKey = true;
@@ -742,6 +756,11 @@ struct BoBoHostSession {
             if (!hasGpuFrame && !hasCpuFrame) {
                 keyframePending.store(true, std::memory_order_release);
                 if (activeReconfigSeq != 0) {
+                    if (std::chrono::steady_clock::now() < activeReconfigDeadline && running.load(std::memory_order_acquire)) {
+                        Sleep(12);
+                        nextDeadline = std::chrono::steady_clock::now();
+                        continue;
+                    }
                     CompleteReconfigSeq(activeReconfigSeq, false);
                     activeReconfigSeq = 0;
                 }
@@ -787,10 +806,11 @@ struct BoBoHostSession {
                 frameCv.notify_one();
             }
 
-            // When DXGI drives at or below target FPS, DWM VBlank already paces AcquireNextFrame:
-            // skip the competing software deadline wait to prevent VBlank phase-beating stutter.
-            bool dxgiVblankPaced = capturer.UsingDxgi() && captureRefreshHz >= 30u &&
-                                   curFps >= static_cast<int32_t>(captureRefreshHz);
+            // When DXGI drives at or above monitor refresh, DWM VBlank already paces AcquireNextFrame.
+            // When targeting a lower FPS than the monitor's refresh (e.g. 60/90/120 on 144Hz), wake slightly before
+            // the target deadline so AcquireNextFrame catches the intended VBlank instead of slipping to the next one.
+            bool dxgiUsing = capturer.UsingDxgi() && captureRefreshHz >= 30u;
+            bool dxgiVblankPaced = dxgiUsing && curFps >= static_cast<int32_t>(captureRefreshHz);
             if (dxgiVblankPaced) {
                 nextDeadline = std::chrono::steady_clock::now();
             } else {
@@ -799,13 +819,21 @@ struct BoBoHostSession {
                 auto maxLag = std::chrono::microseconds(periodUs * 2);
                 if (nextDeadline + maxLag < nowPaced) {
                     nextDeadline = nowPaced;
-                } else if (nextDeadline > nowPaced) {
-                    auto waitUs = std::chrono::duration_cast<std::chrono::microseconds>(nextDeadline - nowPaced).count();
-                    if (waitUs > 1500) {
-                        sleepPreciseUs(waitUs - 400);
+                } else {
+                    int64_t leadUs = 0;
+                    if (dxgiUsing) {
+                        int64_t vblankUs = 1000000LL / static_cast<int64_t>(captureRefreshHz);
+                        leadUs = std::min<int64_t>(periodUs / 2, (vblankUs * 60LL) / 100LL);
                     }
-                    while (running.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < nextDeadline) {
-                        YieldProcessor();
+                    auto wakeTarget = nextDeadline - std::chrono::microseconds(leadUs);
+                    if (wakeTarget > nowPaced) {
+                        auto waitUs = std::chrono::duration_cast<std::chrono::microseconds>(wakeTarget - nowPaced).count();
+                        if (waitUs > 1500) {
+                            sleepPreciseUs(waitUs - 400);
+                        }
+                        while (running.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < wakeTarget) {
+                            YieldProcessor();
+                        }
                     }
                 }
             }
@@ -3404,6 +3432,28 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
                   " actualBps=" + std::to_string(actualBps));
     }
 
+    // 17. v7.6.21 Rapid tier-ladder reconfigure (StandardHd H.264 -> UltraHd HEVC -> Original HEVC -> 30fps) without rollback
+    {
+        std::atomic<int> tierFrames{ 0 };
+        auto tierCb = [](const uint8_t* bytes, int32_t len, int32_t, int32_t, int32_t, uint32_t, void* user) {
+            if (!bytes || len <= 0 || !user) return;
+            static_cast<std::atomic<int>*>(user)->fetch_add(1, std::memory_order_relaxed);
+        };
+        void* h = BoBoHost_CreateV3(0, 640, 360, 60, 6000, 0, 0, 0, 0, tierCb, nullptr, &tierFrames);
+        for (int wi = 0; wi < 60 && tierFrames.load() < 1; ++wi) Sleep(20);
+        int32_t rc1 = h ? BoBoHost_ReconfigureEx(h, 0, 960, 540, 120, 20000, 2) : 0;
+        int32_t bps1 = h ? BoBoHost_GetActualBitrateKbps(h) : 0;
+        int32_t rc2 = h ? BoBoHost_ReconfigureEx(h, 0, 960, 540, 240, 55000, 2) : 0;
+        int32_t bps2 = h ? BoBoHost_GetActualBitrateKbps(h) : 0;
+        int32_t rc3 = h ? BoBoHost_ReconfigureEx(h, 0, 640, 360, 30, 5000, 1) : 0;
+        int32_t bps3 = h ? BoBoHost_GetActualBitrateKbps(h) : 0;
+        if (h) BoBoHost_Destroy(h);
+        check("v7.6.21 Rapid tier-ladder reconfigure (HD->Ultra->Original->30Hz) commits without rollback",
+              rc1 == 1 && bps1 >= 15000 && rc2 == 1 && bps2 >= 35000 && rc3 == 1 && bps3 <= 7000,
+              "rc=" + std::to_string(rc1) + "/" + std::to_string(rc2) + "/" + std::to_string(rc3) +
+                  " bps=" + std::to_string(bps1) + "/" + std::to_string(bps2) + "/" + std::to_string(bps3));
+    }
+
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";
 
     std::string finalReport = log.str();
@@ -4421,39 +4471,50 @@ BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplayEx(
     DEVMODEW bestMode = {};
     uint64_t bestDistance = UINT64_MAX;
     int bestRefreshRank = INT_MAX;
-    for (DWORD modeNum = 0; ; ++modeNum) {
-        DEVMODEW mode = {};
-        mode.dmSize = sizeof(mode);
-        if (!EnumDisplaySettingsW(devName.c_str(), modeNum, &mode)) break;
-        if (!sameAspect(mode) || mode.dmPelsWidth < 640 || mode.dmPelsHeight < 480 ||
-            mode.dmBitsPerPel != curMode.dmBitsPerPel) continue;
-        if ((mode.dmFields & DM_DISPLAYORIENTATION) && (curMode.dmFields & DM_DISPLAYORIENTATION) &&
-            mode.dmDisplayOrientation != curMode.dmDisplayOrientation) continue;
-
-        uint64_t distance = static_cast<uint64_t>(std::llabs(static_cast<int64_t>(mode.dmPelsWidth) - targetWidth)) +
-                            static_cast<uint64_t>(std::llabs(static_cast<int64_t>(mode.dmPelsHeight) - targetHeight));
-        if (currentMatchesAspect && distance != 0) continue;
-
-        int refreshRank;
-        if (targetFps >= 90) {
-            int hz = static_cast<int>(mode.dmDisplayFrequency);
-            if (hz >= targetFps) {
-                refreshRank = hz - targetFps;
+    auto findBestMode = [&](bool matchAspectOnly) {
+        for (DWORD modeNum = 0; ; ++modeNum) {
+            DEVMODEW mode = {};
+            mode.dmSize = sizeof(mode);
+            if (!EnumDisplaySettingsW(devName.c_str(), modeNum, &mode)) break;
+            if (mode.dmPelsWidth < 640 || mode.dmPelsHeight < 480 || mode.dmBitsPerPel != curMode.dmBitsPerPel) continue;
+            if (matchAspectOnly) {
+                if (!sameAspect(mode)) continue;
             } else {
-                // Prefer highest available refresh below targetFps
-                refreshRank = 10000 + (targetFps - hz);
+                if (mode.dmPelsWidth != curMode.dmPelsWidth || mode.dmPelsHeight != curMode.dmPelsHeight) continue;
             }
-        } else {
-            refreshRank = std::abs(static_cast<int>(mode.dmDisplayFrequency) - static_cast<int>(curMode.dmDisplayFrequency));
-        }
+            if ((mode.dmFields & DM_DISPLAYORIENTATION) && (curMode.dmFields & DM_DISPLAYORIENTATION) &&
+                mode.dmDisplayOrientation != curMode.dmDisplayOrientation) continue;
 
-        if (found && (distance > bestDistance || (distance == bestDistance && refreshRank >= bestRefreshRank))) continue;
-        mode.dmFields &= DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
-        if (ChangeDisplaySettingsExW(devName.c_str(), &mode, nullptr, CDS_TEST, nullptr) != DISP_CHANGE_SUCCESSFUL) continue;
-        found = true;
-        bestDistance = distance;
-        bestRefreshRank = refreshRank;
-        bestMode = mode;
+            uint64_t distance = static_cast<uint64_t>(std::llabs(static_cast<int64_t>(mode.dmPelsWidth) - targetWidth)) +
+                                static_cast<uint64_t>(std::llabs(static_cast<int64_t>(mode.dmPelsHeight) - targetHeight));
+            if (matchAspectOnly && currentMatchesAspect && distance != 0) continue;
+
+            int refreshRank;
+            if (targetFps >= 90) {
+                int hz = static_cast<int>(mode.dmDisplayFrequency);
+                if (hz >= targetFps) {
+                    refreshRank = hz - targetFps;
+                } else {
+                    // Prefer highest available refresh below targetFps
+                    refreshRank = 10000 + (targetFps - hz);
+                }
+            } else {
+                refreshRank = std::abs(static_cast<int>(mode.dmDisplayFrequency) - static_cast<int>(curMode.dmDisplayFrequency));
+            }
+
+            if (found && (distance > bestDistance || (distance == bestDistance && refreshRank >= bestRefreshRank))) continue;
+            mode.dmFields &= DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+            if (ChangeDisplaySettingsExW(devName.c_str(), &mode, nullptr, CDS_TEST, nullptr) != DISP_CHANGE_SUCCESSFUL) continue;
+            found = true;
+            bestDistance = distance;
+            bestRefreshRank = refreshRank;
+            bestMode = mode;
+        }
+    };
+    findBestMode(true);
+    if (!found && wantHighRefreshSwitch) {
+        // Aspect mismatch (e.g. 16:10 client on 16:9 host): still promote host physical refresh rate at native resolution.
+        findBestMode(false);
     }
 
     if (!found) {
@@ -4478,7 +4539,8 @@ BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplayEx(
         g_superDispApplied = true;
     }
     InvalidateHostMonitorCache();
-    if (!ReadCurrentDesktopMode(devName, curMode) || !sameAspect(curMode)) {
+    if (!ReadCurrentDesktopMode(devName, curMode) ||
+        !(sameAspect(curMode) || (curMode.dmPelsWidth == bestMode.dmPelsWidth && curMode.dmPelsHeight == bestMode.dmPelsHeight))) {
         RestoreSuperDisplayLocked();
         if (!ReadCurrentDesktopMode(devName, curMode)) return 0;
     }

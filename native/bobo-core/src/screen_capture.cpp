@@ -743,7 +743,7 @@ bool ScreenCapturer::CaptureFrame(int timeoutMs, bool preferGpuNv12, bool compos
                         return true;
                     }
                 }
-                return true;
+                if (hasFirstFrame_) return true;
             }
         } else if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
             if (hasFirstFrame_) {

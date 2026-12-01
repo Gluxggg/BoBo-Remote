@@ -72,6 +72,7 @@ namespace DualRemote
         internal string ExpectedHostNodeId = "";
         internal string ExpectedHostThumbprint = "";
         internal bool PreserveNativeResolution = false;
+        internal bool PreserveTierResolution = false;
         internal int ConnectTimeoutMs = 0;
     }
 
@@ -82,6 +83,8 @@ namespace DualRemote
         internal int MonitorIndex;
         internal int Width;
         internal int Height;
+        internal int NativeDesktopWidth;
+        internal int NativeDesktopHeight;
         internal int Fps;
         internal int BitrateKbps;
         internal int HostDisplayHz;
@@ -100,6 +103,8 @@ namespace DualRemote
         internal int StreamHeight;
         internal int DesktopWidth;
         internal int DesktopHeight;
+        internal int NativeDesktopWidth;
+        internal int NativeDesktopHeight;
         internal int ViewportWidth;
         internal int ViewportHeight;
         internal bool Active;
@@ -117,6 +122,8 @@ namespace DualRemote
                 StreamHeight = isDisplayReply && !supportsViewport ? 0 : BoBoProtocol.GetInt(message, "height", 0),
                 DesktopWidth = BoBoProtocol.GetInt(message, "desktopWidth", 0),
                 DesktopHeight = BoBoProtocol.GetInt(message, "desktopHeight", 0),
+                NativeDesktopWidth = BoBoProtocol.GetInt(message, "nativeDesktopWidth", 0),
+                NativeDesktopHeight = BoBoProtocol.GetInt(message, "nativeDesktopHeight", 0),
                 ViewportWidth = BoBoProtocol.GetInt(message, "clientWidth", 0),
                 ViewportHeight = BoBoProtocol.GetInt(message, "clientHeight", 0),
                 Active = BoBoProtocol.GetBool(message, isDisplayReply ? "active" : "superDisplayActive", false),
@@ -256,6 +263,8 @@ namespace DualRemote
         internal bool HostCursorComposited { get; private set; }
         internal int InitialDisplayScalePercent { get; private set; }
         internal int InitialHostDisplayHz { get; private set; }
+        internal int InitialNativeDesktopWidth { get; private set; }
+        internal int InitialNativeDesktopHeight { get; private set; }
         internal string RemotePlatform { get; private set; }
         internal string RemoteHostControlMode { get; private set; }
         internal bool RemotePrivacyActive { get { return remotePrivacyActive; } }
@@ -2102,6 +2111,7 @@ namespace DualRemote
                     startReq["requestPrivacy"] = options.RequestPrivacy;
                     startReq["superDisplay"] = options.SuperDisplay && SupportsSuperDisplayViewport;
                     startReq["preserveNativeResolution"] = options.PreserveNativeResolution;
+                    startReq["preserveTierResolution"] = options.PreserveTierResolution;
                     startReq["clientWidth"] = options.ClientWidth;
                     startReq["clientHeight"] = options.ClientHeight;
                     if (SupportsSuperDisplayViewport)
@@ -2294,6 +2304,13 @@ namespace DualRemote
                             if (initDispScale > 0) InitialDisplayScalePercent = initDispScale;
                             int initHostHz = BoBoProtocol.GetInt(msg, "hostDisplayHz", 0);
                             if (initHostHz > 0) InitialHostDisplayHz = initHostHz;
+                            int initNatW = BoBoProtocol.GetInt(msg, "nativeDesktopWidth", 0);
+                            int initNatH = BoBoProtocol.GetInt(msg, "nativeDesktopHeight", 0);
+                            if (initNatW > 0 && initNatH > 0)
+                            {
+                                InitialNativeDesktopWidth = initNatW;
+                                InitialNativeDesktopHeight = initNatH;
+                            }
                             BoBoCoreInterop.BoBoClientNativeHandle curNc = nativeClient;
                             if (curNc != null) curNc.SetHostCursorComposited(HostCursorComposited);
 
@@ -2345,6 +2362,8 @@ namespace DualRemote
                                     MonitorIndex = BoBoProtocol.GetInt(msg, "monitorIndex", 0),
                                     Width = BoBoProtocol.GetInt(msg, "width", 0),
                                     Height = BoBoProtocol.GetInt(msg, "height", 0),
+                                    NativeDesktopWidth = BoBoProtocol.GetInt(msg, "nativeDesktopWidth", 0),
+                                    NativeDesktopHeight = BoBoProtocol.GetInt(msg, "nativeDesktopHeight", 0),
                                     Fps = BoBoProtocol.GetInt(msg, "fps", 0),
                                     BitrateKbps = actualBps > 0 ? actualBps : tgtBps,
                                     HostDisplayHz = BoBoProtocol.GetInt(msg, "hostDisplayHz", 0),
@@ -3708,7 +3727,9 @@ namespace DualRemote
             bool autoBitrate = true,
             bool? preferHevc = null,
             bool preserveNativeResolution = false,
-            int requestId = 0)
+            int requestId = 0,
+            bool preserveTierResolution = false,
+            bool? superDisplayOverride = null)
         {
             activeBitrateKbps = bitrateKbps;
             var cmd = new Dictionary<string, object>();
@@ -3721,6 +3742,8 @@ namespace DualRemote
             cmd["bitrateKbps"] = bitrateKbps;
             cmd["autoBitrate"] = autoBitrate;
             cmd["preserveNativeResolution"] = preserveNativeResolution;
+            cmd["preserveTierResolution"] = preserveTierResolution;
+            if (superDisplayOverride.HasValue) cmd["superDisplay"] = superDisplayOverride.Value;
             if (preferHevc.HasValue)
             {
                 cmd["preferHevc"] = preferHevc.Value && BoBoCoreInterop.IsHevcDecodeSupported();
@@ -3778,7 +3801,7 @@ namespace DualRemote
             SendJsonFireAndForget(cmd);
         }
 
-        internal void SendSetSuperDisplay(bool enable, int clientWidth, int clientHeight, bool fullscreen = false, int requestId = 0, bool? preserveNative = null)
+        internal void SendSetSuperDisplay(bool enable, int clientWidth, int clientHeight, bool fullscreen = false, int requestId = 0, bool? preserveNative = null, bool? preserveTier = null)
         {
             var cmd = new Dictionary<string, object>();
             cmd["type"] = "SET_SUPER_DISPLAY";
@@ -3790,6 +3813,7 @@ namespace DualRemote
                 cmd["fullscreen"] = fullscreen;
                 cmd["displayRequestId"] = requestId;
                 if (preserveNative.HasValue) cmd["preserveNativeResolution"] = preserveNative.Value;
+                if (preserveTier.HasValue) cmd["preserveTierResolution"] = preserveTier.Value;
             }
             SendJsonFireAndForget(cmd);
         }

@@ -2070,13 +2070,25 @@ namespace DualRemote
                     return;
                 }
                 int maxBitrate = isLanLink ? targetBitrateKbps : Math.Min(targetBitrateKbps, enablingAuto ? 18000 : 45000);
-                bool linkHealthyForHighFps = (smoothedRttMs <= 0.0 || smoothedRttMs <= 85.0)
-                    && congestionSignal == BoBoCongestionSignal.Normal
-                    && smoothedLossPct < 1.5;
+                bool linkHealthyForHighFps = congestionSignal != BoBoCongestionSignal.Overuse
+                    && (smoothedRttMs <= 0.0 || smoothedRttMs <= 85.0)
+                    && smoothedLossPct < 2.0;
                 int maxFps = (isLanLink || (targetFps > 90 && linkHealthyForHighFps))
                     ? targetFps
                     : Math.Min(targetFps, 90);
-                currentBitrateKbps = Math.Min(currentBitrateKbps, maxBitrate);
+                bool linkHealthyForAuto = congestionSignal != BoBoCongestionSignal.Overuse
+                    && (smoothedRttMs <= 0.0 || smoothedRttMs <= 65.0)
+                    && smoothedLossPct < 1.5;
+                if (linkHealthyForAuto)
+                {
+                    bool fastLink = isLanLink || (smoothedRttMs > 0.1 && smoothedRttMs <= 22.0);
+                    int healthyFloor = fastLink ? maxBitrate : Math.Min(maxBitrate, Math.Min(targetBitrateKbps, 14000));
+                    currentBitrateKbps = Math.Min(maxBitrate, Math.Max(currentBitrateKbps, healthyFloor));
+                }
+                else
+                {
+                    currentBitrateKbps = Math.Min(currentBitrateKbps, maxBitrate);
+                }
                 currentFps = maxFps;
                 if (enablingAuto) lastIncreaseTicks = Stopwatch.GetTimestamp();
             }
@@ -2351,7 +2363,10 @@ namespace DualRemote
                         overuseStartTicks = 0;
                     }
                 }
-                else if ((enabled ? (congestionSignal == BoBoCongestionSignal.Normal) : (congestionSignal != BoBoCongestionSignal.Overuse)) &&
+                else if ((enabled
+                              ? (congestionSignal == BoBoCongestionSignal.Normal ||
+                                 (congestionSignal == BoBoCongestionSignal.Hold && smoothedLossPct < 0.3 && queueDelayMs < 18.0 && effectiveJitterMs < 20.0))
+                              : (congestionSignal != BoBoCongestionSignal.Overuse)) &&
                          smoothedLossPct < (enabled ? 0.5 : 1.5) &&
                          queueDelayMs < (enabled ? 30.0 : 60.0) &&
                          effectiveJitterMs < (enabled ? 35.0 : 45.0))
@@ -2394,7 +2409,7 @@ namespace DualRemote
                     else
                     {
                         lowBitrateSinceTicks = 0;
-                        if (currentBitrateKbps >= 3600 && currentFps < maxFps && congestionSignal == BoBoCongestionSignal.Normal &&
+                        if (currentBitrateKbps >= 3600 && currentFps < maxFps && congestionSignal != BoBoCongestionSignal.Overuse &&
                             smoothedLossPct < 0.5 && queueDelayMs < 30.0 && effectiveJitterMs < 35.0)
                         {
                             currentFps = maxFps;

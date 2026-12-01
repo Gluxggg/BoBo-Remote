@@ -1590,7 +1590,8 @@ namespace DualRemote
                                 bool? prefHevc = hevcMode == 0 ? (bool?)null : (hevcMode == 2);
                                 ok = hLocal.Reconfigure(monIdx, w, h, fps, bitrate, prefHevc);
                             }
-                            WritePipeMessage(pipe, writeLock, OpAck, new byte[] { ok ? (byte)1 : (byte)0 });
+                            byte curVCodec = (byte)(hLocal != null ? hLocal.VideoCodec : BoBoCoreInterop.VideoCodecH264);
+                            WritePipeMessage(pipe, writeLock, OpAck, new byte[] { ok ? (byte)1 : (byte)0, curVCodec });
                         }
                         else if (op == OpSetBitrate && payload != null && payload.Length >= 4)
                         {
@@ -1711,6 +1712,7 @@ namespace DualRemote
                         else if (op == OpRestoreSuperDisplay)
                         {
                             BoBoCoreInterop.RestoreSuperDisplay();
+                            WritePipeMessage(pipe, writeLock, OpAck, new byte[] { 1 });
                         }
                         else if (op == OpGetDisplayScale && payload != null && payload.Length >= 4)
                         {
@@ -1732,6 +1734,7 @@ namespace DualRemote
                         else if (op == OpRestoreDisplayScale)
                         {
                             BoBoCoreInterop.RestoreDisplayScale();
+                            WritePipeMessage(pipe, writeLock, OpAck, new byte[] { 1 });
                         }
                         else if (op == OpEnumerateMonitors)
                         {
@@ -2205,7 +2208,9 @@ namespace DualRemote
                 WriteInt32LE(req, 16, bitrateKbps);
                 req[20] = preferHevc.HasValue ? (preferHevc.Value ? (byte)2 : (byte)1) : (byte)0;
                 byte[] rep = SendRpc(OpReconfigure, req, OpAck, RpcTimeoutMs);
-                return rep != null && rep.Length >= 1 && rep[0] != 0;
+                if (rep == null || rep.Length < 1 || rep[0] == 0) return false;
+                if (rep.Length >= 2) lastVideoCodec = rep[1];
+                return true;
             }
 
             internal void SetBitrate(int bitrateKbps)
@@ -2321,6 +2326,11 @@ namespace DualRemote
 
             internal void RestoreSuperDisplay()
             {
+                if (AppUpdater.CompareVersions(ServerVersion, "7.6.21") >= 0)
+                {
+                    SendRpc(OpRestoreSuperDisplay, null, OpAck, 1500);
+                    return;
+                }
                 WritePipeMessage(pipe, writeLock, OpRestoreSuperDisplay, null);
             }
 
@@ -2345,6 +2355,11 @@ namespace DualRemote
 
             internal void RestoreDisplayScale()
             {
+                if (AppUpdater.CompareVersions(ServerVersion, "7.6.21") >= 0)
+                {
+                    SendRpc(OpRestoreDisplayScale, null, OpAck, 1500);
+                    return;
+                }
                 WritePipeMessage(pipe, writeLock, OpRestoreDisplayScale, null);
             }
 
@@ -2448,7 +2463,9 @@ namespace DualRemote
                                 try { cb(audio, sr, ch, samples); } catch { }
                             }
                         }
-                        else if (op == OpCreateReply || op == OpAck || op == OpPong || op == OpSuperDisplayReply || op == OpMonitorsReply || op == OpBitrateReply)
+                        else if (op == OpCreateReply || op == OpAck || op == OpPong || op == OpSuperDisplayReply ||
+                                 op == OpMonitorsReply || op == OpBitrateReply || op == OpRefreshHzReply ||
+                                 op == OpDisplayScaleReply)
                         {
                             lock (rpcStateLock)
                             {
@@ -2547,6 +2564,14 @@ namespace DualRemote
                 return GetPipeNameForSession(sid);
             }
 
+            internal static bool ShouldBypassHelperForLocalDesktop(
+                string helperVersion, string appVersion, bool hasCustomPipe, bool secureDesktopBlocked)
+            {
+                if (hasCustomPipe || secureDesktopBlocked) return false;
+                if (string.IsNullOrWhiteSpace(helperVersion) || string.IsNullOrWhiteSpace(appVersion)) return false;
+                return AppUpdater.CompareVersions(helperVersion, appVersion) != 0;
+            }
+
             private DesktopHelperClient TryConnectHelper(bool bypassCooldown)
             {
                 if (disposed) return null;
@@ -2578,6 +2603,12 @@ namespace DualRemote
                 DesktopHelperClient client = DesktopHelperClient.TryConnect(targetPipe, ConnectTimeoutMs);
                 if (client != null)
                 {
+                    bool secureBlocked = !BoBoCoreInterop.IsInputDesktopAccessible() || BoBoCoreInterop.IsForegroundUipiBlocked();
+                    if (ShouldBypassHelperForLocalDesktop(client.ServerVersion, AppUpdater.CurrentVersion, customPipeNameProvider != null, secureBlocked))
+                    {
+                        try { client.Dispose(); } catch { }
+                        return null;
+                    }
                     lock (gate) { lastHelperProbeTicks = 0; }
                 }
                 return client;
@@ -2920,11 +2951,15 @@ namespace DualRemote
 
                 if (hc != null && hc.IsConnected)
                 {
-                    return hc.Reconfigure(monitorIndex, width, height, fps, bitrateKbps, preferHevc);
+                    bool ok = hc.Reconfigure(monitorIndex, width, height, fps, bitrateKbps, preferHevc);
+                    if (ok) cachedVideoCodec = hc.VideoCodec;
+                    return ok;
                 }
                 if (lh != null)
                 {
-                    return lh.Reconfigure(monitorIndex, width, height, fps, bitrateKbps, preferHevc);
+                    bool ok = lh.Reconfigure(monitorIndex, width, height, fps, bitrateKbps, preferHevc);
+                    if (ok) cachedVideoCodec = lh.VideoCodec;
+                    return ok;
                 }
                 return false;
             }

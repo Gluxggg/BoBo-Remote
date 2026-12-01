@@ -653,6 +653,7 @@ namespace DualRemote
             RunV7618CampusAndNvidiaCollapseSelfTests();
             RunV7619DoubleClickAndUltraSharpHighHzSelfTests();
             RunV7620Win10DragAndUltraOriginalClaritySelfTests();
+            RunV7621ClarityTierAndRefreshClosureSelfTests();
             RunDualUiDesignModeSelfTests();
 
             Log("");
@@ -4160,6 +4161,101 @@ namespace DualRemote
                 promotedOk && pBps >= 28000 && pFps == 180 && tierSepOk,
                 "ultra=" + uw + "x" + uh + " orig=" + ow + "x" + oh + " hd=" + hw + "x" + hh +
                 " prom=" + pBps + "/" + pFps + " tiers=" + hd1440 + "/" + ultra1440 + "/" + orig1440);
+        }
+
+        private static void RunV7621ClarityTierAndRefreshClosureSelfTests()
+        {
+            Log("");
+            Log("—— v7.6.21 管道高刷/缩放同步回执 + 旧版 Helper 绕过 + 清晰度分辨率阶梯与 IPv6/ABR 自检 ——");
+
+            // 1. DesktopHelper named-pipe OpRefreshHzReply / OpDisplayScaleReply / synchronous RestoreSuperDisplay & Reconfigure codec sync
+            string pipeName = "BoBoRemote.SelfTest.V7621." + Guid.NewGuid().ToString("N");
+            bool pipeSyncOk = false;
+            long hzMs = -1, scaleMs = -1, restoreMs = -1;
+            using (var srv = new BoBoSystemService.DesktopHelperServer(pipeName, -1))
+            using (BoBoSystemService.DesktopHelperClient cli = BoBoSystemService.DesktopHelperClient.TryConnect(pipeName, 1800))
+            {
+                if (cli != null)
+                {
+                    var sw = Stopwatch.StartNew();
+                    int hz = cli.GetMonitorRefreshHz(0);
+                    hzMs = sw.ElapsedMilliseconds;
+                    sw.Restart();
+                    int sc = cli.GetDisplayScale(0);
+                    scaleMs = sw.ElapsedMilliseconds;
+                    sw.Restart();
+                    cli.RestoreSuperDisplay();
+                    cli.RestoreDisplayScale();
+                    restoreMs = sw.ElapsedMilliseconds;
+                    pipeSyncOk = cli.IsConnected && hz >= 0 && sc >= 0 &&
+                        hzMs < 650 && scaleMs < 650 && restoreMs < 1000;
+                }
+            }
+
+            // 2. Stale SYSTEM helper bypass decision when desktop is unlocked vs locked
+            bool bypassMatrixOk =
+                BoBoSystemService.BoBoSecureDesktopBridge.ShouldBypassHelperForLocalDesktop("7.6.20", "7.6.21", false, false) &&
+                !BoBoSystemService.BoBoSecureDesktopBridge.ShouldBypassHelperForLocalDesktop("7.6.21", "7.6.21", false, false) &&
+                !BoBoSystemService.BoBoSecureDesktopBridge.ShouldBypassHelperForLocalDesktop("7.6.20", "7.6.21", false, true) &&
+                !BoBoSystemService.BoBoSecureDesktopBridge.ShouldBypassHelperForLocalDesktop("7.6.20", "7.6.21", true, false);
+
+            // 3. Quality tier resolution ladder across 4K / 2K / 1080p hosts + Fullscreen SessionDisplay non-crush & non-overshoot
+            System.Drawing.Size sz4kHd = StreamControlCenterModel.ResolveQualityTierSize(ControlQualityTier.StandardHd, 3840, 2160);
+            System.Drawing.Size sz4kUltra = StreamControlCenterModel.ResolveQualityTierSize(ControlQualityTier.UltraHd, 3840, 2160);
+            System.Drawing.Size sz4kOrig = StreamControlCenterModel.ResolveQualityTierSize(ControlQualityTier.Original, 3840, 2160);
+            System.Drawing.Size sz1080Hd = StreamControlCenterModel.ResolveQualityTierSize(ControlQualityTier.StandardHd, 1920, 1080);
+            System.Drawing.Size sz1080Ultra = StreamControlCenterModel.ResolveQualityTierSize(ControlQualityTier.UltraHd, 1920, 1080);
+            bool ladderSizesOk =
+                sz4kHd.Width == 1920 && sz4kHd.Height == 1080 &&
+                sz4kUltra.Width == 2880 && sz4kUltra.Height == 1620 &&
+                sz4kOrig.Width == 3840 && sz4kOrig.Height == 2160 &&
+                sz1080Hd.Width == 1280 && sz1080Hd.Height == 720 &&
+                sz1080Ultra.Width == 1920 && sz1080Ultra.Height == 1080;
+
+            var reqFs1080 = new Dictionary<string, object>();
+            reqFs1080["superDisplay"] = true;
+            reqFs1080["clientWidth"] = 1920;
+            reqFs1080["clientHeight"] = 1080;
+            reqFs1080["fullscreen"] = true;
+            reqFs1080["preserveTierResolution"] = true;
+            reqFs1080["displayRequestId"] = 21;
+            var sdTier = new BoBoHostServer.SessionDisplay { ViewportProtocol = true, DesktopWidth = 3840, DesktopHeight = 2160 };
+            sdTier.ReadRequest(reqFs1080, "superDisplay");
+            sdTier.SetRequestedStream(sz4kUltra.Width, sz4kUltra.Height);
+            int fsUltraW, fsUltraH;
+            sdTier.GetStreamSize(long.MaxValue, out fsUltraW, out fsUltraH);
+
+            var reqFs4k = new Dictionary<string, object>();
+            reqFs4k["superDisplay"] = true;
+            reqFs4k["clientWidth"] = 3840;
+            reqFs4k["clientHeight"] = 2160;
+            reqFs4k["fullscreen"] = true;
+            reqFs4k["preserveTierResolution"] = true;
+            var sdHdOn4k = new BoBoHostServer.SessionDisplay { ViewportProtocol = true, DesktopWidth = 3840, DesktopHeight = 2160 };
+            sdHdOn4k.ReadRequest(reqFs4k, "superDisplay");
+            sdHdOn4k.SetRequestedStream(sz4kHd.Width, sz4kHd.Height);
+            int fsHdW, fsHdH;
+            sdHdOn4k.GetStreamSize(long.MaxValue, out fsHdW, out fsHdH);
+            bool sessionTierOk = fsUltraW == 2880 && fsUltraH == 1616 && fsHdW == 1920 && fsHdH == 1080;
+
+            // 4. IPv6 ULA / link-local LAN detection + mild-Hold ABR keeps 180Hz and raises bitrate above 6Mbps
+            bool ipv6LanOk = BoBoProtocol.IsPrivateLanIp("::1") && BoBoProtocol.IsPrivateLanIp("fe80::1") &&
+                BoBoProtocol.IsPrivateLanIp("fd12:3456:789a::1") && !BoBoProtocol.IsPrivateLanIp("240e:3b0::1");
+            var abrMild = new BoBoAdaptiveBitrateController(true, 38000, 144, 18.0, false);
+            long mhT0 = Stopwatch.GetTimestamp();
+            int mhBps, mhFps;
+            for (int i = 1; i <= 4; i++)
+            {
+                abrMild.OnTelemetry(24.0 + i * 0.5, 0.0, 2.0, mhT0 + (Stopwatch.Frequency * (i * 400L)) / 1000L, out mhBps, out mhFps);
+            }
+            abrMild.UpdateTarget(true, 45000, 180);
+            bool abrHoldOk = abrMild.CurrentFps == 180 && abrMild.CurrentBitrateKbps >= 14000;
+
+            Check("V7.6.21 管道高刷/缩放同步回执 + 旧服务绕过 + 4K/2K/1080p清晰度阶梯与IPv6/ABR高刷解锁",
+                pipeSyncOk && bypassMatrixOk && ladderSizesOk && sessionTierOk && ipv6LanOk && abrHoldOk,
+                "pipe=" + pipeSyncOk + "(" + hzMs + "/" + scaleMs + "/" + restoreMs + "ms) bypass=" + bypassMatrixOk +
+                " ladder=" + ladderSizesOk + " sess=" + fsUltraW + "x" + fsUltraH + "/" + fsHdW + "x" + fsHdH +
+                " v6=" + ipv6LanOk + " abr=" + abrMild.CurrentBitrateKbps + "@" + abrMild.CurrentFps);
         }
 
         private static void RunDualUiDesignModeSelfTests()

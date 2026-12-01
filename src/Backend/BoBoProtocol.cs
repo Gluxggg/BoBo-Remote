@@ -636,6 +636,12 @@ namespace DualRemote
             if (!IPAddress.TryParse(host ?? "", out ip)) return false;
             if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
             if (IPAddress.IsLoopback(ip)) return true;
+            if (ip.AddressFamily == AddressFamily.InterNetworkV6)
+            {
+                if (ip.IsIPv6LinkLocal) return true;
+                byte[] b6 = ip.GetAddressBytes();
+                return b6.Length == 16 && (b6[0] & 0xFE) == 0xFC;
+            }
             if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
             byte[] b = ip.GetAddressBytes();
             if (b.Length != 4) return false;

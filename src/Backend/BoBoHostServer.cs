@@ -1424,7 +1424,11 @@ namespace DualRemote
                             bool isPhysicalCgnat = IPAddress.TryParse(remoteIp ?? "", out remoteIpAddr)
                                 && BoBoNatTraversal.IsCgnatIPv4(remoteIpAddr)
                                 && !BoBoEmbeddedTailnet.Default.IsKnownTailnetVirtualIp(remoteIpAddr);
-                            bool isLanClient = (BoBoProtocol.IsPrivateLanIp(remoteIp) || isPhysicalCgnat) && (initRttMs <= 0.0 || initRttMs <= 55.0);
+                            bool isDirectLowRttV6 = remoteIpAddr != null
+                                && remoteIpAddr.AddressFamily == AddressFamily.InterNetworkV6
+                                && initRttMs > 0.0 && initRttMs <= 22.0;
+                            bool isLanClient = (BoBoProtocol.IsPrivateLanIp(remoteIp) || isPhysicalCgnat || isDirectLowRttV6)
+                                && (initRttMs <= 0.0 || initRttMs <= 55.0);
                             wanPixelBudget = isLanClient ? long.MaxValue :
                                 (initRttMs > 110.0 ? 1920L * 1200L : 2880L * 1800L);
 
@@ -1594,10 +1598,12 @@ namespace DualRemote
                                     delegate(int promotedRank)
                                     {
                                         if (promotedRank < 40) return;
-                                        bool promotedLan = (promotedRank >= 60);
+                                        BoBoAdaptiveBitrateController abr = abrController;
+                                        double curBaseRtt = abr != null ? abr.CurrentBaselineRttMs : 0.0;
+                                        bool promotedLan = (promotedRank >= 60)
+                                            || (promotedRank >= 50 && (isLanClient || (curBaseRtt > 0.0 && curBaseRtt <= 22.0)));
                                         if (promotedLan) isLanClient = true;
                                         wanPixelBudget = isLanClient ? long.MaxValue : (2880L * 1800L);
-                                        BoBoAdaptiveBitrateController abr = abrController;
                                         BoBoSystemService.BoBoSecureDesktopBridge h = nativeHost;
                                         HostUdpSession curU = activeUdpSession;
                                         if (abr != null && h != null && hostStarted)
@@ -1796,6 +1802,11 @@ namespace DualRemote
                             started["monitorIndex"] = reqMon;
                             started["superDisplayActive"] = display.Active;
                             started["superDisplayNativeMatch"] = display.NativeMatch;
+                            if (display.NativeDesktopWidth > 0 && display.NativeDesktopHeight > 0)
+                            {
+                                started["nativeDesktopWidth"] = display.NativeDesktopWidth;
+                                started["nativeDesktopHeight"] = display.NativeDesktopHeight;
+                            }
                             display.WriteViewportState(started);
                             started["platform"] = BoBoProtocol.PlatformWindows;
                             started["hostControlMode"] = BoBoProtocol.ControlModeFull;
@@ -1905,6 +1916,8 @@ namespace DualRemote
                                 int prevWireBps = appliedWireBps;
                                 bool prevAuto = abrController.AutoEnabled;
                                 bool prevPreserveNative = display.PreserveNativeResolution;
+                                bool prevPreserveTier = display.PreserveTierResolution;
+                                bool prevSuperActive = display.Active;
 
                                 int reqMon = BoBoProtocol.GetInt(msg, "monitorIndex", activeMonitorIndex);
                                 int reqW = BoBoProtocol.GetInt(msg, "width", display.RequestedWidth);
@@ -1912,9 +1925,21 @@ namespace DualRemote
                                 int reqFps = BoBoProtocol.GetInt(msg, "fps", abrController.CurrentFps);
                                 int reqBps = BoBoProtocol.GetInt(msg, "bitrateKbps", abrController.CurrentBitrateKbps);
                                 bool reqAuto = BoBoProtocol.GetBool(msg, "autoBitrate", abrController.AutoEnabled);
+                                if (msg.ContainsKey("superDisplay"))
+                                {
+                                    if (msg.ContainsKey("clientWidth") && msg.ContainsKey("clientHeight"))
+                                        display.ReadRequest(msg, "superDisplay");
+                                    else
+                                        display.Active = BoBoProtocol.GetBool(msg, "superDisplay", display.Active)
+                                            && display.ViewportWidth >= 320 && display.ViewportHeight >= 240;
+                                }
                                 if (msg.ContainsKey("preserveNativeResolution"))
                                 {
                                     display.PreserveNativeResolution = BoBoProtocol.GetBool(msg, "preserveNativeResolution", false);
+                                }
+                                if (msg.ContainsKey("preserveTierResolution"))
+                                {
+                                    display.PreserveTierResolution = BoBoProtocol.GetBool(msg, "preserveTierResolution", false);
                                 }
                                 bool? targetHevc = null;
                                 string noticeText = "";
@@ -1954,7 +1979,11 @@ namespace DualRemote
                                         reqMon = FindMonitorIndex(currentMonitors, reqMon);
                                         display.UpdateDesktop(reqMon, currentMonitors, nativeHost, reqFps);
                                     }
-                                    else if (display.Active && reqFps != appliedFps)
+                                    else if (display.PreserveNativeResolution != prevPreserveNative ||
+                                             display.PreserveTierResolution != prevPreserveTier ||
+                                             display.Active != prevSuperActive ||
+                                             reqFps != appliedFps ||
+                                             (display.Active && display.DesktopWidth <= 0))
                                     {
                                         display.UpdateDesktop(reqMon, currentMonitors, nativeHost, reqFps);
                                     }
@@ -1992,9 +2021,11 @@ namespace DualRemote
                                         // Roll back logical target so client state stays honest when reconfigure times out or fails
                                         Volatile.Write(ref activeMonitorIndex, prevMon);
                                         abrController.UpdateTarget(prevAuto, prevWireBps, prevFps);
+                                        display.Active = prevSuperActive;
                                         display.PreserveNativeResolution = prevPreserveNative;
+                                        display.PreserveTierResolution = prevPreserveTier;
                                         display.SetRequestedStream(prevW, prevH);
-                                        if (switchingMonitor || display.Active)
+                                        if (switchingMonitor || display.Active || display.PreserveNativeResolution != prevPreserveNative || display.PreserveTierResolution != prevPreserveTier)
                                         {
                                             display.UpdateDesktop(prevMon, nativeHost.EnumerateMonitors(), nativeHost, prevFps);
                                         }
@@ -2031,6 +2062,11 @@ namespace DualRemote
                                 ackCfg["videoCodec"] = (nativeHost.VideoCodec == BoBoCoreInterop.VideoCodecHevc) ? "hevc" : "h264";
                                 ackCfg["superDisplayActive"] = display.Active;
                                 ackCfg["superDisplayNativeMatch"] = display.NativeMatch;
+                                if (display.NativeDesktopWidth > 0 && display.NativeDesktopHeight > 0)
+                                {
+                                    ackCfg["nativeDesktopWidth"] = display.NativeDesktopWidth;
+                                    ackCfg["nativeDesktopHeight"] = display.NativeDesktopHeight;
+                                }
                                 display.WriteViewportState(ackCfg);
                             }
                             conn.SendJsonHighPriorityFireAndForget(ackCfg);
@@ -3325,8 +3361,11 @@ namespace DualRemote
             internal bool Active;
             internal bool NativeMatch;
             internal bool PreserveNativeResolution;
+            internal bool PreserveTierResolution;
             internal int DesktopWidth;
             internal int DesktopHeight;
+            internal int NativeDesktopWidth { get { return nativeDesktopWidth > 0 ? nativeDesktopWidth : DesktopWidth; } }
+            internal int NativeDesktopHeight { get { return nativeDesktopHeight > 0 ? nativeDesktopHeight : DesktopHeight; } }
             internal int RequestedWidth = 1920;
             internal int RequestedHeight = 1080;
             internal int ViewportWidth { get { return viewportWidth; } }
@@ -3338,6 +3377,10 @@ namespace DualRemote
             private int originalWidth;
             private int originalHeight;
             private int originalMonitor = -1;
+            private int nativeDesktopWidth;
+            private int nativeDesktopHeight;
+            private int nativeMonitorIndex = -1;
+            private bool hzOnlyPromoted;
 
             internal void SetRequestedStream(int width, int height)
             {
@@ -3355,42 +3398,95 @@ namespace DualRemote
                 {
                     PreserveNativeResolution = BoBoProtocol.GetBool(message, "preserveNativeResolution", false);
                 }
+                if (message.ContainsKey("preserveTierResolution"))
+                {
+                    PreserveTierResolution = BoBoProtocol.GetBool(message, "preserveTierResolution", false);
+                }
                 Active = BoBoProtocol.GetBool(message, enableField, false) &&
                     viewportWidth >= 320 && viewportWidth <= 16384 && viewportHeight >= 240 && viewportHeight <= 16384;
             }
 
             internal void UpdateDesktop(int index, List<BoBoMonitorDescriptor> monitors, BoBoSystemService.BoBoSecureDesktopBridge bridge, int targetFps = 0)
             {
-                if (!Active || !fullscreen)
-                {
-                    if (bridge != null) bridge.RestoreSuperDisplay();
-                    else BoBoCoreInterop.RestoreSuperDisplay();
-                }
-                else if (originalMonitor != index)
-                {
-                    originalMonitor = index;
-                    originalWidth = monitors.Count > 0 ? monitors[index].Width : 0;
-                    originalHeight = monitors.Count > 0 ? monitors[index].Height : 0;
-                }
-
+                bool allowDesktopShrink = Active && fullscreen && !PreserveNativeResolution && !PreserveTierResolution
+                    && viewportWidth >= 640 && viewportHeight >= 480;
                 DesktopWidth = 0;
                 DesktopHeight = 0;
-                if (Active && fullscreen && viewportWidth >= 640 && viewportHeight >= 480)
+
+                if (!allowDesktopShrink)
                 {
+                    bool needRestoreForResolution = (originalMonitor >= 0) || (monitors == null || monitors.Count == 0);
+                    bool needRestoreForLowFps = hzOnlyPromoted && targetFps > 0 && targetFps < 90;
+                    if (needRestoreForResolution || needRestoreForLowFps)
+                    {
+                        if (bridge != null) bridge.RestoreSuperDisplay();
+                        else BoBoCoreInterop.RestoreSuperDisplay();
+                        originalMonitor = -1;
+                        originalWidth = 0;
+                        originalHeight = 0;
+                        hzOnlyPromoted = false;
+                        monitors = bridge != null ? bridge.EnumerateMonitors() : BoBoCoreInterop.EnumerateMonitors();
+                    }
+                    if (monitors != null && index >= 0 && index < monitors.Count)
+                    {
+                        nativeMonitorIndex = index;
+                        nativeDesktopWidth = monitors[index].Width;
+                        nativeDesktopHeight = monitors[index].Height;
+                        DesktopWidth = nativeDesktopWidth;
+                        DesktopHeight = nativeDesktopHeight;
+                    }
+                    if (targetFps >= 90 && DesktopWidth >= 640 && DesktopHeight >= 480)
+                    {
+                        int actualHz;
+                        if (bridge != null) bridge.ApplySuperDisplay(index, DesktopWidth, DesktopHeight, targetFps, out DesktopWidth, out DesktopHeight, out actualHz);
+                        else BoBoCoreInterop.ApplySuperDisplayEx(index, DesktopWidth, DesktopHeight, targetFps, out DesktopWidth, out DesktopHeight, out actualHz);
+                        hzOnlyPromoted = true;
+                    }
+                }
+                else
+                {
+                    if (nativeMonitorIndex != index || nativeDesktopWidth <= 0)
+                    {
+                        if (originalMonitor == index && originalWidth > 0 && originalHeight > 0)
+                        {
+                            nativeMonitorIndex = index;
+                            nativeDesktopWidth = originalWidth;
+                            nativeDesktopHeight = originalHeight;
+                        }
+                        else if (monitors != null && index >= 0 && index < monitors.Count)
+                        {
+                            nativeMonitorIndex = index;
+                            nativeDesktopWidth = monitors[index].Width;
+                            nativeDesktopHeight = monitors[index].Height;
+                        }
+                    }
+                    if (originalMonitor != index)
+                    {
+                        originalMonitor = index;
+                        originalWidth = nativeDesktopWidth > 0 ? nativeDesktopWidth : (monitors.Count > index && index >= 0 ? monitors[index].Width : 0);
+                        originalHeight = nativeDesktopHeight > 0 ? nativeDesktopHeight : (monitors.Count > index && index >= 0 ? monitors[index].Height : 0);
+                    }
                     int actualHz;
                     if (bridge != null) bridge.ApplySuperDisplay(index, viewportWidth, viewportHeight, targetFps, out DesktopWidth, out DesktopHeight, out actualHz);
                     else BoBoCoreInterop.ApplySuperDisplayEx(index, viewportWidth, viewportHeight, targetFps, out DesktopWidth, out DesktopHeight, out actualHz);
+                    hzOnlyPromoted = false;
                 }
+
                 if (DesktopWidth <= 0 || DesktopHeight <= 0)
                 {
                     monitors = bridge != null ? bridge.EnumerateMonitors() : BoBoCoreInterop.EnumerateMonitors();
-                    if (index < monitors.Count)
+                    if (index >= 0 && index < monitors.Count)
                     {
                         DesktopWidth = monitors[index].Width;
                         DesktopHeight = monitors[index].Height;
+                        if (nativeMonitorIndex != index || nativeDesktopWidth <= 0)
+                        {
+                            nativeMonitorIndex = index;
+                            nativeDesktopWidth = DesktopWidth;
+                            nativeDesktopHeight = DesktopHeight;
+                        }
                     }
                 }
-                if (!Active || !fullscreen) originalMonitor = -1;
                 NativeMatch = Active && DesktopWidth == viewportWidth && DesktopHeight == viewportHeight;
             }
 
@@ -3409,13 +3505,16 @@ namespace DualRemote
                 {
                     long profilePixels = (long)Math.Min(RequestedWidth, 3840) * Math.Min(RequestedHeight, 3840);
                     bool keepWindowHighRes = Active && !fullscreen && RequestedWidth >= 2200;
-                    int boundsW = Active
-                        ? (keepWindowHighRes ? Math.Max(viewportWidth, RequestedWidth) : viewportWidth)
-                        : RequestedWidth;
-                    int boundsH = Active
-                        ? (keepWindowHighRes ? Math.Max(viewportHeight, RequestedHeight) : viewportHeight)
-                        : RequestedHeight;
-                    long pixelBudget = (Active && !keepWindowHighRes) ? Math.Min(wanBudget, profilePixels) : wanBudget;
+                    bool keepHighRes = PreserveTierResolution || keepWindowHighRes;
+                    int boundsW = keepHighRes
+                        ? (PreserveTierResolution ? RequestedWidth : Math.Max(viewportWidth, RequestedWidth))
+                        : (Active ? viewportWidth : RequestedWidth);
+                    int boundsH = keepHighRes
+                        ? (PreserveTierResolution ? RequestedHeight : Math.Max(viewportHeight, RequestedHeight))
+                        : (Active ? viewportHeight : RequestedHeight);
+                    long pixelBudget = PreserveTierResolution
+                        ? Math.Min(wanBudget, profilePixels)
+                        : ((Active && !keepWindowHighRes) ? Math.Min(wanBudget, profilePixels) : wanBudget);
                     FitDesktopStream(DesktopWidth, DesktopHeight, boundsW, boundsH, pixelBudget, out width, out height);
                 }
                 else CapVideoPixels(ref width, ref height, wanBudget);
@@ -3423,6 +3522,11 @@ namespace DualRemote
 
             internal void WriteViewportState(Dictionary<string, object> message)
             {
+                if (NativeDesktopWidth > 0 && NativeDesktopHeight > 0)
+                {
+                    message["nativeDesktopWidth"] = NativeDesktopWidth;
+                    message["nativeDesktopHeight"] = NativeDesktopHeight;
+                }
                 if (!ViewportProtocol) return;
                 message["displayRequestId"] = requestId;
                 message["clientWidth"] = viewportWidth;

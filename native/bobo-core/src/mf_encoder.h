@@ -82,8 +82,8 @@ private:
                                 bool forceKeyframe, std::vector<uint8_t>& outAnnexB,
                                 bool& outIsKeyframe, std::string& outError);
     bool isHevc_ = false;
-    void ApplyCodecApiLowLatency(ICodecAPI* api, uint32_t fps, uint32_t bitrateKbps);
-    void ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrateKbps);
+    void ApplyCodecApiLowLatency(ICodecAPI* api, uint32_t fps, uint32_t bitrateKbps, uint32_t tierBitrateKbps = 0);
+    void ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrateKbps, uint32_t tierBitrateKbps = 0);
     bool EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe,
                               std::vector<uint8_t>& outAnnexB, bool& outIsKeyframe, std::string& outError);
     void StartAsyncEventPump();
@@ -100,6 +100,7 @@ private:
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     uint32_t fps_ = 60;
+    uint32_t targetFps_ = 60;
     uint32_t bitrateKbps_ = 10000;
     int64_t frameDurationHns_ = 166666;
     int64_t lastInputPtsHns_ = -1;
