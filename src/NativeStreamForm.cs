@@ -234,7 +234,9 @@ namespace DualRemote
             bool superDisplay = true,
             int port = BoBoProtocol.DefaultTcpPort,
             bool preferCompressedAudio = true,
-            int customBitrateKbps = 50000)
+            int customBitrateKbps = 50000,
+            bool forceAutoBitrate = false,
+            bool forcePreserveNative = false)
         {
             this.host = host ?? "";
             this.targetPort = port > 0 && port <= 65535 ? port : BoBoProtocol.DefaultTcpPort;
@@ -245,7 +247,7 @@ namespace DualRemote
             this.hostNativeHeight = this.currentHeight;
             this.currentFps = fps > 0 ? fps : 60;
             this.currentBitrateKbps = bitrateKbps > 0 ? bitrateKbps : 14000;
-            this.autoBitrate = this.currentBitrateKbps <= 12000 && this.currentBitrateKbps != 8000;
+            this.autoBitrate = forceAutoBitrate || (this.currentBitrateKbps <= 12000 && this.currentBitrateKbps != 8000);
             this.qualityTier = StreamControlCenterModel.InferQualityTier(this.autoBitrate, this.currentBitrateKbps, this.currentWidth, this.currentHeight, this.currentFps);
             this.currentModeTag = string.IsNullOrEmpty(modeTag) ? (this.currentWidth + "x" + this.currentHeight + "@" + this.currentFps) : modeTag;
             this.windowedMode = windowed;
@@ -255,7 +257,7 @@ namespace DualRemote
             this.hostAudio = hostAudio;
             this.preferHevc = preferHevc;
             this.trueColor = preferHevc && BoBoCoreInterop.IsHevcDecodeSupported();
-            this.preserveNativeResolution = (this.qualityTier == ControlQualityTier.Original);
+            this.preserveNativeResolution = forcePreserveNative || (this.qualityTier == ControlQualityTier.Original);
             this.preferCompressedAudio = preferCompressedAudio;
             this.autoRemotePrivacyOnConnect = autoRemotePrivacy;
             this.lockHostOnDisconnect = lockHostOnDisconnect;
@@ -733,7 +735,7 @@ namespace DualRemote
                     }
                     else if (tier == ControlQualityTier.UltraHd || tier == ControlQualityTier.Auto)
                     {
-                        Size ultraSize = FitResolutionBox(baseW, baseH, 2560, 1600);
+                        Size ultraSize = FitResolutionBox(baseW, baseH, 2880, 1800);
                         targetW = ultraSize.Width;
                         targetH = ultraSize.Height;
                         preserveNativeResolution = false;

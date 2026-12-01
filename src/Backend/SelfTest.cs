@@ -651,6 +651,7 @@ namespace DualRemote
             RunV7610AuditClosureSelfTests();
             RunV7611PriorityAuditAndQualitySelfTests();
             RunV7618CampusAndNvidiaCollapseSelfTests();
+            RunV7619DoubleClickAndUltraSharpHighHzSelfTests();
             RunDualUiDesignModeSelfTests();
 
             Log("");
@@ -4035,6 +4036,78 @@ namespace DualRemote
                 "targets=" + targets.Count + " col=" + collapsedBps + "kbps/" + collapsedFps + "fps rec=" + abrCol.CurrentBitrateKbps + "/" + abrCol.CurrentFps);
         }
 
+        private static void RunV7619DoubleClickAndUltraSharpHighHzSelfTests()
+        {
+            Log("");
+            Log("—— v7.6.19 原子预点击坐标打包 + 2.8K/240Hz 超高刷清晰度协商与流控自检 ——");
+
+            // 1. Pre-click Flags==1 AbsMove bundled atomically with LeftDown and deduplicated across replay
+            var codec = new BoBoUdpInputCodec();
+            var preMove = new BoBoInputPacket { Kind = 1, Flags = 1, A = 12345, B = 23456 };
+            var downPkt = new BoBoInputPacket { Kind = 3, Flags = 1, A = 1, B = 0 };
+            byte[] wire = codec.BuildPacket(true, preMove, false, 0, 0, downPkt);
+            List<BoBoInputPacket> firstRx = codec.ParseAndDeduplicate(wire);
+            byte[] wireDup = codec.BuildPacket(false, new BoBoInputPacket(), false, 0, 0, null);
+            List<BoBoInputPacket> secondRx = codec.ParseAndDeduplicate(wireDup);
+            bool atomicBundleOk = firstRx.Count == 2
+                && firstRx[0].Kind == 1 && firstRx[0].Flags == 1 && firstRx[0].A == 12345 && firstRx[0].B == 23456
+                && firstRx[1].Kind == 3 && firstRx[1].Flags == 1 && firstRx[1].A == 1
+                && secondRx.Count == 0;
+
+            // 2. 180Hz / 240Hz ABR & 2.8K ultra-sharp bitrate scaling
+            var abr180 = new BoBoAdaptiveBitrateController(false, 65000, 180, 4.0, true);
+            var abr240 = new BoBoAdaptiveBitrateController(true, 65000, 240, 4.0, true);
+            int tcpLim240 = BoBoAdaptiveBitrateController.ComputeTcpQueueLimit(240);
+            int ultra1080p60 = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.UltraHd, 1920, 1080, 60);
+            int ultra2880p180 = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.UltraHd, 2880, 1800, 180);
+            bool highHzOk = abr180.CurrentFps == 180 && abr240.CurrentFps == 240 && tcpLim240 == 10
+                && ultra1080p60 == 16000 && ultra2880p180 >= 45000;
+
+            // 3. Control Center submenu 180/240Hz + CodexStreamCommandForm 180Hz single-row layout without breaking compact height
+            var cc180Model = new StreamControlCenterModel
+            {
+                HostDisplayName = "高刷主机",
+                HostDisplayHz = 180,
+                CurrentWidth = 2880,
+                CurrentHeight = 1800,
+                Fps = 180,
+                QualityTier = ControlQualityTier.UltraHd,
+                AutoBitrate = false,
+                BitrateKbps = ultra2880p180
+            };
+            List<CcMenuItem> root180 = StreamControlCenterSession.BuildRootMenuItems(cc180Model, null);
+            List<CcMenuItem> q180 = null;
+            foreach (CcMenuItem item in root180)
+            {
+                if (item.Text == "画质" && item.SubmenuBuilder != null)
+                {
+                    q180 = item.SubmenuBuilder();
+                    break;
+                }
+            }
+            bool menuHiHzOk = q180 != null
+                && q180.Any(q => q.Text == "120 帧")
+                && q180.Any(q => q.Text == "144 帧")
+                && q180.Any(q => q.Text == "180 帧")
+                && q180.Any(q => q.Text == "240 帧");
+
+            int pickedFps = 0;
+            cc180Model.OnSelectFps = delegate(int f) { pickedFps = f; };
+            bool codex180Ok = false;
+            using (var cf180 = new CodexStreamCommandForm(null, cc180Model, 1.5f, 900))
+            {
+                string msg180;
+                bool valid = cf180.ValidateLayoutAndHitTest(out msg180);
+                bool trig144 = cf180.TriggerHotspotForTest("fps_144");
+                bool trig180 = cf180.TriggerHotspotForTest("fps_180");
+                codex180Ok = valid && trig144 && trig180 && pickedFps == 180 && cf180.Height <= 748;
+            }
+
+            Check("V7.6.19 原子预点击 UDP 打包去重 + 2.8K/180-240Hz 超高刷码率与单行面板不越界自检",
+                atomicBundleOk && highHzOk && menuHiHzOk && codex180Ok,
+                "bundle=" + atomicBundleOk + " highHz=" + highHzOk + " menu=" + menuHiHzOk + " codex180=" + codex180Ok + " picked=" + pickedFps);
+        }
+
         private static void RunDualUiDesignModeSelfTests()
         {
             RemoteTheme.UiDesignMode savedMode = RemoteTheme.CurrentMode;
@@ -4083,8 +4156,11 @@ namespace DualRemote
                     using (var bmpClassic = new System.Drawing.Bitmap(1180, 736))
                     {
                         mf.DrawToBitmap(bmpCodex, new System.Drawing.Rectangle(0, 0, 1180, 736));
+                        float mfDpi = RemoteTheme.GetDpiScale(mf);
+                        int wsX = Math.Min(1100, Math.Max(232, (int)Math.Round(232f * mfDpi)));
+                        int wsY = Math.Min(680, Math.Max(62, (int)Math.Round(62f * mfDpi)));
                         System.Drawing.Color chromeCodex = bmpCodex.GetPixel(10, 10);
-                        System.Drawing.Color wsCodex = bmpCodex.GetPixel(232, 62);
+                        System.Drawing.Color wsCodex = bmpCodex.GetPixel(wsX, wsY);
                         bool hasCodexContrast = wsCodex.ToArgb() != chromeCodex.ToArgb();
 
                         mf.ApplyUiDesignMode(RemoteTheme.UiDesignMode.ClassicCard, false, false);
@@ -4092,7 +4168,7 @@ namespace DualRemote
                         System.Windows.Forms.Application.DoEvents();
                         mf.DrawToBitmap(bmpClassic, new System.Drawing.Rectangle(0, 0, 1180, 736));
                         System.Drawing.Color chromeClassic = bmpClassic.GetPixel(10, 10);
-                        System.Drawing.Color wsClassic = bmpClassic.GetPixel(232, 62);
+                        System.Drawing.Color wsClassic = bmpClassic.GetPixel(wsX, wsY);
 
                         int darkInkCount = 0;
                         for (int y = 56; y < 420; y += 4)

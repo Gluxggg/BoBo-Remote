@@ -407,9 +407,15 @@ bool ScreenCapturer::EnsureColorConverter(uint32_t srcW, uint32_t srcH) {
     desc.InputHeight = srcH;
     desc.OutputWidth = outW_;
     desc.OutputHeight = outH_;
-    desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+    bool scaling = (srcW != outW_ || srcH != outH_);
+    desc.Usage = scaling ? D3D11_VIDEO_USAGE_OPTIMAL_QUALITY : D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
 
-    if (FAILED(videoDevice_->CreateVideoProcessorEnumerator(&desc, vpEnum_.GetAddressOf()))) return false;
+    HRESULT hrEnum = videoDevice_->CreateVideoProcessorEnumerator(&desc, vpEnum_.GetAddressOf());
+    if (FAILED(hrEnum) && desc.Usage != D3D11_VIDEO_USAGE_PLAYBACK_NORMAL) {
+        desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        hrEnum = videoDevice_->CreateVideoProcessorEnumerator(&desc, vpEnum_.GetAddressOf());
+    }
+    if (FAILED(hrEnum)) return false;
 
     UINT nv12Support = 0;
     if (FAILED(vpEnum_->CheckVideoProcessorFormat(DXGI_FORMAT_NV12, &nv12Support)) ||
@@ -432,6 +438,7 @@ bool ScreenCapturer::EnsureColorConverter(uint32_t srcW, uint32_t srcH) {
     outCs.YCbCr_Matrix = 1; // BT.709
     outCs.Nominal_Range = 1; // Studio 16-235
     videoContext_->VideoProcessorSetOutputColorSpace(vp_.Get(), &outCs);
+    videoContext_->VideoProcessorSetStreamAutoProcessingMode(vp_.Get(), 0, FALSE);
 
     D3D11_TEXTURE2D_DESC td = {};
     td.Width = outW_;

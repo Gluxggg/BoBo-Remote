@@ -1638,7 +1638,7 @@ namespace DualRemote
                             int monIdx = ReadInt32LE(payload, 6);
                             EnqueueInputAction(delegate
                             {
-                                bool isHighFreqPointer = (pkt.Kind == 1 || pkt.Kind == 2 || pkt.Kind == 4);
+                                bool isHighFreqPointer = (pkt.Kind == 1 || pkt.Kind == 2 || pkt.Kind == 3 || pkt.Kind == 4);
                                 long nowTicks = System.Diagnostics.Stopwatch.GetTimestamp();
                                 if (!isHighFreqPointer || lastInputDesktopSyncTicks == 0 ||
                                     ((nowTicks - lastInputDesktopSyncTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency) >= 120.0)

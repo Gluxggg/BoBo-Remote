@@ -3393,6 +3393,7 @@ namespace DualRemote
                         {
                             sendAbs = true;
                             absPkt = deferredUdpAbsMove;
+                            absPkt.Flags = 0;
                             hasDeferredUdpAbsMove = false;
                         }
                         if (deferredUdpRelDx != 0 || deferredUdpRelDy != 0)
@@ -3520,9 +3521,10 @@ namespace DualRemote
                     double moveMinMs = (latestRttMs > 0.1 && latestRttMs < 35.0) ? 2.0 : 3.5;
                     if (pkt.Kind == 1)
                     {
+                        bool preClickStage = (pkt.Flags & 1) != 0;
                         long now = Stopwatch.GetTimestamp();
                         long prev = Interlocked.Read(ref lastUdpMoveSentTicks);
-                        if (prev != 0 && ((now - prev) * 1000.0 / Stopwatch.Frequency) < moveMinMs)
+                        if (preClickStage || (prev != 0 && ((now - prev) * 1000.0 / Stopwatch.Frequency) < moveMinMs))
                         {
                             lock (udpGate)
                             {
@@ -3608,6 +3610,10 @@ namespace DualRemote
                             {
                                 hasRedundantAbsMove = true;
                                 redundantAbsMove = absToFlush;
+                            }
+                            else
+                            {
+                                hasRedundantAbsMove = false;
                             }
                             if (dueTicks > udpDiscreteRedundantDueTicks)
                                 udpDiscreteRedundantDueTicks = dueTicks;

@@ -1983,8 +1983,8 @@ namespace DualRemote
 
         internal static int ComputeTcpQueueLimit(int fps)
         {
-            int safeFps = Math.Max(15, Math.Min(144, fps));
-            return Math.Max(4, Math.Min(8, (int)Math.Ceiling(safeFps / 14.0)));
+            int safeFps = Math.Max(15, Math.Min(240, fps));
+            return Math.Max(4, Math.Min(10, (int)Math.Ceiling(safeFps / 16.0)));
         }
 
         internal BoBoAdaptiveBitrateController(bool autoEnabled, int targetBitrateKbps, int targetFps, double initialRttMs, bool isLan = true)
@@ -2438,7 +2438,7 @@ namespace DualRemote
         private static int ClampFps(int fps)
         {
             if (fps < 15) return 15;
-            if (fps > 144) return 144;
+            if (fps > 240) return 240;
             return fps;
         }
 
@@ -2475,7 +2475,7 @@ namespace DualRemote
                 }
 
                 int dCount = recentDiscrete.Count;
-                byte flags = (byte)((hasAbs ? 1 : 0) | (hasRel ? 2 : 0));
+                byte flags = (byte)((hasAbs ? 1 : 0) | (hasRel ? 2 : 0) | ((hasAbs && (absPkt.Flags & 1) != 0) ? 4 : 0));
                 int len = 2 + (hasAbs ? 4 : 0) + (hasRel ? 4 : 0) + (dCount * 10);
                 byte[] buf = new byte[len];
                 int pos = 0;
@@ -2517,7 +2517,8 @@ namespace DualRemote
                 if (pos + 4 > payload.Length) return result;
                 short ax = BoBoUdpCrypto.ReadInt16LE(payload, pos); pos += 2;
                 short ay = BoBoUdpCrypto.ReadInt16LE(payload, pos); pos += 2;
-                result.Add(new BoBoInputPacket { Kind = 1, Flags = 0, A = ax, B = ay });
+                byte absFlags = (byte)((flags & 4) != 0 ? 1 : 0);
+                result.Add(new BoBoInputPacket { Kind = 1, Flags = absFlags, A = ax, B = ay });
             }
             if ((flags & 2) != 0)
             {

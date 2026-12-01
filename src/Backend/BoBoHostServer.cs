@@ -1426,7 +1426,7 @@ namespace DualRemote
                                 && !BoBoEmbeddedTailnet.Default.IsKnownTailnetVirtualIp(remoteIpAddr);
                             bool isLanClient = (BoBoProtocol.IsPrivateLanIp(remoteIp) || isPhysicalCgnat) && (initRttMs <= 12.0);
                             wanPixelBudget = isLanClient ? long.MaxValue :
-                                (initRttMs > 110.0 ? 1920L * 1200L : 2560L * 1600L);
+                                (initRttMs > 110.0 ? 1920L * 1200L : 2880L * 1800L);
 
                             ActiveClientConnection supersededConn = null;
                             lock (streamOwnerGate)
@@ -1594,7 +1594,7 @@ namespace DualRemote
                                     delegate(int promotedRank)
                                     {
                                         if (promotedRank < 40) return;
-                                        wanPixelBudget = isLanClient ? long.MaxValue : (2560L * 1600L);
+                                        wanPixelBudget = isLanClient ? long.MaxValue : (2880L * 1800L);
                                         BoBoAdaptiveBitrateController abr = abrController;
                                         BoBoSystemService.BoBoSecureDesktopBridge h = nativeHost;
                                         HostUdpSession curU = activeUdpSession;
@@ -4115,19 +4115,20 @@ namespace DualRemote
                         double headroom = Volatile.Read(ref pacingHeadroom);
                         double bytesPerSec = Math.Max(600.0, pacingBitrateKbps * headroom) * 125.0;
                         double ticksPerByte = Stopwatch.Frequency / bytesPerSec;
-                        bool cleanLanFastBurst = activePathRank >= 60
+                        bool cleanLanFastBurst = activePathRank >= 50
                             && !frame.IsKey
-                            && frame.H264.Length <= 24576
-                            && pacingBitrateKbps >= 12000
-                            && Volatile.Read(ref recentRttMs) < 8.0
-                            && Volatile.Read(ref recentLossPct) < 0.1
+                            && frame.H264.Length <= 57344
+                            && pacingBitrateKbps >= 16000
+                            && Volatile.Read(ref recentRttMs) < 15.0
+                            && Volatile.Read(ref recentLossPct) < 0.2
                             && lastCongestionSignal == BoBoCongestionSignal.Normal;
                         int maxBurstBytes = (activePathRank >= 40 && Volatile.Read(ref recentRttMs) < 80.0)
                             ? (pacingBitrateKbps > 80000 ? 196608 : 65536)
                             : 32768;
                         int burstAllowanceBytes = Math.Max(4600, Math.Min(maxBurstBytes, (int)(bytesPerSec * (activePathRank >= 40 ? 0.014 : 0.008))));
                         long burstTicks = (long)(burstAllowanceBytes * ticksPerByte);
-                        long spinThreshold = ticksPerMs * 3L;
+                        long spinThreshold = ticksPerMs * 2L;
+                        long fastWireBytes = 0;
                         for (int i = 0; i < shards.Count && IsActivated; i++)
                         {
                             if (!cleanLanFastBurst)
@@ -4154,10 +4155,13 @@ namespace DualRemote
                             byte[] shard = shards[i];
                             SendSealed(BoBoUdpPacketType.VideoShard, shard, 0, shard.Length, ep);
                             if (retransmitCache != null) retransmitCache.StoreSentShard(fid, shard);
+                            fastWireBytes += shard.Length + packetHeadersBytes;
                         }
                         if (cleanLanFastBurst)
                         {
-                            nextSendTick = Stopwatch.GetTimestamp();
+                            long nowEnd = Stopwatch.GetTimestamp();
+                            long wireTicks = (long)(fastWireBytes * ticksPerByte);
+                            nextSendTick = Math.Min(nowEnd + spinThreshold, Math.Max(nowEnd, nextSendTick) + wireTicks);
                         }
                     }
                 }

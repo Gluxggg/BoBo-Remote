@@ -22,6 +22,91 @@ static std::string FormatHr(const char* label, HRESULT hr) {
     return std::string(buf);
 }
 
+namespace {
+struct CasConstantBuffer {
+    float texW;
+    float texH;
+    float sharpness;
+    float pad0;
+};
+static_assert(sizeof(CasConstantBuffer) == 16, "CasConstantBuffer must be 16 bytes");
+
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
+using FnD3DCompile = HRESULT(WINAPI*)(
+    LPCVOID pSrcData, SIZE_T SrcDataSize, LPCSTR pSourceName,
+    const D3D_SHADER_MACRO* pDefines, ID3DInclude* pInclude,
+    LPCSTR pEntrypoint, LPCSTR pTarget, UINT Flags1, UINT Flags2,
+    ID3DBlob** ppCode, ID3DBlob** ppErrorMsgs);
+
+static FnD3DCompile LoadD3DCompileProc() {
+    static std::once_flag once;
+    static FnD3DCompile proc = nullptr;
+    std::call_once(once, []() {
+        HMODULE mod = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!mod) {
+            mod = LoadLibraryW(L"d3dcompiler_47.dll");
+        }
+        if (mod) {
+            proc = reinterpret_cast<FnD3DCompile>(GetProcAddress(mod, "D3DCompile"));
+        }
+    });
+    return proc;
+}
+
+static constexpr char kCasShaderHlsl[] = R"(
+cbuffer CasParams : register(b0) {
+    float texW;
+    float texH;
+    float sharpness;
+    float pad0;
+};
+Texture2D<float4> srcTex : register(t0);
+struct VSOut { float4 pos : SV_Position; };
+VSOut VSMain(uint id : SV_VertexID) {
+    VSOut o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+    return o;
+}
+float Luma(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }
+float4 PSMain(VSOut i) : SV_Target {
+    int maxX = max(0, (int)texW - 1);
+    int maxY = max(0, (int)texH - 1);
+    int2 p = int2(clamp((int)i.pos.x, 0, maxX), clamp((int)i.pos.y, 0, maxY));
+    float3 e = srcTex.Load(int3(p, 0)).rgb;
+    float3 n = srcTex.Load(int3(p.x, max(0, p.y - 1), 0)).rgb;
+    float3 s = srcTex.Load(int3(p.x, min(maxY, p.y + 1), 0)).rgb;
+    float3 w = srcTex.Load(int3(max(0, p.x - 1), p.y, 0)).rgb;
+    float3 r = srcTex.Load(int3(min(maxX, p.x + 1), p.y, 0)).rgb;
+    float3 mn = min(min(n, s), min(w, r));
+    float3 mx = max(max(n, s), max(w, r));
+    mn = min(mn, e);
+    mx = max(mx, e);
+    float mnL = min(Luma(e), min(min(Luma(n), Luma(s)), min(Luma(w), Luma(r))));
+    float mxL = max(Luma(e), max(max(Luma(n), Luma(s)), max(Luma(w), Luma(r))));
+    float amp = saturate(min(mnL, max(0.0f, 1.0f - mxL)) / max(mxL, 1e-4f));
+    float sClamped = saturate(sharpness);
+    float peak = -1.0f / lerp(12.0f, 5.2f, sClamped);
+    float weight = sqrt(amp) * peak * saturate(sClamped / 0.85f);
+    float3 outRgb = clamp((e + weight * (n + s + w + r)) / (1.0f + 4.0f * weight), mn, mx);
+    return float4(outRgb, 1.0f);
+}
+)";
+} // namespace
+
+void D3D11Renderer::ResetCasSurfaceResourcesLocked() {
+    cachedBackBufferRtvs_.clear();
+    casSceneOutView_.Reset();
+    casSceneOutViewVpEnum_ = nullptr;
+    casSceneSrv_.Reset();
+    casSceneTex_.Reset();
+    casTexW_ = 0;
+    casTexH_ = 0;
+}
+
 D3D11Renderer::~D3D11Renderer() {
     std::lock_guard<std::mutex> lock(mutex_);
     ResetResourcesLocked();
@@ -34,6 +119,13 @@ void D3D11Renderer::ResetResourcesLocked() {
     cachedInViewsVpEnum_ = nullptr;
     gpuCopyInView_.Reset();
     gpuCopyInViewVpEnum_ = nullptr;
+    ResetCasSurfaceResourcesLocked();
+    casRs_.Reset();
+    casCb_.Reset();
+    casPs_.Reset();
+    casVs_.Reset();
+    casCompileAttempted_ = false;
+    casDisabledFallback_ = false;
     lastPresentTickMs_ = 0;
     lastSnapshotTickMs_ = 0;
     lastFrameNv12_.Reset();
@@ -333,13 +425,15 @@ bool D3D11Renderer::ResizeSwapChain(uint32_t width, uint32_t height, std::string
     if (!swapChain_ || width == 0 || height == 0) return true;
     if (swapW_ == width && swapH_ == height) return true;
 
-    bool hadCachedViews = !cachedOutViews_.empty() || !cachedInViews_.empty() || (gpuCopyInView_ != nullptr);
+    bool hadCachedViews = !cachedOutViews_.empty() || !cachedInViews_.empty() ||
+                          (gpuCopyInView_ != nullptr) || (casSceneTex_ != nullptr) || !cachedBackBufferRtvs_.empty();
     cachedOutViews_.clear();
     cachedOutViewsVpEnum_ = nullptr;
     cachedInViews_.clear();
     cachedInViewsVpEnum_ = nullptr;
     gpuCopyInView_.Reset();
     gpuCopyInViewVpEnum_ = nullptr;
+    ResetCasSurfaceResourcesLocked();
     context_->ClearState();
     if (hadCachedViews) {
         context_->Flush();
@@ -380,7 +474,7 @@ bool D3D11Renderer::EnsureVideoProcessorLocked(uint32_t srcW, uint32_t srcH, uin
     desc.InputHeight = srcH;
     desc.OutputWidth = dstW;
     desc.OutputHeight = dstH;
-    desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+    desc.Usage = D3D11_VIDEO_USAGE_OPTIMAL_QUALITY;
 
     cachedOutViews_.clear();
     cachedOutViewsVpEnum_ = nullptr;
@@ -388,7 +482,13 @@ bool D3D11Renderer::EnsureVideoProcessorLocked(uint32_t srcW, uint32_t srcH, uin
     cachedInViewsVpEnum_ = nullptr;
     gpuCopyInView_.Reset();
     gpuCopyInViewVpEnum_ = nullptr;
+    casSceneOutView_.Reset();
+    casSceneOutViewVpEnum_ = nullptr;
     HRESULT hr = videoDevice_->CreateVideoProcessorEnumerator(&desc, vpEnum_.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) {
+        desc.Usage = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+        hr = videoDevice_->CreateVideoProcessorEnumerator(&desc, vpEnum_.ReleaseAndGetAddressOf());
+    }
     if (FAILED(hr)) {
         outError = FormatHr("CreateVideoProcessorEnumerator failed", hr);
         return false;
@@ -427,11 +527,96 @@ bool D3D11Renderer::EnsureVideoProcessorLocked(uint32_t srcW, uint32_t srcH, uin
     outCs.RGB_Range = 0; // Full range RGB output to swapchain
     outCs.Nominal_Range = 2; // 0-255
     videoContext_->VideoProcessorSetOutputColorSpace(videoProcessor_.Get(), &outCs);
+    videoContext_->VideoProcessorSetStreamAutoProcessingMode(videoProcessor_.Get(), 0, FALSE);
 
     vpSrcW_ = srcW;
     vpSrcH_ = srcH;
     vpDstW_ = dstW;
     vpDstH_ = dstH;
+    return true;
+}
+
+bool D3D11Renderer::EnsureCasResourcesLocked(uint32_t w, uint32_t h) {
+    if (caps_.isSoftwareWarp || casDisabledFallback_ || !device_ || !context_ || !videoDevice_ || !vpEnum_ || w == 0 || h == 0) {
+        return false;
+    }
+    if (!casCompileAttempted_) {
+        casCompileAttempted_ = true;
+        FnD3DCompile compileProc = LoadD3DCompileProc();
+        if (!compileProc) {
+            casDisabledFallback_ = true;
+            return false;
+        }
+        Microsoft::WRL::ComPtr<ID3DBlob> vsBlob;
+        Microsoft::WRL::ComPtr<ID3DBlob> psBlob;
+        Microsoft::WRL::ComPtr<ID3DBlob> errBlob;
+        const SIZE_T srcLen = sizeof(kCasShaderHlsl) - 1u;
+        HRESULT hrVs = compileProc(kCasShaderHlsl, srcLen, "cas.hlsl", nullptr, nullptr, "VSMain", "vs_4_0", 1u << 15, 0, vsBlob.GetAddressOf(), errBlob.ReleaseAndGetAddressOf());
+        HRESULT hrPs = compileProc(kCasShaderHlsl, srcLen, "cas.hlsl", nullptr, nullptr, "PSMain", "ps_4_0", 1u << 15, 0, psBlob.GetAddressOf(), errBlob.ReleaseAndGetAddressOf());
+        if (FAILED(hrVs) || FAILED(hrPs) || !vsBlob || !psBlob ||
+            FAILED(device_->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, casVs_.ReleaseAndGetAddressOf())) ||
+            FAILED(device_->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, casPs_.ReleaseAndGetAddressOf()))) {
+            casDisabledFallback_ = true;
+            return false;
+        }
+        D3D11_BUFFER_DESC cbDesc = {};
+        cbDesc.ByteWidth = sizeof(CasConstantBuffer);
+        cbDesc.Usage = D3D11_USAGE_DEFAULT;
+        cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (FAILED(device_->CreateBuffer(&cbDesc, nullptr, casCb_.ReleaseAndGetAddressOf()))) {
+            casDisabledFallback_ = true;
+            return false;
+        }
+        D3D11_RASTERIZER_DESC rsDesc = {};
+        rsDesc.FillMode = D3D11_FILL_SOLID;
+        rsDesc.CullMode = D3D11_CULL_NONE;
+        rsDesc.DepthClipEnable = FALSE;
+        if (FAILED(device_->CreateRasterizerState(&rsDesc, casRs_.ReleaseAndGetAddressOf()))) {
+            casDisabledFallback_ = true;
+            return false;
+        }
+    }
+    if (!casVs_ || !casPs_ || !casCb_ || !casRs_) {
+        return false;
+    }
+    if (!casSceneTex_ || !casSceneSrv_ || !casSceneOutView_ ||
+        casTexW_ != w || casTexH_ != h || casSceneOutViewVpEnum_ != vpEnum_.Get()) {
+        casSceneOutView_.Reset();
+        casSceneOutViewVpEnum_ = nullptr;
+        casSceneSrv_.Reset();
+        casSceneTex_.Reset();
+        casTexW_ = 0;
+        casTexH_ = 0;
+
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(device_->CreateTexture2D(&td, nullptr, casSceneTex_.GetAddressOf())) || !casSceneTex_) {
+            casDisabledFallback_ = true;
+            return false;
+        }
+        if (FAILED(device_->CreateShaderResourceView(casSceneTex_.Get(), nullptr, casSceneSrv_.GetAddressOf())) || !casSceneSrv_) {
+            ResetCasSurfaceResourcesLocked();
+            casDisabledFallback_ = true;
+            return false;
+        }
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc = {};
+        outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        if (FAILED(videoDevice_->CreateVideoProcessorOutputView(casSceneTex_.Get(), vpEnum_.Get(), &outDesc, casSceneOutView_.GetAddressOf())) || !casSceneOutView_) {
+            ResetCasSurfaceResourcesLocked();
+            casDisabledFallback_ = true;
+            return false;
+        }
+        casSceneOutViewVpEnum_ = vpEnum_.Get();
+        casTexW_ = w;
+        casTexH_ = h;
+    }
     return true;
 }
 
@@ -743,42 +928,101 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
         }
     }
 
-    if (cachedOutViewsVpEnum_ != vpEnum_.Get()) {
-        cachedOutViews_.clear();
-        cachedOutViewsVpEnum_ = vpEnum_.Get();
-    }
-    ID3D11VideoProcessorOutputView* cachedOutViewPtr = nullptr;
-    for (size_t vi = 0; vi < cachedOutViews_.size(); ++vi) {
-        if (cachedOutViews_[vi].backBufferRaw == backBuffer.Get()) {
-            cachedOutViewPtr = cachedOutViews_[vi].outView.Get();
-            break;
-        }
-    }
-    if (!cachedOutViewPtr) {
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc = {};
-        outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> createdOutView;
-        hr = videoDevice_->CreateVideoProcessorOutputView(backBuffer.Get(), vpEnum_.Get(), &outDesc, createdOutView.GetAddressOf());
-        if (FAILED(hr)) {
-            return trySoftwareFallbackOnVpFailure("CreateVideoProcessorOutputView failed", hr);
-        }
-        if (cachedOutViews_.size() >= 8) {
-            cachedOutViews_.clear();
-        }
-        cachedOutViews_.push_back(CachedBackBufferOutView{ backBuffer.Get(), createdOutView });
-        cachedOutViewPtr = createdOutView.Get();
-    }
-
     D3D11_VIDEO_PROCESSOR_STREAM stream = {};
     stream.Enable = TRUE;
     stream.pInputSurface = inViewPtr;
 
-    hr = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), cachedOutViewPtr, 0, 1, &stream);
-    if (FAILED(hr)) {
-        cachedOutViews_.clear();
-        cachedInViews_.clear();
-        gpuCopyInView_.Reset();
-        return trySoftwareFallbackOnVpFailure("VideoProcessorBlt failed", hr);
+    bool casDrawn = false;
+    if (EnsureCasResourcesLocked(swapW_, swapH_)) {
+        ID3D11RenderTargetView* bbRtvPtr = nullptr;
+        for (size_t ri = 0; ri < cachedBackBufferRtvs_.size(); ++ri) {
+            if (cachedBackBufferRtvs_[ri].backBufferRaw == backBuffer.Get()) {
+                bbRtvPtr = cachedBackBufferRtvs_[ri].rtv.Get();
+                break;
+            }
+        }
+        if (!bbRtvPtr) {
+            Microsoft::WRL::ComPtr<ID3D11RenderTargetView> createdRtv;
+            if (SUCCEEDED(device_->CreateRenderTargetView(backBuffer.Get(), nullptr, createdRtv.GetAddressOf())) && createdRtv) {
+                if (cachedBackBufferRtvs_.size() >= 8) cachedBackBufferRtvs_.clear();
+                cachedBackBufferRtvs_.push_back(CachedBackBufferRtv{ backBuffer.Get(), createdRtv });
+                bbRtvPtr = createdRtv.Get();
+            }
+        }
+        if (bbRtvPtr) {
+            ID3D11ShaderResourceView* nullSrv = nullptr;
+            context_->PSSetShaderResources(0, 1, &nullSrv);
+            HRESULT hrCasVp = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), casSceneOutView_.Get(), 0, 1, &stream);
+            if (SUCCEEDED(hrCasVp)) {
+                const bool oneToOne = (dstRect.right - dstRect.left) == static_cast<LONG>(visW) &&
+                                      (dstRect.bottom - dstRect.top) == static_cast<LONG>(visH);
+                CasConstantBuffer cb = {};
+                cb.texW = static_cast<float>(swapW_);
+                cb.texH = static_cast<float>(swapH_);
+                cb.sharpness = oneToOne ? 0.42f : 0.68f;
+                cb.pad0 = 0.0f;
+                context_->UpdateSubresource(casCb_.Get(), 0, nullptr, &cb, 0, 0);
+
+                D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast<float>(swapW_), static_cast<float>(swapH_), 0.0f, 1.0f };
+                context_->IASetInputLayout(nullptr);
+                context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                context_->RSSetState(casRs_.Get());
+                context_->RSSetViewports(1, &vp);
+                context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+                context_->OMSetDepthStencilState(nullptr, 0);
+                context_->OMSetRenderTargets(1, &bbRtvPtr, nullptr);
+                context_->VSSetShader(casVs_.Get(), nullptr, 0);
+                context_->PSSetShader(casPs_.Get(), nullptr, 0);
+                ID3D11Buffer* cbRaw = casCb_.Get();
+                context_->PSSetConstantBuffers(0, 1, &cbRaw);
+                ID3D11ShaderResourceView* srvRaw = casSceneSrv_.Get();
+                context_->PSSetShaderResources(0, 1, &srvRaw);
+                context_->Draw(3, 0);
+                ID3D11RenderTargetView* nullRtv = nullptr;
+                context_->OMSetRenderTargets(1, &nullRtv, nullptr);
+                context_->PSSetShaderResources(0, 1, &nullSrv);
+                casDrawn = true;
+            } else {
+                ResetCasSurfaceResourcesLocked();
+                casDisabledFallback_ = true;
+            }
+        }
+    }
+
+    if (!casDrawn) {
+        if (cachedOutViewsVpEnum_ != vpEnum_.Get()) {
+            cachedOutViews_.clear();
+            cachedOutViewsVpEnum_ = vpEnum_.Get();
+        }
+        ID3D11VideoProcessorOutputView* cachedOutViewPtr = nullptr;
+        for (size_t vi = 0; vi < cachedOutViews_.size(); ++vi) {
+            if (cachedOutViews_[vi].backBufferRaw == backBuffer.Get()) {
+                cachedOutViewPtr = cachedOutViews_[vi].outView.Get();
+                break;
+            }
+        }
+        if (!cachedOutViewPtr) {
+            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc = {};
+            outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+            Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> createdOutView;
+            hr = videoDevice_->CreateVideoProcessorOutputView(backBuffer.Get(), vpEnum_.Get(), &outDesc, createdOutView.GetAddressOf());
+            if (FAILED(hr)) {
+                return trySoftwareFallbackOnVpFailure("CreateVideoProcessorOutputView failed", hr);
+            }
+            if (cachedOutViews_.size() >= 8) {
+                cachedOutViews_.clear();
+            }
+            cachedOutViews_.push_back(CachedBackBufferOutView{ backBuffer.Get(), createdOutView });
+            cachedOutViewPtr = createdOutView.Get();
+        }
+
+        hr = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), cachedOutViewPtr, 0, 1, &stream);
+        if (FAILED(hr)) {
+            cachedOutViews_.clear();
+            cachedInViews_.clear();
+            gpuCopyInView_.Reset();
+            return trySoftwareFallbackOnVpFailure("VideoProcessorBlt failed", hr);
+        }
     }
 
     UINT presentFlags = allowTearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0u;

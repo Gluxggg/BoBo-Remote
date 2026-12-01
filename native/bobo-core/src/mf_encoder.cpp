@@ -577,27 +577,26 @@ void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrate
     v.ulVal = static_cast<ULONG>(vbvBytes);
     api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
-    // Relax MaxQP across all tiers so NVENC CBR/VBR never overrides target bitrate with extreme frame bursts,
-    // while keeping QualityVsSpeed in the real-time low-latency band (18-35).
-    uint32_t minQp = 22u;
+    // Keep VBV bursts tight while lowering MinQP and boosting QualityVsSpeed so desktop text sharpens rapidly when still.
+    uint32_t minQp = 16u;
     uint32_t maxQp = 51u;
-    uint32_t qvs = 18u;
-    uint32_t quality = 50u;
-    if (bitrateKbps >= 45000u) {
+    uint32_t qvs = 25u;
+    uint32_t quality = 62u;
+    if (bitrateKbps >= 22000u) {
         minQp = 8u;
         maxQp = 36u;
-        qvs = 35u;
-        quality = 95u;
-    } else if (bitrateKbps >= 22000u) {
-        minQp = 14u;
-        maxQp = 44u;
-        qvs = 28u;
-        quality = 80u;
+        qvs = 42u;
+        quality = 96u;
     } else if (bitrateKbps >= 10000u) {
-        minQp = 18u;
+        minQp = 10u;
+        maxQp = 44u;
+        qvs = 38u;
+        quality = 88u;
+    } else if (bitrateKbps >= 4500u) {
+        minQp = 12u;
         maxQp = 48u;
-        qvs = 22u;
-        quality = 65u;
+        qvs = 34u;
+        quality = 78u;
     }
     v.vt = VT_UI4;
     v.ulVal = quality;
@@ -646,6 +645,12 @@ void MfH264Encoder::ApplyCodecApiLowLatency(ICodecAPI* api, uint32_t fps, uint32
     v.vt = VT_UI4;
     v.ulVal = fps * 10u; // 10s GOP (on-demand PLI handles instant recovery without periodic IDR spikes)
     api->SetValue(&CODECAPI_AVEncMPVGOPSize, &v);
+
+    if (!isHevc_) {
+        v.vt = VT_BOOL;
+        v.boolVal = VARIANT_TRUE;
+        api->SetValue(&CODECAPI_AVEncH264CABACEnable, &v);
+    }
 }
 
 bool MfH264Encoder::UpdateBitrateLive(uint32_t bitrateKbps) {

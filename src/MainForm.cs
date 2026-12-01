@@ -2124,8 +2124,60 @@ namespace DualRemote
         private QualityOption ResolveStreamQuality(BoBoConnectionRoute route)
         {
             if (quality.SelectedIndex == AutoQualityProfile)
-                return QualityOptions[route != null && route.PreferWeakNetworkProfile ? WeakNetProfile : WanWideProfile];
+            {
+                if (route != null && route.PreferWeakNetworkProfile)
+                    return QualityOptions[WeakNetProfile];
+
+                int physW, physH, displayHz;
+                QueryLocalPhysicalDisplayMode(out physW, out physH, out displayHz);
+                bool isLanDirect = route != null &&
+                    (route.Kind == BoBoRouteKind.Lan ||
+                     ((route.Kind == BoBoRouteKind.TailnetDirect || route.Kind == BoBoRouteKind.Address) &&
+                      !route.PreferWeakNetworkProfile && route.InitialRttMs > 0.0 && route.InitialRttMs <= 25.0));
+                int autoW = isLanDirect ? Math.Max(2880, physW) : Math.Min(2880, Math.Max(1920, physW));
+                int autoH = isLanDirect ? Math.Max(1800, physH) : Math.Min(1800, Math.Max(1080, physH));
+                int autoFps = isLanDirect ? Math.Min(240, Math.Max(60, displayHz)) : Math.Min(120, Math.Max(60, displayHz));
+                int autoKbps = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.UltraHd, autoW, autoH, autoFps);
+                autoKbps = Math.Max(isLanDirect ? 20000 : 16000, Math.Min(isLanDirect ? 65000 : 28000, autoKbps));
+                return new QualityOption(
+                    "自动超清 · " + autoH + "p" + autoFps + " · " + (autoKbps / 1000) + " Mbps",
+                    autoW, autoH, autoFps, autoKbps);
+            }
             return quality.SelectedItem as QualityOption ?? QualityOptions[WanWideProfile];
+        }
+
+        private void QueryLocalPhysicalDisplayMode(out int physW, out int physH, out int displayHz)
+        {
+            physW = 1920;
+            physH = 1080;
+            displayHz = 60;
+            try
+            {
+                Screen scr = IsHandleCreated ? Screen.FromControl(this) : Screen.PrimaryScreen;
+                if (scr != null)
+                {
+                    if (scr.Bounds.Width >= 640 && scr.Bounds.Height >= 480)
+                    {
+                        physW = scr.Bounds.Width;
+                        physH = scr.Bounds.Height;
+                    }
+                    var dm = new DevModeStruct();
+                    dm.dmSize = (short)Marshal.SizeOf(typeof(DevModeStruct));
+                    if (EnumDisplaySettingsW(scr.DeviceName, -1, ref dm))
+                    {
+                        if (dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480)
+                        {
+                            physW = dm.dmPelsWidth;
+                            physH = dm.dmPelsHeight;
+                        }
+                        if (dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 360)
+                        {
+                            displayHz = dm.dmDisplayFrequency;
+                        }
+                    }
+                }
+            }
+            catch { }
         }
 
         private Task StartStreamAsync(string confirmedHost, BoBoConnectionRoute route = null)
@@ -2166,6 +2218,8 @@ namespace DualRemote
                 previous.DisconnectAndClose(true);
             }
 
+            bool autoModeSelected = (quality.SelectedIndex == AutoQualityProfile);
+            bool autoPreserveNative = autoModeSelected && route != null && route.Kind == BoBoRouteKind.Lan && !route.PreferWeakNetworkProfile;
             var nativeForm = new NativeStreamForm(
                 host,
                 displayName,
@@ -2189,7 +2243,9 @@ namespace DualRemote
                 true,
                 targetPort,
                 preferCompressedAudio,
-                customBitrateKbps);
+                customBitrateKbps,
+                autoModeSelected,
+                autoPreserveNative);
 
             if (route != null) nativeForm.SetRouteTransportHints(route);
             nativeForm.SetPinnedPeerIdentity(clientPairNodeId, clientPairThumbprint, clientPairAlternateEndpoints);
@@ -2985,7 +3041,7 @@ namespace DualRemote
             if (selected == null) return;
             streamModeBadge.UpdateStatus("V6 全内置内核 · 端口 49810", Theme.PillTone.Success);
             streamHint.Text = quality.SelectedIndex == AutoQualityProfile
-                ? "稳定线路使用低延迟档，高 RTT 或中继时使用弱网档。"
+                ? "按直连/中继路线与屏幕物理刷新率（最高 240Hz）自动匹配超清分辨率与码率。"
                 : "优先使用 UDP+FEC，连接后可在性能浮层查看传输协议。";
         }
 
@@ -3596,6 +3652,38 @@ namespace DualRemote
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetAncestor(IntPtr hwnd, uint gaFlags);
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct DevModeStruct
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmDeviceName;
+            public short dmSpecVersion;
+            public short dmDriverVersion;
+            public short dmSize;
+            public short dmDriverExtra;
+            public int dmFields;
+            public int dmPositionX;
+            public int dmPositionY;
+            public int dmDisplayOrientation;
+            public int dmDisplayFixedOutput;
+            public short dmColor;
+            public short dmDuplex;
+            public short dmYResolution;
+            public short dmTTOption;
+            public short dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel;
+            public int dmPelsWidth;
+            public int dmPelsHeight;
+            public int dmDisplayFlags;
+            public int dmDisplayFrequency;
+        }
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool EnumDisplaySettingsW(string lpszDeviceName, int iModeNum, ref DevModeStruct lpDevMode);
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);

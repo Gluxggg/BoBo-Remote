@@ -77,6 +77,8 @@ private:
     bool PresentNv12CpuSoftwareLocked(const uint8_t* yPlane, uint32_t yPitch,
                                       const uint8_t* uvPlane, uint32_t uvPitch,
                                       uint32_t visW, uint32_t visH, std::string& outError);
+    bool EnsureCasResourcesLocked(uint32_t w, uint32_t h);
+    void ResetCasSurfaceResourcesLocked();
 
     mutable std::mutex mutex_;
     bool allowWarpFallback_ = true;
@@ -136,6 +138,23 @@ private:
     ID3D11VideoProcessorEnumerator* cachedInViewsVpEnum_ = nullptr;
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> gpuCopyInView_;
     ID3D11VideoProcessorEnumerator* gpuCopyInViewVpEnum_ = nullptr;
+    struct CachedBackBufferRtv {
+        ID3D11Texture2D* backBufferRaw = nullptr;
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
+    };
+    bool casCompileAttempted_ = false;
+    bool casDisabledFallback_ = false;
+    uint32_t casTexW_ = 0;
+    uint32_t casTexH_ = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> casSceneTex_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> casSceneSrv_;
+    Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> casSceneOutView_;
+    ID3D11VideoProcessorEnumerator* casSceneOutViewVpEnum_ = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> casVs_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> casPs_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> casCb_;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> casRs_;
+    std::vector<CachedBackBufferRtv> cachedBackBufferRtvs_;
     uint64_t lastPresentTickMs_ = 0;
     uint64_t lastSnapshotTickMs_ = 0;
     std::atomic<bool> screenshotRequested_{ false };

@@ -144,7 +144,7 @@ namespace DualRemote
         {
             double pixels = Math.Max(1280.0 * 720.0, (double)Math.Max(320, width) * Math.Max(240, height));
             double resScale = Math.Pow(Math.Max(0.75, Math.Min(4.0, pixels / (1920.0 * 1080.0))), 0.72);
-            double fpsScale = Math.Pow(Math.Max(0.65, Math.Min(2.4, Math.Max(30, fps) / 60.0)), 0.65);
+            double fpsScale = Math.Pow(Math.Max(0.65, Math.Min(3.5, Math.Max(30, fps) / 60.0)), 0.65);
 
             int baseKbps;
             int minKbps;
@@ -159,13 +159,13 @@ namespace DualRemote
             {
                 baseKbps = 30000;
                 minKbps = 30000;
-                maxKbps = 80000;
+                maxKbps = 120000;
             }
             else
             {
                 baseKbps = 16000;
                 minKbps = 16000;
-                maxKbps = 60000;
+                maxKbps = 95000;
             }
 
             int scaled = (int)(Math.Round((baseKbps * resScale * fpsScale) / 1000.0) * 1000.0);
@@ -812,7 +812,13 @@ namespace DualRemote
 
             items.Add(new CcMenuItem { IsSeparator = true });
 
-            foreach (int fps in new[] { 144, 120, 90, 60, 30 })
+            var fpsChoices = new List<int> { 240, 180, 144, 120, 90, 60, 30 };
+            if (m.HostDisplayHz > 144 && m.HostDisplayHz <= 240 && !fpsChoices.Contains(m.HostDisplayHz))
+            {
+                fpsChoices.Add(m.HostDisplayHz);
+                fpsChoices.Sort(delegate(int a, int b) { return b.CompareTo(a); });
+            }
+            foreach (int fps in fpsChoices)
             {
                 int cap = fps;
                 string hzSub = (m.HostDisplayHz >= 30 && cap > Math.Max(60, m.HostDisplayHz))
@@ -2527,12 +2533,16 @@ namespace DualRemote
             bitrateTrackRect = new Rectangle(segLeft, y + S(9), segW - S(78), S(5));
             y += S(30);
 
-            // Row 3: FPS Segmented Pills (30 / 60 / 90 / 120 / 144)
+            // Row 3: FPS Segmented Pills (30 / 60 / 90 / 120 / 144 [+ high-refresh host Hz up to 240])
             fpsRowY = y;
-            int fpsW = (segW - segGap * 4) / 5;
-            for (int i = 0; i < FpsValues.Length; i++)
+            bool showHighHzPill = (model.HostDisplayHz > 144 && model.HostDisplayHz <= 240) || model.Fps > 144;
+            int[] rowFps = showHighHzPill
+                ? new[] { 30, 60, 90, 120, 144, Math.Max(165, Math.Min(240, Math.Max(model.HostDisplayHz, model.Fps))) }
+                : FpsValues;
+            int fpsW = (segW - segGap * (rowFps.Length - 1)) / rowFps.Length;
+            for (int i = 0; i < rowFps.Length; i++)
             {
-                int fpsVal = FpsValues[i];
+                int fpsVal = rowFps[i];
                 hotspots.Add(new CommandHotspot
                 {
                     Id = "fps_" + fpsVal,

@@ -39,6 +39,38 @@ struct ScopedTimerResolution1ms {
     ~ScopedTimerResolution1ms() { timeEndPeriod(1); }
 };
 
+struct ScopedPerMonitorDpiContext {
+    using FnSetThreadDpiAwarenessContext = HANDLE(WINAPI*)(HANDLE);
+    HANDLE prevCtx = nullptr;
+    FnSetThreadDpiAwarenessContext fn = nullptr;
+    ScopedPerMonitorDpiContext() {
+        static FnSetThreadDpiAwarenessContext cached = []() -> FnSetThreadDpiAwarenessContext {
+            HMODULE u32 = GetModuleHandleW(L"user32.dll");
+            if (!u32) return nullptr;
+            return reinterpret_cast<FnSetThreadDpiAwarenessContext>(GetProcAddress(u32, "SetThreadDpiAwarenessContext"));
+        }();
+        fn = cached;
+        if (fn) {
+            HANDLE pmv2 = reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+            prevCtx = fn(pmv2);
+        }
+    }
+    ~ScopedPerMonitorDpiContext() {
+        if (fn && prevCtx) {
+            fn(prevCtx);
+        }
+    }
+};
+
+static LONG MapPixelToMouseAbsolute65536(int targetPx, int vOrigin, int vSpan) {
+    int64_t span = std::max<int64_t>(1, vSpan);
+    int64_t clamped = std::max<int64_t>(vOrigin, std::min<int64_t>(static_cast<int64_t>(vOrigin) + span - 1, targetPx));
+    int64_t dx = ((clamped - static_cast<int64_t>(vOrigin)) * 65536LL + 32768LL) / span;
+    if (dx < 0) dx = 0;
+    else if (dx > 65535) dx = 65535;
+    return static_cast<LONG>(dx);
+}
+
 static constexpr int32_t kMaxHostBitrateKbps = 200000;
 
 // ==================== Host Session (In-Process Zero-Copy Capture + H.264 Encode + WASAPI Loopback) ====================
@@ -238,7 +270,7 @@ struct BoBoHostSession {
                 continue;
             }
 
-            int32_t reqFpsRaw = (work.fps >= 15 && work.fps <= 144) ? work.fps : 60;
+            int32_t reqFpsRaw = (work.fps >= 15 && work.fps <= 240) ? work.fps : 60;
             if (!encOpen || work.monitorIndex != encMon || reqFpsRaw != lastReqFpsRaw) {
                 hostRefreshHz = QueryMonitorRefreshHz(work.monitorIndex);
                 lastReqFpsRaw = reqFpsRaw;
@@ -477,6 +509,8 @@ struct BoBoHostSession {
 
         auto nextDeadline = std::chrono::steady_clock::now();
         uint64_t activeReconfigSeq = 0;
+        int64_t lastMotionFrameMs = 0;
+        int settlePassesSent = 2;
 
         while (running.load(std::memory_order_acquire)) {
             if (NeedsInputDesktopSwitch()) {
@@ -523,7 +557,7 @@ struct BoBoHostSession {
                     reqMon = monitorIndex;
                     reqW = targetWidth;
                     reqH = targetHeight;
-                    reqFps = (fps >= 15 && fps <= 144) ? fps : 60;
+                    reqFps = (fps >= 15 && fps <= 240) ? fps : 60;
                     reqBps = (bitrateKbps >= 500 && bitrateKbps <= kMaxHostBitrateKbps) ? bitrateKbps : 10000;
                     reqHevc = preferHevcVideo;
                 }
@@ -590,7 +624,7 @@ struct BoBoHostSession {
                 curBps = pendingBps;
             }
             int32_t targetFpsNow = liveFpsTarget.load(std::memory_order_acquire);
-            if (targetFpsNow >= 15 && targetFpsNow <= 144) {
+            if (targetFpsNow >= 15 && targetFpsNow <= 240) {
                 curFps = targetFpsNow;
             }
 
@@ -602,17 +636,23 @@ struct BoBoHostSession {
 
             auto frameStart = std::chrono::steady_clock::now();
             int64_t periodUs = 1000000LL / (curFps > 0 ? curFps : 60);
-            if (periodUs < 6944LL) periodUs = 6944LL;
+            if (periodUs < 4166LL) periodUs = 4166LL;
             int capWaitMs = capturer.UsingDxgi()
-                ? std::max(2, static_cast<int>(periodUs / 1000LL))
-                : std::max(4, static_cast<int>(periodUs / 1000LL));
+                ? std::max(4, static_cast<int>((periodUs + 2500LL) / 1000LL))
+                : std::max(2, static_cast<int>((periodUs + 999LL) / 1000LL));
 
             bool forceKey = keyframePending.exchange(false, std::memory_order_acq_rel);
             if (activeReconfigSeq != 0) forceKey = true;
             int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(frameStart - startClock).count();
             bool needKeepalive = hasEmittedAnyRealFrame && (nowMs - lastEncodedMs.load(std::memory_order_acquire) >= 1000);
+            bool needSettle = hasEmittedAnyRealFrame && !forceKey &&
+                              ((settlePassesSent == 0 && (nowMs - lastMotionFrameMs) >= 70) ||
+                               (settlePassesSent == 1 && (nowMs - lastMotionFrameMs) >= 200));
+            if (needSettle && capturer.UsingDxgi() && capWaitMs > 4) {
+                capWaitMs = 4;
+            }
             bool warmup = hasEmittedAnyRealFrame && (sentFrameCount.load(std::memory_order_acquire) < 3);
-            bool forceProduce = forceKey || warmup || needKeepalive;
+            bool forceProduce = forceKey || warmup || needKeepalive || needSettle;
 
             int chosenSlot = 0;
             {
@@ -651,11 +691,17 @@ struct BoBoHostSession {
             bool hasCpuFrame = capOk && !hasGpuFrame && !nv12Buf.empty();
             if (hasGpuFrame || hasCpuFrame) {
                 hasEmittedAnyRealFrame = true;
+                if (changed) {
+                    lastMotionFrameMs = nowMs;
+                    settlePassesSent = 0;
+                } else if (needSettle && settlePassesSent < 2) {
+                    ++settlePassesSent;
+                }
             }
 
             if (capOk && !changed && !forceProduce) {
-                auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - frameStart).count();
+                auto nowIdle = std::chrono::steady_clock::now();
+                auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(nowIdle - frameStart).count();
                 if (capturer.UsingDxgi() && hasEmittedAnyRealFrame) {
                     if (elapsedUs < 1000LL && running.load(std::memory_order_acquire)) {
                         sleepPreciseUs(500LL);
@@ -665,8 +711,11 @@ struct BoBoHostSession {
                     if (sleepIdleUs > 1500LL && running.load(std::memory_order_acquire)) {
                         sleepPreciseUs(sleepIdleUs);
                     }
+                    nextDeadline += std::chrono::microseconds(periodUs);
+                    if (nowIdle > nextDeadline + std::chrono::microseconds(periodUs * 2)) {
+                        nextDeadline = nowIdle;
+                    }
                 }
-                nextDeadline = std::chrono::steady_clock::now();
                 continue;
             }
 
@@ -1047,6 +1096,12 @@ struct BoBoClientSession {
     int lastFallbackClientX = 0;
     int lastFallbackClientY = 0;
     DWORD lastTopEdgeTick = 0;
+    DWORD lastMouseDownTick = 0;
+    int lastMouseDownBtn = 0;
+    int lastClickClientX = 0;
+    int lastClickClientY = 0;
+    bool holdDragUnlocked = false;
+    uint32_t heldClientBtnMask = 0;
 
     uint32_t videoW = 1920;
     uint32_t videoH = 1080;
@@ -1192,6 +1247,7 @@ static void InvalidateHostMonitorCache() {
 }
 
 static std::vector<BoBoMonitorInfo> GetCachedHostMonitors() {
+    ScopedPerMonitorDpiContext dpiGuard;
     uint64_t nowMs = GetTickCount64();
     {
         std::lock_guard<std::mutex> lk(g_monCacheMutex);
@@ -1808,7 +1864,8 @@ static bool ComputeCursorInVideoRect(BoBoClientSession* st, HWND hwnd) {
     return inside;
 }
 
-static bool EmitAbsMouseAtClientPoint(BoBoClientSession* st, int x, int y, bool clampToViewport = false) {
+static bool EmitAbsMouseAtClientPoint(BoBoClientSession* st, int x, int y,
+                                        bool clampToViewport = false, uint8_t packetFlags = 0) {
     RECT vp = {};
     bool inside = IsPointInVideoRect(st, x, y, vp);
     int vpW = vp.right - vp.left;
@@ -1825,16 +1882,60 @@ static bool EmitAbsMouseAtClientPoint(BoBoClientSession* st, int x, int y, bool 
     int relY = y - vp.top;
     uint64_t denomX = static_cast<uint64_t>(vpW > 1 ? (vpW - 1) : 1);
     uint64_t denomY = static_cast<uint64_t>(vpH > 1 ? (vpH - 1) : 1);
-    uint64_t scaledX = (static_cast<uint64_t>(relX) * 65535ULL) / denomX;
-    uint64_t scaledY = (static_cast<uint64_t>(relY) * 65535ULL) / denomY;
+    uint64_t scaledX = (static_cast<uint64_t>(relX) * 65535ULL + denomX / 2ULL) / denomX;
+    uint64_t scaledY = (static_cast<uint64_t>(relY) * 65535ULL + denomY / 2ULL) / denomY;
     if (scaledX > 65535ULL) scaledX = 65535ULL;
     if (scaledY > 65535ULL) scaledY = 65535ULL;
     BoBoInputPacket pkt = {};
     pkt.kind = 1;
+    pkt.flags = packetFlags;
     pkt.a = static_cast<int16_t>(static_cast<uint16_t>(scaledX));
     pkt.b = static_cast<int16_t>(static_cast<uint16_t>(scaledY));
     EmitInput(st, pkt);
     return true;
+}
+
+static bool HandleClientViewportButtonDown(BoBoClientSession* st, HWND hwnd,
+                                           int rawX, int rawY, int16_t btnCode, uint32_t maskBit) {
+    SetFocus(hwnd);
+    UINT dblMs = GetDoubleClickTime();
+    if (dblMs < 200u || dblMs > 2000u) dblMs = 500u;
+    int snapPx = std::max(6, GetSystemMetrics(SM_CXDOUBLECLK) + 2);
+    DWORD nowTick = GetTickCount();
+
+    int useX = rawX;
+    int useY = rawY;
+    if (st->lastMouseDownBtn == btnCode && st->lastMouseDownTick != 0 &&
+        (nowTick - st->lastMouseDownTick) <= dblMs &&
+        std::abs(rawX - st->lastClickClientX) <= snapPx &&
+        std::abs(rawY - st->lastClickClientY) <= snapPx) {
+        useX = st->lastClickClientX;
+        useY = st->lastClickClientY;
+    }
+
+    if (st->freeMouse && !EmitAbsMouseAtClientPoint(st, useX, useY, false, 1u)) {
+        return false;
+    }
+
+    st->lastMouseDownTick = nowTick;
+    st->lastMouseDownBtn = btnCode;
+    st->lastClickClientX = useX;
+    st->lastClickClientY = useY;
+    st->holdDragUnlocked = false;
+    st->heldClientBtnMask |= maskBit;
+
+    BoBoInputPacket p = { 3, 1, btnCode, 0 };
+    EmitInput(st, p);
+    return true;
+}
+
+static void HandleClientViewportButtonUp(BoBoClientSession* st, int16_t btnCode, uint32_t maskBit) {
+    st->heldClientBtnMask &= ~maskBit;
+    if (st->heldClientBtnMask == 0u) {
+        st->holdDragUnlocked = false;
+    }
+    BoBoInputPacket p = { 3, 0, btnCode, 0 };
+    EmitInput(st, p);
 }
 
 static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -1919,8 +2020,28 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
                 bool insideVideo = IsPointInVideoRect(st, x, y, vp);
                 st->pointerInVideoRect = insideVideo;
                 SetClientLocalCursor(st, insideVideo);
-                bool dragging = (wParam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2)) != 0;
+                bool dragging = ((wParam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON | MK_XBUTTON1 | MK_XBUTTON2)) != 0) ||
+                                (st->heldClientBtnMask != 0u);
                 if (insideVideo || dragging) {
+                    DWORD nowMv = GetTickCount();
+                    if (dragging && !st->holdDragUnlocked) {
+                        int dragTolX = std::max(5, GetSystemMetrics(SM_CXDRAG) + 1);
+                        int dragTolY = std::max(5, GetSystemMetrics(SM_CYDRAG) + 1);
+                        if ((nowMv - st->lastMouseDownTick) <= 180u &&
+                            std::abs(x - st->lastClickClientX) <= dragTolX &&
+                            std::abs(y - st->lastClickClientY) <= dragTolY) {
+                            return 0;
+                        }
+                        st->holdDragUnlocked = true;
+                    } else if (!dragging && st->lastMouseDownTick != 0) {
+                        UINT dblMs = GetDoubleClickTime();
+                        if (dblMs < 200u || dblMs > 2000u) dblMs = 500u;
+                        if ((nowMv - st->lastMouseDownTick) <= dblMs &&
+                            std::abs(x - st->lastClickClientX) <= 4 &&
+                            std::abs(y - st->lastClickClientY) <= 4) {
+                            return 0;
+                        }
+                    }
                     EmitAbsMouseAtClientPoint(st, x, y, dragging);
                 }
             } else if (!st->viewOnly && !st->rawMouseRegistered) {
@@ -1996,43 +2117,35 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
 
         case WM_LBUTTONDOWN:
         case WM_LBUTTONDBLCLK:
-            SetFocus(hwnd);
-            if (!st->freeMouse || EmitAbsMouseAtClientPoint(st, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
-                BoBoInputPacket p = { 3, 1, 1, 0 }; EmitInput(st, p);
-            }
+            HandleClientViewportButtonDown(st, hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), 1, 1u << 0);
             return 0;
         case WM_LBUTTONUP:
-            { BoBoInputPacket p = { 3, 0, 1, 0 }; EmitInput(st, p); }
+            HandleClientViewportButtonUp(st, 1, 1u << 0);
             return 0;
         case WM_RBUTTONDOWN:
         case WM_RBUTTONDBLCLK:
-            SetFocus(hwnd);
-            if (!st->freeMouse || EmitAbsMouseAtClientPoint(st, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
-                BoBoInputPacket p = { 3, 1, 3, 0 }; EmitInput(st, p);
-            }
+            HandleClientViewportButtonDown(st, hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), 3, 1u << 2);
             return 0;
         case WM_RBUTTONUP:
-            { BoBoInputPacket p = { 3, 0, 3, 0 }; EmitInput(st, p); }
+            HandleClientViewportButtonUp(st, 3, 1u << 2);
             return 0;
         case WM_MBUTTONDOWN:
         case WM_MBUTTONDBLCLK:
-            SetFocus(hwnd);
-            if (!st->freeMouse || EmitAbsMouseAtClientPoint(st, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
-                BoBoInputPacket p = { 3, 1, 2, 0 }; EmitInput(st, p);
-            }
+            HandleClientViewportButtonDown(st, hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam), 2, 1u << 1);
             return 0;
         case WM_MBUTTONUP:
-            { BoBoInputPacket p = { 3, 0, 2, 0 }; EmitInput(st, p); }
+            HandleClientViewportButtonUp(st, 2, 1u << 1);
             return 0;
         case WM_XBUTTONDOWN:
         case WM_XBUTTONDBLCLK:
-            SetFocus(hwnd);
-            if (!st->freeMouse || EmitAbsMouseAtClientPoint(st, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam))) {
-                BoBoInputPacket p = { 3, 1, static_cast<int16_t>(GET_XBUTTON_WPARAM(wParam) == XBUTTON1 ? 4 : 5), 0 }; EmitInput(st, p);
-            }
+            HandleClientViewportButtonDown(st, hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam),
+                static_cast<int16_t>(GET_XBUTTON_WPARAM(wParam) == XBUTTON1 ? 4 : 5),
+                GET_XBUTTON_WPARAM(wParam) == XBUTTON1 ? (1u << 3) : (1u << 4));
             return TRUE;
         case WM_XBUTTONUP:
-            { BoBoInputPacket p = { 3, 0, static_cast<int16_t>(GET_XBUTTON_WPARAM(wParam) == XBUTTON1 ? 4 : 5), 0 }; EmitInput(st, p); }
+            HandleClientViewportButtonUp(st,
+                static_cast<int16_t>(GET_XBUTTON_WPARAM(wParam) == XBUTTON1 ? 4 : 5),
+                GET_XBUTTON_WPARAM(wParam) == XBUTTON1 ? (1u << 3) : (1u << 4));
             return TRUE;
         case WM_MOUSEWHEEL: {
             if (st->freeMouse && !st->pointerInVideoRect) {
@@ -2150,6 +2263,8 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
         case WM_KILLFOCUS:
             st->pointerInVideoRect = false;
             st->mouseTracking = false;
+            st->heldClientBtnMask = 0u;
+            st->holdDragUnlocked = false;
             ClearClientSysKeyTracking(st);
             SetCursor(LoadCursorW(nullptr, IDC_ARROW));
             if (!st->freeMouse) {
@@ -2292,15 +2407,18 @@ void BoBoClientSession::RunDecodeLoop() {
             f = DecodedFrame{};
         }
 
-        // Only skip Present() when genuine backlog exists (>=2 queued frames, or 1 frame already aged >=10ms)
-        // to avoid alternating 0ms/33ms frame-time micro-stutter on harmless 2-packet network bursts,
+        // Only skip Present() when genuine backlog exists (>=3 queued frames, 2 frames aged >=14ms, or 1 frame aged >=22ms)
+        // so normal 2-frame Wi-Fi A-MPDU bursts at 120-240Hz never drop frames unnecessarily,
         // while still capping consecutive skips at ~33ms so live display keeps updating under heavy load.
         bool skipPresent = false;
         if (moreQueued) {
             auto nowChk = std::chrono::steady_clock::now();
             std::lock_guard<std::mutex> lk(queueMutex);
             size_t qSize = decodeQueue.Size();
-            skipPresent = (qSize >= 2u) || (qSize == 1u && decodeQueue.FrontAgeMs(nowChk) >= 10.0);
+            double frontAgeMs = decodeQueue.FrontAgeMs(nowChk);
+            skipPresent = (qSize >= 3u) ||
+                          (qSize == 2u && frontAgeMs >= 14.0) ||
+                          (qSize == 1u && frontAgeMs >= 22.0);
         }
         if (skipPresent) {
             if (lastPresentClock == std::chrono::steady_clock::time_point{}) {
@@ -3130,6 +3248,124 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
                   " rDown=" + std::to_string(cap.rightDowns));
     }
 
+    // 15. v7.6.19 Tremor-proof viewport double-click snap, anti-drag suppression, intentional drag unlock & 65536 exact pixel mapping
+    {
+        bool mapExactOk = true;
+        const int testSpans[] = { 1920, 2560, 2880, 3840 };
+        const int testOrigins[] = { 0, -1920 };
+        for (int orig : testOrigins) {
+            for (int span : testSpans) {
+                const int offsets[] = { 0, 1, span / 2, span - 2, span - 1 };
+                for (int off : offsets) {
+                    LONG dx = MapPixelToMouseAbsolute65536(orig + off, orig, span);
+                    int64_t decodedOff = (static_cast<int64_t>(dx) * static_cast<int64_t>(span)) / 65536LL;
+                    if (decodedOff != off) mapExactOk = false;
+                }
+            }
+        }
+
+        std::vector<BoBoInputPacket> pkts;
+        bool classOk = RegisterClientViewportClass();
+        if (classOk) {
+            BoBoClientSession tremorSess;
+            tremorSess.freeMouse = true;
+            tremorSess.viewOnly = false;
+            tremorSess.onInput = [](const BoBoInputPacket* p, void* ctx) {
+                auto* v = static_cast<std::vector<BoBoInputPacket>*>(ctx);
+                if (p && v && (p->kind == 1 || p->kind == 3)) v->push_back(*p);
+            };
+            tremorSess.userCtx = &pkts;
+            tremorSess.renderer.SetScaleMode(2);
+            tremorSess.renderer.SetVideoSourceDimensions(2880, 1800);
+
+            WNDCLASSEXW hWc = {};
+            hWc.cbSize = sizeof(hWc);
+            hWc.lpfnWndProc = DefWindowProcW;
+            hWc.hInstance = GetModuleHandleW(nullptr);
+            hWc.lpszClassName = L"BoBoSelfTestTremorDblHost";
+            RegisterClassExW(&hWc);
+            HWND hostHwnd = CreateWindowExW(0, L"BoBoSelfTestTremorDblHost", L"", WS_POPUP,
+                                            0, 0, 640, 360, nullptr, nullptr, hWc.hInstance, nullptr);
+            if (hostHwnd) {
+                HWND vpHwnd = CreateWindowExW(0, L"BoBoV6InProcViewport", L"", WS_CHILD | WS_VISIBLE,
+                                              0, 0, 640, 360, hostHwnd, nullptr, hWc.hInstance, &tremorSess);
+                if (vpHwnd) {
+                    std::string rErr;
+                    tremorSess.renderer.InitializeDevice(true, rErr);
+                    tremorSess.renderer.AttachToHwnd(vpHwnd, 640, 360, rErr);
+
+                    SendMessageW(vpHwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(200, 150));
+                    SendMessageW(vpHwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(203, 152)); // Micro-tremor while held
+                    SendMessageW(vpHwnd, WM_LBUTTONUP, 0, MAKELPARAM(203, 152));
+                    SendMessageW(vpHwnd, WM_MOUSEMOVE, 0, MAKELPARAM(202, 151)); // Hover tremor between clicks
+                    SendMessageW(vpHwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(204, 153)); // Click #2 within snapPx
+                    SendMessageW(vpHwnd, WM_LBUTTONUP, 0, MAKELPARAM(204, 153));
+                    DestroyWindow(vpHwnd);
+                }
+                DestroyWindow(hostHwnd);
+            }
+            UnregisterClassW(L"BoBoSelfTestTremorDblHost", hWc.hInstance);
+        }
+
+        bool tremorSnapOk = pkts.size() == 6 &&
+            pkts[0].kind == 1 && (pkts[0].flags & 1) != 0 &&
+            pkts[1].kind == 3 && (pkts[1].flags & 1) != 0 && pkts[1].a == 1 &&
+            pkts[2].kind == 3 && (pkts[2].flags & 1) == 0 && pkts[2].a == 1 &&
+            pkts[3].kind == 1 && (pkts[3].flags & 1) != 0 &&
+            pkts[3].a == pkts[0].a && pkts[3].b == pkts[0].b &&
+            pkts[4].kind == 3 && (pkts[4].flags & 1) != 0 && pkts[4].a == 1 &&
+            pkts[5].kind == 3 && (pkts[5].flags & 1) == 0 && pkts[5].a == 1;
+
+        std::vector<BoBoInputPacket> dragPkts;
+        if (classOk) {
+            BoBoClientSession dragSess;
+            dragSess.freeMouse = true;
+            dragSess.viewOnly = false;
+            dragSess.onInput = [](const BoBoInputPacket* p, void* ctx) {
+                auto* v = static_cast<std::vector<BoBoInputPacket>*>(ctx);
+                if (p && v && (p->kind == 1 || p->kind == 3)) v->push_back(*p);
+            };
+            dragSess.userCtx = &dragPkts;
+            dragSess.renderer.SetScaleMode(2);
+            dragSess.renderer.SetVideoSourceDimensions(2880, 1800);
+
+            WNDCLASSEXW hWc2 = {};
+            hWc2.cbSize = sizeof(hWc2);
+            hWc2.lpfnWndProc = DefWindowProcW;
+            hWc2.hInstance = GetModuleHandleW(nullptr);
+            hWc2.lpszClassName = L"BoBoSelfTestIntentionalDragHost";
+            RegisterClassExW(&hWc2);
+            HWND hostHwnd = CreateWindowExW(0, L"BoBoSelfTestIntentionalDragHost", L"", WS_POPUP,
+                                            0, 0, 640, 360, nullptr, nullptr, hWc2.hInstance, nullptr);
+            if (hostHwnd) {
+                HWND vpHwnd = CreateWindowExW(0, L"BoBoV6InProcViewport", L"", WS_CHILD | WS_VISIBLE,
+                                              0, 0, 640, 360, hostHwnd, nullptr, hWc2.hInstance, &dragSess);
+                if (vpHwnd) {
+                    std::string rErr;
+                    dragSess.renderer.InitializeDevice(true, rErr);
+                    dragSess.renderer.AttachToHwnd(vpHwnd, 640, 360, rErr);
+                    SendMessageW(vpHwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(100, 100));
+                    SendMessageW(vpHwnd, WM_MOUSEMOVE, MK_LBUTTON, MAKELPARAM(120, 115)); // Deliberate drag > tol
+                    SendMessageW(vpHwnd, WM_LBUTTONUP, 0, MAKELPARAM(120, 115));
+                    DestroyWindow(vpHwnd);
+                }
+                DestroyWindow(hostHwnd);
+            }
+            UnregisterClassW(L"BoBoSelfTestIntentionalDragHost", hWc2.hInstance);
+        }
+        bool dragUnlockOk = dragPkts.size() == 4 &&
+            dragPkts[0].kind == 1 && (dragPkts[0].flags & 1) != 0 &&
+            dragPkts[1].kind == 3 && (dragPkts[1].flags & 1) != 0 &&
+            dragPkts[2].kind == 1 && dragPkts[2].a > dragPkts[0].a &&
+            dragPkts[3].kind == 3 && (dragPkts[3].flags & 1) == 0;
+
+        check("v7.6.19 Tremor-proof double-click snap, anti-drag suppression, drag unlock & 65536 exact pixel mapping",
+              mapExactOk && tremorSnapOk && dragUnlockOk,
+              "map=" + std::to_string(mapExactOk ? 1 : 0) +
+                  " pkts=" + std::to_string(pkts.size()) +
+                  " dragPkts=" + std::to_string(dragPkts.size()));
+    }
+
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";
 
     std::string finalReport = log.str();
@@ -3413,7 +3649,7 @@ BOBO_API int32_t __stdcall BoBoHost_SetBitrate(void* handle, int32_t bitrateKbps
 
 BOBO_API int32_t __stdcall BoBoHost_SetFps(void* handle, int32_t fps) {
     auto* session = static_cast<BoBoHostSession*>(handle);
-    if (!session || fps < 15 || fps > 144) return 0;
+    if (!session || fps < 15 || fps > 240) return 0;
     {
         std::lock_guard<std::mutex> lk(session->cfgMutex);
         session->fps = fps;
@@ -3502,9 +3738,20 @@ static std::atomic<int> g_stuckMoveCount{ 0 };
 static std::atomic<uint64_t> g_stuckSinceMs{ 0 };
 static std::atomic<uint64_t> g_setCursorFallbackUntilMs{ 0 };
 static std::atomic<uint8_t> g_injectedKeyDown[256];
+static std::mutex g_hostClickMu;
+static bool g_hasHostClickAnchor = false;
+static bool g_hostHoldDragUnlocked = false;
+static uint64_t g_lastHostBtnDownMs = 0;
+static uint64_t g_lastHostBtnUpMs = 0;
+static int g_lastHostBtnCode = 0;
+static int g_hostAnchorPxX = 0;
+static int g_hostAnchorPxY = 0;
+static LONG g_hostAnchorDx = 0;
+static LONG g_hostAnchorDy = 0;
 
 BOBO_API void __stdcall BoBoHost_InjectInput(int32_t monitorIndex, const BoBoInputPacket* pkt) {
     if (!pkt) return;
+    ScopedPerMonitorDpiContext dpiGuard;
     INPUT inp = {};
     switch (pkt->kind) {
         case 1: { // Absolute mouse position on target monitor
@@ -3536,16 +3783,53 @@ BOBO_API void __stdcall BoBoHost_InjectInput(int32_t monitorIndex, const BoBoInp
             int targetX = static_cast<int>(px + 0.5);
             int targetY = static_cast<int>(py + 0.5);
 
-            LONG dx = static_cast<LONG>(((px - vLeft) * 65535.0) / static_cast<double>(vW - 1) + 0.5);
-            LONG dy = static_cast<LONG>(((py - vTop) * 65535.0) / static_cast<double>(vH - 1) + 0.5);
-            if (dx < 0) dx = 0; else if (dx > 65535) dx = 65535;
-            if (dy < 0) dy = 0; else if (dy > 65535) dy = 65535;
+            LONG dx = MapPixelToMouseAbsolute65536(targetX, vLeft, vW);
+            LONG dy = MapPixelToMouseAbsolute65536(targetY, vTop, vH);
 
             uint64_t nowMs = GetTickCount64();
+            UINT dblMs = GetDoubleClickTime();
+            if (dblMs < 200u || dblMs > 2000u) dblMs = 500u;
+            bool preClick = (pkt->flags & 1) != 0;
+            bool inDblWindow = false;
+            {
+                std::lock_guard<std::mutex> clkLk(g_hostClickMu);
+                uint32_t heldMask = g_injectedMouseMask.load(std::memory_order_acquire);
+                if (g_hasHostClickAnchor) {
+                    uint64_t sinceDown = (nowMs >= g_lastHostBtnDownMs) ? (nowMs - g_lastHostBtnDownMs) : 0ULL;
+                    inDblWindow = (sinceDown <= dblMs);
+                    if (heldMask != 0u && !g_hostHoldDragUnlocked) {
+                        if (sinceDown <= 180ULL &&
+                            std::abs(targetX - g_hostAnchorPxX) <= 8 &&
+                            std::abs(targetY - g_hostAnchorPxY) <= 8) {
+                            return;
+                        }
+                        g_hostHoldDragUnlocked = true;
+                    } else if (heldMask == 0u && inDblWindow) {
+                        if (preClick &&
+                            std::abs(targetX - g_hostAnchorPxX) <= 12 &&
+                            std::abs(targetY - g_hostAnchorPxY) <= 12) {
+                            targetX = g_hostAnchorPxX;
+                            targetY = g_hostAnchorPxY;
+                            dx = g_hostAnchorDx;
+                            dy = g_hostAnchorDy;
+                        } else if (!preClick &&
+                            std::abs(targetX - g_hostAnchorPxX) <= 8 &&
+                            std::abs(targetY - g_hostAnchorPxY) <= 8) {
+                            return;
+                        }
+                    }
+                }
+            }
+
             g_lastRemoteMouseInjectMs.store(nowMs, std::memory_order_release);
 
             POINT beforePt = {};
             bool haveBefore = (GetCursorPos(&beforePt) != FALSE);
+            if (preClick && inDblWindow && haveBefore &&
+                std::abs(beforePt.x - targetX) <= 1 &&
+                std::abs(beforePt.y - targetY) <= 1) {
+                break;
+            }
             bool uipiBlocked = IsForegroundBlockedByUipi();
             bool fallbackLatched = (nowMs < g_setCursorFallbackUntilMs.load(std::memory_order_acquire));
 
@@ -3555,12 +3839,12 @@ BOBO_API void __stdcall BoBoHost_InjectInput(int32_t monitorIndex, const BoBoInp
                 int wantDx = targetX - beforePt.x;
                 int wantDy = targetY - beforePt.y;
                 bool wantsMove = (wantDx < -8 || wantDx > 8 || wantDy < -8 || wantDy > 8);
-                if (wantsMove && beforePt.x == prevX && beforePt.y == prevY) {
+                if (wantsMove && beforePt.x == prevX && beforePt.y == prevY && !inDblWindow) {
                     int cnt = g_stuckMoveCount.fetch_add(1, std::memory_order_relaxed) + 1;
                     uint64_t since = g_stuckSinceMs.load(std::memory_order_relaxed);
                     if (since == 0) {
                         g_stuckSinceMs.store(nowMs, std::memory_order_relaxed);
-                    } else if (cnt >= 3 && (nowMs - since) >= 45ULL) {
+                    } else if (cnt >= 6 && (nowMs - since) >= 90ULL) {
                         fallbackLatched = true;
                         g_setCursorFallbackUntilMs.store(nowMs + 1500ULL, std::memory_order_release);
                         g_stuckMoveCount.store(0, std::memory_order_relaxed);
@@ -3580,7 +3864,7 @@ BOBO_API void __stdcall BoBoHost_InjectInput(int32_t monitorIndex, const BoBoInp
             inp.mi.dy = dy;
             inp.mi.dwExtraInfo = kBoBoInjectedMagic;
             UINT sent = SendInput(1, &inp, sizeof(INPUT));
-            if (sent == 0 || uipiBlocked || fallbackLatched) {
+            if (sent == 0 || uipiBlocked || (!inDblWindow && fallbackLatched)) {
                 SetCursorPos(targetX, targetY);
             }
             break;
@@ -3637,9 +3921,56 @@ BOBO_API void __stdcall BoBoHost_InjectInput(int32_t monitorIndex, const BoBoInp
                 case 5: inp.mi.dwFlags = down ? MOUSEEVENTF_XDOWN : MOUSEEVENTF_XUP; inp.mi.mouseData = XBUTTON2; btnBit = 1u << 4; break;
                 default: return;
             }
+            // De-coalesce burst recovery transitions (< 12ms gap) so rapid double-clicks always satisfy Windows & browser click state machines.
+            DWORD sleepBeforeSendMs = 0;
+            {
+                std::lock_guard<std::mutex> clkLk(g_hostClickMu);
+                uint64_t nowMs = GetTickCount64();
+                if (down && pkt->a == g_lastHostBtnCode && g_lastHostBtnUpMs > 0 && nowMs >= g_lastHostBtnUpMs) {
+                    uint64_t gapMs = nowMs - g_lastHostBtnUpMs;
+                    if (gapMs < 12ULL) sleepBeforeSendMs = static_cast<DWORD>(12ULL - gapMs);
+                } else if (!down && pkt->a == g_lastHostBtnCode && g_lastHostBtnDownMs > 0 && nowMs >= g_lastHostBtnDownMs) {
+                    uint64_t holdMs = nowMs - g_lastHostBtnDownMs;
+                    if (holdMs < 8ULL) sleepBeforeSendMs = static_cast<DWORD>(8ULL - holdMs);
+                }
+            }
+            if (sleepBeforeSendMs > 0) {
+                Sleep(sleepBeforeSendMs);
+            }
+            uint64_t injectMs = GetTickCount64();
+            {
+                std::lock_guard<std::mutex> clkLk(g_hostClickMu);
+                if (down) {
+                    UINT dblMs = GetDoubleClickTime();
+                    if (dblMs < 200u || dblMs > 2000u) dblMs = 500u;
+                    POINT curPt = {};
+                    if (GetCursorPos(&curPt)) {
+                        bool sameWindow = g_hasHostClickAnchor && pkt->a == g_lastHostBtnCode &&
+                                          injectMs >= g_lastHostBtnDownMs && (injectMs - g_lastHostBtnDownMs) <= dblMs &&
+                                          std::abs(curPt.x - g_hostAnchorPxX) <= 12 &&
+                                          std::abs(curPt.y - g_hostAnchorPxY) <= 12;
+                        if (!sameWindow) {
+                            int vLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
+                            int vTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
+                            int vW = std::max(1, GetSystemMetrics(SM_CXVIRTUALSCREEN));
+                            int vH = std::max(1, GetSystemMetrics(SM_CYVIRTUALSCREEN));
+                            g_hostAnchorPxX = curPt.x;
+                            g_hostAnchorPxY = curPt.y;
+                            g_hostAnchorDx = MapPixelToMouseAbsolute65536(curPt.x, vLeft, vW);
+                            g_hostAnchorDy = MapPixelToMouseAbsolute65536(curPt.y, vTop, vH);
+                            g_hasHostClickAnchor = true;
+                        }
+                    }
+                    g_lastHostBtnDownMs = injectMs;
+                    g_lastHostBtnCode = pkt->a;
+                    g_hostHoldDragUnlocked = false;
+                } else {
+                    g_lastHostBtnUpMs = injectMs;
+                }
+            }
             if (down) g_injectedMouseMask.fetch_or(btnBit);
             else g_injectedMouseMask.fetch_and(~btnBit);
-            g_lastRemoteMouseInjectMs.store(GetTickCount64(), std::memory_order_release);
+            g_lastRemoteMouseInjectMs.store(injectMs, std::memory_order_release);
             inp.mi.dwExtraInfo = kBoBoInjectedMagic;
             SendInput(1, &inp, sizeof(INPUT));
             break;
@@ -3748,12 +4079,55 @@ BOBO_API void __stdcall BoBoHost_InjectInput(int32_t monitorIndex, const BoBoInp
             int targetX = static_cast<int>(px + 0.5);
             int targetY = static_cast<int>(py + 0.5);
 
-            LONG dx = static_cast<LONG>(((px - vLeft) * 65535.0) / static_cast<double>(vW - 1) + 0.5);
-            LONG dy = static_cast<LONG>(((py - vTop) * 65535.0) / static_cast<double>(vH - 1) + 0.5);
-            if (dx < 0) dx = 0; else if (dx > 65535) dx = 65535;
-            if (dy < 0) dy = 0; else if (dy > 65535) dy = 65535;
+            LONG dx = MapPixelToMouseAbsolute65536(targetX, vLeft, vW);
+            LONG dy = MapPixelToMouseAbsolute65536(targetY, vTop, vH);
 
-            g_lastRemoteMouseInjectMs.store(GetTickCount64(), std::memory_order_release);
+            uint64_t nowMs = GetTickCount64();
+            UINT dblMs = GetDoubleClickTime();
+            if (dblMs < 200u || dblMs > 2000u) dblMs = 500u;
+            {
+                std::lock_guard<std::mutex> clkLk(g_hostClickMu);
+                if (action == 0) {
+                    if (g_hasHostClickAnchor && g_lastHostBtnCode == 1 &&
+                        nowMs >= g_lastHostBtnDownMs && (nowMs - g_lastHostBtnDownMs) <= dblMs &&
+                        std::abs(targetX - g_hostAnchorPxX) <= 24 &&
+                        std::abs(targetY - g_hostAnchorPxY) <= 24) {
+                        targetX = g_hostAnchorPxX;
+                        targetY = g_hostAnchorPxY;
+                        dx = g_hostAnchorDx;
+                        dy = g_hostAnchorDy;
+                    } else {
+                        g_hostAnchorPxX = targetX;
+                        g_hostAnchorPxY = targetY;
+                        g_hostAnchorDx = dx;
+                        g_hostAnchorDy = dy;
+                        g_hasHostClickAnchor = true;
+                    }
+                    g_lastHostBtnDownMs = nowMs;
+                    g_lastHostBtnCode = 1;
+                    g_hostHoldDragUnlocked = false;
+                } else if (action == 1) {
+                    if (g_hasHostClickAnchor && !g_hostHoldDragUnlocked &&
+                        nowMs >= g_lastHostBtnDownMs && (nowMs - g_lastHostBtnDownMs) <= 180ULL &&
+                        std::abs(targetX - g_hostAnchorPxX) <= 14 &&
+                        std::abs(targetY - g_hostAnchorPxY) <= 14) {
+                        break;
+                    }
+                    g_hostHoldDragUnlocked = true;
+                } else if (action == 2 || action == 3) {
+                    g_lastHostBtnUpMs = nowMs;
+                    if (g_hasHostClickAnchor && !g_hostHoldDragUnlocked &&
+                        std::abs(targetX - g_hostAnchorPxX) <= 14 &&
+                        std::abs(targetY - g_hostAnchorPxY) <= 14) {
+                        targetX = g_hostAnchorPxX;
+                        targetY = g_hostAnchorPxY;
+                        dx = g_hostAnchorDx;
+                        dy = g_hostAnchorDy;
+                    }
+                }
+            }
+
+            g_lastRemoteMouseInjectMs.store(nowMs, std::memory_order_release);
             inp.type = INPUT_MOUSE;
             inp.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
             if (action == 0) {
