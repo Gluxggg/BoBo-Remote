@@ -72,6 +72,7 @@ namespace DualRemote
         private int displayRequestId;
         private Size lastRequestedViewport;
         private bool lastRequestedFullscreen;
+        private bool lastRequestedPreserveNative;
         private Size actualStreamSize;
         private BoBoDisplayState displayState;
         private readonly System.Windows.Forms.Timer superDisplayResizeTimer;
@@ -110,6 +111,8 @@ namespace DualRemote
         private readonly StreamHintToast hintToast;
         private StreamControlCenterSession topBarMenuSession;
         private readonly SmoothWindowDragger windowDragger;
+        private bool pendingMaxCaptionDrag;
+        private Point maxCaptionDragStart;
 
         private readonly object procGate = new object();
         private BoBoStreamClient streamClient;
@@ -290,7 +293,7 @@ namespace DualRemote
             KeyPreview = true;
             DoubleBuffered = true;
             StartPosition = FormStartPosition.Manual;
-            windowDragger = new SmoothWindowDragger(this);
+            windowDragger = new SmoothWindowDragger(this, delegate(bool active) { if (!active) NotifyPostDragBoundsChanged(); });
 
             float dpi = Theme.GetDpiScale(this);
             int barH = Math.Max(36, (int)Math.Round(40 * dpi));
@@ -443,6 +446,7 @@ namespace DualRemote
             AttachTopBarDrag(leftFlow);
             AttachTopBarDrag(topBarLogo);
             AttachTopBarDrag(topBarTitleLabel);
+            AttachTopBarDrag(mobileNavBar);
             WireFileDropTarget(nativeTopBar);
             WireFileDropTarget(topBarTitleLabel);
             RefreshTopBarVisuals();
@@ -479,7 +483,10 @@ namespace DualRemote
 
             Move += delegate
             {
-                UpdateHudPosition();
+                if (hudVisible && hudOverlay != null && hudOverlay.Visible)
+                    UpdateHudPosition();
+                if (windowDragger != null && windowDragger.IsDragging)
+                    return;
                 Screen scr = Screen.FromControl(this);
                 Rectangle sb = scr != null ? scr.Bounds : Rectangle.Empty;
                 if (sb != lastMoveScreenBounds)
@@ -732,6 +739,8 @@ namespace DualRemote
                         targetW = hdSize.Width;
                         targetH = hdSize.Height;
                         preserveNativeResolution = false;
+                        preferHevc = false;
+                        trueColor = false;
                     }
                     else if (tier == ControlQualityTier.UltraHd || tier == ControlQualityTier.Auto)
                     {
@@ -1842,6 +1851,7 @@ namespace DualRemote
 
             lastRequestedViewport = GetPhysicalVideoViewport();
             lastRequestedFullscreen = !windowedMode && !miniWindowMode;
+            lastRequestedPreserveNative = preserveNativeResolution;
             lastSuperDisplayRequestEnabled = superDisplayMode && CanAdaptViewport(lastRequestedViewport);
             displayRequestId = 0;
             displayState = null;
@@ -2594,11 +2604,12 @@ namespace DualRemote
             bool enable = superDisplayMode && CanAdaptViewport(viewport);
             if (superDisplayMode && !enable && (fullscreen || !lastRequestedFullscreen)) return;
             if (lastSuperDisplayRequestEnabled == enable &&
-                (!enable || (viewport == lastRequestedViewport && fullscreen == lastRequestedFullscreen))) return;
+                (!enable || (viewport == lastRequestedViewport && fullscreen == lastRequestedFullscreen && lastRequestedPreserveNative == preserveNativeResolution))) return;
             lastSuperDisplayRequestEnabled = enable;
             lastRequestedViewport = viewport;
             lastRequestedFullscreen = fullscreen;
-            client.SendSetSuperDisplay(enable, viewport.Width, viewport.Height, fullscreen, ++displayRequestId);
+            lastRequestedPreserveNative = preserveNativeResolution;
+            client.SendSetSuperDisplay(enable, viewport.Width, viewport.Height, fullscreen, ++displayRequestId, preserveNativeResolution);
         }
 
         private static bool CanAdaptViewport(Size viewport)
@@ -2644,6 +2655,32 @@ namespace DualRemote
         [DllImport("user32.dll")]
         private static extern bool ReleaseCapture();
 
+        private void NotifyPostDragBoundsChanged()
+        {
+            if (IsDisposed) return;
+            if (hudVisible && hudOverlay != null && hudOverlay.Visible)
+                UpdateHudPosition();
+            if (!IsHandleCreated) return;
+            Screen scr = Screen.FromControl(this);
+            Rectangle sb = scr != null ? scr.Bounds : Rectangle.Empty;
+            if (sb != Rectangle.Empty && sb != lastMoveScreenBounds)
+            {
+                lastMoveScreenBounds = sb;
+                if (BoundsMoved != null) { try { BoundsMoved(); } catch { } }
+            }
+        }
+
+        private void RestoreFromMaximizedAndBeginDrag(Point cur)
+        {
+            double ratioX = Width > 0 ? Math.Max(0.15, Math.Min(0.85, (double)(cur.X - Left) / Width)) : 0.5;
+            WindowState = FormWindowState.Normal;
+            int nx = cur.X - (int)Math.Round(Width * ratioX);
+            int ny = Math.Max(Screen.FromPoint(cur).WorkingArea.Top, cur.Y - 20);
+            Location = new Point(nx, ny);
+            ReleaseCapture();
+            if (windowDragger != null) windowDragger.BeginDrag(cur);
+        }
+
         private void AttachTopBarDrag(Control ctl)
         {
             if (ctl == null) return;
@@ -2661,11 +2698,8 @@ namespace DualRemote
                     Point cur = Control.MousePosition;
                     if (WindowState == FormWindowState.Maximized && windowedMode && !miniWindowMode)
                     {
-                        double ratioX = Width > 0 ? Math.Max(0.15, Math.Min(0.85, (double)(cur.X - Left) / Width)) : 0.5;
-                        WindowState = FormWindowState.Normal;
-                        int nx = cur.X - (int)Math.Round(Width * ratioX);
-                        int ny = Math.Max(Screen.FromPoint(cur).WorkingArea.Top, cur.Y - 20);
-                        Location = new Point(nx, ny);
+                        RestoreFromMaximizedAndBeginDrag(cur);
+                        return;
                     }
                     ReleaseCapture();
                     windowDragger.BeginDrag(cur);
@@ -2756,8 +2790,67 @@ namespace DualRemote
 
         protected override void WndProc(ref Message m)
         {
+            const int WmNcLButtonDown = 0x00A1;
+            const int WmNcLButtonDblClk = 0x00A3;
+            const int WmMouseMoveMsg = 0x0200;
+            const int WmLButtonUpMsg = 0x0202;
+            const int WmCaptureChangedMsg = 0x0215;
+            const int HtCaption = 2;
+
             if (windowDragger != null && windowDragger.HandleWndProc(ref m))
             {
+                return;
+            }
+            if (pendingMaxCaptionDrag)
+            {
+                if (m.Msg == WmMouseMoveMsg)
+                {
+                    if ((Control.MouseButtons & MouseButtons.Left) == 0)
+                    {
+                        pendingMaxCaptionDrag = false;
+                        if (Capture) Capture = false;
+                    }
+                    else
+                    {
+                        Point cur = Control.MousePosition;
+                        if (Math.Abs(cur.X - maxCaptionDragStart.X) >= 5 || Math.Abs(cur.Y - maxCaptionDragStart.Y) >= 5)
+                        {
+                            pendingMaxCaptionDrag = false;
+                            if (Capture) Capture = false;
+                            RestoreFromMaximizedAndBeginDrag(cur);
+                        }
+                    }
+                    m.Result = IntPtr.Zero;
+                    return;
+                }
+                if (m.Msg == WmLButtonUpMsg || m.Msg == WmCaptureChangedMsg)
+                {
+                    pendingMaxCaptionDrag = false;
+                    if (Capture) Capture = false;
+                    m.Result = IntPtr.Zero;
+                    return;
+                }
+            }
+            if (m.Msg == WmNcLButtonDblClk && m.WParam.ToInt32() == HtCaption && windowedMode && !miniWindowMode)
+            {
+                WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            if (m.Msg == WmNcLButtonDown && m.WParam.ToInt32() == HtCaption && (windowedMode || miniWindowMode))
+            {
+                Point screenPt = new Point((short)((long)m.LParam & 0xFFFF), (short)(((long)m.LParam >> 16) & 0xFFFF));
+                if (WindowState == FormWindowState.Maximized && windowedMode && !miniWindowMode)
+                {
+                    pendingMaxCaptionDrag = true;
+                    maxCaptionDragStart = screenPt;
+                    Capture = true;
+                }
+                else if (windowDragger != null)
+                {
+                    windowDragger.BeginDrag(screenPt);
+                }
+                m.Result = IntPtr.Zero;
                 return;
             }
             const int WmMouseWheel = 0x020A;

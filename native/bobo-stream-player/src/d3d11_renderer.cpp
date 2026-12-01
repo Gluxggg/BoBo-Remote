@@ -954,12 +954,14 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
             context_->PSSetShaderResources(0, 1, &nullSrv);
             HRESULT hrCasVp = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), casSceneOutView_.Get(), 0, 1, &stream);
             if (SUCCEEDED(hrCasVp)) {
-                const bool oneToOne = (dstRect.right - dstRect.left) == static_cast<LONG>(visW) &&
-                                      (dstRect.bottom - dstRect.top) == static_cast<LONG>(visH);
+                const LONG dstW = dstRect.right - dstRect.left;
+                const LONG dstH = dstRect.bottom - dstRect.top;
+                const bool oneToOne = (dstW == static_cast<LONG>(visW)) && (dstH == static_cast<LONG>(visH));
+                const bool downscaling = (dstW < static_cast<LONG>(visW)) || (dstH < static_cast<LONG>(visH));
                 CasConstantBuffer cb = {};
                 cb.texW = static_cast<float>(swapW_);
                 cb.texH = static_cast<float>(swapH_);
-                cb.sharpness = oneToOne ? 0.42f : 0.68f;
+                cb.sharpness = oneToOne ? 0.38f : (downscaling ? 0.52f : 0.72f);
                 cb.pad0 = 0.0f;
                 context_->UpdateSubresource(casCb_.Get(), 0, nullptr, &cb, 0, 0);
 

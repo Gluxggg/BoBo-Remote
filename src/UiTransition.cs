@@ -288,8 +288,8 @@ namespace DualRemote
     /// <summary>
     /// 面向高回报率鼠标（1000Hz–8000Hz）与多子控件 WinForms 窗体的零粘滞直接拖动器：
     /// 绕开 DefWindowProc(WM_NCLBUTTONDOWN, HTCAPTION) 同步逐包 MoveWindow 造成的输入队列积压与 4px 起拖死区，
-    /// 改为按显示器真实刷新率合并节拍 + 实时硬件 GetCursorPos + SetWindowPos(SWP_NOSENDCHANGING)，
-    /// 并辅以 1ms 精度尾帧定时器确保停手/松手瞬间 1:1 精确贴合光标。
+    /// 改为按显示器真实刷新率合并节拍 + 实时硬件 GetCursorPos + SetWindowPos(SWP_NOCOPYBITS)，
+    /// 并辅以 PostMessage 异步尾帧追赶与高精度定时器，彻底消除 Win10 / Win11 拖动滞后与尾帧粘滞。
     /// </summary>
     internal sealed class SmoothWindowDragger : IDisposable
     {
@@ -300,12 +300,12 @@ namespace DualRemote
         private const int WmKeyDown = 0x0100;
         private const int VkLButton = 0x01;
         private const int VkEscape = 0x1B;
-        private const int LogVRefresh = 116;
+        private const int EnumCurrentSettings = -1;
         private const uint SwpNoSize = 0x0001u;
         private const uint SwpNoZOrder = 0x0004u;
         private const uint SwpNoActivate = 0x0010u;
+        private const uint SwpNoCopyBits = 0x0100u;
         private const uint SwpNoOwnerZOrder = 0x0200u;
-        private const uint SwpNoSendChanging = 0x0400u;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct NativePoint { public int X, Y; }
@@ -337,20 +337,44 @@ namespace DualRemote
         [DllImport("user32.dll")]
         private static extern short GetAsyncKeyState(int vKey);
 
-        [DllImport("gdi32.dll", CharSet = CharSet.Unicode)]
-        private static extern IntPtr CreateDC(string lpszDriver, string lpszDevice, string lpszOutput, IntPtr lpInitData);
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        private struct DevModeW
+        {
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmDeviceName;
+            public short dmSpecVersion;
+            public short dmDriverVersion;
+            public short dmSize;
+            public short dmDriverExtra;
+            public int dmFields;
+            public int dmPositionX;
+            public int dmPositionY;
+            public int dmDisplayOrientation;
+            public int dmDisplayFixedOutput;
+            public short dmColor;
+            public short dmDuplex;
+            public short dmYResolution;
+            public short dmTTOption;
+            public short dmCollate;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+            public string dmFormName;
+            public short dmLogPixels;
+            public int dmBitsPerPel;
+            public int dmPelsWidth;
+            public int dmPelsHeight;
+            public int dmDisplayFlags;
+            public int dmDisplayFrequency;
+        }
 
-        [DllImport("gdi32.dll")]
-        private static extern bool DeleteDC(IntPtr hdc);
-
-        [DllImport("gdi32.dll")]
-        private static extern int GetDeviceCaps(IntPtr hdc, int nIndex);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        private static extern bool EnumDisplaySettingsW(string lpszDeviceName, int iModeNum, ref DevModeW lpDevMode);
 
         private readonly Form owner;
         private readonly Action<bool> onStateChanged;
         private Timer flushTimer;
         private bool isDragging;
         private bool movePending;
+        private bool asyncFlushQueued;
         private bool highResAcquired;
         private bool disposed;
         private int grabOffsetX;
@@ -376,13 +400,12 @@ namespace DualRemote
         internal static double ComputeCoalesceIntervalMs(int displayHz)
         {
             int hz = (displayHz >= 30 && displayHz <= 360) ? displayHz : 60;
-            // ~0.85x VBlank so 144Hz never skips a display frame (~5.9ms), capped at 8ms for snappy 60Hz tracking
-            return Math.Max(3.5, Math.Min(8.0, 850.0 / hz));
+            // Tight 2.0-4.0ms pacing (half VBlank or faster) prevents 60Hz Win10 DWM frame-skip & rubber-band lag
+            return Math.Max(2.0, Math.Min(4.0, 500.0 / hz));
         }
 
         internal static int QueryDisplayRefreshHz(Form form)
         {
-            IntPtr hdc = IntPtr.Zero;
             try
             {
                 string device = null;
@@ -391,21 +414,17 @@ namespace DualRemote
                 if (string.IsNullOrEmpty(device))
                     device = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.DeviceName : null;
                 if (!string.IsNullOrEmpty(device))
-                    hdc = CreateDC(device, null, null, IntPtr.Zero);
-                if (hdc != IntPtr.Zero)
                 {
-                    int hz = GetDeviceCaps(hdc, LogVRefresh);
-                    if (hz >= 30 && hz <= 360) return hz;
+                    var dm = new DevModeW();
+                    dm.dmSize = (short)Marshal.SizeOf(typeof(DevModeW));
+                    if (EnumDisplaySettingsW(device, EnumCurrentSettings, ref dm) &&
+                        dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 360)
+                    {
+                        return dm.dmDisplayFrequency;
+                    }
                 }
             }
             catch { }
-            finally
-            {
-                if (hdc != IntPtr.Zero)
-                {
-                    try { DeleteDC(hdc); } catch { }
-                }
-            }
             return 60;
         }
 
@@ -442,12 +461,13 @@ namespace DualRemote
             lastY = winY;
             lastMoveTicks = 0;
             movePending = false;
+            asyncFlushQueued = false;
             moveApplyCount = 0;
             isDragging = true;
 
             AcquireHighRes();
             EnsureFlushTimer();
-            flushTimer.Interval = Math.Max(4, (int)Math.Floor(minMoveIntervalMs));
+            flushTimer.Interval = Math.Max(2, (int)Math.Floor(minMoveIntervalMs));
             flushTimer.Start();
 
             try { SetCapture(owner.Handle); } catch { }
@@ -468,6 +488,7 @@ namespace DualRemote
             lastY = owner.Top;
             lastMoveTicks = 0;
             movePending = false;
+            asyncFlushQueued = false;
             moveApplyCount = 0;
             isDragging = true;
             AcquireHighRes();
@@ -498,7 +519,7 @@ namespace DualRemote
             if (nx == lastX && ny == lastY) return false;
 
             SetWindowPos(owner.Handle, IntPtr.Zero, nx, ny, 0, 0,
-                SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpNoSendChanging | SwpNoOwnerZOrder);
+                SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpNoOwnerZOrder | SwpNoCopyBits);
             lastX = nx;
             lastY = ny;
             moveApplyCount++;
@@ -532,6 +553,7 @@ namespace DualRemote
                 else
                 {
                     movePending = true;
+                    QueueImmediateTailFlush();
                 }
                 m.Result = IntPtr.Zero;
                 return true;
@@ -569,6 +591,7 @@ namespace DualRemote
             }
             isDragging = false;
             movePending = false;
+            asyncFlushQueued = false;
             if (flushTimer != null) flushTimer.Stop();
             ReleaseHighRes();
             if (!owner.IsDisposed && owner.IsHandleCreated)
@@ -592,10 +615,40 @@ namespace DualRemote
             StepToCursor(new Point(pt.X, pt.Y), force);
         }
 
+        private void QueueImmediateTailFlush()
+        {
+            if (asyncFlushQueued || flushTimer == null || disposed || owner.IsDisposed || !owner.IsHandleCreated) return;
+            asyncFlushQueued = true;
+            try
+            {
+                owner.BeginInvoke(new Action(FlushQueuedTail));
+            }
+            catch
+            {
+                asyncFlushQueued = false;
+            }
+        }
+
+        private void FlushQueuedTail()
+        {
+            asyncFlushQueued = false;
+            if (!isDragging || !movePending || disposed || owner.IsDisposed || !owner.IsHandleCreated) return;
+            if ((GetAsyncKeyState(VkLButton) & 0x8000) == 0)
+            {
+                EndDrag(true);
+                return;
+            }
+            long now = Stopwatch.GetTimestamp();
+            if (lastMoveTicks == 0 || ((now - lastMoveTicks) * 1000.0 / Stopwatch.Frequency) >= minMoveIntervalMs * 0.75)
+            {
+                FlushLiveCursor(true);
+            }
+        }
+
         private void EnsureFlushTimer()
         {
             if (flushTimer != null) return;
-            flushTimer = new Timer { Interval = 5 };
+            flushTimer = new Timer { Interval = 4 };
             flushTimer.Tick += delegate
             {
                 if (!isDragging || disposed || owner.IsDisposed || !owner.IsHandleCreated)

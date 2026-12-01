@@ -62,11 +62,17 @@ public:
 
 private:
     bool NegotiateNv12Output();
+    void PumpAsyncEvents();
 
     bool mfStarted_ = false;
     UINT resetToken_ = 0;
     Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> dxgiManager_;
     Microsoft::WRL::ComPtr<IMFTransform> decoder_;
+    Microsoft::WRL::ComPtr<IMFMediaEventGenerator> eventGen_;
+    bool isAsync_ = false;
+    bool submittedAwaitingOutput_ = false;
+    uint32_t pendingInputs_ = 0;
+    uint32_t pendingOutputs_ = 0;
     std::string activeDecoderName_;
     uint32_t targetWidth_ = 0;
     uint32_t targetHeight_ = 0;

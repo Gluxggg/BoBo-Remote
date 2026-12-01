@@ -315,7 +315,7 @@ bool MfH264Encoder::Open(uint32_t width, uint32_t height, uint32_t fps, uint32_t
 
     width_ = (width + 1u) & ~1u;
     height_ = (height + 1u) & ~1u;
-    fps_ = (fps >= 15 && fps <= 144) ? fps : 60;
+    fps_ = (fps >= 15 && fps <= 240) ? fps : 60;
     frameDurationHns_ = 10000000LL / static_cast<int64_t>(fps_);
     if (bitrateKbps < 500) bitrateKbps = 500;
     if (bitrateKbps > 200000) bitrateKbps = 200000;
@@ -553,48 +553,54 @@ void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrate
     }
 
     if (useVbr_) {
-        uint64_t maxBps = (meanBps * 120ULL) / 100ULL;
+        uint64_t maxBps = (meanBps * 135ULL) / 100ULL;
         if (maxBps > 240000000ULL) maxBps = 240000000ULL;
         v.ulVal = static_cast<ULONG>(maxBps);
         api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
     }
 
-    // Tighten VBV headroom at low/medium bitrates to prevent 1 MB+ IDR bursts while preserving >16 Mbps headroom
-    // so UI animations and fast motion bursts neither blow past target bitrate nor clamp to blurry blocks.
+    // Tighten VBV headroom at low/medium bitrates while granting generous VBV & sharp QP bounds for Ultra-HD / Original tiers.
     uint64_t vbvBytes = 32768ULL;
     if (bitrateKbps < 8000u) {
         vbvBytes = (meanBps / 8ULL) / 12ULL;
         if (vbvBytes > 262144ULL) vbvBytes = 262144ULL;
-    } else if (bitrateKbps < 20000u) {
-        vbvBytes = (meanBps / 8ULL) / 10ULL;
-        if (vbvBytes > 786432ULL) vbvBytes = 786432ULL;
+    } else if (bitrateKbps < 22000u) {
+        vbvBytes = (meanBps / 8ULL) / 8ULL;
+        if (vbvBytes > 1310720ULL) vbvBytes = 1310720ULL;
+    } else if (bitrateKbps < 40000u) {
+        vbvBytes = (meanBps / 8ULL) / 5ULL;
+        if (vbvBytes > 4194304ULL) vbvBytes = 4194304ULL;
     } else {
-        vbvBytes = (meanBps / 8ULL) / 6ULL;
-        uint64_t vbvMaxBytes = (bitrateKbps > 80000u) ? 6291456ULL : 2097152ULL;
-        if (vbvBytes > vbvMaxBytes) vbvBytes = vbvMaxBytes;
+        vbvBytes = (meanBps / 8ULL) / 4ULL;
+        if (vbvBytes > 8388608ULL) vbvBytes = 8388608ULL;
     }
     if (vbvBytes < 32768ULL) vbvBytes = 32768ULL;
     v.ulVal = static_cast<ULONG>(vbvBytes);
     api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
-    // Keep VBV bursts tight while lowering MinQP and boosting QualityVsSpeed so desktop text sharpens rapidly when still.
+    // Enforce distinct MinQP / MaxQP / QualityVsSpeed across Standard-HD, Ultra-HD, and Original tiers.
     uint32_t minQp = 16u;
     uint32_t maxQp = 51u;
-    uint32_t qvs = 25u;
+    uint32_t qvs = 28u;
     uint32_t quality = 62u;
-    if (bitrateKbps >= 22000u) {
-        minQp = 8u;
-        maxQp = 36u;
-        qvs = 42u;
-        quality = 96u;
+    if (bitrateKbps >= 40000u) {
+        minQp = 2u;
+        maxQp = 24u;
+        qvs = 72u;
+        quality = 100u;
+    } else if (bitrateKbps >= 22000u) {
+        minQp = 6u;
+        maxQp = 30u;
+        qvs = 58u;
+        quality = 97u;
     } else if (bitrateKbps >= 10000u) {
-        minQp = 10u;
-        maxQp = 44u;
-        qvs = 38u;
+        minQp = 12u;
+        maxQp = 40u;
+        qvs = 40u;
         quality = 88u;
     } else if (bitrateKbps >= 4500u) {
-        minQp = 12u;
-        maxQp = 48u;
+        minQp = 14u;
+        maxQp = 46u;
         qvs = 34u;
         quality = 78u;
     }
@@ -620,15 +626,24 @@ void MfH264Encoder::ApplyCodecApiLowLatency(ICodecAPI* api, uint32_t fps, uint32
     api->SetValue(&CODECAPI_AVLowLatencyMode, &v);
     api->SetValue(&CODECAPI_AVEncCommonRealTime, &v);
 
-    // Use CBR with a generous VBV buffer to limit IDR bursts and apply live bitrate changes.
-    // FilterAndInspectAnnexB removes CBR filler before the frame goes on the wire.
+    // High-bitrate Original tiers (>=40M) prefer PeakConstrainedVBR for burst text clarity; others use CBR (filler stripped).
     useVbr_ = false;
     v.vt = VT_UI4;
-    v.ulVal = eAVEncCommonRateControlMode_CBR;
-    if (FAILED(api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v))) {
+    if (bitrateKbps >= 40000u) {
         v.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
         if (SUCCEEDED(api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v))) {
             useVbr_ = true;
+        } else {
+            v.ulVal = eAVEncCommonRateControlMode_CBR;
+            api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v);
+        }
+    } else {
+        v.ulVal = eAVEncCommonRateControlMode_CBR;
+        if (FAILED(api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v))) {
+            v.ulVal = eAVEncCommonRateControlMode_PeakConstrainedVBR;
+            if (SUCCEEDED(api->SetValue(&CODECAPI_AVEncCommonRateControlMode, &v))) {
+                useVbr_ = true;
+            }
         }
     }
 
@@ -639,8 +654,11 @@ void MfH264Encoder::ApplyCodecApiLowLatency(ICodecAPI* api, uint32_t fps, uint32
     api->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v);
 
     v.vt = VT_UI4;
-    v.ulVal = 1; // Single reference frame minimizes encoder pipeline delay
-    api->SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v);
+    v.ulVal = (bitrateKbps >= 16000u) ? 3u : 2u; // Multi-ref P-frames without reordering delay for sharper scrolling text
+    if (FAILED(api->SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v))) {
+        v.ulVal = 1u;
+        api->SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v);
+    }
 
     v.vt = VT_UI4;
     v.ulVal = fps * 10u; // 10s GOP (on-demand PLI handles instant recovery without periodic IDR spikes)
@@ -888,6 +906,7 @@ bool MfH264Encoder::ConfigureTransform(IMFTransform* mft, bool isAsync, bool hev
     }
 
     // Output type MUST be set BEFORE input type on MF video encoders
+    uint32_t effFps = fps;
     uint32_t safeKbps = std::min<uint32_t>(200000u, std::max<uint32_t>(500u, bitrateKbps));
     Microsoft::WRL::ComPtr<IMFMediaType> outMt;
     hr = MFCreateMediaType(outMt.GetAddressOf());
@@ -900,7 +919,7 @@ bool MfH264Encoder::ConfigureTransform(IMFTransform* mft, bool isAsync, bool hev
     outMt->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
     outMt->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
     MFSetAttributeSize(outMt.Get(), MF_MT_FRAME_SIZE, width, height);
-    MFSetAttributeRatio(outMt.Get(), MF_MT_FRAME_RATE, fps, 1);
+    MFSetAttributeRatio(outMt.Get(), MF_MT_FRAME_RATE, effFps, 1);
     MFSetAttributeRatio(outMt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 
     hr = mft->SetOutputType(outStreamId_, outMt.Get(), 0);
@@ -930,12 +949,24 @@ bool MfH264Encoder::ConfigureTransform(IMFTransform* mft, bool isAsync, bool hev
                 outMt->SetUINT32(MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base);
             }
             hr = mft->SetOutputType(outStreamId_, outMt.Get(), 0);
-            if (FAILED(hr)) {
-                outError = FormatEncHr(hevc ? "SetOutputType(HEVC) failed" : "SetOutputType(H264) failed", hr);
-                return false;
-            }
         }
     }
+    if (FAILED(hr) && effFps > 60u) {
+        const uint32_t fpsSteps[] = { 144u, 120u, 60u };
+        for (uint32_t stepFps : fpsSteps) {
+            if (stepFps >= effFps) continue;
+            effFps = stepFps;
+            MFSetAttributeRatio(outMt.Get(), MF_MT_FRAME_RATE, effFps, 1);
+            hr = mft->SetOutputType(outStreamId_, outMt.Get(), 0);
+            if (SUCCEEDED(hr)) break;
+        }
+    }
+    if (FAILED(hr)) {
+        outError = FormatEncHr(hevc ? "SetOutputType(HEVC) failed" : "SetOutputType(H264) failed", hr);
+        return false;
+    }
+    fps_ = effFps;
+    frameDurationHns_ = 10000000LL / static_cast<int64_t>(effFps);
 
     // Input type: NV12 progressive
     Microsoft::WRL::ComPtr<IMFMediaType> inMt;
@@ -950,7 +981,7 @@ bool MfH264Encoder::ConfigureTransform(IMFTransform* mft, bool isAsync, bool hev
         inMt->SetUINT32(MF_MT_DEFAULT_STRIDE, width);
     }
     MFSetAttributeSize(inMt.Get(), MF_MT_FRAME_SIZE, width, height);
-    MFSetAttributeRatio(inMt.Get(), MF_MT_FRAME_RATE, fps, 1);
+    MFSetAttributeRatio(inMt.Get(), MF_MT_FRAME_RATE, effFps, 1);
     MFSetAttributeRatio(inMt.Get(), MF_MT_PIXEL_ASPECT_RATIO, 1, 1);
 
     hr = mft->SetInputType(inStreamId_, inMt.Get(), 0);
@@ -966,7 +997,7 @@ bool MfH264Encoder::ConfigureTransform(IMFTransform* mft, bool isAsync, bool hev
 
     // Re-apply ICodecAPI AFTER SetInputType because some GPU MFTs reset rate control / low-latency on type negotiation
     if (codecApi_) {
-        ApplyCodecApiLowLatency(codecApi_.Get(), fps, safeKbps);
+        ApplyCodecApiLowLatency(codecApi_.Get(), effFps, safeKbps);
     } else {
         bitrateKbps_ = safeKbps;
     }

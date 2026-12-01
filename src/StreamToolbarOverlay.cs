@@ -43,7 +43,7 @@ namespace DualRemote
         private const uint SwpNoZOrder = 0x0004;
         private const uint SwpNoActivate = 0x0010;
         private const uint SwpNoOwnerZOrder = 0x0200;
-        private const uint SwpNoSendChanging = 0x0400;
+        private const uint SwpNoCopyBits = 0x0100;
         private const uint CursorShowing = 0x00000001;
         private static readonly IntPtr HwndTopMost = new IntPtr(-1);
 
@@ -937,7 +937,7 @@ namespace DualRemote
                 int ny = cur.Y - dragGrabOffset.Y;
                 if (nx != Left || ny != Top)
                 {
-                    SetWindowPos(Handle, IntPtr.Zero, nx, ny, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpNoSendChanging | SwpNoOwnerZOrder);
+                    SetWindowPos(Handle, IntPtr.Zero, nx, ny, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpNoCopyBits | SwpNoOwnerZOrder);
                     lastDragMoveTicks = now;
                 }
             }
@@ -966,7 +966,7 @@ namespace DualRemote
                 int nx = cur.X - dragGrabOffset.X;
                 int ny = cur.Y - dragGrabOffset.Y;
                 if (nx != Left || ny != Top)
-                    SetWindowPos(Handle, IntPtr.Zero, nx, ny, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpNoSendChanging | SwpNoOwnerZOrder);
+                    SetWindowPos(Handle, IntPtr.Zero, nx, ny, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpNoCopyBits | SwpNoOwnerZOrder);
                 SnapToNearestEdge(new Point(Left + Width / 2, Top + Height / 2));
                 edgeHideTimer.Stop();
                 edgeHideTimer.Start();

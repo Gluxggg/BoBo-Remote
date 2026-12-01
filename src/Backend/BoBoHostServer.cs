@@ -1424,7 +1424,7 @@ namespace DualRemote
                             bool isPhysicalCgnat = IPAddress.TryParse(remoteIp ?? "", out remoteIpAddr)
                                 && BoBoNatTraversal.IsCgnatIPv4(remoteIpAddr)
                                 && !BoBoEmbeddedTailnet.Default.IsKnownTailnetVirtualIp(remoteIpAddr);
-                            bool isLanClient = (BoBoProtocol.IsPrivateLanIp(remoteIp) || isPhysicalCgnat) && (initRttMs <= 12.0);
+                            bool isLanClient = (BoBoProtocol.IsPrivateLanIp(remoteIp) || isPhysicalCgnat) && (initRttMs <= 0.0 || initRttMs <= 55.0);
                             wanPixelBudget = isLanClient ? long.MaxValue :
                                 (initRttMs > 110.0 ? 1920L * 1200L : 2880L * 1800L);
 
@@ -1594,6 +1594,8 @@ namespace DualRemote
                                     delegate(int promotedRank)
                                     {
                                         if (promotedRank < 40) return;
+                                        bool promotedLan = (promotedRank >= 60);
+                                        if (promotedLan) isLanClient = true;
                                         wanPixelBudget = isLanClient ? long.MaxValue : (2880L * 1800L);
                                         BoBoAdaptiveBitrateController abr = abrController;
                                         BoBoSystemService.BoBoSecureDesktopBridge h = nativeHost;
@@ -1601,7 +1603,7 @@ namespace DualRemote
                                         if (abr != null && h != null && hostStarted)
                                         {
                                             int pBps, pFps;
-                                            bool pChanged = abr.OnDirectPathPromoted(out pBps, out pFps);
+                                            bool pChanged = abr.OnDirectPathPromoted(promotedLan, out pBps, out pFps);
                                             int effEnc = pBps;
                                             if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abr, curU, pBps), abr.CurrentSignal, out effEnc);
                                             if (pChanged)
@@ -3317,7 +3319,7 @@ namespace DualRemote
             return index >= 0 && index < monitors.Count ? index : 0;
         }
 
-        private sealed class SessionDisplay
+        internal sealed class SessionDisplay
         {
             internal bool ViewportProtocol;
             internal bool Active;
@@ -3327,6 +3329,8 @@ namespace DualRemote
             internal int DesktopHeight;
             internal int RequestedWidth = 1920;
             internal int RequestedHeight = 1080;
+            internal int ViewportWidth { get { return viewportWidth; } }
+            internal int ViewportHeight { get { return viewportHeight; } }
             private int viewportWidth;
             private int viewportHeight;
             private int requestId;
@@ -3404,10 +3408,15 @@ namespace DualRemote
                 if ((Active || ViewportProtocol) && DesktopWidth > 0 && DesktopHeight > 0)
                 {
                     long profilePixels = (long)Math.Min(RequestedWidth, 3840) * Math.Min(RequestedHeight, 3840);
-                    long pixelBudget = Active ? Math.Min(wanBudget, profilePixels) : wanBudget;
-                    FitDesktopStream(DesktopWidth, DesktopHeight,
-                        Active ? viewportWidth : RequestedWidth, Active ? viewportHeight : RequestedHeight,
-                        pixelBudget, out width, out height);
+                    bool keepWindowHighRes = Active && !fullscreen && RequestedWidth >= 2200;
+                    int boundsW = Active
+                        ? (keepWindowHighRes ? Math.Max(viewportWidth, RequestedWidth) : viewportWidth)
+                        : RequestedWidth;
+                    int boundsH = Active
+                        ? (keepWindowHighRes ? Math.Max(viewportHeight, RequestedHeight) : viewportHeight)
+                        : RequestedHeight;
+                    long pixelBudget = (Active && !keepWindowHighRes) ? Math.Min(wanBudget, profilePixels) : wanBudget;
+                    FitDesktopStream(DesktopWidth, DesktopHeight, boundsW, boundsH, pixelBudget, out width, out height);
                 }
                 else CapVideoPixels(ref width, ref height, wanBudget);
             }

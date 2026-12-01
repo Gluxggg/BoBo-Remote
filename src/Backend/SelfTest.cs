@@ -652,6 +652,7 @@ namespace DualRemote
             RunV7611PriorityAuditAndQualitySelfTests();
             RunV7618CampusAndNvidiaCollapseSelfTests();
             RunV7619DoubleClickAndUltraSharpHighHzSelfTests();
+            RunV7620Win10DragAndUltraOriginalClaritySelfTests();
             RunDualUiDesignModeSelfTests();
 
             Log("");
@@ -4108,6 +4109,59 @@ namespace DualRemote
                 "bundle=" + atomicBundleOk + " highHz=" + highHzOk + " menu=" + menuHiHzOk + " codex180=" + codex180Ok + " picked=" + pickedFps);
         }
 
+        private static void RunV7620Win10DragAndUltraOriginalClaritySelfTests()
+        {
+            Log("");
+            Log("—— v7.6.20 Win10 拖拽节拍、窗口超清/原画分辨率保持与 LAN 高码直晋自检 ——");
+
+            // 1. SessionDisplay windowed UltraHd & Original resolution preservation (no 1280x720 crush)
+            var reqWindowedUltra = new Dictionary<string, object>();
+            reqWindowedUltra["superDisplay"] = true;
+            reqWindowedUltra["clientWidth"] = 1280;
+            reqWindowedUltra["clientHeight"] = 720;
+            reqWindowedUltra["fullscreen"] = false;
+            reqWindowedUltra["displayRequestId"] = 11;
+
+            var sdUltra = new BoBoHostServer.SessionDisplay { ViewportProtocol = true, DesktopWidth = 2880, DesktopHeight = 1800 };
+            sdUltra.ReadRequest(reqWindowedUltra, "superDisplay");
+            sdUltra.SetRequestedStream(2880, 1800);
+            int uw, uh;
+            sdUltra.GetStreamSize(long.MaxValue, out uw, out uh);
+
+            var sdOrig = new BoBoHostServer.SessionDisplay { ViewportProtocol = true, DesktopWidth = 3840, DesktopHeight = 2160 };
+            sdOrig.PreserveNativeResolution = true;
+            sdOrig.ReadRequest(reqWindowedUltra, "superDisplay");
+            sdOrig.SetRequestedStream(3840, 2160);
+            int ow, oh;
+            sdOrig.GetStreamSize(long.MaxValue, out ow, out oh);
+
+            var sdHd = new BoBoHostServer.SessionDisplay { ViewportProtocol = true, DesktopWidth = 2880, DesktopHeight = 1800 };
+            sdHd.ReadRequest(reqWindowedUltra, "superDisplay");
+            sdHd.SetRequestedStream(1920, 1200);
+            int hw, hh;
+            sdHd.GetStreamSize(long.MaxValue, out hw, out hh);
+
+            bool windowedResOk = (uw == 2880 && uh == 1800) && (ow == 3840 && oh == 2160) && (hw <= 1280 && hh <= 720);
+
+            // 2. TLS-RTT LAN preservation (32ms initial handshake RTT on LAN stays unlocked at 180Hz) + direct LAN promotion
+            var lanAbr = new BoBoAdaptiveBitrateController(false, 46000, 180, 32.0, true);
+            var autoDirect = new BoBoAdaptiveBitrateController(true, 46000, 180, 42.0, false);
+            int pBps, pFps;
+            bool promotedOk = autoDirect.OnDirectPathPromoted(true, out pBps, out pFps);
+
+            // 3. Sharp tier separation between StandardHd, UltraHd and Original
+            int hd1440 = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.StandardHd, 2560, 1440, 144);
+            int ultra1440 = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.UltraHd, 2560, 1440, 144);
+            int orig1440 = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.Original, 2560, 1440, 144);
+            bool tierSepOk = hd1440 < ultra1440 && orig1440 >= ultra1440 * 2;
+
+            Check("V7.6.20 窗口化超清/原画防降采样、LAN 32ms TLS 握手全速起流与画质档位阶梯分离自检",
+                windowedResOk && lanAbr.CurrentBitrateKbps == 46000 && lanAbr.CurrentFps == 180 &&
+                promotedOk && pBps >= 28000 && pFps == 180 && tierSepOk,
+                "ultra=" + uw + "x" + uh + " orig=" + ow + "x" + oh + " hd=" + hw + "x" + hh +
+                " prom=" + pBps + "/" + pFps + " tiers=" + hd1440 + "/" + ultra1440 + "/" + orig1440);
+        }
+
         private static void RunDualUiDesignModeSelfTests()
         {
             RemoteTheme.UiDesignMode savedMode = RemoteTheme.CurrentMode;
@@ -4193,7 +4247,7 @@ namespace DualRemote
                         double iv60 = SmoothWindowDragger.ComputeCoalesceIntervalMs(60);
                         double iv144 = SmoothWindowDragger.ComputeCoalesceIntervalMs(144);
                         double iv240 = SmoothWindowDragger.ComputeCoalesceIntervalMs(240);
-                        bool ivOk = Math.Abs(iv60 - 8.0) < 0.01 && iv144 > 5.0 && iv144 < 6.5 && iv240 >= 3.5 && iv240 < 4.0;
+                        bool ivOk = Math.Abs(iv60 - 4.0) < 0.01 && iv144 > 3.0 && iv144 < 3.8 && iv240 >= 2.0 && iv240 < 2.5;
                         int startX = mf.Left;
                         int startY = mf.Top;
                         SmoothWindowDragger dragger = mf.WindowDraggerForTest;

@@ -3778,7 +3778,7 @@ namespace DualRemote
             SendJsonFireAndForget(cmd);
         }
 
-        internal void SendSetSuperDisplay(bool enable, int clientWidth, int clientHeight, bool fullscreen = false, int requestId = 0)
+        internal void SendSetSuperDisplay(bool enable, int clientWidth, int clientHeight, bool fullscreen = false, int requestId = 0, bool? preserveNative = null)
         {
             var cmd = new Dictionary<string, object>();
             cmd["type"] = "SET_SUPER_DISPLAY";
@@ -3789,6 +3789,7 @@ namespace DualRemote
             {
                 cmd["fullscreen"] = fullscreen;
                 cmd["displayRequestId"] = requestId;
+                if (preserveNative.HasValue) cmd["preserveNativeResolution"] = preserveNative.Value;
             }
             SendJsonFireAndForget(cmd);
         }

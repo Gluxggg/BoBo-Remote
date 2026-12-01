@@ -67,14 +67,46 @@ void MfHardwareDecoder::CloseCodec() {
     if (decoder_) {
         decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
         decoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        Microsoft::WRL::ComPtr<IMFShutdown> sd;
+        if (isAsync_ && SUCCEEDED(decoder_.As(&sd)) && sd) {
+            sd->Shutdown();
+        }
         decoder_.Reset();
     }
+    eventGen_.Reset();
+    isAsync_ = false;
+    submittedAwaitingOutput_ = false;
+    pendingInputs_ = 0;
+    pendingOutputs_ = 0;
     activeDecoderName_.clear();
 }
 
 void MfHardwareDecoder::Flush() {
     if (decoder_) {
         decoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+        if (isAsync_) {
+            pendingInputs_ = 0;
+            pendingOutputs_ = 0;
+            submittedAwaitingOutput_ = false;
+            decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            PumpAsyncEvents();
+        }
+    }
+}
+
+void MfHardwareDecoder::PumpAsyncEvents() {
+    if (!isAsync_ || !eventGen_) return;
+    for (int iter = 0; iter < 64; ++iter) {
+        Microsoft::WRL::ComPtr<IMFMediaEvent> ev;
+        HRESULT hr = eventGen_->GetEvent(MF_EVENT_FLAG_NO_WAIT, ev.GetAddressOf());
+        if (hr == MF_E_NO_EVENTS_AVAILABLE || FAILED(hr) || !ev) break;
+        MediaEventType met = MEUnknown;
+        if (FAILED(ev->GetType(&met))) continue;
+        if (met == METransformNeedInput) {
+            ++pendingInputs_;
+        } else if (met == METransformHaveOutput) {
+            ++pendingOutputs_;
+        }
     }
 }
 
@@ -109,7 +141,7 @@ DecoderProbeResult MfHardwareDecoder::ProbeHardwareDecoders() const {
     DecoderProbeResult res;
     res.dxgiManagerReady = (dxgiManager_ != nullptr);
     const UINT32 syncFlags = MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER;
-    const UINT32 hwFlags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
+    const UINT32 hwFlags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER;
 
     res.h264Decoders = EnumMftNames(MFVideoFormat_H264, syncFlags);
     if (res.h264Decoders.empty()) {
@@ -202,50 +234,111 @@ bool MfHardwareDecoder::OpenCodec(VideoCodec codec, uint32_t width, uint32_t hei
     const GUID subtype = (codec == VideoCodec::HEVC) ? MFVideoFormat_HEVC : MFVideoFormat_H264;
     MFT_REGISTER_TYPE_INFO inType = { MFMediaType_Video, subtype };
 
-    // Enumerate synchronous/local DXVA/D3D11VA MFTs (works consistently across NVIDIA NVDEC, AMD, and Intel).
-    IMFActivate** activates = nullptr;
-    UINT32 count = 0;
-    HRESULT hr = MFTEnumEx(
-        MFT_CATEGORY_VIDEO_DECODER,
-        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-        &inType,
-        nullptr,
-        &activates,
-        &count);
-
-    bool activated = false;
-    if (SUCCEEDED(hr) && activates) {
-        for (UINT32 i = 0; i < count; ++i) {
-            if (!activated) {
-                Microsoft::WRL::ComPtr<IMFTransform> candidate;
-                if (SUCCEEDED(activates[i]->ActivateObject(IID_PPV_ARGS(candidate.GetAddressOf()))) && candidate) {
-                    UINT32 isAsync = 0;
-                    Microsoft::WRL::ComPtr<IMFAttributes> mftAttrs;
-                    bool hasAttrs = SUCCEEDED(candidate->GetAttributes(mftAttrs.GetAddressOf())) && mftAttrs;
-                    if (hasAttrs && SUCCEEDED(mftAttrs->GetUINT32(MF_TRANSFORM_ASYNC, &isAsync)) && isAsync != 0) {
-                        candidate.Reset();
-                        activates[i]->ShutdownObject();
-                    } else {
-                        if (hasAttrs) {
-                            mftAttrs->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
-                            mftAttrs->SetUINT32(MF_LOW_LATENCY, TRUE);
-                        }
-                        decoder_ = candidate;
-                        wchar_t* friendly = nullptr;
-                        UINT32 cch = 0;
-                        if (SUCCEEDED(activates[i]->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &friendly, &cch)) && friendly) {
-                            activeDecoderName_ = WideToUtf8Mf(friendly);
-                            CoTaskMemFree(friendly);
-                        } else {
-                            activeDecoderName_ = "MF Video Decoder MFT";
-                        }
-                        activated = true;
-                    }
-                }
-            }
-            activates[i]->Release();
+    auto tryActivateCandidate = [&](IMFActivate* act, bool allowAsync) -> bool {
+        if (!act) return false;
+        Microsoft::WRL::ComPtr<IMFTransform> candidate;
+        if (FAILED(act->ActivateObject(IID_PPV_ARGS(candidate.GetAddressOf()))) || !candidate) {
+            return false;
         }
-        CoTaskMemFree(activates);
+        UINT32 isAsync = 0;
+        Microsoft::WRL::ComPtr<IMFAttributes> mftAttrs;
+        bool hasAttrs = SUCCEEDED(candidate->GetAttributes(mftAttrs.GetAddressOf())) && mftAttrs;
+        bool asyncMode = (hasAttrs && SUCCEEDED(mftAttrs->GetUINT32(MF_TRANSFORM_ASYNC, &isAsync)) && isAsync != 0);
+        Microsoft::WRL::ComPtr<IMFMediaEventGenerator> evGen;
+        if (asyncMode) {
+            if (!allowAsync || !hasAttrs ||
+                FAILED(mftAttrs->SetUINT32(MF_TRANSFORM_ASYNC_UNLOCK, TRUE)) ||
+                FAILED(candidate.As(&evGen)) || !evGen) {
+                candidate.Reset();
+                act->ShutdownObject();
+                return false;
+            }
+        }
+        if (hasAttrs) {
+            mftAttrs->SetUINT32(CODECAPI_AVLowLatencyMode, TRUE);
+            mftAttrs->SetUINT32(MF_LOW_LATENCY, TRUE);
+        }
+
+        decoder_ = candidate;
+        eventGen_ = evGen;
+        isAsync_ = asyncMode;
+        pendingInputs_ = 0;
+        pendingOutputs_ = 0;
+        submittedAwaitingOutput_ = false;
+
+        // Bind D3D11VA DXGI Device Manager (ignore failure on pure software fallback)
+        decoder_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgiManager_.Get()));
+
+        // Enforce low-latency decoding via ICodecAPI (in addition to IMFAttributes)
+        Microsoft::WRL::ComPtr<ICodecAPI> decCodecApi;
+        if (SUCCEEDED(decoder_.As(&decCodecApi)) && decCodecApi) {
+            VARIANT v = {};
+            v.vt = VT_BOOL;
+            v.boolVal = VARIANT_TRUE;
+            decCodecApi->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+        }
+
+        Microsoft::WRL::ComPtr<IMFMediaType> inputMt;
+        if (FAILED(MFCreateMediaType(inputMt.GetAddressOf()))) {
+            CloseCodec();
+            act->ShutdownObject();
+            return false;
+        }
+        inputMt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+        inputMt->SetGUID(MF_MT_SUBTYPE, subtype);
+        MFSetAttributeSize(inputMt.Get(), MF_MT_FRAME_SIZE, width, height);
+        inputMt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+
+        if (FAILED(decoder_->SetInputType(0, inputMt.Get(), 0)) || !NegotiateNv12Output()) {
+            CloseCodec();
+            act->ShutdownObject();
+            return false;
+        }
+
+        wchar_t* friendly = nullptr;
+        UINT32 cch = 0;
+        if (SUCCEEDED(act->GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, &friendly, &cch)) && friendly) {
+            activeDecoderName_ = WideToUtf8Mf(friendly);
+            CoTaskMemFree(friendly);
+        } else {
+            activeDecoderName_ = "MF Video Decoder MFT";
+        }
+        if (asyncMode) {
+            activeDecoderName_ += " [Async]";
+        }
+
+        decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+        decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+        if (asyncMode) {
+            for (int w = 0; w < 10 && pendingInputs_ == 0; ++w) {
+                PumpAsyncEvents();
+                if (pendingInputs_ == 0) Sleep(1);
+            }
+        }
+        return true;
+    };
+
+    auto enumAndTry = [&](UINT32 enumFlags, bool allowAsync) -> bool {
+        IMFActivate** activates = nullptr;
+        UINT32 count = 0;
+        HRESULT ehr = MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, enumFlags, &inType, nullptr, &activates, &count);
+        bool ok = false;
+        if (SUCCEEDED(ehr) && activates) {
+            for (UINT32 i = 0; i < count; ++i) {
+                if (!ok) {
+                    ok = tryActivateCandidate(activates[i], allowAsync);
+                }
+                activates[i]->Release();
+            }
+            CoTaskMemFree(activates);
+        }
+        return ok;
+    };
+
+    // Pass 0: Synchronous/local DXVA/D3D11VA MFTs first; Pass 1: Hardware/Async MFTs (unlocks HEVC Video Extensions).
+    bool activated = enumAndTry(MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER, false);
+    if (!activated) {
+        activated = enumAndTry(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER, true);
     }
 
     if (!activated && codec == VideoCodec::H264) {
@@ -258,48 +351,45 @@ bool MfHardwareDecoder::OpenCodec(VideoCodec codec, uint32_t width, uint32_t hei
                 mftAttrs->SetUINT32(MF_LOW_LATENCY, TRUE);
             }
             decoder_ = builtin;
+            eventGen_.Reset();
+            isAsync_ = false;
+            pendingInputs_ = 0;
+            pendingOutputs_ = 0;
+            submittedAwaitingOutput_ = false;
+            decoder_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgiManager_.Get()));
+
+            Microsoft::WRL::ComPtr<ICodecAPI> decCodecApi;
+            if (SUCCEEDED(decoder_.As(&decCodecApi)) && decCodecApi) {
+                VARIANT v = {};
+                v.vt = VT_BOOL;
+                v.boolVal = VARIANT_TRUE;
+                decCodecApi->SetValue(&CODECAPI_AVLowLatencyMode, &v);
+            }
+
+            Microsoft::WRL::ComPtr<IMFMediaType> inputMt;
+            HRESULT hr = MFCreateMediaType(inputMt.GetAddressOf());
+            if (FAILED(hr)) { CloseCodec(); outError = FormatMfHr("MFCreateMediaType failed", hr); return false; }
+            inputMt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+            inputMt->SetGUID(MF_MT_SUBTYPE, subtype);
+            MFSetAttributeSize(inputMt.Get(), MF_MT_FRAME_SIZE, width, height);
+            inputMt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+            hr = decoder_->SetInputType(0, inputMt.Get(), 0);
+            if (FAILED(hr)) { CloseCodec(); outError = FormatMfHr("SetInputType failed", hr); return false; }
+            if (!NegotiateNv12Output()) { CloseCodec(); outError = "Failed to negotiate NV12 output on MFT decoder"; return false; }
             activeDecoderName_ = "Microsoft H264 Video Decoder MFT";
+            decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
+            decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
             activated = true;
         }
     }
 
     if (!activated || !decoder_) {
         outError = (codec == VideoCodec::HEVC)
-            ? "No synchronous Media Foundation HEVC decoder MFT found"
-            : "No synchronous Media Foundation H.264 decoder MFT found";
+            ? "No synchronous or async Media Foundation HEVC decoder MFT found"
+            : "No synchronous or async Media Foundation H.264 decoder MFT found";
         return false;
     }
 
-    // Bind D3D11VA DXGI Device Manager (ignore failure on pure software fallback)
-    decoder_->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(dxgiManager_.Get()));
-
-    // Also enforce low-latency decoding via ICodecAPI (in addition to IMFAttributes)
-    Microsoft::WRL::ComPtr<ICodecAPI> decCodecApi;
-    if (SUCCEEDED(decoder_.As(&decCodecApi)) && decCodecApi) {
-        VARIANT v = {};
-        v.vt = VT_BOOL;
-        v.boolVal = VARIANT_TRUE;
-        decCodecApi->SetValue(&CODECAPI_AVLowLatencyMode, &v);
-    }
-
-    Microsoft::WRL::ComPtr<IMFMediaType> inputMt;
-    hr = MFCreateMediaType(inputMt.GetAddressOf());
-    if (FAILED(hr)) { outError = FormatMfHr("MFCreateMediaType failed", hr); return false; }
-    inputMt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
-    inputMt->SetGUID(MF_MT_SUBTYPE, subtype);
-    MFSetAttributeSize(inputMt.Get(), MF_MT_FRAME_SIZE, width, height);
-    inputMt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
-
-    hr = decoder_->SetInputType(0, inputMt.Get(), 0);
-    if (FAILED(hr)) { outError = FormatMfHr("SetInputType failed", hr); return false; }
-
-    if (!NegotiateNv12Output()) {
-        outError = "Failed to negotiate NV12 output on MFT decoder";
-        return false;
-    }
-
-    decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-    decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
     return true;
 }
 
@@ -307,6 +397,17 @@ bool MfHardwareDecoder::SubmitAccessUnit(const uint8_t* data, size_t size, int64
     if (!decoder_ || !data || size == 0) {
         outError = "Invalid decoder input";
         return false;
+    }
+    if (isAsync_) {
+        PumpAsyncEvents();
+        for (int w = 0; w < 15 && pendingInputs_ == 0; ++w) {
+            Sleep(1);
+            PumpAsyncEvents();
+        }
+        if (pendingInputs_ == 0) {
+            outError = "Async decoder input queue busy";
+            return false;
+        }
     }
     DWORD reqSize = static_cast<DWORD>(size);
     if (!inputBuf_ || inputBufCapacity_ < reqSize) {
@@ -330,11 +431,14 @@ bool MfHardwareDecoder::SubmitAccessUnit(const uint8_t* data, size_t size, int64
     sample->AddBuffer(inputBuf_.Get());
     sample->SetSampleTime(pts100ns);
 
+    if (isAsync_) --pendingInputs_;
     hr = decoder_->ProcessInput(0, sample.Get(), 0);
     if (FAILED(hr)) {
+        if (isAsync_) ++pendingInputs_;
         outError = FormatMfHr("ProcessInput failed", hr);
         return false;
     }
+    if (isAsync_) submittedAwaitingOutput_ = true;
     return true;
 }
 
@@ -342,6 +446,21 @@ bool MfHardwareDecoder::PullDecodedFrame(DecodedFrame& outFrame, bool& outNeedMo
     outFrame = DecodedFrame{};
     outNeedMoreInput = false;
     if (!decoder_) return false;
+    if (isAsync_) {
+        PumpAsyncEvents();
+        if (pendingOutputs_ == 0 && submittedAwaitingOutput_) {
+            for (int w = 0; w < 8 && pendingOutputs_ == 0; ++w) {
+                Sleep(1);
+                PumpAsyncEvents();
+            }
+        }
+        submittedAwaitingOutput_ = false;
+        if (pendingOutputs_ == 0) {
+            outNeedMoreInput = true;
+            return false;
+        }
+        --pendingOutputs_;
+    }
 
     MFT_OUTPUT_DATA_BUFFER outBuf = {};
     Microsoft::WRL::ComPtr<IMFSample> callerSample;

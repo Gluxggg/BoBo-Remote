@@ -190,6 +190,7 @@ struct BoBoHostSession {
         uint32_t encW = 0, encH = 0, encFps = 0;
         int32_t encMon = -1;
         int32_t encBps = 0;
+        int32_t openedEncBps = 0;
         uint32_t hostRefreshHz = 0;
         int32_t lastReqFpsRaw = 0;
         bool encOpen = false;
@@ -289,9 +290,11 @@ struct BoBoHostSession {
             bool codecMismatch = encOpen && (wantHevc != lastAttemptedHevc);
             bool forceReopen = forceEncoderReopen.exchange(false, std::memory_order_acq_rel);
             int32_t desiredBps = (work.bitrateKbps >= 500 && work.bitrateKbps <= kMaxHostBitrateKbps) ? work.bitrateKbps : encBps;
-            if (encOpen && !work.warmupOnly && desiredBps > 0 && encBps > 0 && desiredBps <= (encBps * 55) / 100) {
+            if (encOpen && !work.warmupOnly && desiredBps > 0 && openedEncBps > 0 &&
+                (desiredBps <= (openedEncBps * 55) / 100 ||
+                 (desiredBps >= (openedEncBps * 135) / 100 && (desiredBps - openedEncBps) >= 3000))) {
                 auto nowCheck = std::chrono::steady_clock::now();
-                if (nowCheck - lastOvershootReopen >= std::chrono::milliseconds(2000)) {
+                if (nowCheck - lastOvershootReopen >= std::chrono::milliseconds(1200)) {
                     forceReopen = true;
                     lastOvershootReopen = nowCheck;
                     rateWinBytes = 0;
@@ -318,6 +321,7 @@ struct BoBoHostSession {
                     encFps = reqEncFps;
                     encMon = work.monitorIndex;
                     encBps = clampedReqBps;
+                    openedEncBps = clampedReqBps;
                     consecutiveEncodeFailures = 0;
                     rateWinStart = std::chrono::steady_clock::now();
                     rateWinBytes = 0;
@@ -510,7 +514,7 @@ struct BoBoHostSession {
         auto nextDeadline = std::chrono::steady_clock::now();
         uint64_t activeReconfigSeq = 0;
         int64_t lastMotionFrameMs = 0;
-        int settlePassesSent = 2;
+        int settlePassesSent = 3;
 
         while (running.load(std::memory_order_acquire)) {
             if (NeedsInputDesktopSwitch()) {
@@ -646,8 +650,9 @@ struct BoBoHostSession {
             int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(frameStart - startClock).count();
             bool needKeepalive = hasEmittedAnyRealFrame && (nowMs - lastEncodedMs.load(std::memory_order_acquire) >= 1000);
             bool needSettle = hasEmittedAnyRealFrame && !forceKey &&
-                              ((settlePassesSent == 0 && (nowMs - lastMotionFrameMs) >= 70) ||
-                               (settlePassesSent == 1 && (nowMs - lastMotionFrameMs) >= 200));
+                              ((settlePassesSent == 0 && (nowMs - lastMotionFrameMs) >= 45) ||
+                               (settlePassesSent == 1 && (nowMs - lastMotionFrameMs) >= 135) ||
+                               (settlePassesSent == 2 && (nowMs - lastMotionFrameMs) >= 280));
             if (needSettle && capturer.UsingDxgi() && capWaitMs > 4) {
                 capWaitMs = 4;
             }
@@ -694,7 +699,7 @@ struct BoBoHostSession {
                 if (changed) {
                     lastMotionFrameMs = nowMs;
                     settlePassesSent = 0;
-                } else if (needSettle && settlePassesSent < 2) {
+                } else if (needSettle && settlePassesSent < 3) {
                     ++settlePassesSent;
                 }
             }
@@ -3366,6 +3371,39 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
                   " dragPkts=" + std::to_string(dragPkts.size()));
     }
 
+    // 16. v7.6.20 180/240Hz encoder FPS unlock + steep bitrate ramp reopen & live reconfigure
+    {
+        MfH264Encoder hiHzEnc;
+        std::string hiErr;
+        bool hiOpen = hiHzEnc.Open(640, 360, 180, 6000, hiErr, nullptr, false, true);
+        uint32_t openedFps = hiOpen ? hiHzEnc.Fps() : 0u;
+        bool isHw = hiOpen && hiHzEnc.IsHardware();
+        hiHzEnc.Close();
+        bool fpsUnlockOk = hiOpen && (isHw ? (openedFps == 180u) : (openedFps >= 60u));
+
+        std::atomic<int> frames{ 0 };
+        auto cb = [](const uint8_t* bytes, int32_t len, int32_t, int32_t, int32_t, uint32_t, void* user) {
+            if (!bytes || len <= 0 || !user) return;
+            static_cast<std::atomic<int>*>(user)->fetch_add(1, std::memory_order_relaxed);
+        };
+        void* h = BoBoHost_CreateV3(0, 640, 360, 60, 5000, 0, 0, 0, 0, cb, nullptr, &frames);
+        for (int waitIter = 0; waitIter < 60 && frames.load() < 1; ++waitIter) {
+            Sleep(20);
+        }
+        int32_t rc = h ? BoBoHost_ReconfigureEx(h, 0, 640, 360, 180, 45000, 0) : 0;
+        int32_t targetFps = h ? static_cast<BoBoHostSession*>(h)->liveFpsTarget.load(std::memory_order_acquire) : 0;
+        int32_t actualBps = h ? BoBoHost_GetActualBitrateKbps(h) : 0;
+        if (h) BoBoHost_Destroy(h);
+
+        check("v7.6.20 High-Hz encoder unlock (180Hz+) & steep bitrate ramp live reconfigure (>=30M)",
+              fpsUnlockOk && rc == 1 && targetFps == 180 && actualBps >= 30000,
+              "openFps=" + std::to_string(openedFps) +
+                  " hw=" + std::to_string(isHw ? 1 : 0) +
+                  " rc=" + std::to_string(rc) +
+                  " targetFps=" + std::to_string(targetFps) +
+                  " actualBps=" + std::to_string(actualBps));
+    }
+
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";
 
     std::string finalReport = log.str();
@@ -3555,15 +3593,14 @@ BOBO_API int32_t __stdcall BoBoHost_ReconfigureEx(
 
         newFps = session->fps;
         newBps = session->bitrateKbps;
-        int32_t bpsDelta = std::abs(session->bitrateKbps - prevBps);
         if (session->monitorIndex != prevMon || session->targetWidth != prevW ||
             session->targetHeight != prevH || session->fps != prevFps ||
             session->preferHevcVideo != prevHevc ||
-            (prevBps > 0 && bpsDelta * 100 >= prevBps * 15)) {
+            session->bitrateKbps != prevBps) {
             needReopenEncoder = true;
         }
     }
-    if (newFps >= 15 && newFps <= 144) {
+    if (newFps >= 15 && newFps <= 240) {
         session->liveFpsTarget.store(newFps, std::memory_order_release);
     }
     if (newBps >= 500 && newBps <= kMaxHostBitrateKbps) {
@@ -3604,7 +3641,7 @@ BOBO_API int32_t __stdcall BoBoHost_ReconfigureEx(
             session->bitrateKbps = prevBps;
             session->preferHevcVideo = prevHevc;
         }
-        if (prevFps >= 15 && prevFps <= 144) {
+        if (prevFps >= 15 && prevFps <= 240) {
             session->liveFpsTarget.store(prevFps, std::memory_order_release);
         }
         if (prevBps >= 500 && prevBps <= kMaxHostBitrateKbps) {

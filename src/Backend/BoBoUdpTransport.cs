@@ -1956,7 +1956,7 @@ namespace DualRemote
     {
         private const double MinRttWindowSec = 6.0;
         private readonly object gate = new object();
-        private readonly bool isLanLink;
+        private bool isLanLink;
         private bool enabled;
         private int targetBitrateKbps;
         private int targetFps;
@@ -1990,7 +1990,7 @@ namespace DualRemote
         internal BoBoAdaptiveBitrateController(bool autoEnabled, int targetBitrateKbps, int targetFps, double initialRttMs, bool isLan = true)
         {
             enabled = autoEnabled;
-            isLanLink = isLan && (initialRttMs <= 18.0);
+            isLanLink = isLan && (initialRttMs <= 0.0 || initialRttMs <= 55.0);
             this.targetBitrateKbps = ClampBitrate(targetBitrateKbps);
             this.targetFps = ClampFps(targetFps);
             this.currentFps = this.targetFps;
@@ -2084,11 +2084,17 @@ namespace DualRemote
 
         internal bool OnDirectPathPromoted(out int newBitrateKbps, out int newFps)
         {
+            return OnDirectPathPromoted(false, out newBitrateKbps, out newFps);
+        }
+
+        internal bool OnDirectPathPromoted(bool promotedLanDirect, out int newBitrateKbps, out int newFps)
+        {
             lock (gate)
             {
                 int prevBps = currentBitrateKbps;
                 int prevFps = currentFps;
 
+                if (promotedLanDirect) isLanLink = true;
                 minRttMs = -1.0;
                 currentBucketMinRtt = -1.0;
                 prevBucketMinRtt = -1.0;
@@ -2109,7 +2115,7 @@ namespace DualRemote
                 currentFps = maxFps;
                 if (enabled)
                 {
-                    int directStart = Math.Min(targetBitrateKbps, 6000);
+                    int directStart = Math.Min(targetBitrateKbps, promotedLanDirect ? 28000 : 12000);
                     currentBitrateKbps = Math.Max(currentBitrateKbps, directStart);
                 }
                 else
@@ -2350,12 +2356,15 @@ namespace DualRemote
                          queueDelayMs < (enabled ? 30.0 : 60.0) &&
                          effectiveJitterMs < (enabled ? 35.0 : 45.0))
                 {
-                    int maxBps = (enabled && !isLanLink) ? Math.Min(targetBitrateKbps, 45000) : targetBitrateKbps;
-                    double incInterval = enabled ? 1800.0 : 650.0;
+                    bool cleanFastLink = (smoothedRttMs > 0.1 && smoothedRttMs <= 18.0 && smoothedLossPct < 0.2 && queueDelayMs < 12.0);
+                    int maxBps = (enabled && !isLanLink && !cleanFastLink)
+                        ? Math.Min(targetBitrateKbps, 45000)
+                        : (enabled && cleanFastLink ? Math.Min(targetBitrateKbps, 65000) : targetBitrateKbps);
+                    double incInterval = enabled ? (cleanFastLink ? 750.0 : 1800.0) : 650.0;
                     if (currentBitrateKbps < maxBps && ElapsedMs(lastIncreaseTicks, now) >= incInterval)
                     {
                         int step = enabled
-                            ? Math.Max(400, (int)(currentBitrateKbps * 0.14))
+                            ? (cleanFastLink ? Math.Max(1500, (int)(currentBitrateKbps * 0.26)) : Math.Max(400, (int)(currentBitrateKbps * 0.14)))
                             : Math.Max(2000, (int)(currentBitrateKbps * 0.30));
                         int next = Math.Min(maxBps, currentBitrateKbps + step);
                         if (next != currentBitrateKbps)

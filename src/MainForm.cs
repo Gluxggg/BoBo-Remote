@@ -376,16 +376,18 @@ namespace DualRemote
                 catch { }
             }
 
-            // Win11 (Build >= 22000) 原生支持 DWMWCP_ROUND 硬件圆角与 GPU 阴影，无需 DwmExtendFrameIntoClientArea；
-            // Win10 下跳过 DwmExtendFrameIntoClientArea，消除每次移窗 +50% 的 DWM 玻璃帧合成开销（BorderFramePanel 已绘 1px 清晰边框）。
+            // Win10 与 Win11 均显式开启 DWM 非客户区硬件合成（Win11 额外启用 DWMWCP_ROUND 硬件圆角），
+            // 修复此前因 Win10 不支持 attribute 33 (E_INVALIDARG) 而跳过 DWMNCRP_ENABLED 的问题。
+            try
+            {
+                int ncPolicy = 2; // DWMNCRP_ENABLED
+                DwmSetWindowAttribute(Handle, 2, ref ncPolicy, sizeof(int));
+            }
+            catch { }
             try
             {
                 int preference = 2; // DWMWCP_ROUND (Win11+)
-                if (DwmSetWindowAttribute(Handle, 33, ref preference, sizeof(int)) == 0)
-                {
-                    int ncPolicy = 2; // DWMNCRP_ENABLED
-                    DwmSetWindowAttribute(Handle, 2, ref ncPolicy, sizeof(int));
-                }
+                DwmSetWindowAttribute(Handle, 33, ref preference, sizeof(int));
             }
             catch { }
         }
@@ -1887,6 +1889,7 @@ namespace DualRemote
 
         private void PollLocalPairingTick()
         {
+            if (inSizeMoveLoop || IsDirectWindowDragging) return;
             BoBoLocalPairSession session = localPairSession;
             if (session == null || IsDisposed)
             {
@@ -2133,12 +2136,12 @@ namespace DualRemote
                 bool isLanDirect = route != null &&
                     (route.Kind == BoBoRouteKind.Lan ||
                      ((route.Kind == BoBoRouteKind.TailnetDirect || route.Kind == BoBoRouteKind.Address) &&
-                      !route.PreferWeakNetworkProfile && route.InitialRttMs > 0.0 && route.InitialRttMs <= 25.0));
+                      !route.PreferWeakNetworkProfile && route.InitialRttMs <= 35.0));
                 int autoW = isLanDirect ? Math.Max(2880, physW) : Math.Min(2880, Math.Max(1920, physW));
                 int autoH = isLanDirect ? Math.Max(1800, physH) : Math.Min(1800, Math.Max(1080, physH));
                 int autoFps = isLanDirect ? Math.Min(240, Math.Max(60, displayHz)) : Math.Min(120, Math.Max(60, displayHz));
                 int autoKbps = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.UltraHd, autoW, autoH, autoFps);
-                autoKbps = Math.Max(isLanDirect ? 20000 : 16000, Math.Min(isLanDirect ? 65000 : 28000, autoKbps));
+                autoKbps = Math.Max(isLanDirect ? 22000 : 18000, Math.Min(isLanDirect ? 65000 : 38000, autoKbps));
                 return new QualityOption(
                     "自动超清 · " + autoH + "p" + autoFps + " · " + (autoKbps / 1000) + " Mbps",
                     autoW, autoH, autoFps, autoKbps);
@@ -2219,7 +2222,11 @@ namespace DualRemote
             }
 
             bool autoModeSelected = (quality.SelectedIndex == AutoQualityProfile);
-            bool autoPreserveNative = autoModeSelected && route != null && route.Kind == BoBoRouteKind.Lan && !route.PreferWeakNetworkProfile;
+            bool autoIsLanDirect = route != null &&
+                (route.Kind == BoBoRouteKind.Lan ||
+                 ((route.Kind == BoBoRouteKind.TailnetDirect || route.Kind == BoBoRouteKind.Address) &&
+                  !route.PreferWeakNetworkProfile && route.InitialRttMs <= 35.0));
+            bool autoPreserveNative = autoModeSelected && autoIsLanDirect;
             var nativeForm = new NativeStreamForm(
                 host,
                 displayName,

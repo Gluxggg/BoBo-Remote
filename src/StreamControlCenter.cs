@@ -143,7 +143,8 @@ namespace DualRemote
         internal static int ComputeTierBitrateKbps(ControlQualityTier tier, int width, int height, int fps)
         {
             double pixels = Math.Max(1280.0 * 720.0, (double)Math.Max(320, width) * Math.Max(240, height));
-            double resScale = Math.Pow(Math.Max(0.75, Math.Min(4.0, pixels / (1920.0 * 1080.0))), 0.72);
+            double pixelRatio = Math.Max(0.75, Math.Min(4.0, pixels / (1920.0 * 1080.0)));
+            double resScale = Math.Pow(pixelRatio, pixelRatio > 1.01 ? 0.85 : 0.72);
             double fpsScale = Math.Pow(Math.Max(0.65, Math.Min(3.5, Math.Max(30, fps) / 60.0)), 0.65);
 
             int baseKbps;
@@ -157,15 +158,15 @@ namespace DualRemote
             }
             else if (tier == ControlQualityTier.Original)
             {
-                baseKbps = 30000;
-                minKbps = 30000;
-                maxKbps = 120000;
+                baseKbps = 42000;
+                minKbps = 42000;
+                maxKbps = 160000;
             }
             else
             {
                 baseKbps = 16000;
                 minKbps = 16000;
-                maxKbps = 95000;
+                maxKbps = 100000;
             }
 
             int scaled = (int)(Math.Round((baseKbps * resScale * fpsScale) / 1000.0) * 1000.0);
