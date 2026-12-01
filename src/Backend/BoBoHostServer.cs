@@ -1131,7 +1131,7 @@ namespace DualRemote
                                 brStat["actualSendKbps"] = measuredSendKbps;
                                 brStat["udpSendBufBytes"] = actualUdpSendBufBytes;
                                 brStat["udpRecvBufBytes"] = actualUdpRecvBufBytes;
-                                brStat["bandwidthLimited"] = (abrController != null && abrController.IsCongestionThrottled);
+                                brStat["bandwidthLimited"] = (abrController != null && abrController.IsBandwidthLimited);
                                 conn.SendJsonHighPriorityFireAndForget(brStat);
                             }
                         }
@@ -1421,14 +1421,13 @@ namespace DualRemote
                             }
 
                             IPAddress remoteIpAddr;
-                            bool isPhysicalCgnat = IPAddress.TryParse(remoteIp ?? "", out remoteIpAddr)
-                                && BoBoNatTraversal.IsCgnatIPv4(remoteIpAddr)
-                                && !BoBoEmbeddedTailnet.Default.IsKnownTailnetVirtualIp(remoteIpAddr);
-                            bool isDirectLowRttV6 = remoteIpAddr != null
-                                && remoteIpAddr.AddressFamily == AddressFamily.InterNetworkV6
-                                && initRttMs > 0.0 && initRttMs <= 22.0;
-                            bool isLanClient = (BoBoProtocol.IsPrivateLanIp(remoteIp) || isPhysicalCgnat || isDirectLowRttV6)
-                                && (initRttMs <= 0.0 || initRttMs <= 55.0);
+                            bool isIpParsed = IPAddress.TryParse(remoteIp ?? "", out remoteIpAddr);
+                            if (isIpParsed && remoteIpAddr.IsIPv4MappedToIPv6) remoteIpAddr = remoteIpAddr.MapToIPv4();
+                            bool isVirtualTailnet = isIpParsed && BoBoEmbeddedTailnet.Default.IsKnownTailnetVirtualIp(remoteIpAddr);
+                            bool isTruePrivateLan = isIpParsed && !isVirtualTailnet && BoBoProtocol.IsPrivateLanIp(remoteIpAddr.ToString());
+                            // Only physical private LAN or loopback (<=18ms) is treated as gigabit LAN;
+                            // public IPv6, CGNAT, and Tailscale always use congestion-guarded WAN pacing.
+                            bool isLanClient = isTruePrivateLan && (initRttMs <= 0.0 || initRttMs <= 18.0);
                             wanPixelBudget = isLanClient ? long.MaxValue :
                                 (initRttMs > 110.0 ? 1920L * 1200L : 2880L * 1800L);
 
@@ -1562,14 +1561,14 @@ namespace DualRemote
                                         BoBoSystemService.BoBoSecureDesktopBridge h = nativeHost;
                                         if (h != null && hostStarted) { try { h.RequestKeyframe(); } catch { } }
                                     },
-                                    delegate(double rttMs, double lossPct, double jitterMs)
+                                    delegate(double rttMs, double lossPct, double jitterMs, int recvKbps)
                                     {
                                         BoBoAdaptiveBitrateController abr = abrController;
                                         BoBoSystemService.BoBoSecureDesktopBridge h = nativeHost;
                                         HostUdpSession curU = activeUdpSession;
                                         if (abr == null || h == null || !hostStarted) return;
                                         int nextBps, nextFps;
-                                        bool changed = abr.OnTelemetry(rttMs, lossPct, jitterMs, Stopwatch.GetTimestamp(), out nextBps, out nextFps);
+                                        bool changed = abr.OnTelemetry(rttMs, lossPct, jitterMs, recvKbps, Stopwatch.GetTimestamp(), out nextBps, out nextFps);
                                         int effEnc = nextBps;
                                         if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abr, curU, nextBps), abr.CurrentSignal, out effEnc);
                                         if (changed)
@@ -1599,9 +1598,7 @@ namespace DualRemote
                                     {
                                         if (promotedRank < 40) return;
                                         BoBoAdaptiveBitrateController abr = abrController;
-                                        double curBaseRtt = abr != null ? abr.CurrentBaselineRttMs : 0.0;
-                                        bool promotedLan = (promotedRank >= 60)
-                                            || (promotedRank >= 50 && (isLanClient || (curBaseRtt > 0.0 && curBaseRtt <= 22.0)));
+                                        bool promotedLan = (promotedRank >= 60);
                                         if (promotedLan) isLanClient = true;
                                         wanPixelBudget = isLanClient ? long.MaxValue : (2880L * 1800L);
                                         BoBoSystemService.BoBoSecureDesktopBridge h = nativeHost;
@@ -1622,7 +1619,8 @@ namespace DualRemote
                                                 SendBitrateUpdated(conn, h, abr.TargetBitrateKbps, pBps, effEnc, pFps);
                                             }
                                         }
-                                    });
+                                    },
+                                    isLanClient);
                                 uSess.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, uSess, startBps), abrController.CurrentSignal, out startEncBps);
                                 lastReportedCapKbps = startEncBps;
                                 activeUdpSession = uSess;
@@ -2001,7 +1999,11 @@ namespace DualRemote
                                     }
 
                                     int effEncBps = reqBps;
-                                    if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, curU, reqBps), abrController.CurrentSignal, out effEncBps);
+                                    if (curU != null)
+                                    {
+                                        if (reqBps > prevWireBps && reqBps > 20000) curU.ResetNonLanWarmup();
+                                        curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, curU, reqBps), abrController.CurrentSignal, out effEncBps);
+                                    }
                                     reconfigOk = nativeHost.Reconfigure(reqMon, reqW, reqH, reqFps, effEncBps, targetHevc);
                                     if (reconfigOk)
                                     {
@@ -2088,17 +2090,21 @@ namespace DualRemote
                         {
                             double rttMs = 0.0;
                             double lossPct = 0.0;
+                            int recvKbps = 0;
                             object rv;
                             if (msg.TryGetValue("rttMs", out rv) && rv != null)
                                 try { rttMs = Convert.ToDouble(rv, CultureInfo.InvariantCulture); } catch { }
                             object lv;
                             if (msg.TryGetValue("lossPct", out lv) && lv != null)
                                 try { lossPct = Convert.ToDouble(lv, CultureInfo.InvariantCulture); } catch { }
+                            object rkv;
+                            if (msg.TryGetValue("recvKbps", out rkv) && rkv != null)
+                                try { recvKbps = Math.Max(0, Convert.ToInt32(rkv, CultureInfo.InvariantCulture)); } catch { }
 
                             if (abrController != null)
                             {
                                 int nextBps, nextFps;
-                                bool changed = abrController.OnTelemetry(rttMs, lossPct, out nextBps, out nextFps);
+                                bool changed = abrController.OnTelemetry(rttMs, lossPct, 0.0, recvKbps, Stopwatch.GetTimestamp(), out nextBps, out nextFps);
                                 int effEnc = nextBps;
                                 HostUdpSession curU = activeUdpSession;
                                 if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, curU, nextBps), abrController.CurrentSignal, out effEnc);
@@ -2742,7 +2748,7 @@ namespace DualRemote
 
         private static int ResolveRequestedWireBudgetKbps(BoBoAdaptiveBitrateController abr, HostUdpSession udpSess, int reqBps)
         {
-            if (abr != null && !abr.AutoEnabled && !abr.IsCongestionThrottled && abr.CurrentSignal == BoBoCongestionSignal.Normal)
+            if (abr != null && !abr.AutoEnabled && !abr.IsCongestionThrottled && !abr.IsBandwidthLimited && abr.CurrentSignal == BoBoCongestionSignal.Normal)
             {
                 if (udpSess != null) return udpSess.ResolveWireBudgetForEncoderTarget(reqBps);
                 return BoBoUdpFec.ComputeWireBudgetForEncoderTarget(
@@ -3416,8 +3422,7 @@ namespace DualRemote
                 if (!allowDesktopShrink)
                 {
                     bool needRestoreForResolution = (originalMonitor >= 0) || (monitors == null || monitors.Count == 0);
-                    bool needRestoreForLowFps = hzOnlyPromoted && targetFps > 0 && targetFps < 90;
-                    if (needRestoreForResolution || needRestoreForLowFps)
+                    if (needRestoreForResolution)
                     {
                         if (bridge != null) bridge.RestoreSuperDisplay();
                         else BoBoCoreInterop.RestoreSuperDisplay();
@@ -3435,7 +3440,7 @@ namespace DualRemote
                         DesktopWidth = nativeDesktopWidth;
                         DesktopHeight = nativeDesktopHeight;
                     }
-                    if (targetFps >= 90 && DesktopWidth >= 640 && DesktopHeight >= 480)
+                    if (targetFps >= 90 && !hzOnlyPromoted && DesktopWidth >= 640 && DesktopHeight >= 480)
                     {
                         int actualHz;
                         if (bridge != null) bridge.ApplySuperDisplay(index, DesktopWidth, DesktopHeight, targetFps, out DesktopWidth, out DesktopHeight, out actualHz);
@@ -3661,9 +3666,11 @@ namespace DualRemote
             private readonly Action onActivity;
             private readonly Action<BoBoInputPacket> onInput;
             private readonly Action onRequestKeyframe;
-            private readonly Action<double, double, double> onTelemetry;
+            private readonly Action<double, double, double, int> onTelemetry;
             private readonly Action onPacerBackpressure;
             private readonly Action<int> onPathPromoted;
+            private readonly bool initialIsLanClient;
+            private long nonLanWarmupStartTicks;
             private readonly bool interleavedFec;
             private readonly bool nackEnabled;
             private readonly BoBoUdpRetransmitCache retransmitCache;
@@ -3686,7 +3693,7 @@ namespace DualRemote
             private volatile int activePathRank;
             private long lastActiveEpRxTicks;
             private volatile int pacingBitrateKbps;
-            private double pacingHeadroom = 1.35;
+            private double pacingHeadroom = 1.12;
             private bool dropUntilKeyframe;
             private int nextFrameId;
             private int nextCursorSeq;
@@ -3709,13 +3716,16 @@ namespace DualRemote
                 Action activityHandler,
                 Action<BoBoInputPacket> inputHandler,
                 Action keyframeHandler,
-                Action<double, double, double> telemetryHandler,
+                Action<double, double, double, int> telemetryHandler,
                 Action backpressureHandler,
-                Action<int> pathPromotedHandler = null)
+                Action<int> pathPromotedHandler = null,
+                bool isLanClientHint = false)
             {
                 crypto = new BoBoUdpCrypto(sessionId, key32, true, cipherMode);
                 udp = sharedUdp;
                 pacingBitrateKbps = Math.Max(600, initialBitrateKbps);
+                initialIsLanClient = isLanClientHint;
+                nonLanWarmupStartTicks = isLanClientHint ? 0 : Stopwatch.GetTimestamp();
                 onActivity = activityHandler;
                 onInput = inputHandler;
                 onRequestKeyframe = keyframeHandler;
@@ -3769,13 +3779,33 @@ namespace DualRemote
                     crypto.ActiveOverheadBytes);
             }
 
+            internal void ResetNonLanWarmup()
+            {
+                if (activePathRank < 60 && !initialIsLanClient)
+                {
+                    Interlocked.Exchange(ref nonLanWarmupStartTicks, Stopwatch.GetTimestamp());
+                }
+            }
+
             internal int ApplyWireBudget(int totalWireBudgetKbps, BoBoCongestionSignal signal, out int effectiveEncoderKbps)
             {
+                int boundedWire = totalWireBudgetKbps;
+                if (activePathRank < 60 && !initialIsLanClient && boundedWire > 12000)
+                {
+                    long wTicks = Interlocked.Read(ref nonLanWarmupStartTicks);
+                    if (wTicks != 0)
+                    {
+                        double elapsedMs = (Stopwatch.GetTimestamp() - wTicks) * 1000.0 / Stopwatch.Frequency;
+                        if (elapsedMs < 400.0) boundedWire = Math.Min(boundedWire, 12000);
+                        else if (elapsedMs < 800.0) boundedWire = Math.Min(boundedWire, 18000);
+                        else if (elapsedMs < 1200.0) boundedWire = Math.Min(boundedWire, 24000);
+                    }
+                }
                 int wireKbps;
                 double drainMargin;
                 int groupSize;
                 BoBoUdpFec.ComputeWireBudgetAllocation(
-                    totalWireBudgetKbps,
+                    boundedWire,
                     Volatile.Read(ref recentLossPct),
                     nackEnabled,
                     Volatile.Read(ref recentRttMs),
@@ -3789,7 +3819,7 @@ namespace DualRemote
                     out groupSize);
                 lastCongestionSignal = signal;
                 pacingBitrateKbps = wireKbps;
-                Volatile.Write(ref pacingHeadroom, Math.Max(1.05, Math.Min(1.50, drainMargin)));
+                Volatile.Write(ref pacingHeadroom, Math.Max(1.04, Math.Min(1.25, drainMargin)));
                 return effectiveEncoderKbps;
             }
 
@@ -3818,7 +3848,7 @@ namespace DualRemote
                 Volatile.Write(ref recentRttMs, 0.0);
                 Volatile.Write(ref recentJitterMs, 0.0);
                 Volatile.Write(ref burstLossStreak, 0);
-                Volatile.Write(ref pacingHeadroom, 1.35);
+                Volatile.Write(ref pacingHeadroom, 1.12);
                 Interlocked.Exchange(ref lastPliTicks, 0);
                 lock (videoQueueGate)
                 {
@@ -4023,9 +4053,13 @@ namespace DualRemote
                             Interlocked.Exchange(ref lastPliTicks, nowTicks);
                             try { onRequestKeyframe(); } catch { }
                         }
-                        if (incRank >= 40 && prevRank < 40 && onPathPromoted != null)
+                        if (incRank >= 40 && (prevRank < 40 || (incRank >= 60 && prevRank < 60)) && onPathPromoted != null)
                         {
                             int promotedRank = incRank;
+                            bool senderIsLan = !BoBoEmbeddedTailnet.Default.IsKnownTailnetVirtualIp(sender.Address) &&
+                                (IPAddress.IsLoopback(sender.Address) || BoBoProtocol.IsPrivateLanIp(sender.Address.ToString()));
+                            if (promotedRank >= 60 && !senderIsLan) promotedRank = sender.AddressFamily == AddressFamily.InterNetworkV6 ? 50 : 45;
+                            activePathRank = promotedRank;
                             Task _pr = Task.Run(delegate { try { onPathPromoted(promotedRank); } catch { } });
                         }
                     }
@@ -4106,6 +4140,7 @@ namespace DualRemote
                     double rttMs = BoBoUdpCrypto.ReadUInt16LE(plain, 2) / 10.0;
                     double jitterMs = BoBoUdpCrypto.ReadUInt16LE(plain, 4) / 10.0;
                     byte flags = plain[10];
+                    int recvKbps = (plain.Length >= 15) ? (int)Math.Min(int.MaxValue, BoBoUdpCrypto.ReadUInt32LE(plain, 11)) : 0;
                     Volatile.Write(ref recentLossPct, lossPct);
                     Volatile.Write(ref recentRttMs, rttMs);
                     Volatile.Write(ref recentJitterMs, jitterMs);
@@ -4113,7 +4148,7 @@ namespace DualRemote
                     Volatile.Write(ref burstLossStreak, (lossPct >= 1.5 || jitterMs >= 22.0) ? Math.Min(6, prevStreak + 1) : Math.Max(0, prevStreak - 1));
                     if (onTelemetry != null)
                     {
-                        try { onTelemetry(rttMs, lossPct, jitterMs); } catch { }
+                        try { onTelemetry(rttMs, lossPct, jitterMs, recvKbps); } catch { }
                     }
                     if ((flags & 1) != 0 && onRequestKeyframe != null)
                     {
@@ -4228,17 +4263,17 @@ namespace DualRemote
                         double headroom = Volatile.Read(ref pacingHeadroom);
                         double bytesPerSec = Math.Max(600.0, pacingBitrateKbps * headroom) * 125.0;
                         double ticksPerByte = Stopwatch.Frequency / bytesPerSec;
-                        bool cleanLanFastBurst = activePathRank >= 50
+                        bool cleanLanFastBurst = activePathRank >= 60
                             && !frame.IsKey
                             && frame.H264.Length <= 57344
                             && pacingBitrateKbps >= 16000
-                            && Volatile.Read(ref recentRttMs) < 15.0
+                            && Volatile.Read(ref recentRttMs) < 12.0
                             && Volatile.Read(ref recentLossPct) < 0.2
                             && lastCongestionSignal == BoBoCongestionSignal.Normal;
-                        int maxBurstBytes = (activePathRank >= 40 && Volatile.Read(ref recentRttMs) < 80.0)
+                        int maxBurstBytes = (activePathRank >= 60 && Volatile.Read(ref recentRttMs) < 40.0)
                             ? (pacingBitrateKbps > 80000 ? 196608 : 65536)
-                            : 32768;
-                        int burstAllowanceBytes = Math.Max(4600, Math.Min(maxBurstBytes, (int)(bytesPerSec * (activePathRank >= 40 ? 0.014 : 0.008))));
+                            : 16384;
+                        int burstAllowanceBytes = Math.Max(4600, Math.Min(maxBurstBytes, (int)(bytesPerSec * (activePathRank >= 60 ? 0.012 : 0.006))));
                         long burstTicks = (long)(burstAllowanceBytes * ticksPerByte);
                         long spinThreshold = ticksPerMs * 2L;
                         long fastWireBytes = 0;

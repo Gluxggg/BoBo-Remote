@@ -52,6 +52,8 @@ public:
     // scaleMode: 0 = OneToOne (1:1), 1 = AspectFit (letterbox), 2 = SuperFill (edge-to-edge full screen, zero black bars)
     void SetScaleMode(int scaleMode);
     int ScaleMode() const;
+    void SetSharpnessPercent(int sharpnessPct);
+    int SharpnessPercent() const;
     RECT GetVideoViewportRect() const;
     bool GetLastFrameSize(uint32_t& outW, uint32_t& outH) const;
     bool CaptureLastFrameBgra(std::vector<uint8_t>& outBgra, uint32_t& outW, uint32_t& outH, std::string& outError);
@@ -90,6 +92,7 @@ private:
     std::atomic<LONG> cachedVpRight_{ 0 };
     std::atomic<LONG> cachedVpBottom_{ 0 };
     std::atomic<int> cachedScaleMode_{ 2 };
+    std::atomic<int> sharpnessPct_{ 32 };
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<ID3D11VideoDevice> videoDevice_;

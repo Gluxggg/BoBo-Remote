@@ -424,6 +424,9 @@ namespace DualRemote
         private delegate void FnClientSetScaleMode(IntPtr handle, int aspectFit);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void FnClientSetSharpness(IntPtr handle, int sharpnessPercent);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void FnClientSetViewOnly(IntPtr handle, int viewOnly);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -513,6 +516,7 @@ namespace DualRemote
         private static FnClientSetMouseMode fnClientSetMouseMode;
         private static FnClientSetVolume fnClientSetVolume;
         private static FnClientSetScaleMode fnClientSetScaleMode;
+        private static FnClientSetSharpness fnClientSetSharpness;
         private static FnClientSetViewOnly fnClientSetViewOnly;
         private static FnClientSetSysKeys fnClientSetSysKeys;
         private static FnClientSetHostCursorComposited fnClientSetHostCursorComposited;
@@ -628,6 +632,7 @@ namespace DualRemote
                     fnClientSetMouseMode = Bind<FnClientSetMouseMode>(mod, "BoBoClient_SetMouseMode");
                     fnClientSetVolume = Bind<FnClientSetVolume>(mod, "BoBoClient_SetVolume");
                     fnClientSetScaleMode = Bind<FnClientSetScaleMode>(mod, "BoBoClient_SetScaleMode");
+                    fnClientSetSharpness = TryBind<FnClientSetSharpness>(mod, "BoBoClient_SetSharpness");
                     fnClientSetViewOnly = Bind<FnClientSetViewOnly>(mod, "BoBoClient_SetViewOnly");
                     fnClientSetSysKeys = Bind<FnClientSetSysKeys>(mod, "BoBoClient_SetSysKeys");
                     fnClientSetHostCursorComposited = TryBind<FnClientSetHostCursorComposited>(mod, "BoBoClient_SetHostCursorComposited");
@@ -1486,6 +1491,18 @@ namespace DualRemote
                 try
                 {
                     if (handle != IntPtr.Zero) fnClientSetScaleMode(handle, scaleMode);
+                }
+                finally { rwLock.ExitReadLock(); }
+            }
+
+            /// <summary>调整客户端 D3D11 CAS 锐度（0=关闭不放大块效应，32=超清默认，58=原画增强）</summary>
+            internal void SetSharpness(int sharpnessPercent)
+            {
+                rwLock.EnterReadLock();
+                try
+                {
+                    if (handle != IntPtr.Zero && fnClientSetSharpness != null)
+                        fnClientSetSharpness(handle, Math.Max(0, Math.Min(100, sharpnessPercent)));
                 }
                 finally { rwLock.ExitReadLock(); }
             }

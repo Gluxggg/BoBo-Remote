@@ -241,6 +241,16 @@ int D3D11Renderer::ScaleMode() const {
     return cachedScaleMode_.load(std::memory_order_acquire);
 }
 
+void D3D11Renderer::SetSharpnessPercent(int sharpnessPct) {
+    if (sharpnessPct < 0) sharpnessPct = 0;
+    if (sharpnessPct > 100) sharpnessPct = 100;
+    sharpnessPct_.store(sharpnessPct, std::memory_order_release);
+}
+
+int D3D11Renderer::SharpnessPercent() const {
+    return sharpnessPct_.load(std::memory_order_acquire);
+}
+
 RECT D3D11Renderer::GetVideoViewportRect() const {
     // Lock-free atomic read: UI thread WM_MOUSEMOVE NEVER contends with video Present()!
     (void)cachedScaleMode_.load(std::memory_order_acquire);
@@ -932,8 +942,9 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
     stream.Enable = TRUE;
     stream.pInputSurface = inViewPtr;
 
+    const int sharpPct = std::max(0, std::min(100, sharpnessPct_.load(std::memory_order_acquire)));
     bool casDrawn = false;
-    if (EnsureCasResourcesLocked(swapW_, swapH_)) {
+    if (sharpPct > 0 && EnsureCasResourcesLocked(swapW_, swapH_)) {
         ID3D11RenderTargetView* bbRtvPtr = nullptr;
         for (size_t ri = 0; ri < cachedBackBufferRtvs_.size(); ++ri) {
             if (cachedBackBufferRtvs_[ri].backBufferRaw == backBuffer.Get()) {
@@ -958,10 +969,13 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
                 const LONG dstH = dstRect.bottom - dstRect.top;
                 const bool oneToOne = (dstW == static_cast<LONG>(visW)) && (dstH == static_cast<LONG>(visH));
                 const bool downscaling = (dstW < static_cast<LONG>(visW)) || (dstH < static_cast<LONG>(visH));
+                const float baseSharp = static_cast<float>(sharpPct) / 100.0f;
                 CasConstantBuffer cb = {};
                 cb.texW = static_cast<float>(swapW_);
                 cb.texH = static_cast<float>(swapH_);
-                cb.sharpness = oneToOne ? 0.38f : (downscaling ? 0.52f : 0.72f);
+                cb.sharpness = oneToOne
+                    ? baseSharp
+                    : (downscaling ? std::min(0.60f, baseSharp * 1.10f) : std::min(0.65f, baseSharp * 1.15f));
                 cb.pad0 = 0.0f;
                 context_->UpdateSubresource(casCb_.Get(), 0, nullptr, &cb, 0, 0);
 

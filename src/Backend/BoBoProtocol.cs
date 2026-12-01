@@ -640,7 +640,11 @@ namespace DualRemote
             {
                 if (ip.IsIPv6LinkLocal) return true;
                 byte[] b6 = ip.GetAddressBytes();
-                return b6.Length == 16 && (b6[0] & 0xFE) == 0xFC;
+                if (b6.Length != 16 || (b6[0] & 0xFE) != 0xFC) return false;
+                // Exclude Tailscale virtual IPv6 ULA prefix fd7a:115c:a1e0::/48 so Tailnet routes never impersonate physical LAN.
+                if (b6[0] == 0xfd && b6[1] == 0x7a && b6[2] == 0x11 && b6[3] == 0x5c && b6[4] == 0xa1 && b6[5] == 0xe0)
+                    return false;
+                return true;
             }
             if (ip.AddressFamily != AddressFamily.InterNetwork) return false;
             byte[] b = ip.GetAddressBytes();

@@ -190,7 +190,6 @@ struct BoBoHostSession {
         uint32_t encW = 0, encH = 0, encFps = 0;
         int32_t encMon = -1;
         int32_t encBps = 0;
-        int32_t openedEncBps = 0;
         uint32_t hostRefreshHz = 0;
         int32_t lastReqFpsRaw = 0;
         bool encOpen = false;
@@ -289,19 +288,6 @@ struct BoBoHostSession {
                 ((needZeroCopy && !encoder.IsD3D11ZeroCopy() && encoderAllowZeroCopy.load(std::memory_order_acquire)) ||
                  (!needZeroCopy && encoder.IsD3D11ZeroCopy()));
             bool codecMismatch = encOpen && (wantHevc != lastAttemptedHevc);
-            int32_t desiredBps = (work.bitrateKbps >= 500 && work.bitrateKbps <= kMaxHostBitrateKbps) ? work.bitrateKbps : encBps;
-            if (encOpen && !work.warmupOnly && desiredBps > 0 && openedEncBps > 0 &&
-                (desiredBps <= (openedEncBps * 55) / 100 ||
-                 (desiredBps >= (openedEncBps * 135) / 100 && (desiredBps - openedEncBps) >= 3000))) {
-                auto nowCheck = std::chrono::steady_clock::now();
-                if (nowCheck - lastOvershootReopen >= std::chrono::milliseconds(1200)) {
-                    forceReopen = true;
-                    lastOvershootReopen = nowCheck;
-                    rateWinBytes = 0;
-                    rateWinFrames = 0;
-                    rateWinStart = nowCheck;
-                }
-            }
             if (!encOpen || encW != work.width || encH != work.height || encFps != reqEncFps ||
                 work.monitorIndex != encMon || zeroCopyMismatch || codecMismatch || forceReopen ||
                 encoderResetRequested.exchange(false)) {
@@ -321,7 +307,6 @@ struct BoBoHostSession {
                     encFps = reqEncFps;
                     encMon = work.monitorIndex;
                     encBps = clampedReqBps;
-                    openedEncBps = clampedReqBps;
                     consecutiveEncodeFailures = 0;
                     rateWinStart = std::chrono::steady_clock::now();
                     rateWinBytes = 0;
@@ -346,8 +331,9 @@ struct BoBoHostSession {
                 }
             } else {
                 int32_t baseBps = (work.bitrateKbps >= 500 && work.bitrateKbps <= kMaxHostBitrateKbps) ? work.bitrateKbps : encBps;
-                if (baseBps != encBps) {
-                    encoder.UpdateBitrateLive(static_cast<uint32_t>(baseBps));
+                bool isExplicitReconfig = (pendingConfirmSeq != 0) || (work.reconfigSeq > 0);
+                if (baseBps != encBps || isExplicitReconfig) {
+                    encoder.UpdateBitrateLive(static_cast<uint32_t>(baseBps), isExplicitReconfig);
                     actualEncoderBitrateKbps.store(static_cast<int32_t>(encoder.BitrateKbps()), std::memory_order_release);
                     encBps = baseBps;
                     rateWinStart = std::chrono::steady_clock::now();
@@ -401,12 +387,12 @@ struct BoBoHostSession {
                     rateWinBytes += h264Buf.size();
                     ++rateWinFrames;
                     int64_t elapsedWinMs = std::chrono::duration_cast<std::chrono::milliseconds>(nowClock - rateWinStart).count();
-                    if (elapsedWinMs >= 1200) {
-                        if (encBps > 0 && rateWinFrames >= 18) {
+                    if (elapsedWinMs >= 2500) {
+                        if (encBps > 0 && rateWinFrames >= 45) {
                             int64_t measuredKbps = static_cast<int64_t>((rateWinBytes * 8ULL) / static_cast<uint64_t>(elapsedWinMs));
-                            int64_t ceilingKbps = std::max<int64_t>((static_cast<int64_t>(encBps) * 185LL) / 100LL,
-                                static_cast<int64_t>(encBps) + 2500LL);
-                            if (measuredKbps > ceilingKbps && (nowClock - lastOvershootReopen >= std::chrono::milliseconds(3500))) {
+                            int64_t ceilingKbps = std::max<int64_t>((static_cast<int64_t>(encBps) * 260LL) / 100LL,
+                                static_cast<int64_t>(encBps) + 8000LL);
+                            if (measuredKbps > ceilingKbps && (nowClock - lastOvershootReopen >= std::chrono::milliseconds(8000))) {
                                 encoderResetRequested.store(true, std::memory_order_release);
                                 lastOvershootReopen = nowClock;
                             }
@@ -3454,6 +3440,77 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
                   " bps=" + std::to_string(bps1) + "/" + std::to_string(bps2) + "/" + std::to_string(bps3));
     }
 
+    // 18. v7.6.22 Live CBR bitrate throttle preserves tier MinQP hint without reopening MFT + tier-adaptive CAS sharpness (0/32/58)
+    {
+        MfH264Encoder cbrEnc;
+        std::string cErr;
+        bool openOk = cbrEnc.Open(640, 360, 60, 45000, cErr, nullptr, false, true);
+        uint32_t tierInit = openOk ? cbrEnc.TierBitrateKbps() : 0u;
+        bool step16Ok = openOk && cbrEnc.UpdateBitrateLive(16000);
+        uint32_t tierAfter16 = openOk ? cbrEnc.TierBitrateKbps() : 0u;
+        bool step6Ok = openOk && cbrEnc.UpdateBitrateLive(6000);
+        uint32_t tierAfter6 = openOk ? cbrEnc.TierBitrateKbps() : 0u;
+        bool step52Ok = openOk && cbrEnc.UpdateBitrateLive(52000, true);
+        uint32_t tierAfter52 = openOk ? cbrEnc.TierBitrateKbps() : 0u;
+
+        std::vector<uint8_t> liveChunk;
+        if (openOk) {
+            std::vector<uint8_t> synNv12 = nv12;
+            if (synNv12.empty()) {
+                synNv12.assign(640u * 360u * 3u / 2u, 128u);
+                std::memset(synNv12.data(), 48, 640u * 360u);
+            }
+            for (int f = 0; f < 6 && liveChunk.empty(); ++f) {
+                bool isK = false;
+                std::vector<uint8_t> pkt;
+                if (cbrEnc.EncodeNv12(synNv12.data(), synNv12.size(), static_cast<int64_t>(f) * 166666LL, f == 0, pkt, isK, cErr) && !pkt.empty()) {
+                    liveChunk = std::move(pkt);
+                }
+            }
+        }
+        bool noFillerLive = !liveChunk.empty() && !HasFillerNal(liveChunk.data(), liveChunk.size(), openOk && cbrEnc.IsHevc());
+        cbrEnc.Close();
+
+        bool casToggleOk = true;
+        int sharpRead = -1;
+        if (d3dOk) {
+            std::vector<uint8_t> synNv12 = nv12;
+            if (synNv12.empty()) {
+                synNv12.assign(640u * 360u * 3u / 2u, 128u);
+                std::memset(synNv12.data(), 48, 640u * 360u);
+            }
+            WNDCLASSEXW cWc = {};
+            cWc.cbSize = sizeof(cWc);
+            cWc.lpfnWndProc = DefWindowProcW;
+            cWc.hInstance = GetModuleHandleW(nullptr);
+            cWc.lpszClassName = L"BoBoSelfTestCasTierHost";
+            RegisterClassExW(&cWc);
+            HWND cHwnd = CreateWindowExW(0, L"BoBoSelfTestCasTierHost", L"", WS_POPUP,
+                                         0, 0, 640, 360, nullptr, nullptr, cWc.hInstance, nullptr);
+            if (cHwnd) {
+                std::string casErr;
+                D3D11Renderer casRen;
+                bool rReady = casRen.InitializeDevice(true, casErr) && casRen.AttachToHwnd(cHwnd, 640, 360, casErr);
+                casRen.SetSharpnessPercent(0);
+                bool p0 = rReady && casRen.PresentNv12CpuBuffer(synNv12.data(), 640, 360, 640, casErr);
+                casRen.SetSharpnessPercent(32);
+                bool p32 = rReady && casRen.PresentNv12CpuBuffer(synNv12.data(), 640, 360, 640, casErr);
+                casRen.SetSharpnessPercent(58);
+                bool p58 = rReady && casRen.PresentNv12CpuBuffer(synNv12.data(), 640, 360, 640, casErr);
+                sharpRead = casRen.SharpnessPercent();
+                casToggleOk = p0 && p32 && p58 && (sharpRead == 58);
+                DestroyWindow(cHwnd);
+            }
+            UnregisterClassW(L"BoBoSelfTestCasTierHost", cWc.hInstance);
+        }
+
+        check("v7.6.22 Zero-reopen CBR live throttle (45M->16M->6M->52M) & tier CAS sharpness (0/32/58)",
+              openOk && tierInit == 45000u && step16Ok && tierAfter16 == 45000u && step6Ok && tierAfter6 == 45000u &&
+                  step52Ok && tierAfter52 == 52000u && noFillerLive && casToggleOk,
+              "tier=" + std::to_string(tierInit) + "/" + std::to_string(tierAfter16) + "/" + std::to_string(tierAfter52) +
+                  " bytes=" + std::to_string(liveChunk.size()) + " sharp=" + std::to_string(sharpRead));
+    }
+
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";
 
     std::string finalReport = log.str();
@@ -3645,8 +3702,7 @@ BOBO_API int32_t __stdcall BoBoHost_ReconfigureEx(
         newBps = session->bitrateKbps;
         if (session->monitorIndex != prevMon || session->targetWidth != prevW ||
             session->targetHeight != prevH || session->fps != prevFps ||
-            session->preferHevcVideo != prevHevc ||
-            session->bitrateKbps != prevBps) {
+            session->preferHevcVideo != prevHevc) {
             needReopenEncoder = true;
         }
     }
@@ -4493,7 +4549,10 @@ BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplayEx(
             if (targetFps >= 90) {
                 int hz = static_cast<int>(mode.dmDisplayFrequency);
                 if (hz >= targetFps) {
-                    refreshRank = hz - targetFps;
+                    // When switching refresh rate at native resolution, prefer the highest supported native refresh (<=240Hz)
+                    // so subsequent 90<->120<->144 transitions software-pace with 0ms black screen instead of mode-switching again.
+                    int cappedHz = (hz > 240) ? 240 : hz;
+                    refreshRank = (distance == 0) ? (240 - cappedHz) : (hz - targetFps);
                 } else {
                     // Prefer highest available refresh below targetFps
                     refreshRank = 10000 + (targetFps - hz);
@@ -4989,6 +5048,12 @@ BOBO_API void __stdcall BoBoClient_SetScaleMode(void* handle, int32_t scaleMode)
     if (!st) return;
     st->renderer.SetScaleMode(scaleMode);
     if (st->viewportHwnd) PostMessageW(st->viewportHwnd, kMsgRefreshCursor, 0, 0);
+}
+
+BOBO_API void __stdcall BoBoClient_SetSharpness(void* handle, int32_t sharpnessPercent) {
+    auto* st = static_cast<BoBoClientSession*>(handle);
+    if (!st) return;
+    st->renderer.SetSharpnessPercent(sharpnessPercent);
 }
 
 BOBO_API void __stdcall BoBoClient_SetViewOnly(void* handle, int32_t viewOnly) {

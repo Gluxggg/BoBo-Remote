@@ -654,6 +654,7 @@ namespace DualRemote
             RunV7619DoubleClickAndUltraSharpHighHzSelfTests();
             RunV7620Win10DragAndUltraOriginalClaritySelfTests();
             RunV7621ClarityTierAndRefreshClosureSelfTests();
+            RunV7622CongestionSmoothnessAndClaritySelfTests();
             RunDualUiDesignModeSelfTests();
 
             Log("");
@@ -1695,7 +1696,8 @@ namespace DualRemote
             Check("本地网段识别：私网与回环地址可用局域网档位，Tailscale 使用跨网档位",
                 BoBoProtocol.IsPrivateLanIp("192.168.1.20") && BoBoProtocol.IsPrivateLanIp("10.0.0.1") &&
                 BoBoProtocol.IsPrivateLanIp("::ffff:172.16.0.1") && BoBoProtocol.IsPrivateLanIp("127.0.0.1") &&
-                !BoBoProtocol.IsPrivateLanIp("100.64.0.12") && !BoBoProtocol.IsPrivateLanIp("203.0.113.1"), "");
+                !BoBoProtocol.IsPrivateLanIp("100.64.0.12") && !BoBoProtocol.IsPrivateLanIp("fd7a:115c:a1e0::1") &&
+                !BoBoProtocol.IsPrivateLanIp("203.0.113.1"), "");
 
             var testedRoute = new BoBoConnectionRoute(System.Net.IPAddress.Parse("100.64.0.12"), null, 34);
             bool unknownRoute = testedRoute.Kind == BoBoRouteKind.TailnetUnknown;
@@ -4238,9 +4240,10 @@ namespace DualRemote
             sdHdOn4k.GetStreamSize(long.MaxValue, out fsHdW, out fsHdH);
             bool sessionTierOk = fsUltraW == 2880 && fsUltraH == 1616 && fsHdW == 1920 && fsHdH == 1080;
 
-            // 4. IPv6 ULA / link-local LAN detection + mild-Hold ABR keeps 180Hz and raises bitrate above 6Mbps
+            // 4. IPv6 ULA / link-local LAN detection (excluding Tailscale fd7a:115c:a1e0::/48) + mild-Hold ABR keeps 180Hz and raises bitrate above 6Mbps
             bool ipv6LanOk = BoBoProtocol.IsPrivateLanIp("::1") && BoBoProtocol.IsPrivateLanIp("fe80::1") &&
-                BoBoProtocol.IsPrivateLanIp("fd12:3456:789a::1") && !BoBoProtocol.IsPrivateLanIp("240e:3b0::1");
+                BoBoProtocol.IsPrivateLanIp("fd12:3456:789a::1") && !BoBoProtocol.IsPrivateLanIp("fd7a:115c:a1e0::b937:7438") &&
+                !BoBoProtocol.IsPrivateLanIp("240e:3b0::1");
             var abrMild = new BoBoAdaptiveBitrateController(true, 38000, 144, 18.0, false);
             long mhT0 = Stopwatch.GetTimestamp();
             int mhBps, mhFps;
@@ -4256,6 +4259,109 @@ namespace DualRemote
                 "pipe=" + pipeSyncOk + "(" + hzMs + "/" + scaleMs + "/" + restoreMs + "ms) bypass=" + bypassMatrixOk +
                 " ladder=" + ladderSizesOk + " sess=" + fsUltraW + "x" + fsUltraH + "/" + fsHdW + "x" + fsHdH +
                 " v6=" + ipv6LanOk + " abr=" + abrMild.CurrentBitrateKbps + "@" + abrMild.CurrentFps);
+        }
+
+        private static void RunV7622CongestionSmoothnessAndClaritySelfTests()
+        {
+            Log("");
+            Log("—— v7.6.22 Tailscale/公网 IPv6 防膨胀 + 20 Mbps 瓶颈链路离散队列仿真（Auto/超清/原画@144Hz）与 15B 接收吞吐闭环自检 ——");
+
+            // 1. 15-byte UDP Feedback packet seal/open round-trip preserving measuredRecvKbps
+            byte[] key32 = BoBoUdpCrypto.GenerateRandomKey32();
+            uint sid = 0x76220001u;
+            bool fbRoundTripOk = false;
+            using (var tx = new BoBoUdpCrypto(sid, key32, false, BoBoUdpCipherMode.Aes128Gcm))
+            using (var rx = new BoBoUdpCrypto(sid, key32, true, BoBoUdpCipherMode.Aes128Gcm))
+            {
+                byte[] fb = new byte[15];
+                BoBoUdpCrypto.WriteUInt16LE(fb, 0, 25);
+                BoBoUdpCrypto.WriteUInt16LE(fb, 2, 185);
+                BoBoUdpCrypto.WriteUInt16LE(fb, 4, 24);
+                BoBoUdpCrypto.WriteUInt32LE(fb, 6, 42u);
+                fb[10] = 0;
+                BoBoUdpCrypto.WriteUInt32LE(fb, 11, 18450u);
+                byte[] pkt = tx.Seal(BoBoUdpPacketType.Feedback, fb, 0, fb.Length);
+                BoBoUdpPacketType pt;
+                uint seq;
+                byte[] plain;
+                if (pkt != null && rx.TryOpen(pkt, pkt.Length, out pt, out seq, out plain) &&
+                    pt == BoBoUdpPacketType.Feedback && plain != null && plain.Length == 15)
+                {
+                    uint decodedRecv = BoBoUdpCrypto.ReadUInt32LE(plain, 11);
+                    fbRoundTripOk = (decodedRecv == 18450u);
+                }
+            }
+
+            // 2. Discrete-time 20,000 kbps bottleneck + 14ms base RTT shallow-queue simulator across Auto(32M), UltraHd(45M), Original(90M) @ 144Hz
+            Func<bool, int, string, Tuple<bool, string>> simulate20MbpsPipe = delegate(bool autoMode, int targetKbps, string label)
+            {
+                const int linkCapKbps = 20000;
+                const double baseRttMs = 14.0;
+                const double dtMs = 200.0;
+                var abr = new BoBoAdaptiveBitrateController(autoMode, targetKbps, 144, baseRttMs, false);
+                long t0 = Stopwatch.GetTimestamp();
+                double queueBits = 0.0;
+                double steadyMaxRtt = baseRttMs;
+                double peakRtt = baseRttMs;
+                int minSteadyBps = int.MaxValue;
+                int maxSteadyBps = 0;
+                bool kept144Hz = true;
+                double lastLossPct = 0.0;
+
+                for (int step = 0; step < 90; step++)
+                {
+                    double elapsedMs = step * dtMs;
+                    int curBps = abr.CurrentBitrateKbps;
+                    int wireBudget;
+                    if (!abr.AutoEnabled && !abr.IsCongestionThrottled && !abr.IsBandwidthLimited && abr.CurrentSignal == BoBoCongestionSignal.Normal)
+                    {
+                        wireBudget = BoBoUdpFec.ComputeWireBudgetForEncoderTarget(curBps, lastLossPct, true, steadyMaxRtt, 2.0, 0, BoBoUdpCrypto.GcmOverheadBytes);
+                    }
+                    else
+                    {
+                        wireBudget = curBps;
+                    }
+                    // Apply HostUdpSession non-LAN warmup cap (0-400ms <= 12M, 400-800ms <= 18M, 800-1200ms <= 24M)
+                    if (elapsedMs < 400.0) wireBudget = Math.Min(wireBudget, 12000);
+                    else if (elapsedMs < 800.0) wireBudget = Math.Min(wireBudget, 18000);
+                    else if (elapsedMs < 1200.0) wireBudget = Math.Min(wireBudget, 24000);
+
+                    double excessBits = (wireBudget - linkCapKbps) * dtMs;
+                    queueBits = Math.Max(0.0, Math.Min(linkCapKbps * 420.0, queueBits + excessBits));
+                    double curRtt = baseRttMs + (queueBits / linkCapKbps);
+                    double lossPct = (queueBits >= linkCapKbps * 360.0) ? 4.0 : 0.0;
+                    lastLossPct = lossPct;
+                    int recvKbps = (queueBits > 0.0 || wireBudget >= linkCapKbps) ? linkCapKbps : wireBudget;
+
+                    if (curRtt > peakRtt) peakRtt = curRtt;
+                    if (step >= 6)
+                    {
+                        if (curRtt > steadyMaxRtt) steadyMaxRtt = curRtt;
+                        if (curBps < minSteadyBps) minSteadyBps = curBps;
+                        if (curBps > maxSteadyBps) maxSteadyBps = curBps;
+                    }
+
+                    long stepTicks = t0 + (long)((elapsedMs / 1000.0) * Stopwatch.Frequency);
+                    int nBps, nFps;
+                    abr.OnTelemetry(curRtt, lossPct, 2.0, recvKbps, stepTicks, out nBps, out nFps);
+                    if (abr.CurrentFps != 144) kept144Hz = false;
+                }
+
+                int endBps = abr.CurrentBitrateKbps;
+                bool ok = kept144Hz && steadyMaxRtt < 38.0 && peakRtt < 120.0 && endBps >= 14500 && endBps <= 19800;
+                string info = label + "=" + endBps + "kbps@" + abr.CurrentFps +
+                    "(steadyRtt<=" + Math.Round(steadyMaxRtt, 1) + "ms,peak=" + Math.Round(peakRtt, 1) +
+                    "ms,range=" + minSteadyBps + "-" + maxSteadyBps + ")";
+                return Tuple.Create(ok, info);
+            };
+
+            Tuple<bool, string> simAuto = simulate20MbpsPipe(true, 32000, "Auto32M");
+            Tuple<bool, string> simUltra = simulate20MbpsPipe(false, 45000, "Ultra45M");
+            Tuple<bool, string> simOrig = simulate20MbpsPipe(false, 90000, "Orig90M");
+
+            Check("V7.6.22 20Mbps 瓶颈链路仿真(Auto/超清/原画@144Hz 稳态RTT<38ms+零马赛克崩盘)与15B吞吐反馈",
+                fbRoundTripOk && simAuto.Item1 && simUltra.Item1 && simOrig.Item1,
+                "fb=" + fbRoundTripOk + " " + simAuto.Item2 + " " + simUltra.Item2 + " " + simOrig.Item2);
         }
 
         private static void RunDualUiDesignModeSelfTests()

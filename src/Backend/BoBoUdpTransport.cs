@@ -848,9 +848,9 @@ namespace DualRemote
             int safeWire = Math.Max(600, Math.Min(MaxWireBudgetKbps, totalWireBudgetKbps));
             encoderBitrateKbps = Math.Max(450, Math.Min(MaxEncoderBitrateKbps, Math.Min(safeWire, (int)Math.Floor(safeWire / totalExpansion))));
             pacerWireKbps = safeWire;
-            if (signal == BoBoCongestionSignal.Overuse) pacerDrainMargin = 1.08;
-            else if (signal == BoBoCongestionSignal.Hold) pacerDrainMargin = 1.15;
-            else pacerDrainMargin = 1.24;
+            if (signal == BoBoCongestionSignal.Overuse) pacerDrainMargin = 1.04;
+            else if (signal == BoBoCongestionSignal.Hold) pacerDrainMargin = 1.08;
+            else pacerDrainMargin = 1.12;
         }
 
         /// <summary>
@@ -1980,6 +1980,10 @@ namespace DualRemote
         private long lastIncreaseTicks;
         private long lowBitrateSinceTicks;
         private int consecutiveManualBackpressures;
+        private double smoothedRecvKbps;
+        private int bottleneckCeilingKbps;
+        private long bottleneckHoldUntilTicks;
+        private long manualFloorStuckSinceTicks;
 
         internal static int ComputeTcpQueueLimit(int fps)
         {
@@ -2036,6 +2040,7 @@ namespace DualRemote
         internal int CurrentFps { get { lock (gate) { return currentFps; } } }
         internal bool AutoEnabled { get { lock (gate) { return enabled; } } }
         internal bool IsCongestionThrottled { get { lock (gate) { return !enabled && currentBitrateKbps < targetBitrateKbps; } } }
+        internal bool IsBandwidthLimited { get { lock (gate) { return bottleneckCeilingKbps > 0 || (!enabled && currentBitrateKbps < targetBitrateKbps) || (enabled && currentBitrateKbps < targetBitrateKbps); } } }
         internal double LatestJitterMs { get { lock (gate) { return Math.Max(rttJitterMs, clientJitterMs); } } }
         internal double CurrentBaselineRttMs { get { lock (gate) { return minRttMs; } } }
         internal BoBoCongestionSignal CurrentSignal { get { lock (gate) { return congestionSignal; } } }
@@ -2046,9 +2051,9 @@ namespace DualRemote
             {
                 lock (gate)
                 {
-                    if (congestionSignal == BoBoCongestionSignal.Overuse) return 1.12;
-                    if (congestionSignal == BoBoCongestionSignal.Hold) return 1.22;
-                    return 1.35;
+                    if (congestionSignal == BoBoCongestionSignal.Overuse) return 1.04;
+                    if (congestionSignal == BoBoCongestionSignal.Hold) return 1.08;
+                    return 1.12;
                 }
             }
         }
@@ -2063,13 +2068,20 @@ namespace DualRemote
                 targetFps = ClampFps(newTargetFps);
                 lowBitrateSinceTicks = 0;
                 consecutiveManualBackpressures = 0;
+                manualFloorStuckSinceTicks = 0;
                 if (!enabled)
                 {
-                    currentBitrateKbps = targetBitrateKbps;
+                    currentBitrateKbps = (smoothedRecvKbps >= 600.0 && bottleneckCeilingKbps > 0)
+                        ? Math.Min(targetBitrateKbps, bottleneckCeilingKbps)
+                        : targetBitrateKbps;
                     currentFps = targetFps;
                     return;
                 }
                 int maxBitrate = isLanLink ? targetBitrateKbps : Math.Min(targetBitrateKbps, enablingAuto ? 18000 : 45000);
+                if (!isLanLink && bottleneckCeilingKbps > 0)
+                {
+                    maxBitrate = Math.Min(maxBitrate, bottleneckCeilingKbps);
+                }
                 bool linkHealthyForHighFps = congestionSignal != BoBoCongestionSignal.Overuse
                     && (smoothedRttMs <= 0.0 || smoothedRttMs <= 85.0)
                     && smoothedLossPct < 2.0;
@@ -2081,8 +2093,10 @@ namespace DualRemote
                     && smoothedLossPct < 1.5;
                 if (linkHealthyForAuto)
                 {
-                    bool fastLink = isLanLink || (smoothedRttMs > 0.1 && smoothedRttMs <= 22.0);
-                    int healthyFloor = fastLink ? maxBitrate : Math.Min(maxBitrate, Math.Min(targetBitrateKbps, 14000));
+                    int wanFloorCap = (bottleneckCeilingKbps > 0)
+                        ? Math.Min(maxBitrate, bottleneckCeilingKbps)
+                        : Math.Min(maxBitrate, Math.Min(targetBitrateKbps, 14000));
+                    int healthyFloor = isLanLink ? maxBitrate : wanFloorCap;
                     currentBitrateKbps = Math.Min(maxBitrate, Math.Max(currentBitrateKbps, healthyFloor));
                 }
                 else
@@ -2119,6 +2133,10 @@ namespace DualRemote
                 overuseStartTicks = 0;
                 lowBitrateSinceTicks = 0;
                 consecutiveManualBackpressures = 0;
+                smoothedRecvKbps = 0.0;
+                bottleneckCeilingKbps = 0;
+                bottleneckHoldUntilTicks = 0;
+                manualFloorStuckSinceTicks = 0;
                 lastDecreaseTicks = 0;
                 lastIncreaseTicks = Stopwatch.GetTimestamp();
                 congestionSignal = BoBoCongestionSignal.Normal;
@@ -2127,7 +2145,7 @@ namespace DualRemote
                 currentFps = maxFps;
                 if (enabled)
                 {
-                    int directStart = Math.Min(targetBitrateKbps, promotedLanDirect ? 28000 : 12000);
+                    int directStart = Math.Min(targetBitrateKbps, promotedLanDirect ? 28000 : 8000);
                     currentBitrateKbps = Math.Max(currentBitrateKbps, directStart);
                 }
                 else
@@ -2175,7 +2193,7 @@ namespace DualRemote
                     lastDecreaseTicks = now;
                     lastIncreaseTicks = now;
                     consecutiveManualBackpressures = 0;
-                    if ((enabled || severeCollapse) && currentBitrateKbps <= 2200 && currentFps > 30)
+                    if ((enabled || severeCollapse) && currentBitrateKbps <= 1800 && currentFps > 30)
                     {
                         currentFps = 30;
                     }
@@ -2205,6 +2223,11 @@ namespace DualRemote
         }
 
         internal bool OnTelemetry(double rttMs, double lossPct, double reportedJitterMs, long nowTicks, out int newBitrateKbps, out int newFps)
+        {
+            return OnTelemetry(rttMs, lossPct, reportedJitterMs, 0, nowTicks, out newBitrateKbps, out newFps);
+        }
+
+        internal bool OnTelemetry(double rttMs, double lossPct, double reportedJitterMs, int measuredRecvKbps, long nowTicks, out int newBitrateKbps, out int newFps)
         {
             lock (gate)
             {
@@ -2277,31 +2300,42 @@ namespace DualRemote
                 {
                     smoothedLossPct = smoothedLossPct * 0.5 + lossPct * 0.5;
                 }
+                if (measuredRecvKbps >= 500 && measuredRecvKbps <= MaxSupportedBitrateKbps)
+                {
+                    smoothedRecvKbps = (smoothedRecvKbps <= 1.0)
+                        ? measuredRecvKbps
+                        : (smoothedRecvKbps * 0.45 + measuredRecvKbps * 0.55);
+                }
 
+                double instantQueueDelayMs = (minRttMs > 0.1 && rttMs > minRttMs) ? (rttMs - minRttMs) : 0.0;
                 double queueDelayMs = (minRttMs > 0 && smoothedRttMs > minRttMs) ? (smoothedRttMs - minRttMs) : 0.0;
                 double effectiveJitterMs = Math.Max(rttJitterMs, clientJitterMs);
                 bool trendOveruse = consecutiveOveruseTicks >= 2 &&
-                    (overuseStartTicks == 0 || ElapsedMs(overuseStartTicks, now) >= 180.0 || delayTrendMs >= overuseThresholdMs * 1.35);
+                    (overuseStartTicks == 0 || ElapsedMs(overuseStartTicks, now) >= 160.0 || delayTrendMs >= overuseThresholdMs * 1.25);
 
-                if (!enabled && lossPct < 1.5 && queueDelayMs < 40.0)
+                if (!enabled && lossPct < 1.5 && queueDelayMs < 24.0)
                 {
                     consecutiveManualBackpressures = 0;
+                    manualFloorStuckSinceTicks = 0;
                 }
 
                 bool severeCollapse = (rttMs >= 420.0 || queueDelayMs >= 300.0 || lossPct >= 14.0 || smoothedLossPct >= 12.0);
-                if (severeCollapse || lossPct >= 4.0 || queueDelayMs >= (enabled ? 110.0 : 180.0))
+                double effectiveWireKbps = (!enabled && bottleneckCeilingKbps == 0 && congestionSignal == BoBoCongestionSignal.Normal)
+                    ? (currentBitrateKbps * 1.18)
+                    : currentBitrateKbps;
+                double wireOverRecvRatio = (bottleneckCeilingKbps > 0 || queueDelayMs >= 14.0) ? 0.99 : 1.03;
+                bool receiverBacklogged = smoothedRecvKbps >= 600.0 &&
+                    (queueDelayMs >= 14.0 || (!isLanLink && instantQueueDelayMs >= 12.0) || trendOveruse || lossPct >= 1.5) &&
+                    effectiveWireKbps > (smoothedRecvKbps * wireOverRecvRatio);
+                bool earlyQueueOveruse = (lossPct >= 1.5 || queueDelayMs >= 42.0 || (trendOveruse && queueDelayMs >= 18.0));
+
+                if (severeCollapse || receiverBacklogged || lossPct >= 4.0 || queueDelayMs >= (enabled ? 95.0 : 120.0) || earlyQueueOveruse)
                 {
                     congestionSignal = BoBoCongestionSignal.Overuse;
                 }
-                else if (enabled
-                    ? (lossPct >= 1.5 || queueDelayMs >= 55.0 || trendOveruse)
-                    : (lossPct >= 6.0 || queueDelayMs >= 140.0))
-                {
-                    congestionSignal = BoBoCongestionSignal.Overuse;
-                }
-                else if (delayTrendMs > overuseThresholdMs * 0.5 ||
-                         effectiveJitterMs >= (enabled ? 26.0 : 40.0) ||
-                         queueDelayMs >= (enabled ? 26.0 : 50.0))
+                else if (delayTrendMs > overuseThresholdMs * 0.45 ||
+                         effectiveJitterMs >= (enabled ? 24.0 : 32.0) ||
+                         queueDelayMs >= (enabled ? 18.0 : 24.0))
                 {
                     congestionSignal = BoBoCongestionSignal.Hold;
                 }
@@ -2315,14 +2349,28 @@ namespace DualRemote
                 {
                     if (lastDecreaseTicks == 0 || ElapsedMs(lastDecreaseTicks, now) >= 400.0)
                     {
-                        int emergencyFloor = enabled ? 600 : 1200;
+                        int emergencyFloor = enabled ? 600 : 1500;
                         int next = Math.Max(emergencyFloor, ClampBitrate((int)(currentBitrateKbps * 0.55)));
+                        if (measuredRecvKbps >= 600 && smoothedRecvKbps >= 1500.0)
+                        {
+                            next = Math.Max(emergencyFloor, Math.Min(next, ClampBitrate((int)Math.Round(smoothedRecvKbps * 0.85))));
+                        }
                         if (next < currentBitrateKbps)
                         {
                             currentBitrateKbps = next;
                             changed = true;
                         }
-                        if (currentBitrateKbps <= 2200 && currentFps > 30)
+                        if (smoothedRecvKbps >= 600.0)
+                        {
+                            bottleneckCeilingKbps = ClampBitrate(Math.Max(1800, currentBitrateKbps));
+                            bottleneckHoldUntilTicks = now + (long)(Stopwatch.Frequency * 3.5);
+                        }
+                        else
+                        {
+                            bottleneckCeilingKbps = 0;
+                            bottleneckHoldUntilTicks = 0;
+                        }
+                        if (currentBitrateKbps <= 1800 && currentFps > 30)
                         {
                             currentFps = 30;
                             changed = true;
@@ -2331,27 +2379,19 @@ namespace DualRemote
                         lastIncreaseTicks = now;
                     }
                 }
-                else if (enabled ? (lossPct >= 4.0 || queueDelayMs >= 110.0) : (lossPct >= 6.0 || queueDelayMs >= 180.0))
+                else if (receiverBacklogged)
                 {
-                    if (lastDecreaseTicks == 0 || ElapsedMs(lastDecreaseTicks, now) >= (enabled ? 750.0 : 1200.0))
+                    double capBase = (smoothedRecvKbps >= 3500.0 || queueDelayMs >= 28.0)
+                        ? smoothedRecvKbps
+                        : Math.Max(smoothedRecvKbps, currentBitrateKbps * 0.55);
+                    int safeTarget = ClampBitrate(Math.Max(1500, (int)Math.Round(capBase * 0.88)));
+                    bottleneckCeilingKbps = ClampBitrate(Math.Max(1800, (int)Math.Round(capBase * 0.94)));
+                    bottleneckHoldUntilTicks = now + (long)(Stopwatch.Frequency * 3.5);
+                    if (lastDecreaseTicks == 0 || ElapsedMs(lastDecreaseTicks, now) >= 200.0)
                     {
-                        int floorBps = enabled ? 600 : ManualFloorKbps();
-                        int next = Math.Max(floorBps, ClampBitrate((int)(currentBitrateKbps * (enabled ? 0.65 : 0.80))));
-                        if (next < currentBitrateKbps)
-                        {
-                            currentBitrateKbps = next;
-                            changed = true;
-                        }
-                        lastDecreaseTicks = now;
-                        lastIncreaseTicks = now;
-                    }
-                }
-                else if (congestionSignal == BoBoCongestionSignal.Overuse)
-                {
-                    if (lastDecreaseTicks == 0 || ElapsedMs(lastDecreaseTicks, now) >= (enabled ? 950.0 : 1400.0))
-                    {
-                        int floorBps = enabled ? 600 : ManualFloorKbps();
-                        int next = Math.Max(floorBps, ClampBitrate((int)(currentBitrateKbps * (enabled ? 0.84 : 0.90))));
+                        int next = (smoothedRecvKbps >= 3000.0 && safeTarget < currentBitrateKbps)
+                            ? safeTarget
+                            : Math.Max(safeTarget, ClampBitrate((int)(currentBitrateKbps * 0.65)));
                         if (next < currentBitrateKbps)
                         {
                             currentBitrateKbps = next;
@@ -2363,24 +2403,106 @@ namespace DualRemote
                         overuseStartTicks = 0;
                     }
                 }
+                else if (enabled ? (lossPct >= 4.0 || queueDelayMs >= 95.0) : (lossPct >= 4.0 || queueDelayMs >= 110.0))
+                {
+                    if (lastDecreaseTicks == 0 || ElapsedMs(lastDecreaseTicks, now) >= (enabled ? 650.0 : 950.0))
+                    {
+                        int floorBps = enabled ? 600 : ManualFloorKbps();
+                        if (!enabled && currentBitrateKbps <= floorBps + 200 && queueDelayMs >= 75.0)
+                        {
+                            if (manualFloorStuckSinceTicks == 0) manualFloorStuckSinceTicks = now;
+                            else if (ElapsedMs(manualFloorStuckSinceTicks, now) >= 4200.0) floorBps = 1500;
+                        }
+                        int next = Math.Max(floorBps, ClampBitrate((int)(currentBitrateKbps * (enabled ? 0.65 : 0.80))));
+                        if (next < currentBitrateKbps)
+                        {
+                            currentBitrateKbps = next;
+                            changed = true;
+                        }
+                        if (smoothedRecvKbps >= 600.0)
+                        {
+                            bottleneckCeilingKbps = ClampBitrate(Math.Max(1800, (int)Math.Round(currentBitrateKbps * 1.06)));
+                            bottleneckHoldUntilTicks = now + (long)(Stopwatch.Frequency * 3.0);
+                        }
+                        lastDecreaseTicks = now;
+                        lastIncreaseTicks = now;
+                    }
+                }
+                else if (congestionSignal == BoBoCongestionSignal.Overuse)
+                {
+                    if (lastDecreaseTicks == 0 || ElapsedMs(lastDecreaseTicks, now) >= (enabled ? 800.0 : 950.0))
+                    {
+                        int floorBps = enabled ? 600 : ManualFloorKbps();
+                        if (!enabled && currentBitrateKbps <= floorBps + 200 && queueDelayMs >= 38.0)
+                        {
+                            if (manualFloorStuckSinceTicks == 0) manualFloorStuckSinceTicks = now;
+                            else if (ElapsedMs(manualFloorStuckSinceTicks, now) >= 4200.0) floorBps = 1500;
+                        }
+                        int next = Math.Max(floorBps, ClampBitrate((int)(currentBitrateKbps * (enabled ? 0.84 : 0.86))));
+                        if (next < currentBitrateKbps)
+                        {
+                            currentBitrateKbps = next;
+                            changed = true;
+                        }
+                        if (smoothedRecvKbps >= 600.0)
+                        {
+                            bottleneckCeilingKbps = ClampBitrate(Math.Max(1800, (int)Math.Round(currentBitrateKbps * 1.06)));
+                            bottleneckHoldUntilTicks = now + (long)(Stopwatch.Frequency * 3.0);
+                        }
+                        lastDecreaseTicks = now;
+                        lastIncreaseTicks = now;
+                        consecutiveOveruseTicks = 0;
+                        overuseStartTicks = 0;
+                    }
+                }
                 else if ((enabled
                               ? (congestionSignal == BoBoCongestionSignal.Normal ||
-                                 (congestionSignal == BoBoCongestionSignal.Hold && smoothedLossPct < 0.3 && queueDelayMs < 18.0 && effectiveJitterMs < 20.0))
+                                 (congestionSignal == BoBoCongestionSignal.Hold && smoothedLossPct < 0.3 && queueDelayMs < 14.0 && effectiveJitterMs < 20.0))
                               : (congestionSignal != BoBoCongestionSignal.Overuse)) &&
-                         smoothedLossPct < (enabled ? 0.5 : 1.5) &&
-                         queueDelayMs < (enabled ? 30.0 : 60.0) &&
-                         effectiveJitterMs < (enabled ? 35.0 : 45.0))
+                         smoothedLossPct < (enabled ? 0.5 : 1.0) &&
+                         queueDelayMs < (enabled ? 22.0 : 20.0) &&
+                         effectiveJitterMs < (enabled ? 30.0 : 32.0))
                 {
-                    bool cleanFastLink = (smoothedRttMs > 0.1 && smoothedRttMs <= 18.0 && smoothedLossPct < 0.2 && queueDelayMs < 12.0);
-                    int maxBps = (enabled && !isLanLink && !cleanFastLink)
-                        ? Math.Min(targetBitrateKbps, 45000)
-                        : (enabled && cleanFastLink ? Math.Min(targetBitrateKbps, 65000) : targetBitrateKbps);
-                    double incInterval = enabled ? (cleanFastLink ? 750.0 : 1800.0) : 650.0;
+                    int probeCeiling = targetBitrateKbps;
+                    if (bottleneckCeilingKbps > 0 && bottleneckCeilingKbps < targetBitrateKbps)
+                    {
+                        if (now < bottleneckHoldUntilTicks || queueDelayMs >= 6.0 || instantQueueDelayMs >= 8.0)
+                        {
+                            probeCeiling = bottleneckCeilingKbps;
+                        }
+                        else if (smoothedLossPct < 0.3 && ElapsedMs(lastIncreaseTicks, now) >= 1100.0)
+                        {
+                            int ceilStep = Math.Max(500, Math.Min(1200, (int)(bottleneckCeilingKbps * 0.05)));
+                            bottleneckCeilingKbps = Math.Min(targetBitrateKbps, bottleneckCeilingKbps + ceilStep);
+                            if (bottleneckCeilingKbps >= targetBitrateKbps)
+                            {
+                                bottleneckCeilingKbps = 0;
+                                probeCeiling = targetBitrateKbps;
+                            }
+                            else
+                            {
+                                probeCeiling = bottleneckCeilingKbps;
+                            }
+                        }
+                        else
+                        {
+                            probeCeiling = bottleneckCeilingKbps;
+                        }
+                    }
+
+                    int maxBps = (enabled && !isLanLink) ? Math.Min(probeCeiling, 45000) : probeCeiling;
+                    double incInterval = (bottleneckCeilingKbps > 0) ? 1100.0 : (enabled ? (isLanLink ? 800.0 : 1200.0) : 650.0);
                     if (currentBitrateKbps < maxBps && ElapsedMs(lastIncreaseTicks, now) >= incInterval)
                     {
                         int step = enabled
-                            ? (cleanFastLink ? Math.Max(1500, (int)(currentBitrateKbps * 0.26)) : Math.Max(400, (int)(currentBitrateKbps * 0.14)))
-                            : Math.Max(2000, (int)(currentBitrateKbps * 0.30));
+                            ? (isLanLink
+                                ? Math.Max(1500, (int)(currentBitrateKbps * 0.24))
+                                : (currentBitrateKbps >= 14000
+                                    ? Math.Max(600, Math.Min(1300, (int)(currentBitrateKbps * 0.08)))
+                                    : Math.Max(600, (int)(currentBitrateKbps * 0.14))))
+                            : (!isLanLink && bottleneckCeilingKbps > 0
+                                ? Math.Max(500, Math.Min(1200, (int)(currentBitrateKbps * 0.06)))
+                                : Math.Max(2000, (int)(currentBitrateKbps * 0.28)));
                         int next = Math.Min(maxBps, currentBitrateKbps + step);
                         if (next != currentBitrateKbps)
                         {
@@ -2391,13 +2513,13 @@ namespace DualRemote
                     }
                 }
 
-                // Always prioritize high FPS ("保帧率、降码率"); only reduce FPS under sustained extreme bottleneck.
+                // Always prioritize high FPS ("保帧率、降码率"); only reduce FPS under sustained extreme bottleneck (<=1800 kbps).
                 if (enabled)
                 {
                     int maxFps = (isLanLink || targetFps > 90 || (currentBitrateKbps >= 14000 && smoothedRttMs > 0.0 && smoothedRttMs <= 85.0))
                         ? targetFps
                         : Math.Min(targetFps, 90);
-                    if (currentBitrateKbps <= 2000)
+                    if (currentBitrateKbps <= 1800)
                     {
                         if (lowBitrateSinceTicks == 0) lowBitrateSinceTicks = now;
                         else if (ElapsedMs(lowBitrateSinceTicks, now) >= 1800.0 && currentFps > 30)
@@ -2409,8 +2531,8 @@ namespace DualRemote
                     else
                     {
                         lowBitrateSinceTicks = 0;
-                        if (currentBitrateKbps >= 3600 && currentFps < maxFps && congestionSignal != BoBoCongestionSignal.Overuse &&
-                            smoothedLossPct < 0.5 && queueDelayMs < 30.0 && effectiveJitterMs < 35.0)
+                        if (currentBitrateKbps >= 3200 && currentFps < maxFps && congestionSignal != BoBoCongestionSignal.Overuse &&
+                            smoothedLossPct < 0.5 && queueDelayMs < 24.0 && effectiveJitterMs < 35.0)
                         {
                             currentFps = maxFps;
                             changed = true;
@@ -2419,7 +2541,7 @@ namespace DualRemote
                 }
                 else
                 {
-                    if (currentBitrateKbps <= 2000 && targetBitrateKbps > 2500)
+                    if (currentBitrateKbps <= 1800 && targetBitrateKbps > 2500)
                     {
                         if (lowBitrateSinceTicks == 0) lowBitrateSinceTicks = now;
                         else if (ElapsedMs(lowBitrateSinceTicks, now) >= 2500.0 && currentFps > Math.Min(targetFps, 45))
@@ -2431,7 +2553,7 @@ namespace DualRemote
                     else
                     {
                         lowBitrateSinceTicks = 0;
-                        if (currentBitrateKbps >= 2500 && !severeCollapse && currentFps != targetFps)
+                        if (currentBitrateKbps >= 2200 && !severeCollapse && currentFps != targetFps)
                         {
                             currentFps = targetFps;
                             changed = true;
@@ -2447,6 +2569,10 @@ namespace DualRemote
 
         private int ManualFloorKbps()
         {
+            if (bottleneckCeilingKbps > 0 || smoothedRecvKbps >= 600.0)
+            {
+                return Math.Min(targetBitrateKbps, 2000);
+            }
             return Math.Min(targetBitrateKbps, Math.Max(2500, (int)((long)targetBitrateKbps * 35L / 100L)));
         }
 

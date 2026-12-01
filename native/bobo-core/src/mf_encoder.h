@@ -44,7 +44,8 @@ public:
     void Close();
 
     // Zero-stall live bitrate adjustment via ICodecAPI (works natively on AMD AMF / NVENC / QSV / MS MFT).
-    bool UpdateBitrateLive(uint32_t bitrateKbps);
+    bool UpdateBitrateLive(uint32_t bitrateKbps, bool updateTierHint = false);
+    uint32_t TierBitrateKbps() const { return tierBitrateKbps_; }
 
     // Encodes one GPU D3D11 NV12 texture directly (zero CPU copy) when IsD3D11ZeroCopy() is true.
     bool EncodeD3D11Texture(ID3D11Texture2D* nv12Tex, int64_t sampleTimeHns,
@@ -96,12 +97,13 @@ private:
     bool isHardware_ = false;
     bool isD3D11ZeroCopy_ = false;
     bool d3dUploadMode_ = false;
-    bool useVbr_ = true;
+    bool useVbr_ = false;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
     uint32_t fps_ = 60;
     uint32_t targetFps_ = 60;
     uint32_t bitrateKbps_ = 10000;
+    uint32_t tierBitrateKbps_ = 10000;
     int64_t frameDurationHns_ = 166666;
     int64_t lastInputPtsHns_ = -1;
     std::string encoderName_;

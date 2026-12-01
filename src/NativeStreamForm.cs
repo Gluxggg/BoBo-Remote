@@ -162,6 +162,9 @@ namespace DualRemote
         private int lastEncoderBitrateKbps;
         private int lastMeasuredSendKbps;
         private int lastMeasuredRecvKbps;
+        private int lastAppliedSharpnessPct = -1;
+        private int runawayRttStrikes;
+        private long lastRunawayGuardTicks;
         private bool hasSavedWindowedBounds;
         private Rectangle savedWindowedBounds;
         private string lastErrorMessage = "";
@@ -792,6 +795,7 @@ namespace DualRemote
                             try { CustomBitratePreferenceChanged(customBitrateKbps); } catch { }
                     }
                     string label = FormatQualityTierBadge(tier, targetBps);
+                    SyncRendererSharpness(targetBps);
                     ShowToastHint("正在切换画质至 " + label + "…");
                     await SwitchQualityAsync(targetW, targetH, currentFps, targetBps, targetH + "p" + currentFps + " · " + label);
                 },
@@ -1667,6 +1671,7 @@ namespace DualRemote
 
             SyncChildViewportSize();
             nc.SetScaleMode(scaleMode);
+            SyncRendererSharpness(currentBitrateKbps);
             nc.SetViewOnly(mouseMode == ControlMouseMode.ViewOnly);
             nc.SetSysKeys(sendSystemShortcuts);
             ApplyVolumeToNative();
@@ -1849,7 +1854,16 @@ namespace DualRemote
                     if (res.Fps > 0) currentFps = res.Fps;
                     if (res.HostDisplayHz > 0) hostDisplayHz = res.HostDisplayHz;
                     if (res.DisplayScalePercent > 0) displayScalePercent = res.DisplayScalePercent;
-                    if (res.BitrateKbps > 0) currentBitrateKbps = res.BitrateKbps;
+                    int effectiveRate = res.BitrateKbps > 0 ? res.BitrateKbps : currentBitrateKbps;
+                    if (autoBitrate || res.TargetBitrateKbps <= 0)
+                    {
+                        if (res.BitrateKbps > 0) currentBitrateKbps = res.BitrateKbps;
+                    }
+                    else
+                    {
+                        currentBitrateKbps = res.TargetBitrateKbps;
+                    }
+                    SyncRendererSharpness(effectiveRate);
                     if (!string.IsNullOrEmpty(res.VideoCodec))
                     {
                         bool hevcActive = string.Equals(res.VideoCodec, "hevc", StringComparison.OrdinalIgnoreCase);
@@ -2083,8 +2097,44 @@ namespace DualRemote
                 lastMeasuredRecvKbps = stats.MeasuredRecvKbps;
                 lastRttMs = stats.RttMs;
                 lastPresentedFps = stats.Fps;
+                SyncRendererSharpness(liveBps);
 
                 long nowTicks = Stopwatch.GetTimestamp();
+                if (!autoBitrate && firstFramePresented && !reconfigurePending && !reconnecting && sc.IsConnected && liveBps > 10000)
+                {
+                    if (stats.RttMs >= 260.0)
+                    {
+                        runawayRttStrikes++;
+                        double sinceGuardSec = lastRunawayGuardTicks == 0
+                            ? 999.0
+                            : ((nowTicks - lastRunawayGuardTicks) / (double)Stopwatch.Frequency);
+                        if (runawayRttStrikes >= 2 && sinceGuardSec >= 4.0)
+                        {
+                            runawayRttStrikes = 0;
+                            lastRunawayGuardTicks = nowTicks;
+                            int safeCap = stats.MeasuredRecvKbps >= 2500
+                                ? Math.Max(6000, Math.Min(liveBps - 2000, (int)(stats.MeasuredRecvKbps * 0.82)))
+                                : Math.Max(6000, liveBps / 2);
+                            if (safeCap < liveBps)
+                            {
+                                currentBitrateKbps = safeCap;
+                                int reqId = ++latestReconfigureRequestId;
+                                sc.SendReconfigure(
+                                    activeMonitorIndex, currentWidth, currentHeight, currentFps, safeCap,
+                                    false, preferHevc, preserveNativeResolution, reqId, preserveTierResolution);
+                                ShowToastHint("检测到链路拥塞 (RTT " + Math.Round(stats.RttMs, 0) + "ms)，已切换至 " + (safeCap / 1000) + " Mbps 稳态流控");
+                            }
+                        }
+                    }
+                    else if (stats.RttMs > 0.1 && stats.RttMs < 140.0)
+                    {
+                        runawayRttStrikes = 0;
+                    }
+                }
+                else
+                {
+                    runawayRttStrikes = 0;
+                }
                 if (!firstFramePresented)
                 {
                     if (stats.HasPresentedFrame || stats.TotalPresentedFrames > 0)
@@ -3200,6 +3250,7 @@ namespace DualRemote
 
         private void MaybeUpgradeBitrateForActualResolution(int actualW, int actualH, int fps)
         {
+            if (lastRunawayGuardTicks != 0) return;
             if (actualW <= 0 || actualH <= 0 || autoBitrate || qualityTier == ControlQualityTier.Custom) return;
             int scaledBps = StreamControlCenterModel.ComputeTierBitrateKbps(qualityTier, actualW, actualH, fps > 0 ? fps : currentFps);
             if (scaledBps > currentBitrateKbps + Math.Max(2000, currentBitrateKbps / 7))
@@ -3212,6 +3263,39 @@ namespace DualRemote
                     int reqId = ++latestReconfigureRequestId;
                     sc.SendReconfigure(activeMonitorIndex, currentWidth, currentHeight, currentFps, currentBitrateKbps, autoBitrate, preferHevc, preserveNativeResolution, reqId, preserveTierResolution);
                 }
+            }
+        }
+
+        private void SyncRendererSharpness(int effectiveBitrateKbps)
+        {
+            BoBoCoreInterop.BoBoClientNativeHandle nc = nativeClient;
+            if (nc == null) return;
+            int targetPct;
+            if (qualityTier == ControlQualityTier.StandardHd)
+            {
+                targetPct = 0;
+            }
+            else if (qualityTier == ControlQualityTier.Original)
+            {
+                targetPct = 58;
+            }
+            else if (qualityTier == ControlQualityTier.Custom)
+            {
+                targetPct = currentBitrateKbps >= 32000 ? 52 : (currentBitrateKbps >= 14000 ? 32 : 0);
+            }
+            else
+            {
+                targetPct = 32;
+            }
+            // Avoid sharpening compression blocks if active congestion throttles below 3.5 Mbps
+            if (effectiveBitrateKbps > 0 && effectiveBitrateKbps < 3500)
+            {
+                targetPct = 0;
+            }
+            if (targetPct != lastAppliedSharpnessPct)
+            {
+                lastAppliedSharpnessPct = targetPct;
+                nc.SetSharpness(targetPct);
             }
         }
 

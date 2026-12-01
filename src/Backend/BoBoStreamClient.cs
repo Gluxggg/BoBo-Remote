@@ -87,6 +87,7 @@ namespace DualRemote
         internal int NativeDesktopHeight;
         internal int Fps;
         internal int BitrateKbps;
+        internal int TargetBitrateKbps;
         internal int HostDisplayHz;
         internal int DisplayScalePercent;
         internal string VideoCodec;
@@ -341,7 +342,7 @@ namespace DualRemote
                     return Volatile.Read(ref clientMeasuredRecvKbps);
                 }
                 double sec = (now - prev) / (double)Stopwatch.Frequency;
-                if (sec >= 0.45 && Interlocked.CompareExchange(ref lastRecvSampleTicks, now, prev) == prev)
+                if (sec >= 0.20 && Interlocked.CompareExchange(ref lastRecvSampleTicks, now, prev) == prev)
                 {
                     long prevBytes = Interlocked.Exchange(ref lastRecvSampleBytes, curBytes);
                     long dBytes = curBytes - prevBytes;
@@ -2366,6 +2367,7 @@ namespace DualRemote
                                     NativeDesktopHeight = BoBoProtocol.GetInt(msg, "nativeDesktopHeight", 0),
                                     Fps = BoBoProtocol.GetInt(msg, "fps", 0),
                                     BitrateKbps = actualBps > 0 ? actualBps : tgtBps,
+                                    TargetBitrateKbps = tgtBps > 0 ? tgtBps : actualBps,
                                     HostDisplayHz = BoBoProtocol.GetInt(msg, "hostDisplayHz", 0),
                                     DisplayScalePercent = BoBoProtocol.GetInt(msg, "displayScalePercent", 0),
                                     VideoCodec = vCodecStr,
@@ -2556,6 +2558,7 @@ namespace DualRemote
                             tel["type"] = "TELEMETRY";
                             tel["rttMs"] = Math.Round(latestRttMs, 1);
                             tel["lossPct"] = 0.0;
+                            tel["recvKbps"] = Math.Max(0, ClientMeasuredRecvKbps);
                             SendJsonFireAndForget(tel);
                         }
                     }
@@ -2751,7 +2754,8 @@ namespace DualRemote
                     else
                     {
                         string ipStr = targetIp.ToString();
-                        initKind = BoBoProtocol.IsPrivateLanIp(ipStr)
+                        bool isTrueLan = !Tailscale.IsTailnetAddress(ipStr) && BoBoProtocol.IsPrivateLanIp(ipStr);
+                        initKind = isTrueLan
                             ? BoBoUdpCandidate.KindLan
                             : (targetIp.AddressFamily == AddressFamily.InterNetworkV6
                                 ? BoBoUdpCandidate.KindDirectIPv6
@@ -2782,7 +2786,8 @@ namespace DualRemote
                     for (int ti = 0; ti < tailnetDirectIps.Count; ti++)
                     {
                         IPAddress tip = tailnetDirectIps[ti];
-                        string directKind = BoBoProtocol.IsPrivateLanIp(tip.ToString())
+                        string tipStr = tip.ToString();
+                        string directKind = (!Tailscale.IsTailnetAddress(tipStr) && BoBoProtocol.IsPrivateLanIp(tipStr))
                             ? BoBoUdpCandidate.KindLan
                             : (tip.AddressFamily == AddressFamily.InterNetworkV6
                                 ? BoBoUdpCandidate.KindDirectIPv6
@@ -3239,7 +3244,7 @@ namespace DualRemote
                     {
                         long rxTicks = Interlocked.Read(ref lastUdpRxTicks);
                         double silenceMs = rxTicks == 0 ? 0.0 : ((Stopwatch.GetTimestamp() - rxTicks) * 1000.0 / Stopwatch.Frequency);
-                        if (silenceMs > 3500.0)
+                        if (silenceMs > 4800.0)
                         {
                             // UDP path dropped (e.g. campus NAT rebind/block): gracefully fall back to TCP+TLS without disconnecting!
                             Interlocked.Exchange(ref udpFallbackSuppressUntilTicks,
@@ -3326,7 +3331,8 @@ namespace DualRemote
             if (uc == null || crypto == null || ep == null) return;
             double loss = assembler != null ? assembler.LatestLossPct : 0.0;
             latestPacketLossPct = loss;
-            byte[] fb = new byte[11];
+            int recvKbps = Math.Max(0, ClientMeasuredRecvKbps);
+            byte[] fb = new byte[15];
             ushort lossX100 = (ushort)Math.Max(0, Math.Min(10000, (int)Math.Round(loss * 100.0)));
             ushort rttX10 = (ushort)Math.Max(0, Math.Min(65000, (int)Math.Round(latestRttMs * 10.0)));
             ushort jitterX10 = (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(latestJitterMs * 10.0)));
@@ -3335,6 +3341,7 @@ namespace DualRemote
             BoBoUdpCrypto.WriteUInt16LE(fb, 4, jitterX10);
             BoBoUdpCrypto.WriteUInt32LE(fb, 6, assembler != null ? assembler.LastDeliveredFrameId : 0u);
             fb[10] = (byte)(requestPli ? 1 : 0);
+            BoBoUdpCrypto.WriteUInt32LE(fb, 11, (uint)recvKbps);
             SendUdpRaw(uc, crypto, BoBoUdpPacketType.Feedback, fb, ep);
         }
 
