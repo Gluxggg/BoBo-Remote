@@ -130,9 +130,11 @@ namespace DualRemote
         private readonly Timer remoteGuardTimer = new Timer();
         private HostSnapshot hostSnapshot = new HostSnapshot();
         private NotifyIcon trayIcon;
+        private ToolStripMenuItem trayBackgroundItem;
         private Icon trayAppIcon;
         private Icon appIcon;
         private bool forceExit;
+        private bool hiddenInTray;
         private bool remoteSessionsTornDown;
         private bool guardPollBusy;
         private long lastHostSelfHealTicks;
@@ -250,6 +252,7 @@ namespace DualRemote
             if (!headlessSelfTest)
             {
                 SetupTrayIcon();
+                SyncHostBackgroundStandby();
                 windowFilter = new WindowMessageFilter(this);
                 Application.AddMessageFilter(windowFilter);
             }
@@ -730,10 +733,37 @@ namespace DualRemote
             }
         }
 
+        private void SyncHostBackgroundStandby()
+        {
+            bool blocked = hiddenInTray && !allowBackgroundIncoming;
+            if (boboHostServer != null)
+            {
+                boboHostServer.BackgroundIncomingBlocked = blocked;
+            }
+            if (trayIcon != null)
+            {
+                trayIcon.Text = blocked
+                    ? "BoBo远程 · 托盘静默（已暂停新远控连入）"
+                    : "BoBo远程 · 后台待命（允许无人值守被控）";
+            }
+            if (trayBackgroundItem != null)
+            {
+                trayBackgroundItem.Checked = allowBackgroundIncoming;
+            }
+        }
+
         private void SetupTrayIcon()
         {
             var menu = new ContextMenuStrip();
             menu.Items.Add("打开 BoBo远程", null, delegate { RestoreFromTray(); });
+            trayBackgroundItem = new ToolStripMenuItem("允许后台无人值守被控") { Checked = allowBackgroundIncoming };
+            trayBackgroundItem.Click += delegate
+            {
+                allowBackgroundIncoming = !allowBackgroundIncoming;
+                SyncHostBackgroundStandby();
+                SavePreferences();
+            };
+            menu.Items.Add(trayBackgroundItem);
             menu.Items.Add("开启/关闭防窥壁纸 (Ctrl+Alt+Shift+P)", null, delegate { TogglePrivacyCurtain(false); });
             menu.Items.Add("断开当前远控会话", null, delegate { DisconnectAllRemoteSessionsFromUi(); });
             menu.Items.Add(new ToolStripSeparator());
@@ -743,7 +773,9 @@ namespace DualRemote
             trayIcon = new NotifyIcon
             {
                 Icon = trayAppIcon ?? appIcon ?? SystemIcons.Application,
-                Text = "BoBo远程 · 低延迟远控与防窥守护",
+                Text = allowBackgroundIncoming
+                    ? "BoBo远程 · 后台待命（允许无人值守被控）"
+                    : "BoBo远程 · 窗口打开时可被控",
                 Visible = true,
                 ContextMenuStrip = menu
             };
@@ -752,6 +784,8 @@ namespace DualRemote
 
         private void RestoreFromTray()
         {
+            hiddenInTray = false;
+            SyncHostBackgroundStandby();
             Show();
             if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
             Activate();
@@ -761,17 +795,22 @@ namespace DualRemote
         {
             CancelClientPairing("窗口关闭，已取消配对。");
             CancelLocalPairing("窗口关闭，本机配对码已失效。");
-            if (!forceExit && e.CloseReason == CloseReason.UserClosing && (minimizeToTray || privacyConfig.AutoOnRemote || privacyCurtain.IsActive))
+            bool hasActiveSession = boboHostServer != null && boboHostServer.HasActiveRemoteSession;
+            if (!forceExit && e.CloseReason == CloseReason.UserClosing &&
+                (minimizeToTray || privacyCurtain.IsActive || hasActiveSession))
             {
                 e.Cancel = true;
+                hiddenInTray = true;
+                SyncHostBackgroundStandby();
                 Hide();
                 if (trayIcon != null)
                 {
-                    trayIcon.ShowBalloonTip(2200, "BoBo远程 仍在后台运行",
-                        privacyConfig.AutoOnRemote
-                            ? "防窥屏守护运行中；双击托盘恢复窗口，右键「彻底退出」将同时断开远控。"
-                            : "双击托盘可恢复窗口；右键「彻底退出」将同时断开远控。",
-                        ToolTipIcon.Info);
+                    string tip = (!allowBackgroundIncoming && !hasActiveSession)
+                        ? "窗口已隐藏至托盘，并暂停新的远控连入；双击托盘恢复窗口，或右键开启「后台无人值守被控」。"
+                        : (privacyConfig.AutoOnRemote
+                            ? "防窥屏守护与后台被控待命中；双击托盘恢复窗口，右键「彻底退出」将同时断开远控。"
+                            : "双击托盘可恢复窗口；右键「彻底退出」将同时断开远控。");
+                    trayIcon.ShowBalloonTip(2400, "BoBo远程 仍在托盘运行", tip, ToolTipIcon.Info);
                 }
                 return;
             }
@@ -1445,6 +1484,7 @@ namespace DualRemote
                 {
                     boboHostServer = new BoBoHostServer(BoBoIdentityStore.Default, BoBoProtocol.DefaultTcpPort, true);
                     boboHostServer.AllowIncomingControl = allowIncomingControl;
+                    SyncHostBackgroundStandby();
                     boboHostServer.AllowRemoteFileRead = allowRemoteFileRead;
                     boboHostServer.AllowRemoteFileWrite = allowRemoteFileWrite;
                     boboHostServer.AllowFullDriveBrowse = allowFullDriveBrowse;

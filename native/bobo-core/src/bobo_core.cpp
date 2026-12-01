@@ -110,6 +110,13 @@ struct BoBoHostSession {
     std::atomic<int64_t> sentFrameCount{ 0 };
     std::atomic<int64_t> encodedWarmupCount{ 0 };
     std::atomic<int64_t> lastEncodedMs{ -2000 };
+    std::atomic<int32_t> transportBacklogMs{ 0 };
+    std::atomic<int64_t> transportBacklogUpdatedMs{ 0 };
+
+    static int64_t NowSteadyMs() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    }
 
     std::mutex cfgMutex;
     int32_t monitorIndex = 0;
@@ -502,6 +509,7 @@ struct BoBoHostSession {
         std::chrono::steady_clock::time_point activeReconfigDeadline{};
         int64_t lastMotionFrameMs = 0;
         int settlePassesSent = 3;
+        bool deferredMotionPending = false;
 
         while (running.load(std::memory_order_acquire)) {
             if (NeedsInputDesktopSwitch()) {
@@ -657,7 +665,27 @@ struct BoBoHostSession {
                 capWaitMs = 4;
             }
             bool warmup = hasEmittedAnyRealFrame && (sentFrameCount.load(std::memory_order_acquire) < 3);
-            bool forceProduce = forceKey || warmup || needKeepalive || needSettle;
+            int32_t rawBacklogMs = transportBacklogMs.load(std::memory_order_acquire);
+            int32_t effBacklogMs = 0;
+            if (rawBacklogMs > 0) {
+                int64_t ageMs = NowSteadyMs() - transportBacklogUpdatedMs.load(std::memory_order_acquire);
+                if (ageMs >= 0 && ageMs < 280) {
+                    effBacklogMs = std::max<int32_t>(0, rawBacklogMs - static_cast<int32_t>(ageMs));
+                }
+            }
+            if (!forceKey && !needKeepalive && !warmup && activeReconfigSeq == 0 &&
+                hasEmittedAnyRealFrame && effBacklogMs >= 55) {
+                deferredMotionPending = true;
+                int64_t waitUs = std::min<int64_t>(periodUs, 12000LL);
+                if (waitUs >= 2000LL && running.load(std::memory_order_acquire)) {
+                    sleepPreciseUs(waitUs);
+                } else if (running.load(std::memory_order_acquire)) {
+                    Sleep(2);
+                }
+                nextDeadline = std::chrono::steady_clock::now();
+                continue;
+            }
+            bool forceProduce = forceKey || warmup || needKeepalive || needSettle || deferredMotionPending;
 
             int chosenSlot = 0;
             {
@@ -786,6 +814,7 @@ struct BoBoHostSession {
                         staged.reconfigSeq = activeReconfigSeq;
                     }
                     activeReconfigSeq = 0;
+                    deferredMotionPending = false;
                     staged.zeroCopyDev = (capturer.UsingDxgi() && !curCompositeCursor) ? capturer.Device() : nullptr;
                     stagedGpuSlot = staged.gpuSlot;
                 }
@@ -848,6 +877,8 @@ struct BoBoHostSession {
         }
         sentFrameCount.store(0, std::memory_order_release);
         lastEncodedMs.store(-2000, std::memory_order_release);
+        transportBacklogMs.store(0, std::memory_order_release);
+        transportBacklogUpdatedMs.store(0, std::memory_order_release);
         encoderAllowZeroCopy.store(true, std::memory_order_release);
         encoderResetRequested.store(false, std::memory_order_release);
 
@@ -3511,6 +3542,46 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
                   " bytes=" + std::to_string(liveChunk.size()) + " sharp=" + std::to_string(sharpRead));
     }
 
+    // 19. v7.6.23 Transport backlog API clamp + 1440p low-bitrate (2500 kbps) CBR floor VBV encode stability
+    {
+        auto dummySess = std::unique_ptr<BoBoHostSession>(new BoBoHostSession());
+        int32_t nullRc = BoBoHost_SetTransportBacklogMs(nullptr, 120);
+        int32_t validRc = BoBoHost_SetTransportBacklogMs(dummySess.get(), 4500);
+        int32_t clampedVal = dummySess->transportBacklogMs.load(std::memory_order_acquire);
+
+        MfH264Encoder lowWanEnc;
+        std::string lwErr;
+        bool lwOpen = lowWanEnc.Open(2560, 1440, 30, 2500, lwErr, nullptr, false, true);
+        std::vector<uint8_t> frame0, frame1;
+        bool enc0Ok = false, enc1Ok = false, isK0 = false, isK1 = false;
+        if (lwOpen) {
+            std::vector<uint8_t> nv1440(2560u * 1440u * 3u / 2u, 128u);
+            std::memset(nv1440.data(), 64, 2560u * 1440u);
+            for (int i = 0; i < 6 && !enc0Ok; ++i) {
+                std::vector<uint8_t> tmp;
+                if (lowWanEnc.EncodeNv12(nv1440.data(), nv1440.size(), static_cast<int64_t>(i) * 333333LL, i == 0, tmp, isK0, lwErr) && !tmp.empty()) {
+                    frame0 = std::move(tmp);
+                    enc0Ok = true;
+                }
+            }
+            if (enc0Ok) {
+                std::memset(nv1440.data(), 96, 2560u * 32u);
+                for (int i = 6; i < 12 && !enc1Ok; ++i) {
+                    std::vector<uint8_t> tmp;
+                    if (lowWanEnc.EncodeNv12(nv1440.data(), nv1440.size(), static_cast<int64_t>(i) * 333333LL, false, tmp, isK1, lwErr) && !tmp.empty()) {
+                        frame1 = std::move(tmp);
+                        enc1Ok = true;
+                    }
+                }
+            }
+            lowWanEnc.Close();
+        }
+        check("v7.6.23 Transport backlog API clamp + 1440p 2.5Mbps CBR floor VBV encode stability",
+              nullRc == 0 && validRc == 1 && clampedVal == 2000 && lwOpen && enc0Ok && enc1Ok && isK0,
+              "rc=" + std::to_string(nullRc) + "/" + std::to_string(validRc) + " clamp=" + std::to_string(clampedVal) +
+                  " idr=" + std::to_string(frame0.size()) + "B p=" + std::to_string(frame1.size()) + "B");
+    }
+
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";
 
     std::string finalReport = log.str();
@@ -3798,6 +3869,16 @@ BOBO_API int32_t __stdcall BoBoHost_SetFps(void* handle, int32_t fps) {
         session->fps = fps;
     }
     session->liveFpsTarget.store(fps, std::memory_order_release);
+    return 1;
+}
+
+BOBO_API int32_t __stdcall BoBoHost_SetTransportBacklogMs(void* handle, int32_t backlogMs) {
+    auto* session = static_cast<BoBoHostSession*>(handle);
+    if (!session) return 0;
+    if (backlogMs < 0) backlogMs = 0;
+    if (backlogMs > 2000) backlogMs = 2000;
+    session->transportBacklogMs.store(backlogMs, std::memory_order_release);
+    session->transportBacklogUpdatedMs.store(BoBoHostSession::NowSteadyMs(), std::memory_order_release);
     return 1;
 }
 

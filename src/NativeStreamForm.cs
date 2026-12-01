@@ -111,6 +111,8 @@ namespace DualRemote
         private readonly ConnectingOverlayCard statusOverlay;
         private readonly NativeHudOverlay hudOverlay;
         private readonly StreamHintToast hintToast;
+        private readonly WeakNetworkBanner weakNetBanner;
+        private readonly WeakNetworkAdvisoryEvaluator weakNetEval = new WeakNetworkAdvisoryEvaluator();
         private StreamControlCenterSession topBarMenuSession;
         private readonly SmoothWindowDragger windowDragger;
         private bool pendingMaxCaptionDrag;
@@ -473,6 +475,17 @@ namespace DualRemote
 
             hudOverlay = new NativeHudOverlay();
             hintToast = new StreamHintToast();
+            weakNetBanner = new WeakNetworkBanner(
+                delegate
+                {
+                    weakNetEval.MarkDismissed(Stopwatch.GetTimestamp());
+                    Task _dw = TriggerWeakNetDowngradeAsync();
+                },
+                delegate
+                {
+                    weakNetEval.MarkDismissed(Stopwatch.GetTimestamp());
+                    SyncWeakNetworkBanner(false, "");
+                });
 
             ApplyWindowStyle(windowedMode, true);
             CenterStatusOverlay();
@@ -494,7 +507,8 @@ namespace DualRemote
 
             Move += delegate
             {
-                if (hudVisible && hudOverlay != null && hudOverlay.Visible)
+                if ((hudVisible && hudOverlay != null && hudOverlay.Visible) ||
+                    (weakNetBanner != null && weakNetBanner.Visible))
                     UpdateHudPosition();
                 if (windowDragger != null && windowDragger.IsDragging)
                     return;
@@ -586,6 +600,7 @@ namespace DualRemote
                 }
                 try { if (hudOverlay != null && !hudOverlay.IsDisposed) hudOverlay.Close(); } catch { }
                 try { if (hintToast != null && !hintToast.IsDisposed) hintToast.Close(); } catch { }
+                try { if (weakNetBanner != null && !weakNetBanner.IsDisposed) weakNetBanner.Close(); } catch { }
             };
 
             FormClosed += delegate
@@ -2100,21 +2115,23 @@ namespace DualRemote
                 SyncRendererSharpness(liveBps);
 
                 long nowTicks = Stopwatch.GetTimestamp();
-                if (!autoBitrate && firstFramePresented && !reconfigurePending && !reconnecting && sc.IsConnected && liveBps > 10000)
+                // Emergency-only guard for un-updated pre-v7.6.22 hosts whose GCC does not self-throttle;
+                // never fire during normal 100-350ms cross-ISP sessions so we do not trigger periodic IDR resets.
+                if (!autoBitrate && firstFramePresented && !reconfigurePending && !reconnecting && sc.IsConnected && liveBps > 4000)
                 {
-                    if (stats.RttMs >= 260.0)
+                    if (stats.RttMs >= 650.0)
                     {
                         runawayRttStrikes++;
                         double sinceGuardSec = lastRunawayGuardTicks == 0
                             ? 999.0
                             : ((nowTicks - lastRunawayGuardTicks) / (double)Stopwatch.Frequency);
-                        if (runawayRttStrikes >= 2 && sinceGuardSec >= 4.0)
+                        if (runawayRttStrikes >= 12 && sinceGuardSec >= 10.0)
                         {
                             runawayRttStrikes = 0;
                             lastRunawayGuardTicks = nowTicks;
                             int safeCap = stats.MeasuredRecvKbps >= 2500
-                                ? Math.Max(6000, Math.Min(liveBps - 2000, (int)(stats.MeasuredRecvKbps * 0.82)))
-                                : Math.Max(6000, liveBps / 2);
+                                ? Math.Max(3000, Math.Min(liveBps - 2000, (int)(stats.MeasuredRecvKbps * 0.80)))
+                                : Math.Max(3000, liveBps / 2);
                             if (safeCap < liveBps)
                             {
                                 currentBitrateKbps = safeCap;
@@ -2122,11 +2139,11 @@ namespace DualRemote
                                 sc.SendReconfigure(
                                     activeMonitorIndex, currentWidth, currentHeight, currentFps, safeCap,
                                     false, preferHevc, preserveNativeResolution, reqId, preserveTierResolution);
-                                ShowToastHint("检测到链路拥塞 (RTT " + Math.Round(stats.RttMs, 0) + "ms)，已切换至 " + (safeCap / 1000) + " Mbps 稳态流控");
+                                ShowToastHint("检测到持续高延迟 (" + Math.Round(stats.RttMs, 0) + "ms)，已降速至 " + Math.Max(1, safeCap / 1000) + " Mbps 稳态流控");
                             }
                         }
                     }
-                    else if (stats.RttMs > 0.1 && stats.RttMs < 140.0)
+                    else if (stats.RttMs > 0.1 && stats.RttMs < 240.0)
                     {
                         runawayRttStrikes = 0;
                     }
@@ -2134,6 +2151,17 @@ namespace DualRemote
                 else
                 {
                     runawayRttStrikes = 0;
+                }
+
+                if (firstFramePresented && !reconnecting && sc.IsConnected)
+                {
+                    string advisoryReason;
+                    bool showAdvisory = weakNetEval.EvaluateSample(stats, nowTicks, out advisoryReason);
+                    SyncWeakNetworkBanner(showAdvisory, advisoryReason);
+                }
+                else
+                {
+                    SyncWeakNetworkBanner(false, "");
                 }
                 if (!firstFramePresented)
                 {
@@ -2270,6 +2298,7 @@ namespace DualRemote
                     string.Equals(code, "REJECTED", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(code, "ALLOW_INCOMING_OFF", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(code, "HOST_DISABLED", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(code, "HOST_CLIENT_CLOSED", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(code, "HOST_USER_DISCONNECT", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(code, "AUTH_REVOKED", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(code, "AUTH_FAILED", StringComparison.OrdinalIgnoreCase) ||
@@ -2631,6 +2660,8 @@ namespace DualRemote
                 try { statsTimer.Stop(); statsTimer.Dispose(); } catch { }
                 statsTimer = null;
             }
+            weakNetEval.Reset();
+            SyncWeakNetworkBanner(false, "");
 
             BoBoStreamClient scToClose;
             BoBoCoreInterop.BoBoClientNativeHandle ncToClose;
@@ -3175,9 +3206,70 @@ namespace DualRemote
 
         private void UpdateHudPosition()
         {
-            if (!hudVisible || hudOverlay == null || hudOverlay.IsDisposed || !hudOverlay.Visible || IsDisposed) return;
-            Point pt = videoHost.PointToScreen(new Point(14, 14));
-            if (hudOverlay.Location != pt) hudOverlay.Location = pt;
+            if (IsDisposed || videoHost == null || videoHost.IsDisposed || !videoHost.IsHandleCreated) return;
+            if (hudVisible && hudOverlay != null && !hudOverlay.IsDisposed && hudOverlay.Visible)
+            {
+                Point pt = videoHost.PointToScreen(new Point(14, 14));
+                if (hudOverlay.Location != pt) hudOverlay.Location = pt;
+            }
+            if (weakNetBanner != null && !weakNetBanner.IsDisposed && weakNetBanner.Visible)
+            {
+                float s = Theme.GetDpiScale(this);
+                int margin = (int)Math.Round(14 * s);
+                int topOff = (int)Math.Round(14 * s);
+                Point ptRight = videoHost.PointToScreen(new Point(Math.Max(margin, videoHost.Width - weakNetBanner.Width - margin), topOff));
+                if (weakNetBanner.Location != ptRight) weakNetBanner.Location = ptRight;
+            }
+        }
+
+        private void SyncWeakNetworkBanner(bool show, string reason)
+        {
+            if (IsDisposed || weakNetBanner == null || weakNetBanner.IsDisposed) return;
+            if (!show || closingIntentionally || !firstFramePresented || !remoteSessionConnected)
+            {
+                if (weakNetBanner.Visible) weakNetBanner.Hide();
+                return;
+            }
+            weakNetBanner.UpdateAdvisory(reason);
+            if (!weakNetBanner.Visible)
+            {
+                if (IsHandleCreated) weakNetBanner.Show(this);
+                else weakNetBanner.Show();
+            }
+            UpdateHudPosition();
+        }
+
+        private async Task TriggerWeakNetDowngradeAsync()
+        {
+            if (IsDisposed || closingIntentionally) return;
+            SyncWeakNetworkBanner(false, "");
+            if (remoteSessionConnected && streamClient != null && streamClient.IsConnected && !reconfigurePending)
+            {
+                SaveConfirmedReconfigureSnapshot();
+            }
+            bool to1080p60;
+            WeakNetworkAdvisoryEvaluator.ComputeDowngradeTarget(qualityTier, currentHeight, lastMeasuredRecvKbps, out to1080p60);
+            autoBitrate = true;
+            if (to1080p60)
+            {
+                qualityTier = ControlQualityTier.StandardHd;
+                preserveNativeResolution = false;
+                preserveTierResolution = true;
+                lastRequestedPreserveNative = false;
+                lastRequestedPreserveTier = true;
+                ShowToastHint("正在智能降质至 1080p · 60 帧（自动防膨胀）…");
+                await SwitchQualityAsync(1920, 1080, 60, 12000, "1080p60 · 智能降质");
+            }
+            else
+            {
+                qualityTier = ControlQualityTier.Auto;
+                preserveNativeResolution = false;
+                preserveTierResolution = false;
+                lastRequestedPreserveNative = false;
+                lastRequestedPreserveTier = false;
+                ShowToastHint("正在切换弱网流畅模式 · 720p · 30 帧…");
+                await SwitchQualityAsync(1280, 720, 30, 3500, "弱网流畅 · 720p30");
+            }
         }
 
         internal void SyncThemeMode()
@@ -4076,6 +4168,235 @@ namespace DualRemote
                     TextRenderer.DrawText(g, line1, f1, new Rectangle(padX, line1Y, textW, lineH), Theme.OverlayInk, flags);
                     TextRenderer.DrawText(g, line2, f2, new Rectangle(padX, line2Y, textW, lineH), Theme.OverlayMuted, flags);
                     TextRenderer.DrawText(g, line3, f2, new Rectangle(padX, line3Y, textW, lineH), line3Color, flags);
+                }
+            }
+        }
+
+        internal sealed class WeakNetworkAdvisoryEvaluator
+        {
+            private int badTicks;
+            private int healthyTicks;
+            private long dismissedUntilTicks;
+            private bool bannerVisible;
+
+            internal bool BannerVisible { get { return bannerVisible; } }
+
+            internal void Reset()
+            {
+                badTicks = 0;
+                healthyTicks = 0;
+                dismissedUntilTicks = 0;
+                bannerVisible = false;
+            }
+
+            internal void MarkDismissed(long nowTicks)
+            {
+                bannerVisible = false;
+                badTicks = 0;
+                dismissedUntilTicks = nowTicks + Stopwatch.Frequency * 60L;
+            }
+
+            internal static void ComputeDowngradeTarget(ControlQualityTier curTier, int curHeight, int measuredRecvKbps, out bool to1080p60)
+            {
+                bool highTier = (curTier == ControlQualityTier.Original || curTier == ControlQualityTier.UltraHd || curHeight > 1080);
+                to1080p60 = highTier && measuredRecvKbps >= 4500;
+            }
+
+            internal bool EvaluateSample(NativeStreamStats s, long nowTicks, out string reason)
+            {
+                reason = "";
+                if (s == null) return bannerVisible;
+                if (dismissedUntilTicks != 0 && nowTicks < dismissedUntilTicks)
+                {
+                    bannerVisible = false;
+                    badTicks = 0;
+                    return false;
+                }
+
+                bool starved = s.TargetBitrateKbps >= 14000 && s.MeasuredRecvKbps >= 500 &&
+                    s.MeasuredRecvKbps < (s.TargetBitrateKbps * 0.45);
+                bool poor = s.RttMs >= 120.0 || s.JitterMs >= 35.0 || s.PacketLossPct >= 3.5 || starved;
+                if (poor)
+                {
+                    healthyTicks = 0;
+                    badTicks++;
+                    if (badTicks >= 6) bannerVisible = true;
+                }
+                else
+                {
+                    badTicks = Math.Max(0, badTicks - 1);
+                    bool healthy = s.RttMs < 85.0 && s.PacketLossPct < 1.5 && !starved;
+                    if (healthy)
+                    {
+                        healthyTicks++;
+                        if (healthyTicks >= 8)
+                        {
+                            bannerVisible = false;
+                            badTicks = 0;
+                        }
+                    }
+                    else
+                    {
+                        healthyTicks = 0;
+                    }
+                }
+
+                if (bannerVisible)
+                {
+                    if (starved)
+                    {
+                        reason = "链路带宽约 " + (s.MeasuredRecvKbps / 1000.0).ToString("F1", CultureInfo.InvariantCulture) + "M · 建议降质保流畅";
+                    }
+                    else if (s.PacketLossPct >= 3.5)
+                    {
+                        reason = "网络丢包 " + s.PacketLossPct.ToString("F1", CultureInfo.InvariantCulture) + "% · 建议降质";
+                    }
+                    else
+                    {
+                        reason = "网络波动较差 (" + Math.Round(s.RttMs, 0) + "ms) · 建议降质";
+                    }
+                }
+                return bannerVisible;
+            }
+        }
+
+        /// <summary>UU 远程风格右上角弱网建议降质浮条：不抢焦点、点“一键降质”智能切至 1080p60 或 720p30。</summary>
+        private sealed class WeakNetworkBanner : Form
+        {
+            private const int WsExToolWindow = 0x00000080;
+            private const int WsExNoActivate = 0x08000000;
+            private const int WsExTopMost = 0x00000008;
+            private const int WmMouseActivate = 0x0021;
+            private const int MaNoActivate = 3;
+
+            private readonly Label reasonLabel;
+            private readonly Button downgradeBtn;
+            private readonly Button closeBtn;
+            private string curReason = "网络情况较差 · 建议降质";
+
+            internal WeakNetworkBanner(Action onDowngrade, Action onDismiss)
+            {
+                FormBorderStyle = FormBorderStyle.None;
+                ShowInTaskbar = false;
+                StartPosition = FormStartPosition.Manual;
+                BackColor = Theme.OverlaySurface;
+                Opacity = 0.94;
+                DoubleBuffered = true;
+
+                float scale = Theme.GetDpiScale(this);
+                int h = (int)Math.Round(36 * scale);
+                Size = new Size((int)Math.Round(348 * scale), h);
+
+                reasonLabel = new Label
+                {
+                    AutoSize = false,
+                    TextAlign = ContentAlignment.MiddleLeft,
+                    ForeColor = Theme.OverlayInk,
+                    BackColor = Color.Transparent,
+                    Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold),
+                    Text = curReason,
+                    Location = new Point((int)Math.Round(22 * scale), 0),
+                    Size = new Size((int)Math.Round(218 * scale), h)
+                };
+
+                downgradeBtn = new Button
+                {
+                    FlatStyle = FlatStyle.Flat,
+                    BackColor = Color.FromArgb(245, 194, 107),
+                    ForeColor = Color.FromArgb(24, 24, 27),
+                    Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold),
+                    Text = "一键降质",
+                    Cursor = Cursors.Hand,
+                    TabStop = false,
+                    Size = new Size((int)Math.Round(70 * scale), (int)Math.Round(24 * scale)),
+                    Location = new Point((int)Math.Round(244 * scale), (int)Math.Round(6 * scale))
+                };
+                downgradeBtn.FlatAppearance.BorderSize = 0;
+                downgradeBtn.Click += delegate { if (onDowngrade != null) onDowngrade(); };
+
+                closeBtn = new Button
+                {
+                    FlatStyle = FlatStyle.Flat,
+                    BackColor = Color.Transparent,
+                    ForeColor = Theme.OverlayMuted,
+                    Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold),
+                    Text = "×",
+                    Cursor = Cursors.Hand,
+                    TabStop = false,
+                    Size = new Size((int)Math.Round(24 * scale), (int)Math.Round(24 * scale)),
+                    Location = new Point((int)Math.Round(318 * scale), (int)Math.Round(6 * scale))
+                };
+                closeBtn.FlatAppearance.BorderSize = 0;
+                closeBtn.Click += delegate { if (onDismiss != null) onDismiss(); };
+
+                Controls.Add(reasonLabel);
+                Controls.Add(downgradeBtn);
+                Controls.Add(closeBtn);
+                ApplyRoundedRegion();
+            }
+
+            protected override bool ShowWithoutActivation { get { return true; } }
+
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    CreateParams cp = base.CreateParams;
+                    cp.ExStyle |= WsExToolWindow | WsExNoActivate | WsExTopMost;
+                    return cp;
+                }
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == WmMouseActivate)
+                {
+                    m.Result = new IntPtr(MaNoActivate);
+                    return;
+                }
+                base.WndProc(ref m);
+            }
+
+            internal void UpdateAdvisory(string reason)
+            {
+                string next = string.IsNullOrEmpty(reason) ? "网络情况较差 · 建议降质" : reason;
+                if (!string.Equals(curReason, next, StringComparison.Ordinal))
+                {
+                    curReason = next;
+                    if (!reasonLabel.IsDisposed) reasonLabel.Text = next;
+                    Invalidate();
+                }
+            }
+
+            private void ApplyRoundedRegion()
+            {
+                try
+                {
+                    using (var p = Theme.Round(new Rectangle(0, 0, Width, Height), Height / 2))
+                    {
+                        Region old = Region;
+                        Region = new Region(p);
+                        if (old != null) old.Dispose();
+                    }
+                }
+                catch { }
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Theme.OverlaySurface);
+                float scale = Theme.GetDpiScale(this);
+                using (var pen = new Pen(Color.FromArgb(110, 245, 194, 107), 1.1f))
+                using (var p = Theme.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), (Height - 1) / 2f))
+                {
+                    g.DrawPath(pen, p);
+                }
+                float dotSz = 7f * scale;
+                using (var dotBrush = new SolidBrush(Color.FromArgb(245, 194, 107)))
+                {
+                    g.FillEllipse(dotBrush, 10f * scale, (Height - dotSz) / 2f, dotSz, dotSz);
                 }
             }
         }

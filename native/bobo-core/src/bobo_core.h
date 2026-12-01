@@ -179,6 +179,7 @@ BOBO_API int32_t __stdcall BoBoHost_ReconfigureEx(
 
 BOBO_API int32_t __stdcall BoBoHost_SetBitrate(void* handle, int32_t bitrateKbps);
 BOBO_API int32_t __stdcall BoBoHost_SetFps(void* handle, int32_t fps);
+BOBO_API int32_t __stdcall BoBoHost_SetTransportBacklogMs(void* handle, int32_t backlogMs);
 BOBO_API void __stdcall BoBoHost_SetPreferHevc(void* handle, int32_t preferHevc);
 BOBO_API int32_t __stdcall BoBoHost_GetMonitorRefreshHz(int32_t monitorIndex);
 BOBO_API void __stdcall BoBoHost_SetCompositeCursor(void* handle, int32_t enable);

@@ -99,6 +99,7 @@ namespace DualRemote
         private bool preferCompressedAudio = true;
         private bool useAbsoluteMouse = true;
         private bool minimizeToTray = false;
+        private bool allowBackgroundIncoming = false;
         private bool keepThisComputerAwake = false;
         private bool autoCheckUpdates = true;
         private bool autoRemotePrivacyOnConnect = false;
@@ -725,6 +726,14 @@ namespace DualRemote
             AddGroupedSettingRow(basicList, true, Theme.Glyph.Tray, "最小化到托盘",
                 "关闭窗口时转入系统托盘",
                 PreferenceToggle("最小化到托盘", minimizeToTray, value => minimizeToTray = value));
+
+            AddGroupedSettingRow(basicList, true, Theme.Glyph.ScreenLock, "后台无人值守被控",
+                "隐藏到托盘后仍允许远控连入（关闭则仅窗口打开时可被控）",
+                PreferenceToggle("后台无人值守被控", allowBackgroundIncoming, delegate(bool value)
+                {
+                    allowBackgroundIncoming = value;
+                    SyncHostBackgroundStandby();
+                }));
 
             AddGroupedSettingRow(basicList, true, Theme.Glyph.History, "自动填入上次设备",
                 "启动时回填最近连接目标",
@@ -2003,6 +2012,7 @@ namespace DualRemote
             preferCompressedAudio = true;
             useAbsoluteMouse = true;
             minimizeToTray = false;
+            allowBackgroundIncoming = false;
             autoCheckUpdates = true;
             defaultQuality = AutoQualityProfile;
             preferredConnectionRoute = BoBoRoutePreference.Auto;
@@ -2052,6 +2062,7 @@ namespace DualRemote
                         uiDesignMode = Theme.UiDesignMode.ClassicCard;
                     else
                         uiDesignMode = Theme.UiDesignMode.CodexInset;
+                    allowBackgroundIncoming = ReadFlag(lines, 29, false);
                 }
                 else
                 {
@@ -2108,7 +2119,8 @@ namespace DualRemote
                     WriteFlag(allowRemoteFileRead),
                     WriteFlag(allowRemoteFileWrite),
                     WriteFlag(allowFullDriveBrowse),
-                    ((int)uiDesignMode).ToString()
+                    ((int)uiDesignMode).ToString(),
+                    WriteFlag(allowBackgroundIncoming)
                 });
                 ShowSettingsBanner("设置已自动保存到本机。", Theme.PillTone.Success);
             }

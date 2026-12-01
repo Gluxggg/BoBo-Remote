@@ -359,7 +359,7 @@ func TestUdpBridgeRelayAndAuth(t *testing.T) {
 		t.Fatal(sErr)
 	}
 	stallAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: stallBridgePort}
-	for i := 0; i < 96; i++ {
+	for i := 0; i < 256; i++ {
 		_, _ = clientUdp.WriteToUDP([]byte(fmt.Sprintf("BURST-%03d", i)), stallAddr)
 	}
 	time.Sleep(80 * time.Millisecond)
@@ -367,7 +367,7 @@ func TestUdpBridgeRelayAndAuth(t *testing.T) {
 	_, _ = clientUdp.WriteToUDP([]byte("AFTER-STALL"), stallAddr)
 	_ = clientUdp.SetReadDeadline(time.Now().Add(2 * time.Second))
 	gotAfterStall := false
-	for tries := 0; tries < 64; tries++ {
+	for tries := 0; tries < 192; tries++ {
 		n2, _, rErr2 := clientUdp.ReadFromUDP(got)
 		if rErr2 != nil {
 			break

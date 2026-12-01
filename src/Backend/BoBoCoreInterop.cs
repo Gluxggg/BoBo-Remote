@@ -268,6 +268,9 @@ namespace DualRemote
         private delegate int FnHostSetFps(IntPtr handle, int fps);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnHostSetTransportBacklogMs(IntPtr handle, int backlogMs);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void FnHostSetPreferHevc(IntPtr handle, int preferHevc);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -478,6 +481,7 @@ namespace DualRemote
         private static FnHostReconfigureEx fnHostReconfigureEx;
         private static FnHostSetBitrate fnHostSetBitrate;
         private static FnHostSetFps fnHostSetFps;
+        private static FnHostSetTransportBacklogMs fnHostSetTransportBacklogMs;
         private static FnHostSetPreferHevc fnHostSetPreferHevc;
         private static FnHostGetMonitorRefreshHz fnHostGetMonitorRefreshHz;
         private static FnHostSetCompositeCursor fnHostSetCompositeCursor;
@@ -596,6 +600,7 @@ namespace DualRemote
                     fnHostReconfigureEx = TryBind<FnHostReconfigureEx>(mod, "BoBoHost_ReconfigureEx");
                     fnHostSetBitrate = TryBind<FnHostSetBitrate>(mod, "BoBoHost_SetBitrate");
                     fnHostSetFps = TryBind<FnHostSetFps>(mod, "BoBoHost_SetFps");
+                    fnHostSetTransportBacklogMs = TryBind<FnHostSetTransportBacklogMs>(mod, "BoBoHost_SetTransportBacklogMs");
                     fnHostSetPreferHevc = TryBind<FnHostSetPreferHevc>(mod, "BoBoHost_SetPreferHevc");
                     fnHostGetMonitorRefreshHz = TryBind<FnHostGetMonitorRefreshHz>(mod, "BoBoHost_GetMonitorRefreshHz");
                     fnHostSetCompositeCursor = TryBind<FnHostSetCompositeCursor>(mod, "BoBoHost_SetCompositeCursor");
@@ -1295,6 +1300,17 @@ namespace DualRemote
                 {
                     if (handle == IntPtr.Zero || fnHostSetFps == null) return false;
                     return fnHostSetFps(handle, fps) != 0;
+                }
+                finally { rwLock.ExitReadLock(); }
+            }
+
+            internal bool SetTransportBacklogMs(int backlogMs)
+            {
+                rwLock.EnterReadLock();
+                try
+                {
+                    if (handle == IntPtr.Zero || fnHostSetTransportBacklogMs == null) return false;
+                    return fnHostSetTransportBacklogMs(handle, backlogMs) != 0;
                 }
                 finally { rwLock.ExitReadLock(); }
             }

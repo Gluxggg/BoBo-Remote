@@ -308,12 +308,17 @@ func (u *udpBridgeSession) close() {
 type hostUdpPeerForward struct {
 	remoteAddr net.Addr
 	dstConn    *net.UDPConn
+	outCh      chan []byte
+	doneCh     chan struct{}
 	lastUnix   atomic.Int64
 	closeOnce  sync.Once
 }
 
 func (f *hostUdpPeerForward) close() {
 	f.closeOnce.Do(func() {
+		if f.doneCh != nil {
+			close(f.doneCh)
+		}
 		if f.dstConn != nil {
 			_ = f.dstConn.Close()
 		}
@@ -525,10 +530,38 @@ func (m *tsManager) serveHostUdp(pc net.PacketConn) {
 			entry = &hostUdpPeerForward{
 				remoteAddr: remoteAddr,
 				dstConn:    dstConn,
+				outCh:      make(chan []byte, 192),
+				doneCh:     make(chan struct{}),
 			}
 			entry.lastUnix.Store(nowUnix)
 			peers[key] = entry
 			peerMu.Unlock()
+
+			go func(k string, ent *hostUdpPeerForward) {
+				defer func() {
+					ent.close()
+					peerMu.Lock()
+					if peers[k] == ent {
+						delete(peers, k)
+					}
+					peerMu.Unlock()
+				}()
+				for {
+					select {
+					case <-ent.doneCh:
+						return
+					case pkt := <-ent.outCh:
+						_ = pc.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
+						if _, wErr := pc.WriteTo(pkt, ent.remoteAddr); wErr != nil {
+							var ne net.Error
+							if errors.As(wErr, &ne) && ne.Timeout() {
+								continue
+							}
+							return
+						}
+					}
+				}
+			}(key, entry)
 
 			go func(k string, ent *hostUdpPeerForward) {
 				defer func() {
@@ -547,8 +580,20 @@ func (m *tsManager) serveHostUdp(pc net.PacketConn) {
 					}
 					if rn > 0 {
 						ent.lastUnix.Store(time.Now().Unix())
-						if _, wErr := pc.WriteTo(rbuf[:rn], ent.remoteAddr); wErr != nil {
-							return
+						pkt := make([]byte, rn)
+						copy(pkt, rbuf[:rn])
+						select {
+						case ent.outCh <- pkt:
+						default:
+							// Drop oldest queued packet under DERP backpressure instead of blocking local UDP read loop
+							select {
+							case <-ent.outCh:
+							default:
+							}
+							select {
+							case ent.outCh <- pkt:
+							default:
+							}
 						}
 					}
 				}
@@ -623,7 +668,7 @@ func (m *tsManager) openUdpBridge(ctx context.Context, peerIp string, remotePort
 	bridgePort := localConn.LocalAddr().(*net.UDPAddr).Port
 	clientAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: localPort}
 	doneCh := make(chan struct{})
-	txCh := make(chan []byte, 32)
+	txCh := make(chan []byte, 128)
 	sess := &udpBridgeSession{
 		localConn:  localConn,
 		remoteConn: remoteConn,

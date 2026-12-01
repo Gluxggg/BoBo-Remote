@@ -561,22 +561,20 @@ void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrate
         api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
     }
 
-    // Tight low-latency VBV (~70-100ms, capped <= 1.5 MiB) prevents huge IDR/motion bursts from bloating shallow router queues.
-    uint64_t vbvBytes = 32768ULL;
+    // Resolution-aware low-latency VBV floor: never starve 1440p/4K IDRs at low WAN bitrates (2-6 Mbps),
+    // while keeping upper VBV <= 1.5 MiB so motion bursts cannot bloat shallow router queues.
+    uint64_t pixelCount = static_cast<uint64_t>(width_) * static_cast<uint64_t>(height_);
+    uint64_t minVbvBytes = (pixelCount >= 2000000ULL) ? 196608ULL : 131072ULL;
+    uint64_t vbvBytes = minVbvBytes;
     if (bitrateKbps < 8000u) {
-        vbvBytes = (meanBps / 8ULL) / 14ULL;
-        if (vbvBytes > 196608ULL) vbvBytes = 196608ULL;
+        vbvBytes = std::max<uint64_t>(minVbvBytes, std::min<uint64_t>(393216ULL, (meanBps / 8ULL) / 5ULL));
     } else if (bitrateKbps < 24000u) {
-        vbvBytes = (meanBps / 8ULL) / 12ULL;
-        if (vbvBytes > 524288ULL) vbvBytes = 524288ULL;
+        vbvBytes = std::max<uint64_t>(minVbvBytes, std::min<uint64_t>(524288ULL, (meanBps / 8ULL) / 10ULL));
     } else if (bitrateKbps < 60000u) {
-        vbvBytes = (meanBps / 8ULL) / 10ULL;
-        if (vbvBytes > 1048576ULL) vbvBytes = 1048576ULL;
+        vbvBytes = std::max<uint64_t>(minVbvBytes, std::min<uint64_t>(1048576ULL, (meanBps / 8ULL) / 10ULL));
     } else {
-        vbvBytes = (meanBps / 8ULL) / 10ULL;
-        if (vbvBytes > 1572864ULL) vbvBytes = 1572864ULL;
+        vbvBytes = std::max<uint64_t>(minVbvBytes, std::min<uint64_t>(1572864ULL, (meanBps / 8ULL) / 10ULL));
     }
-    if (vbvBytes < 32768ULL) vbvBytes = 32768ULL;
     v.ulVal = static_cast<ULONG>(vbvBytes);
     api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 

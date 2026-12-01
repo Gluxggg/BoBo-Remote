@@ -60,6 +60,7 @@ namespace DualRemote
         private bool running;
         private int boundPort;
         private volatile bool allowIncomingControl = true;
+        private volatile bool backgroundIncomingBlocked = false;
         private volatile bool allowRemoteFileRead = true;
         private volatile bool allowRemoteFileWrite = true;
         private volatile bool allowFullDriveBrowse = false;
@@ -218,6 +219,12 @@ namespace DualRemote
                     DisconnectAllActiveStreams("主机已关闭「允许本机被控」", "HOST_DISABLED");
                 }
             }
+        }
+
+        internal bool BackgroundIncomingBlocked
+        {
+            get { return backgroundIncomingBlocked; }
+            set { backgroundIncomingBlocked = value; }
         }
 
         internal bool AllowRemoteFileRead
@@ -911,7 +918,7 @@ namespace DualRemote
                 map["deviceName"] = identity.DeviceName;
                 map["port"] = boundPort;
                 map["version"] = AppUpdater.CurrentVersion;
-                map["allowIncoming"] = allowIncomingControl;
+                map["allowIncoming"] = allowIncomingControl && !backgroundIncomingBlocked;
                 byte[] bytes = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(map));
                 udp.Send(bytes, bytes.Length, target);
             }
@@ -1073,7 +1080,7 @@ namespace DualRemote
                     ack["deviceName"] = identity.DeviceName;
                     ack["certThumbprint"] = identity.CertThumbprint;
                     ack["version"] = AppUpdater.CurrentVersion;
-                    ack["allowIncoming"] = allowIncomingControl;
+                    ack["allowIncoming"] = allowIncomingControl && !backgroundIncomingBlocked;
                     ack["authorized"] = peerPaired;
                     ack["authChallenge"] = true;
                     ack["nonce"] = sessionNonce;
@@ -1231,11 +1238,13 @@ namespace DualRemote
                         {
                             var authResp = new Dictionary<string, object>();
                             authResp["type"] = "AUTH_RESULT";
-                            if (!allowIncomingControl)
+                            if (!allowIncomingControl || backgroundIncomingBlocked)
                             {
                                 authResp["ok"] = false;
-                                authResp["code"] = "HOST_DISABLED";
-                                authResp["error"] = "对方当前关闭了「允许本机被控」，请在被控端 BoBo远程 中开启。";
+                                authResp["code"] = !allowIncomingControl ? "HOST_DISABLED" : "HOST_CLIENT_CLOSED";
+                                authResp["error"] = !allowIncomingControl
+                                    ? "对方当前关闭了「允许本机被控」，请在被控端 BoBo远程 中开启。"
+                                    : "被控端客户端未打开（当前处于托盘静默状态且未开启后台无人值守被控），请先在主机打开 BoBo远程 窗口。";
                                 await conn.SendJsonSafeAsync(authResp, ct).ConfigureAwait(false);
                                 break;
                             }
@@ -1260,10 +1269,13 @@ namespace DualRemote
                         {
                             var pairResp = new Dictionary<string, object>();
                             pairResp["type"] = "PAIR_RESULT";
-                            if (!allowIncomingControl)
+                            if (!allowIncomingControl || backgroundIncomingBlocked)
                             {
                                 pairResp["ok"] = false;
-                                pairResp["error"] = "对方当前关闭了「允许本机被控」，请在被控端 BoBo远程 中开启。";
+                                pairResp["code"] = !allowIncomingControl ? "HOST_DISABLED" : "HOST_CLIENT_CLOSED";
+                                pairResp["error"] = !allowIncomingControl
+                                    ? "对方当前关闭了「允许本机被控」，请在被控端 BoBo远程 中开启。"
+                                    : "被控端客户端未打开（当前处于托盘静默状态且未开启后台无人值守被控），请先在主机打开 BoBo远程 窗口。";
                                 await conn.SendJsonSafeAsync(pairResp, ct).ConfigureAwait(false);
                                 break;
                             }
@@ -1339,9 +1351,14 @@ namespace DualRemote
 
                         if (msgType == "START_STREAM")
                         {
-                            if (!allowIncomingControl)
+                            if (!allowIncomingControl || backgroundIncomingBlocked)
                             {
-                                await SendErrorAsync(conn, "HOST_DISABLED", "对方当前已关闭「允许本机被控」。", ct).ConfigureAwait(false);
+                                await SendErrorAsync(conn,
+                                    !allowIncomingControl ? "HOST_DISABLED" : "HOST_CLIENT_CLOSED",
+                                    !allowIncomingControl
+                                        ? "对方当前已关闭「允许本机被控」。"
+                                        : "被控端客户端未打开（当前处于托盘静默状态且未开启后台无人值守被控），请先在主机打开 BoBo远程 窗口。",
+                                    ct).ConfigureAwait(false);
                                 continue;
                             }
                             if (!authorized)
@@ -1620,7 +1637,12 @@ namespace DualRemote
                                             }
                                         }
                                     },
-                                    isLanClient);
+                                    isLanClient,
+                                    delegate(int backlogMs)
+                                    {
+                                        BoBoSystemService.BoBoSecureDesktopBridge h = nativeHost;
+                                        if (h != null && hostStarted) h.SetTransportBacklogMs(backlogMs);
+                                    });
                                 uSess.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, uSess, startBps), abrController.CurrentSignal, out startEncBps);
                                 lastReportedCapKbps = startEncBps;
                                 activeUdpSession = uSess;
@@ -1651,13 +1673,13 @@ namespace DualRemote
                                         return;
                                     }
 
-                                    // Optimized TCP+TLS fallback: dynamic FPS-scaled depth + 400ms IDR recovery
-                                    int tcpLimit = BoBoAdaptiveBitrateController.ComputeTcpQueueLimit(
-                                        abrController != null ? abrController.CurrentFps : startFps);
+                                    // Optimized TCP+TLS fallback: dynamic FPS-scaled depth + pre-encode backlog gating + IDR recovery
+                                    int curTcpFps = abrController != null ? abrController.CurrentFps : startFps;
+                                    int tcpLimit = BoBoAdaptiveBitrateController.ComputeTcpQueueLimit(curTcpFps) + 2;
                                     int depth = Interlocked.Increment(ref videoQueueDepth);
                                     if (isKey)
                                     {
-                                        if (depth > Math.Max(tcpLimit + 2, 6))
+                                        if (depth > Math.Max(tcpLimit + 4, 8))
                                         {
                                             Interlocked.Decrement(ref videoQueueDepth);
                                             Interlocked.Exchange(ref waitingForRecoveryKeyframe, 1);
@@ -1677,7 +1699,7 @@ namespace DualRemote
                                             }
                                             return;
                                         }
-                                        if (depth > tcpLimit)
+                                        if (depth > tcpLimit + 2)
                                         {
                                             Interlocked.Decrement(ref videoQueueDepth);
                                             Interlocked.Exchange(ref waitingForRecoveryKeyframe, 1);
@@ -1688,11 +1710,22 @@ namespace DualRemote
 
                                     byte[] payload = BoBoProtocol.BuildVideoPayload(w, h, isKey, h264);
                                     Interlocked.Add(ref tcpSentMediaBytesTotal, payload.Length + BoBoProtocol.HeaderBytes);
+                                    int framePeriodMs = Math.Max(16, 1000 / Math.Max(15, curTcpFps));
+                                    if (curNh != null)
+                                    {
+                                        int tcpBacklogMs = depth <= 1 ? 0 : Math.Min(600, depth * framePeriodMs);
+                                        curNh.SetTransportBacklogMs(tcpBacklogMs);
+                                    }
                                     conn.SendFrameFireAndForget(
                                         isHevcFrame ? BoBoPacketType.VideoHevc : BoBoPacketType.VideoH264,
                                         tsMs, payload, false, delegate
                                     {
                                         int rem = Interlocked.Decrement(ref videoQueueDepth);
+                                        if (curNh != null)
+                                        {
+                                            int remMs = rem <= 1 ? 0 : Math.Min(600, rem * framePeriodMs);
+                                            curNh.SetTransportBacklogMs(remMs);
+                                        }
                                         if (rem <= 1 && Volatile.Read(ref waitingForRecoveryKeyframe) != 0)
                                         {
                                             TryRequestDebouncedRecoveryKeyframe(ref lastRecoveryKeyTick, nativeHost, 400);
@@ -3669,6 +3702,7 @@ namespace DualRemote
             private readonly Action<double, double, double, int> onTelemetry;
             private readonly Action onPacerBackpressure;
             private readonly Action<int> onPathPromoted;
+            private readonly Action<int> onBacklogChanged;
             private readonly bool initialIsLanClient;
             private long nonLanWarmupStartTicks;
             private readonly bool interleavedFec;
@@ -3684,6 +3718,11 @@ namespace DualRemote
             private bool punchLoopRunning;
             private readonly object videoQueueGate = new object();
             private readonly Queue<QueuedVideoFrame> videoQueue = new Queue<QueuedVideoFrame>(4);
+            private long queuedVideoBytes;
+            private long pacingInFlightBytes;
+            private volatile bool pacingKeyframeActive;
+            private int lastReportedBacklogMs;
+            private long lastBacklogReportTicks;
             private readonly ManualResetEventSlim videoWake = new ManualResetEventSlim(false);
             private readonly Thread videoPacerThread;
 
@@ -3719,7 +3758,8 @@ namespace DualRemote
                 Action<double, double, double, int> telemetryHandler,
                 Action backpressureHandler,
                 Action<int> pathPromotedHandler = null,
-                bool isLanClientHint = false)
+                bool isLanClientHint = false,
+                Action<int> backlogChangedHandler = null)
             {
                 crypto = new BoBoUdpCrypto(sessionId, key32, true, cipherMode);
                 udp = sharedUdp;
@@ -3732,6 +3772,7 @@ namespace DualRemote
                 onTelemetry = telemetryHandler;
                 onPacerBackpressure = backpressureHandler;
                 onPathPromoted = pathPromotedHandler;
+                onBacklogChanged = backlogChangedHandler;
                 this.interleavedFec = interleavedFec;
                 this.nackEnabled = nackEnabled;
                 if (nackEnabled) retransmitCache = new BoBoUdpRetransmitCache();
@@ -3853,9 +3894,33 @@ namespace DualRemote
                 lock (videoQueueGate)
                 {
                     videoQueue.Clear();
+                    queuedVideoBytes = 0;
                     dropUntilKeyframe = false;
                 }
+                Interlocked.Exchange(ref pacingInFlightBytes, 0);
+                pacingKeyframeActive = false;
+                ReportTransportBacklog(Stopwatch.GetTimestamp(), true);
                 if (retransmitCache != null) retransmitCache.Clear();
+            }
+
+            private void ReportTransportBacklog(long nowTicks, bool force = false)
+            {
+                Action<int> cb = onBacklogChanged;
+                if (cb == null || disposed) return;
+                long qBytes = Math.Max(0L, Interlocked.Read(ref queuedVideoBytes));
+                long pBytes = Math.Max(0L, Interlocked.Read(ref pacingInFlightBytes));
+                long totalBytes = qBytes + pBytes;
+                int kbps = Math.Max(600, pacingBitrateKbps);
+                int backlogMs = totalBytes <= 0L ? 0 : (int)Math.Min(2000.0, (totalBytes * 8.0) / kbps);
+                int prev = Volatile.Read(ref lastReportedBacklogMs);
+                long prevTicks = Interlocked.Read(ref lastBacklogReportTicks);
+                double elapsedMs = prevTicks == 0 ? 1000.0 : ((nowTicks - prevTicks) * 1000.0 / Stopwatch.Frequency);
+                if (force || (backlogMs == 0 && prev > 0) || Math.Abs(backlogMs - prev) >= 15 || elapsedMs >= 35.0)
+                {
+                    Volatile.Write(ref lastReportedBacklogMs, backlogMs);
+                    Interlocked.Exchange(ref lastBacklogReportTicks, nowTicks);
+                    try { cb(backlogMs); } catch { }
+                }
             }
 
             private int CurrentRetransmitWindowCap()
@@ -4175,19 +4240,25 @@ namespace DualRemote
                     if (isKey)
                     {
                         videoQueue.Clear();
+                        queuedVideoBytes = 0;
                         dropUntilKeyframe = false;
                     }
 
-                    // Allow an IDR to span a brief burst while keeping queue latency tightly bounded.
+                    // Bitrate-aware queue age: allow an IDR to finish pacing on 2-6 Mbps cross-ISP links without killing following P-frames.
                     bool highRate = pacingBitrateKbps >= 30000;
-                    int maxQueueFrames = highRate ? 16 : 10;
+                    int maxQueueFrames = highRate ? 16 : 12;
                     bool headIsKey = videoQueue.Count > 0 && videoQueue.Peek().IsKey;
-                    long maxQueueAgeMs = headIsKey ? (highRate ? 160L : 130L) : (highRate ? 90L : 75L);
+                    bool pacingKeyNow = pacingKeyframeActive;
+                    long keyBudgetMs = (long)((Math.Max(120000L, Interlocked.Read(ref pacingInFlightBytes)) * 8.0) / Math.Max(600, pacingBitrateKbps)) + 180L;
+                    long maxQueueAgeMs = (headIsKey || pacingKeyNow)
+                        ? Math.Max(450L, Math.Min(1200L, keyBudgetMs))
+                        : Math.Max(140L, Math.Min(360L, highRate ? 140L : (pacingBitrateKbps < 6000 ? 320L : 180L)));
                     overflow = videoQueue.Count >= maxQueueFrames || (videoQueue.Count > 0 &&
                         now - videoQueue.Peek().EnqueuedTicks >= Stopwatch.Frequency * maxQueueAgeMs / 1000L);
                     if (overflow)
                     {
                         videoQueue.Clear();
+                        queuedVideoBytes = 0;
                         dropUntilKeyframe = true;
                     }
                     else
@@ -4202,9 +4273,11 @@ namespace DualRemote
                             TimestampMs = tsMs,
                             EnqueuedTicks = now
                         });
+                        queuedVideoBytes += h264.Length;
                         try { videoWake.Set(); } catch (ObjectDisposedException) { }
                     }
                 }
+                ReportTransportBacklog(now, isKey || overflow);
 
                 if (overflow)
                 {
@@ -4236,15 +4309,23 @@ namespace DualRemote
                         lock (videoQueueGate)
                         {
                             if (disposed) break;
-                            if (videoQueue.Count > 0) frame = videoQueue.Dequeue();
+                            if (videoQueue.Count > 0)
+                            {
+                                frame = videoQueue.Dequeue();
+                                queuedVideoBytes = Math.Max(0L, queuedVideoBytes - frame.H264.Length);
+                            }
                             else
                             {
+                                queuedVideoBytes = 0;
                                 try { videoWake.Reset(); } catch (ObjectDisposedException) { break; }
                             }
                         }
 
                         if (frame == null)
                         {
+                            Interlocked.Exchange(ref pacingInFlightBytes, 0);
+                            pacingKeyframeActive = false;
+                            ReportTransportBacklog(Stopwatch.GetTimestamp());
                             try { videoWake.Wait(); } catch (ObjectDisposedException) { break; }
                             continue;
                         }
@@ -4276,6 +4357,12 @@ namespace DualRemote
                         int burstAllowanceBytes = Math.Max(4600, Math.Min(maxBurstBytes, (int)(bytesPerSec * (activePathRank >= 60 ? 0.012 : 0.006))));
                         long burstTicks = (long)(burstAllowanceBytes * ticksPerByte);
                         long spinThreshold = ticksPerMs * 2L;
+                        long totalFrameWireBytes = 0;
+                        for (int s = 0; s < shards.Count; s++) totalFrameWireBytes += shards[s].Length + packetHeadersBytes;
+                        pacingKeyframeActive = frame.IsKey;
+                        Interlocked.Exchange(ref pacingInFlightBytes, totalFrameWireBytes);
+                        ReportTransportBacklog(Stopwatch.GetTimestamp(), frame.IsKey);
+
                         long fastWireBytes = 0;
                         for (int i = 0; i < shards.Count && IsActivated; i++)
                         {
@@ -4296,6 +4383,8 @@ namespace DualRemote
                                 byte[] pacedShard = shards[i];
                                 SendSealed(BoBoUdpPacketType.VideoShard, pacedShard, 0, pacedShard.Length, ep);
                                 if (retransmitCache != null) retransmitCache.StoreSentShard(fid, pacedShard);
+                                Interlocked.Add(ref pacingInFlightBytes, -(long)(pacedShard.Length + packetHeadersBytes));
+                                if ((i & 7) == 7) ReportTransportBacklog(now);
                                 nextSendTick = Math.Max(nextSendTick, now - burstTicks) +
                                     (long)((pacedShard.Length + packetHeadersBytes) * ticksPerByte);
                                 continue;
@@ -4305,6 +4394,9 @@ namespace DualRemote
                             if (retransmitCache != null) retransmitCache.StoreSentShard(fid, shard);
                             fastWireBytes += shard.Length + packetHeadersBytes;
                         }
+                        Interlocked.Exchange(ref pacingInFlightBytes, 0);
+                        pacingKeyframeActive = false;
+                        ReportTransportBacklog(Stopwatch.GetTimestamp());
                         if (cleanLanFastBurst)
                         {
                             long nowEnd = Stopwatch.GetTimestamp();
@@ -4369,7 +4461,9 @@ namespace DualRemote
                 activated = false;
                 BoBoNatTraversal.RouterPortMappingLease lease = Interlocked.Exchange(ref routerLease, null);
                 if (lease != null) { try { lease.Dispose(); } catch { } }
-                lock (videoQueueGate) { videoQueue.Clear(); }
+                lock (videoQueueGate) { videoQueue.Clear(); queuedVideoBytes = 0; }
+                Interlocked.Exchange(ref pacingInFlightBytes, 0);
+                pacingKeyframeActive = false;
                 if (retransmitCache != null) retransmitCache.Clear();
                 try { videoWake.Set(); } catch { }
                 bool pacerExited = (videoPacerThread == null || !videoPacerThread.IsAlive);

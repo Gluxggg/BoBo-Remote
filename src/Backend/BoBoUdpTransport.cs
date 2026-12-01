@@ -795,9 +795,9 @@ namespace DualRemote
                 groupSize = 2;
                 emitFec = true;
             }
-            else if (recentLossPct >= 0.8 || jitterMs >= 20.0 || rttMs >= 65.0)
+            else if (recentLossPct >= 0.8 || jitterMs >= 24.0 || burstLossStreak >= 1 || (rttMs >= 120.0 && recentLossPct >= 0.3))
             {
-                // High RTT/jitter makes selective NACK costly (~1+ RTT repair), so proactively strengthen XOR FEC.
+                // Proactive G=3 FEC when real loss/jitter or high-RTT loss appears, while clean 65-119ms WAN keeps G=5.
                 groupSize = 3;
                 emitFec = true;
             }
@@ -1063,8 +1063,8 @@ namespace DualRemote
     /// </summary>
     internal sealed class BoBoUdpRetransmitCache
     {
-        internal const int MaxCachedFrames = 36;
-        internal const int MaxCachedBytes = 12 * 1024 * 1024;
+        internal const int MaxCachedFrames = 64;
+        internal const int MaxCachedBytes = 16 * 1024 * 1024;
 
         private sealed class CachedFrame
         {
@@ -1256,8 +1256,8 @@ namespace DualRemote
         {
             int rttFrames = (int)Math.Ceiling(Math.Max(15.0, baseRttMs) / 11.0);
             return nackEnabled
-                ? Math.Max(12, Math.Min(24, rttFrames + 6))
-                : Math.Max(8, Math.Min(16, rttFrames + 4));
+                ? Math.Max(16, Math.Min(48, rttFrames + 8))
+                : Math.Max(10, Math.Min(28, rttFrames + 4));
         }
 
         private sealed class FrameBucket
@@ -1456,7 +1456,7 @@ namespace DualRemote
             double baseRtt = (currentRttMs > 0.1 && currentRttMs < 8000.0) ? currentRttMs : 20.0;
             double jitterGraceMs = Math.Max(BaseOutOfOrderGraceMs, Math.Min(140.0, baseRtt * 0.9));
             double effectiveGraceMs = NackEnabled
-                ? Math.Max(jitterGraceMs, Math.Min(380.0, baseRtt * 1.65 + 35.0))
+                ? Math.Max(jitterGraceMs, Math.Min(520.0, baseRtt * 1.65 + 35.0))
                 : jitterGraceMs;
             int maxAhead = ComputeMaxAheadFrames(NackEnabled, baseRtt);
 
@@ -1603,7 +1603,7 @@ namespace DualRemote
             double baseRtt = (currentRttMs > 0.1 && currentRttMs < 8000.0) ? currentRttMs : 20.0;
             double jitterGraceMs = Math.Max(BaseOutOfOrderGraceMs, Math.Min(140.0, baseRtt * 0.9));
             double nackGraceMs = NackEnabled
-                ? Math.Max(jitterGraceMs, Math.Min(380.0, baseRtt * 1.65 + 35.0))
+                ? Math.Max(jitterGraceMs, Math.Min(520.0, baseRtt * 1.65 + 35.0))
                 : jitterGraceMs;
             int maxAhead = ComputeMaxAheadFrames(NackEnabled, baseRtt);
 
@@ -1634,7 +1634,7 @@ namespace DualRemote
                             FrameBucket b = scratchOrdered[bi];
                             if (b.IsComplete) continue;
                             if (awaitingKeyframe && !b.IsKeyframe) continue;
-                            bool rttEligible = (b.IsKeyframe ? (baseRtt <= 360.0) : (baseRtt <= 260.0)) && latestLossPct < 20.0;
+                            bool rttEligible = (b.IsKeyframe ? (baseRtt <= 550.0) : (baseRtt <= 450.0)) && latestLossPct < 25.0;
                             if (!rttEligible) continue;
 
                             double ageMs = (nowTicks - b.CreatedTicks) * 1000.0 / Stopwatch.Frequency;
@@ -1758,7 +1758,7 @@ namespace DualRemote
                     {
                         double headIdleMs = (nowTicks - head.LastShardTicks) * 1000.0 / Stopwatch.Frequency;
                         double tailLimitMs = head.IsKeyframe
-                            ? Math.Max(260.0, Math.Min(450.0, baseRtt * 2.6 + 80.0))
+                            ? Math.Max(420.0, Math.Min(900.0, baseRtt * 3.2 + 220.0))
                             : Math.Max(180.0, nackGraceMs + 40.0);
                         if (headIdleMs >= tailLimitMs)
                         {
@@ -1979,6 +1979,7 @@ namespace DualRemote
         private long lastDecreaseTicks;
         private long lastIncreaseTicks;
         private long lowBitrateSinceTicks;
+        private long fpsStepDownSinceTicks;
         private int consecutiveManualBackpressures;
         private double smoothedRecvKbps;
         private int bottleneckCeilingKbps;
@@ -2067,6 +2068,7 @@ namespace DualRemote
                 targetBitrateKbps = ClampBitrate(newTargetBitrateKbps);
                 targetFps = ClampFps(newTargetFps);
                 lowBitrateSinceTicks = 0;
+                fpsStepDownSinceTicks = 0;
                 consecutiveManualBackpressures = 0;
                 manualFloorStuckSinceTicks = 0;
                 if (!enabled)
@@ -2132,6 +2134,7 @@ namespace DualRemote
                 consecutiveOveruseTicks = 0;
                 overuseStartTicks = 0;
                 lowBitrateSinceTicks = 0;
+                fpsStepDownSinceTicks = 0;
                 consecutiveManualBackpressures = 0;
                 smoothedRecvKbps = 0.0;
                 bottleneckCeilingKbps = 0;
@@ -2513,9 +2516,51 @@ namespace DualRemote
                     }
                 }
 
-                // Always prioritize high FPS ("保帧率、降码率"); only reduce FPS under sustained extreme bottleneck (<=1800 kbps).
-                if (enabled)
+                // Clarity-first WAN FPS scaling: when a real cross-ISP bottleneck caps bitrate low, step FPS down
+                // smoothly (60/30Hz) so bits-per-frame stays sharp instead of flooding 90-144Hz into a thin pipe.
+                bool realWanBottleneck = !isLanLink && (bottleneckCeilingKbps > 0 || congestionSignal == BoBoCongestionSignal.Overuse);
+                if (!isLanLink && realWanBottleneck && currentBitrateKbps < 12000)
                 {
+                    int clarityCap = ComputeClarityFpsCap(currentBitrateKbps, targetFps);
+                    if (currentBitrateKbps <= 1800)
+                    {
+                        if (lowBitrateSinceTicks == 0) lowBitrateSinceTicks = now;
+                        double holdMs = enabled ? 1400.0 : 1800.0;
+                        int lowFps = enabled ? 30 : Math.Min(targetFps, 30);
+                        if (ElapsedMs(lowBitrateSinceTicks, now) >= holdMs && currentFps > lowFps)
+                        {
+                            currentFps = lowFps;
+                            changed = true;
+                        }
+                    }
+                    else
+                    {
+                        lowBitrateSinceTicks = 0;
+                        if (currentFps > clarityCap)
+                        {
+                            double clarityHoldMs = (bottleneckCeilingKbps > 0 || enabled) ? 1600.0 : 4200.0;
+                            if (fpsStepDownSinceTicks == 0) fpsStepDownSinceTicks = now;
+                            else if (ElapsedMs(fpsStepDownSinceTicks, now) >= clarityHoldMs)
+                            {
+                                currentFps = clarityCap;
+                                changed = true;
+                            }
+                        }
+                        else
+                        {
+                            fpsStepDownSinceTicks = 0;
+                            if (currentFps < clarityCap && congestionSignal != BoBoCongestionSignal.Overuse &&
+                                smoothedLossPct < 1.0 && queueDelayMs < 26.0 && effectiveJitterMs < 35.0)
+                            {
+                                currentFps = clarityCap;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                else if (enabled)
+                {
+                    fpsStepDownSinceTicks = 0;
                     int maxFps = (isLanLink || targetFps > 90 || (currentBitrateKbps >= 14000 && smoothedRttMs > 0.0 && smoothedRttMs <= 85.0))
                         ? targetFps
                         : Math.Min(targetFps, 90);
@@ -2541,6 +2586,7 @@ namespace DualRemote
                 }
                 else
                 {
+                    fpsStepDownSinceTicks = 0;
                     if (currentBitrateKbps <= 1800 && targetBitrateKbps > 2500)
                     {
                         if (lowBitrateSinceTicks == 0) lowBitrateSinceTicks = now;
@@ -2574,6 +2620,14 @@ namespace DualRemote
                 return Math.Min(targetBitrateKbps, 2000);
             }
             return Math.Min(targetBitrateKbps, Math.Max(2500, (int)((long)targetBitrateKbps * 35L / 100L)));
+        }
+
+        private static int ComputeClarityFpsCap(int kbps, int tgtFps)
+        {
+            if (kbps >= 14000) return tgtFps;
+            if (kbps >= 7500) return Math.Min(tgtFps, 90);
+            if (kbps >= 4000) return Math.Min(tgtFps, 60);
+            return Math.Min(tgtFps, 30);
         }
 
         internal const int MaxSupportedBitrateKbps = 200000;

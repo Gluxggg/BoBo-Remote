@@ -1,7 +1,7 @@
 # BoBo远程 串流 RTT 膨胀卡顿与画质模糊问题深度调研及架构重构记录（v7.6.18 – v7.6.22）
 
 **撰写日期**：2026-12-01  
-**涉及版本**：回退对比 `v7.6.17`（58d7b7e）、问题版本 `v7.6.18 – v7.6.21`（3fd91e5）、重构修复版本 `v7.6.22`  
+**涉及版本**：回退对比 `v7.6.17`（58d7b7e）、问题版本 `v7.6.18 – v7.6.21`（3fd91e5）、第一轮修复 `v7.6.22`（5d69186）、根本重构 `v7.6.23`  
 **核心结论**：`v7.6.21` 出现“RTT 极高不可用 + 画面严重糊屏”并非单一参数失调，而是 **Tailscale/公网 IPv6 被误判为千兆局域网**、**手选画质档位默认关闭链路容量保护且设置高额固定地板**、**硬件编码器切换为大 VBV 的 PeakConstrainedVBR 并锁死低 MaxQP=20/27**、**码率回调触发 1.2s MFT 销毁重建并狂吐巨型 IDR**、**Pacer 双重放大发包突发** 与 **客户端固定 0.72 CAS 锐化放大马赛克块效应** 六大缺陷叠加形成的正反馈死循环。
 
 ---
@@ -132,3 +132,21 @@ ISP OLT / 路由器浅队列瞬间打满 ──▶ Bufferbloat: RTT 飙升至 42
 ### 自检与压测验收标准
 1. **20 Mbps 瓶颈链路离散队列仿真自检**（[SelfTest.cs](file:///e:/各类文件/DSH%20工作文件夹/双端远程/src/Backend/SelfTest.cs)）：在 `14 ms` 基础 RTT + `20,000 kbps` 瓶颈上传链路模型下，分别模拟 `自动超清 32M`、`手动超清 45M`、`手动原画 90M @ 144Hz` 运行 18 秒（90 × 200ms），要求稳态 RTT 全程 **`< 38 ms`**（零 100ms+/420ms+ 崩盘）、码率收敛于 **`[14500, 19800] kbps`** 清晰区间、帧率全程保持 **`144 Hz`** 不丢帧；
 2. **原生 C++ 编解码与渲染自检**（[bobo_core.cpp](file:///e:/各类文件/DSH%20工作文件夹/双端远程/native/bobo-core/src/bobo_core.cpp)）：在 RX 6750 GRE 实机验证 `MfH264Encoder` 热调 `45M -> 16M -> 6M -> 38M` 零重建成功，验证 `D3D11Renderer` 在锐度 `0 / 32 / 58` 切换及实际渲染上屏全部通过。
+
+---
+
+## 六、v7.6.23 社区深度调研对比、跨网弱网根治与主机生命周期闭环
+
+### 实测场景补充与社区架构对标
+
+在「主机中国移动无线/IPv6 ↔ 笔记本校园网」跨运营商实测中，我们观测到一个典型对比现象：**网易 UU 远程**在“原画质 + 高帧率”下仅出现轻微卡顿并在右上角弹出“网络情况较差 · 建议降质”，画面依然可用；而 `v7.6.22` 下鼠标点击反馈能送达，视频却长期停留在 **“既模糊又卡死”** 的状态，同时**主机并未打开桌面客户端窗口，却依然被远程连上了**。
+
+结合开源桌面远控 **CrossDesk / MiniRTC**、**WebRTC (`VideoStreamEncoder` / `FrameDropper` / `maintain-resolution`)**、**Parsec / Sunshine + Moonlight / RustDesk** 以及商业实时串流架构的设计对比，定位出深藏在 `v7.6.22` 之外的五大根因并给出 `v7.6.23` 根治方案：
+
+| 维度 | CrossDesk / WebRTC / Parsec / UU 实践 | `v7.6.22` 实际缺陷 | `v7.6.23` 根治改造 |
+| :--- | :--- | :--- | :--- |
+| **背压丢帧时机（核心！）** | WebRTC `FrameDropper` 与 MiniRTC 均在**送入编码器之前**按在途预算跳过采集帧，绝不破坏已编码参考链 | [BoBoHostServer.cs](file:///e:/各类文件/DSH%20工作文件夹/双端远程/src/Backend/BoBoHostServer.cs) 在**编码后**因 `videoQueue` 超过 `75ms / 10帧`（TCP `depth > 6..10`）直接清空队列并拉高 `dropUntilKeyframe` + 强制刷 IDR；低带宽下 Pacer 发送一帧 2K IDR 需 250–500ms，必然每 75ms 触发溢出 ──▶ 形成**“1 FPS 模糊 IDR 无限循环”**，而高频 `Input` 独立通道绕过 `videoQueue` 所以点击仍有响应 | 新增 `BoBoHost_SetTransportBacklogMs` 与 `OpSetTransportBacklogMs`：Pacer/TCP 实时把在途发送积压回传给 `RunCaptureWorkerLoop`，**`>= 55 ms` 时直接在 `CaptureFrame` 前跳过采集（并靠 `deferredMotionPending` 在队列排空后补发终帧），完整保护 H.264 参考链**；同时把 Pacer 关键帧超时宽限改为按码率动态计算（`450–1200 ms`） |
+| **低码率清晰度与 VBV 下限** | 桌面屏幕流优先保证静帧可读与最低单帧比特预算（WebRTC `maintain-resolution` + 合适 VBV 避免 CBR 慌张压码） | [mf_encoder.cpp](file:///e:/各类文件/DSH%20工作文件夹/双端远程/native/bobo-core/src/mf_encoder.cpp) 在 `< 8 Mbps` 时把 `vbvBytes` 压到仅 **`32 KB`**（小于单帧 2K IDR）；同时 ABR 直到 `1800 kbps` 才降帧，导致 `3 Mbps` 下 144Hz 每帧仅 ~2.6 KB 彻底糊屏 | `ApplyRateControlBufferAndQp` 引入**分辨率感知 VBV 下限**（`>= 2M` 像素保底 `192 KB`、`128–384 KB`）；[BoBoUdpTransport.cs](file:///e:/各类文件/DSH%20工作文件夹/双端远程/src/Backend/BoBoUdpTransport.cs) 在真实带宽瓶颈（`bottleneckCeilingKbps > 0` 或 `Overuse`）下启用**清晰度优先平滑降帧梯**（`<14M -> 90Hz`、`<7.5M -> 60Hz`、`<4M -> 30Hz`），保住单帧清晰度 |
+| **跨网丢包、NACK 与 DERP 阻塞** | CrossDesk/MiniRTC 与 Parsec 按跨网 RTT 留足乱序/重传窗口，并防止中继/代理阻塞读取线程 | Clean 65–119ms 跨网无丢包即切换 `G=3` 浪费 33% 带宽；接收端 `maxAhead` 仅 `24` 帧（144Hz 下仅 166ms），`RTT > 260ms` 禁用 P 帧 NACK；`BoBoTsNet` Host UDP 出站直写无队列超时的 DERP 通道；客户端 `RTT >= 260ms` 每 4 秒强发 `RECONFIGURE` 再触发一轮全屏 IDR | 干净 65–119ms WAN 保持 `G=5`（省 +13% 视频码率）；重传缓存扩至 `64 帧 / 16 MiB`，`maxAhead` 放至 `48` 帧、NACK 上限 `450–550 ms`、`nackGraceMs` 扩至 `520 ms`；[main.go](file:///e:/各类文件/DSH%20工作文件夹/双端远程/native/bobo-tsnet/main.go) Host UDP 出站加入 `192` 槽有界队列 + `200 ms` 写超时，Client 桥接扩容 `128` 槽；客户端取消 260ms 重配，改用 `650ms / 6s` 仅针对未升级旧端兜底 |
+| **弱网交互提示（学习 UU）** | UU 远程右上角轻量提示网络较差并建议一键降质，减少用户茫然感 | 仅顶部胶囊静态显示高 RTT 或 6.5s 完全断画才报警，缺乏“可主动一键降质”的非侵入入口 | [NativeStreamForm.cs](file:///e:/各类文件/DSH%20工作文件夹/双端远程/src/NativeStreamForm.cs) 新增 `WeakNetworkAdvisoryEvaluator` 与右上角**非抢焦点 `WeakNetworkBanner`**：持续 3s 高延迟/高丢包/实测带宽不足时弹出提醒与 **`一键降质`** 按钮（按实测吞吐智能切至 `1080p60` 或 `720p30` 自动防膨胀），链路恢复 4s 后自动收起 |
+| **客户端关闭/未开与后台被控边界** | 明确区分“仅软件打开可被控”与“无人值守后台服务/托盘常驻” | [MainForm.cs](file:///e:/各类文件/DSH%20工作文件夹/双端远程/src/MainForm.cs) `OnFormClosing` 因 `privacyConfig.AutoOnRemote` 自动将关闭 `×` 劫持为隐藏到托盘，导致用户在未感知的情况下 `BoBoHostServer + BoBoTsNet` 持续静音监听接收连接 | 移除 `AutoOnRemote` 对关闭按钮的劫持；新增 **`allowBackgroundIncoming`（「后台无人值守被控」，默认关闭）** 与 [BoBoHostServer.cs](file:///e:/各类文件/DSH%20工作文件夹/双端远程/src/Backend/BoBoHostServer.cs) `BackgroundIncomingBlocked`，窗口关闭或隐入托盘时自动拒收新连入（返回 `HOST_CLIENT_CLOSED`）直到用户打开主界面或显式开启无人值守 |

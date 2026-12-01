@@ -655,6 +655,7 @@ namespace DualRemote
             RunV7620Win10DragAndUltraOriginalClaritySelfTests();
             RunV7621ClarityTierAndRefreshClosureSelfTests();
             RunV7622CongestionSmoothnessAndClaritySelfTests();
+            RunV7623WeakNetFrameDropperBannerAndHostLifecycleSelfTests();
             RunDualUiDesignModeSelfTests();
 
             Log("");
@@ -2549,7 +2550,7 @@ namespace DualRemote
                 "backedOff=" + backedOffBps + " recovered=" + recoveredBps + " prom=" + promBps + "/" + promFps);
 
             // 3. 225ms high-RTT P-frame multi-shard loss NACK recovery & 36-frame cache without awaitingKeyframe wipe
-            bool cacheConstOk = BoBoUdpRetransmitCache.MaxCachedFrames == 36 &&
+            bool cacheConstOk = BoBoUdpRetransmitCache.MaxCachedFrames >= 36 &&
                 BoBoUdpRetransmitCache.MaxCachedBytes >= 4 * 1024 * 1024;
             var cache = new BoBoUdpRetransmitCache();
             var asm = new BoBoUdpVideoAssembler { NackEnabled = true };
@@ -4362,6 +4363,97 @@ namespace DualRemote
             Check("V7.6.22 20Mbps 瓶颈链路仿真(Auto/超清/原画@144Hz 稳态RTT<38ms+零马赛克崩盘)与15B吞吐反馈",
                 fbRoundTripOk && simAuto.Item1 && simUltra.Item1 && simOrig.Item1,
                 "fb=" + fbRoundTripOk + " " + simAuto.Item2 + " " + simUltra.Item2 + " " + simOrig.Item2);
+        }
+
+        private static void RunV7623WeakNetFrameDropperBannerAndHostLifecycleSelfTests()
+        {
+            Log("");
+            Log("—— v7.6.23 跨网弱网清晰度优先降帧 + FEC/NACK 跨ISP窗口 + 右上角弱网提示与后台未开拦截自检 ——");
+
+            // 1. 3.6 Mbps / 110ms RTT cross-ISP weak link: clarity-first FPS stepping + clean 90ms G=5 FEC + 64-frame cache & 110ms ahead window
+            var weakAbr = new BoBoAdaptiveBitrateController(false, 90000, 144, 110.0, false);
+            long wt0 = Stopwatch.GetTimestamp();
+            for (int step = 0; step < 30; step++)
+            {
+                long stTicks = wt0 + (long)(step * 0.2 * Stopwatch.Frequency);
+                double simRtt = (step < 4) ? 165.0 : 120.0;
+                int wb, wf;
+                weakAbr.OnTelemetry(simRtt, step == 2 ? 2.0 : 0.0, 12.0, 3600, stTicks, out wb, out wf);
+            }
+            int cleanWanGroup;
+            bool cleanWanEmit;
+            BoBoUdpFec.SelectFecParams(8, false, 0.2, true, 90.0, 10.0, 0, out cleanWanGroup, out cleanWanEmit);
+            int maxAhead110 = BoBoUdpVideoAssembler.ComputeMaxAheadFrames(true, 110.0);
+            bool weakAbrOk = weakAbr.CurrentBitrateKbps >= 2200 && weakAbr.CurrentBitrateKbps <= 3800
+                && weakAbr.CurrentFps <= 60
+                && cleanWanEmit && cleanWanGroup == 5
+                && maxAhead110 >= 16 && BoBoUdpRetransmitCache.MaxCachedFrames == 64;
+
+            // 2. WeakNetworkAdvisoryEvaluator state machine (trigger on 6 bad ticks, auto-hide on 8 healthy ticks, dismiss cooldown, smart target)
+            var eval = new NativeStreamForm.WeakNetworkAdvisoryEvaluator();
+            long et0 = Stopwatch.GetTimestamp();
+            string reason = "";
+            bool earlyShow = false;
+            for (int i = 0; i < 5; i++)
+            {
+                var stBad = new NativeStreamStats { RttMs = 148.0, PacketLossPct = 4.2, JitterMs = 20.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 5200 };
+                if (eval.EvaluateSample(stBad, et0 + (long)(i * 0.5 * Stopwatch.Frequency), out reason)) earlyShow = true;
+            }
+            var stBad6 = new NativeStreamStats { RttMs = 148.0, PacketLossPct = 4.2, JitterMs = 20.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 5200 };
+            bool shownOn6 = eval.EvaluateSample(stBad6, et0 + (long)(2.5 * Stopwatch.Frequency), out reason) && !string.IsNullOrEmpty(reason);
+            for (int i = 0; i < 8; i++)
+            {
+                var stOk = new NativeStreamStats { RttMs = 28.0, PacketLossPct = 0.0, JitterMs = 3.0, TargetBitrateKbps = 12000, MeasuredRecvKbps = 11500 };
+                eval.EvaluateSample(stOk, et0 + (long)((3.5 + i * 0.5) * Stopwatch.Frequency), out reason);
+            }
+            bool autoHidOk = !eval.BannerVisible;
+            eval.MarkDismissed(et0 + Stopwatch.Frequency * 10L);
+            bool suppressedDuringCooldown = !eval.EvaluateSample(stBad6, et0 + Stopwatch.Frequency * 20L, out reason);
+            bool downTo1080, downTo720;
+            NativeStreamForm.WeakNetworkAdvisoryEvaluator.ComputeDowngradeTarget(ControlQualityTier.Original, 1440, 6200, out downTo1080);
+            NativeStreamForm.WeakNetworkAdvisoryEvaluator.ComputeDowngradeTarget(ControlQualityTier.Original, 1440, 2800, out downTo720);
+            bool bannerOk = !earlyShow && shownOn6 && autoHidOk && suppressedDuringCooldown && downTo1080 && !downTo720;
+
+            // 3. Host BackgroundIncomingBlocked rejects probes/connections when UI closed/hidden without unattended opt-in
+            bool bgGateOk = false;
+            BoBoIdentityStore hostId = BoBoIdentityStore.Default;
+            hostId.EnsureLoaded();
+            using (var bgSrv = new BoBoHostServer(hostId, 0, false))
+            {
+                string startErr;
+                if (bgSrv.Start(out startErr) && bgSrv.ListeningPort > 0)
+                {
+                    bgSrv.AllowIncomingControl = true;
+                    bgSrv.BackgroundIncomingBlocked = true;
+                    BoBoHostProbeResult pBlocked = BoBoStreamClient.ProbeHostAsync("127.0.0.1", bgSrv.ListeningPort, hostId, 3000, System.Threading.CancellationToken.None)
+                        .GetAwaiter().GetResult();
+                    bgSrv.BackgroundIncomingBlocked = false;
+                    BoBoHostProbeResult pOpen = BoBoStreamClient.ProbeHostAsync("127.0.0.1", bgSrv.ListeningPort, hostId, 3000, System.Threading.CancellationToken.None)
+                        .GetAwaiter().GetResult();
+                    bgGateOk = pBlocked != null && pBlocked.IsBoBoHost && !pBlocked.AllowIncoming
+                        && pOpen != null && pOpen.IsBoBoHost && pOpen.AllowIncoming;
+                }
+            }
+
+            // 4. DesktopHelper pipe delivers OpSetTransportBacklogMs cleanly without blocking/throwing
+            bool backlogPipeOk = false;
+            string pName = "BoBoRemote.SelfTest.V7623." + Guid.NewGuid().ToString("N");
+            using (var dhSrv = new BoBoSystemService.DesktopHelperServer(pName, -1))
+            using (BoBoSystemService.DesktopHelperClient dhCli = BoBoSystemService.DesktopHelperClient.TryConnect(pName, 1800))
+            {
+                if (dhCli != null && dhCli.IsConnected)
+                {
+                    dhCli.SetTransportBacklogMs(125);
+                    dhCli.SetTransportBacklogMs(0);
+                    int hzCheck = dhCli.GetMonitorRefreshHz(0);
+                    backlogPipeOk = dhCli.IsConnected && hzCheck >= 0;
+                }
+            }
+
+            Check("V7.6.23 跨网3.6M清晰降帧+FEC G=5 + UU风格弱网提示状态机 + 后台未开拦截(AllowIncoming=false) + 积压管道",
+                weakAbrOk && bannerOk && bgGateOk && backlogPipeOk,
+                "abr=" + weakAbr.CurrentBitrateKbps + "@" + weakAbr.CurrentFps + "/fecG=" + cleanWanGroup +
+                " banner=" + bannerOk + " bgGate=" + bgGateOk + " pipe=" + backlogPipeOk);
         }
 
         private static void RunDualUiDesignModeSelfTests()

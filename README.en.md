@@ -26,7 +26,13 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v7.6.22`)
+### At a Glance (`v7.6.23`)
+
+- **Cross-ISP Weak-Network Recovery, UU-Style Quality Banner & Host Background Access Control (`v7.6.23` · [Architecture Investigation Record](docs/STREAMING-QOS-AND-CLARITY-ARCHITECTURE.md))**:
+  - **Pre-Encode `FrameDropper` Gate (Stops Infinite 1-FPS Blurry IDR Spirals)**: Modeled after WebRTC `FrameDropper` and CrossDesk/MiniRTC, `BoBoHost_SetTransportBacklogMs` (forwarded through protected `SYSTEM` pipe `OpSetTransportBacklogMs=23`) feeds live UDP Pacer and TCP outbound backlog into `RunCaptureWorkerLoop`; when backlog reaches `>= 55 ms`, capture skips cleanly **before** encoding while `deferredMotionPending` flushes a crisp settle frame once queues drain, paired with bitrate-aware Pacer keyframe tolerances (`450–1200 ms`) so slow WAN links no longer drop already-encoded frames and break H.264 reference chains.
+  - **Resolution-Aware Low-Bitrate VBV Floor & Clarity-First FPS Stepping**: `MfH264Encoder::ApplyRateControlBufferAndQp` enforces a `128–192 KB` minimum VBV floor below `8 Mbps` (preventing sub-IDR `32 KB` VBV starvation), while `BoBoAdaptiveBitrateController.ComputeClarityFpsCap` gracefully steps FPS under true bandwidth bottlenecks (`14M→full / 7.5M→90Hz / 4M→60Hz / <4M→30Hz`) before destroying frame sharpness.
+  - **Cross-ISP FEC/NACK, Non-Blocking `BoBoTsNet` DERP Queue & Top-Right `WeakNetworkBanner`**: Clean `65–119 ms` WAN paths stay on `G=5` FEC (+13% video budget), `BoBoUdpRetransmitCache` grows to `64 frames / 16 MiB` (`maxAhead=48`, `nackGraceMs=520 ms`, NACK RTT ceiling `450–550 ms`), `BoBoTsNet` host UDP adds a `192`-slot bounded queue with `200 ms` write deadlines (`128` slots on client bridge), aggressive `260 ms` forced IDR resets give way to a `650 ms` legacy fallback guard, and a non-activating top-right `WeakNetworkBanner` offers 1-click auto downgrade (`1080p60` or `720p30`).
+  - **No Unintended Remote Connections When Host Client Window Is Closed**: Stops `MainForm.OnFormClosing` from hijacking `×` into a hidden tray on `privacyConfig.AutoOnRemote`, and adds **`allowBackgroundIncoming`** (default `false`) synced to `BoBoHostServer.BackgroundIncomingBlocked` (`HOST_CLIENT_CLOSED`) so unattended background incoming connections require explicit opt-in.
 
 - **Zero-Bufferbloat Receiver-Backed GCC, Strict CBR Encoder & Tier-Adaptive CAS (`v7.6.22` · [Architecture Investigation Record](docs/STREAMING-QOS-AND-CLARITY-ARCHITECTURE.md))**:
   - **Eliminated Tailscale/IPv6 False-LAN Flooding**: Excluded Tailscale ULA IPv6 (`fd7a:115c:a1e0::/48`) from `BoBoProtocol.IsPrivateLanIp`; removed false `<=22 ms` IPv6 / `rank>=50` gigabit-LAN promotions, restricted unpaced `cleanLanFastBurst` to physical L2 LAN (`rank >= 60`), and added `400/1000 ms` non-LAN warmup caps + `16 KB` Pacer bursts so WAN/IPv6/Tailscale uplinks never flood shallow ISP/router queues on startup or tier switches.
@@ -89,7 +95,7 @@
 - **200M Custom Bitrate Slider, Instant Floating Toolbar, Remote Screenshot Sync & Win11 Disconnect Hardening (`v7.6.8`)**: Adds a stepless `1–200 Mbps` custom bitrate slider submenu (scroll `±5M` & preset chips) backed by `200M` HW encoder / `6 MiB` VBV / `260M` Pacer budget / `12 MiB` RTX cache / `24 MiB` decode queue; pops the floating toolbar cleanly to top-most on stream start with `50 ms` proximity wake; enables system & screenshot shortcut sync by default (`PrtScn`, `Win+Shift+S` region screenshot, `Win+L`, `Ctrl+Alt+End` → SAS); adds 3-state post-disconnect host actions (`Return to Desktop` / `Lock Screen` / `Keep Privacy Curtain`) and isolates Win10/Win11 `StyledChoiceBox` wheel scrolling.
 - **Minimalist Grouped-Card UI, Spring Animations, 78 Matched Vector Icons & 6-Tier Typography (`v7.6.7`)**: Adds a critically damped `SpringSmooth` curve driving borderless white-thumb `Theme.Switch` physics, shared-pill `SlidingTabStrip` tabs, `SettingRow` + `IconTile` hover coupling, smooth scrolling, and `90°` chevron rotation; introduces ClearType-safe `5px` emerald `Online` badges and device status dots; standardizes `9.0pt–16.25pt` typography and `78` mapped vector icons across every tab and menu; consolidates **Privacy & Display** into **Settings**, declutters **All Devices** (deduped peers, manual add/alias/hide), and lets users click `• • • •` directly to generate pairing PINs.
 - **First-Connect Resilience & Port Promotion (`v7.6.6`)**: Eliminates `.NET ObjectDisposedException` leaks when initial handshake timeouts cancel in-flight sockets, awaits embedded `tsnet` SOCKS5 readiness, pre-warms `BoBoCore.dll` off the UI thread, and auto-retries transient cold-wakeup failures; clears `HANDLE_FLAG_INHERIT`, falls back cleanly to `49820..49829` with `TryPromoteToRequestedPort()` restoration to `:49810`, and hot-updates `BoBoTsNet` via `POST /forward-target` without dropping WireGuard.
-- **Cross-Vendor GPU Parity & `2.8K/4K @ 240 Hz` (Up to `200 Mbps` + `GPU CAS`) Media Pipeline (`v7.6.4` – `v7.6.22`)**: **DXGI** (GDI fallback) → GPU D3D11 NV12 (`OPTIMAL_QUALITY` + movie-denoise disabled) → **Media Foundation HW `H.265` / `H.264` (`CABAC` + Strict Low-Latency CBR + Crisp-Settle)** (NVIDIA NVENC / AMD AMF / Intel QSV + Optimus LUID NV12 upload ring, `15–240 Hz` & up to `200 Mbps` quality scaling, tight low-latency VBV, `16×8` alignment, complete `VPS/SPS/PPS` sync, `32f / 24 MiB` bounded decode queue with `MF_MT_MINIMUM_DISPLAY_APERTURE` crop + **tier-adaptive client GPU CAS sharpening**) + **WASAPI 48 kHz / `AAC-LC 96 kbps`**.
+- **Cross-Vendor GPU Parity & `2.8K/4K @ 240 Hz` (Up to `200 Mbps` + `GPU CAS`) Media Pipeline (`v7.6.4` – `v7.6.23`)**: **DXGI** (GDI fallback) → GPU D3D11 NV12 (`OPTIMAL_QUALITY` + movie-denoise disabled) → **Media Foundation HW `H.265` / `H.264` (`CABAC` + Strict Low-Latency CBR + Crisp-Settle)** (NVIDIA NVENC / AMD AMF / Intel QSV + Optimus LUID NV12 upload ring, `15–240 Hz` & up to `200 Mbps` quality scaling, tight low-latency VBV, `16×8` alignment, complete `VPS/SPS/PPS` sync, `32f / 24 MiB` bounded decode queue with `MF_MT_MINIMUM_DISPLAY_APERTURE` crop + **tier-adaptive client GPU CAS sharpening**) + **WASAPI 48 kHz / `AAC-LC 96 kbps`**.
 - **Low-Latency Transport, Embedded Tailscale & NAT Traversal**: Unified [**BoBo6.2**](protocol/BOBO6-SPEC.md) + **`AES-128-GCM` UDP** + **`1 ms` Wire-Budget Pacer** + **GCC ABR** + **Tight-FEC (`G=2/3/5/8`) / Sent-Only NACK**; pure-Go `BoBoTsNet` (`:49813` + `/udp-bridge`), kernel IPv6 racing, parallel `NAT-PMP + UPnP IGD`, stateless **`BOP7`** symmetric-NAT punching, and self-hosted dual TCP/UDP [`bobo-relay`](tools/bobo-relay/README.md).
 - **Post-Logon Lock Screen, Hardware Privacy Shield & Four-Platform Parity**: ACL-locked `Program Files\BoBoRemote\Service` **`SYSTEM`** service (16-instance zero-gap pipe + caller binary verification) pierces `Win+L` / UAC / `Ctrl+Alt+Del` (`SendSAS`); STA `2 ms` burst privacy curtain (`WDA_EXCLUDEFROMCAPTURE` + hardware input lock); **2 GiB** SHA-256 encrypted file transfer; persistent Android `v2+v3` signing + PBKDF2/AES-256-GCM migration backup, macOS `ScreenCaptureKit`, and iOS `ReplayKit`.
 
@@ -107,14 +113,14 @@
 </p>
 
 <p align="center">
-  <img src="assets/screenshot-devices.png" alt="BoBo Remote v7.6.22 Codex minimalist inset Devices workspace" width="900" />
+  <img src="assets/screenshot-devices.png" alt="BoBo Remote v7.6.23 Codex minimalist inset Devices workspace" width="900" />
 </p>
 
 ---
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.6.22`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.6.23`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -144,7 +150,7 @@
 - **Windows (`BoBoCore.dll`)**: **DXGI Desktop Duplication** (GDI fallback) → GPU D3D11 NV12 (`AutoProcessingMode(FALSE)`) → **Media Foundation HW `H.265 (HEVC)` / `H.264` (`CABAC` + Crisp-Settle) encode** (supporting NVIDIA NVENC / AMD AMF / Intel QSV + Optimus LUID NV12 upload ring, `16×8` alignment, and complete `VPS/SPS/PPS` sync on forced IDRs) → **Bounded low-latency decode queue (`32 frames / 24 MiB / 250 ms` + `MF_MT_MINIMUM_DISPLAY_APERTURE` padding crop) + D3D11 Flip-Model `GPU CAS` sharpen render** → **WASAPI 48 kHz stereo + OS-native Media Foundation `AAC-LC 96 kbps` ADTS** (`AudioAac`); scales smoothly across `15–240 Hz` and custom **`1–200 Mbps`** bitrates.
 - **Android / macOS / iOS**: Android `MediaCodec` zero-copy decode + rootless `MediaProjection` + `AccessibilityService` host; macOS driverless `ScreenCaptureKit` + VideoToolbox + `CGEventTap` + `⌘ → Ctrl`; iOS foreground controller + `ReplayKit Broadcast Extension`.
 
-### 5. `v7.6.22` Anti-Bufferbloat Rate Control, Clarity Ladder, `240 Hz` Switching & Dual-Frontend Switcher
+### 5. `v7.6.23` Pre-Encode Anti-Blur Gate, Weak-Network Banner & Host Standby Control (with `240 Hz` & Dual-Frontend Switcher)
 - **Dual-Frontend Live Switcher, Spring Physics & Precision Design System ([`UiTransition.cs`](src/UiTransition.cs) · [`RemoteTheme.cs`](src/RemoteTheme.cs) · [`MainForm.Pages.cs`](src/MainForm.Pages.cs))**: Switches live across **`CodexInset` (warm alabaster shell + `10px` rounded `#FFFFFF` workspace + wide-mode right host telemetry/4-switch inspector)** and **`ClassicCard` (glacier-blue grouped white cards)** from three synced triggers with local persistence; `TileFlipXY` anti-aliased cow-cat logo, `120 Hz` on-demand `SpringSmooth` physics (`Theme.Switch`, `SlidingTabStrip`, `SettingRow` + `IconTile`, hi-res smooth scrolling in `SlimScrollViewport`, click ripples), ClearType-safe `5px` emerald `Online` badges, `9.0pt–16.25pt` typography + `Cascadia Mono` tabular numbers + `79` custom vector icons, decluttered **All Devices**, clickable PIN card, and Settings-integrated **Privacy & Display**.
 - **Super Display v2, Dual Control Center (`CodexStreamCommandForm` + Host DPI Scaling) & In-Session File Transfer**: Provides the non-cascading `CodexStreamCommandForm` Spotlight stream command panel in Codex mode (`1–200 Mbps` slider, `30–240 Hz` adaptive physical refresh pills, `100%–300%` host DPI scaling, mute/volume slider, and `4×3` quick matrix; classic mode keeps cascading menus); four-platform `RECONFIGURED` ok/error/notice/5s-timeout rollback + `BoBoHost_ReconfigureEx` first-encoded-frame verification with measured FPS/physical Hz telemetry; in-session **File Transfer** (multi-select send, drag-and-drop, and `RemoteFileBrowserDialog` resume-capable pulls), 4-edge dockable ball, and **3-line frame-pipeline HUD**.
 
@@ -156,7 +162,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v7.6.22` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v7.6.23` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -169,11 +175,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v7.6.22`)
+### Shipped Architecture (`BoBo6.2` · `v7.6.23`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.6.22)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.6.23)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]
@@ -204,8 +210,8 @@ flowchart LR
 ## UI Previews
 
 <p align="center">
-  <img src="assets/screenshot-privacy-display.png" alt="BoBo Remote v7.6.22 Settings Privacy & Display tab" width="450" />
-  <img src="assets/screenshot-onboarding.png" alt="BoBo Remote v7.6.22 6-step ClearType spotlight onboarding tour" width="450" />
+  <img src="assets/screenshot-privacy-display.png" alt="BoBo Remote v7.6.23 Settings Privacy & Display tab" width="450" />
+  <img src="assets/screenshot-onboarding.png" alt="BoBo Remote v7.6.23 6-step ClearType spotlight onboarding tour" width="450" />
 </p>
 
 <details>
@@ -273,11 +279,11 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**Verified Test Coverage (`v7.6.22`)**
+**Verified Test Coverage (`v7.6.23`)**
 - **Local Windows & Pure-Go suite**:
-  - **`25/25`** native `BoBoCore.dll` self-tests (`MSVC /W4 /WX` zero warnings, adding **`v7.6.22`** zero-reopen strict CBR live throttle preserving tier `MinQP` & tier-adaptive `D3D11 CAS` `0/32/58` checks on top of `v7.6.21` multi-tier `HD H.264 -> Ultra HEVC -> Original HEVC -> 30fps` reconfigure, `v7.6.20` `180/240 Hz` encoder unlock + steep `5M -> 45M` reconfigure, `v7.6.19` tremor-proof double-click & `GPU CAS`, `v7.6.18` NVENC/AMF/QSV, `CS_DBLCLKS`, DXGI VBlank, D3D11 `P95`, `BoBoHost_ReconfigureEx`, `IMMNotificationClient`, `WTS` session lock, and `warmupOnly`)
-  - **`11/11`** pure-Go `native/bobo-tsnet` unit tests (incl. `/udp-bridge` burst stall-drop check) + `--self-test`, and **`7/7`** pure-Go `tools/bobo-relay` unit tests
-  - Full managed `BoBo远程.exe --self-test` & `--smoke-check` pass (adding **`v7.6.22`** Tailscale `fd7a:115c:a1e0::/48` non-LAN detection, `15 B` feedback throughput round-trip, and discrete-time `20 Mbps` bottleneck queue simulation for `Auto 32M`/`UltraHd 45M`/`Original 90M @ 144 Hz` keeping steady `RTT < 38 ms` with zero collapse, on top of `v7.6.21` `DesktopHelper` pipe/ladder checks, `v7.6.20`–`BoBo6.2` regressions & `BoBoCore.dll` load checks; 0 `/warn:4` warnings)
+  - **`26/26`** native `BoBoCore.dll` self-tests (`MSVC /W4 /WX` zero warnings, adding **`v7.6.23`** `BoBoHost_SetTransportBacklogMs` pre-encode gating clamp & 1440p 2.5 Mbps floor VBV encode stability on top of `v7.6.22`–`v7.6.18` regressions)
+  - **`11/11`** pure-Go `native/bobo-tsnet` unit tests (incl. `/udp-bridge` `128`-slot burst stall-drop check) + `--self-test`, and **`7/7`** pure-Go `tools/bobo-relay` unit tests
+  - Full managed `BoBo远程.exe --self-test` & `--smoke-check` pass (adding **`v7.6.23`** clarity-first bottleneck FPS stepping, 65–119ms WAN FEC/`520 ms` NACK tolerances, top-right `WeakNetworkAdvisoryEvaluator` hysteresis, and `HOST_CLIENT_CLOSED` background incoming gate checks on top of `v7.6.22`–`BoBo6.2` regressions; 0 `/warn:4` warnings)
   - GUI installer `--self-test` (`EXIT=0`) and `5/5` PowerShell UTF-8 BOM + AST syntax checks (`Errors=0`)
 - **GitHub Actions Four-Platform Pipeline**: Automated CI (with explicit Windows `--self-test` failure log surfacing) & Release workflows test Go crates, build Windows x64, Android (`testDebugUnitTest` incl. encrypted backup migration + persistent `v2+v3` signed `assembleRelease`), macOS (`swift test` + Universal 2 DMG), and iOS (unsigned IPA), publishing all artifacts alongside `SHA256SUMS.txt`. (Live two-machine and desktop-to-mobile streaming, post-logon `Win+L` / UAC unlock, same-condition P95 latency/reconnect/quality comparisons, and campus/hotspot validation still require physical endpoint testing.)
 
@@ -353,7 +359,7 @@ BoBo-Remote/
 | **V7.3 (`v7.3.0` – `v7.3.2`)** | **Full P1 + Minimalist UI, 2ms Curtain Hardening & 120 Hz Tactile Motion**: Standard AEAD `AES-128-GCM`, GCC delay-gradient ABR, four-platform `UDP+FEC/NACK`, `AAC-LC 96 kbps` audio, grouped-card UI redesign, `2 ms` curtain burst pump, and `120 Hz` on-demand easing engine | ✅ Done |
 | **V7.4 (`v7.4.0`)** | **Cross-Network IPv6/STUN Direct Racing & 2K @ 90 Hz Engine**: ① End-to-end hardware **`H.265 (HEVC)`** negotiation & graceful H.264 fallback; ② Embedded `BoBoTsNet` **`:49811` UDP + `/udp-bridge`** with `1060 B` MTU shards; ③ **Global IPv6 direct racing + domestic RFC 5389 STUN / ICE-Lite bidirectional punching**; ④ **`bobo-relay` UDP `:49811` blind relay + built-in `:49812` STUN server**; ⑤ Anti-freeze TCP (`depth` scaling + `400 ms` IDR + telemetry recovery) & **2K @ 90 Hz / 30 Mbps** WAN ABR | ✅ Done |
 | **V7.5 (`v7.5.0`)** | **Zero-Lag Cross-Network Punching, Always-On Anti-Bufferbloat & Decoupled 90 Hz Pipeline**: ① **Decoupled Capture + Encode + 4-Slot GPU NV12 Ring** + microsecond `YieldProcessor` VBlank pacing; ② **Always-on GCC Ceiling Mode (90 FPS preserved on fixed bitrate presets)**; ③ **Kernel-routed IPv6/STUN + Symmetric NAT port-delta punching + `1.4s` continuous probing & seamless direct promotion** + `2–4 MiB` UDP buffers; ④ **`36-frame / 4 MiB` high-RTT NACK recovery** | ✅ Done |
-| **V7.6 (`v7.6.0` – `v7.6.22`)** | **Zero-Bufferbloat CBR/GCC Rate Control (`v7.6.22`) + Real Clarity Ladder & `240 Hz` Pipe/Capture Closure (`v7.6.21`) + Win10 Zero-Lag Drag (`v7.6.20`) + Atomic Double-Click & GPU CAS (`v7.6.19`) + Campus Direct & NVENC Anti-Collapse (`v7.6.18`) + Zero-Lag Direct Drag (`v7.6.17`) + Double-Click & Smoothness (`v7.6.15`–`v7.6.16`) + Dual-Frontend/Quality/Security (`v7.6.0`–`v7.6.14`)**: ① **`v7.6.22` Anti-Bufferbloat & Blur Elimination**: Excluded Tailscale `fd7a:115c:a1e0::/48` & low-RTT WAN IPv6 from gigabit-LAN promotion, added non-LAN `400/1000 ms` warmup caps & `16 KB` Pacer bursts; added `15 B` receiver-throughput `Feedback` & early `16 ms` GCC protection across both `Auto` and manual tiers (`HD`/`Ultra-HD`/`Original`); switched to zero-reopen strict `CBR` + shallow VBV (`<= 1–1.5 MiB`) decoupling static `MinQP` (`3/11/20/22`) from live `MaxQP` (`34..45`), plus tier-adaptive `BoBoClient_SetSharpness` (`0/32/58`); ② **`v7.6.21` Clarity & High-Hz Fix**: Routed `OpRefreshHzReply`/`OpDisplayScaleReply`, synchronous `RestoreSuperDisplay`, `HD/Ultra-HD/Original` resolution ladder, `Per-Monitor V2` swapchain, `1650 ms` modeset retry & pre-VBlank `leadUs` pacing; ③ **`v7.6.20` Win10 Drag**: `DWMNCRP_ENABLED`, `SmoothWindowDragger` (`2–4 ms` + `PostMessage` + `SWP_NOCOPYBITS`) & `NativeStreamForm` `HTCAPTION` drag; ④ **`v7.6.19` Double-Click & GPU CAS**; ⑤ **`v7.6.0`–`v7.6.18` Foundation**: `CodexInset`/`ClassicCard`, campus direct probes, `CodexStreamCommandForm`, DPI scaling & `SYSTEM` service | ✅ Done |
+| **V7.6 (`v7.6.0` – `v7.6.23`)** | **Pre-Encode Weak-Net Anti-Blur, UU-Style Downgrade Banner & Host Standby Gate (`v7.6.23`) + Zero-Bufferbloat CBR/GCC (`v7.6.22`) + Real Clarity Ladder & `240 Hz` (`v7.6.21`) + Win10 Zero-Lag Drag (`v7.6.20`) + `GPU CAS`/Campus Direct (`v7.6.0`–`v7.6.19`)**: ① **`v7.6.23` Weak-Network & Lifecycle Closure**: `BoBoHost_SetTransportBacklogMs` pre-encode capture gating stops 1-FPS blurry IDR spirals, resolution-aware `<8M` VBV floors (`128–192 KB`), bottleneck clarity-first FPS stepping (`14M/7.5M/4M`), `G=5` clean `65–119 ms` WAN FEC, `64f/520 ms` NACK recovery, `BoBoTsNet` bounded `192`-slot host UDP queue + `200 ms` write timeout, top-right non-activating `WeakNetworkBanner` (`1-click downgrade`), and removing `AutoOnRemote` close-button hijack alongside default-OFF `allowBackgroundIncoming` (`HOST_CLIENT_CLOSED`); ② **`v7.6.22` Anti-Bufferbloat**: Tailscale/IPv6 false-LAN separation, `15 B` recvKbps + `16 ms` GCC, `CBR` + shallow VBV + `GPU CAS`; ③ **`v7.6.21` Clarity & High-Hz**: `DesktopHelper` replies, `HD/Ultra-HD/Original` ladder, `leadUs` VBlank pacing; ④ **`v7.6.0`–`v7.6.20` Foundation**: Win10 drag fix, `240 Hz`, dual UI, atomic double-click & `SYSTEM` service | ✅ Done |
 | **V8 / P2** | `AV1` / `H.264 4:4:4` codec negotiation (ultra-crisp text & IDE rendering), HDR / multi-monitor enhancements, native Android/Apple HEVC hardware encoding parity, `TCP 443` TURN fallback, and Linux client exploration | 🚧 Planned / Evolving |
 
 ---

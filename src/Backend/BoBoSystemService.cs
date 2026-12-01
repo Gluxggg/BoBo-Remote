@@ -1181,6 +1181,7 @@ namespace DualRemote
         private const byte OpGetDisplayScale = 20;
         private const byte OpSetDisplayScale = 21;
         private const byte OpRestoreDisplayScale = 22;
+        private const byte OpSetTransportBacklogMs = 23;
 
         private const byte OpVideoFrame = 100;
         private const byte OpAudioFrame = 101;
@@ -1602,6 +1603,11 @@ namespace DualRemote
                         {
                             int fps = ReadInt32LE(payload, 0);
                             lock (hostGate) { if (activeHostHandle != null) activeHostHandle.SetFps(fps); }
+                        }
+                        else if (op == OpSetTransportBacklogMs && payload != null && payload.Length >= 4)
+                        {
+                            int backlogMs = ReadInt32LE(payload, 0);
+                            lock (hostGate) { if (activeHostHandle != null) activeHostHandle.SetTransportBacklogMs(backlogMs); }
                         }
                         else if (op == OpSetCompositeCursor && payload != null && payload.Length >= 1)
                         {
@@ -2225,6 +2231,13 @@ namespace DualRemote
                 byte[] req = new byte[4];
                 WriteInt32LE(req, 0, fps);
                 WritePipeMessage(pipe, writeLock, OpSetFps, req);
+            }
+
+            internal void SetTransportBacklogMs(int backlogMs)
+            {
+                byte[] req = new byte[4];
+                WriteInt32LE(req, 0, backlogMs);
+                WritePipeMessage(pipe, writeLock, OpSetTransportBacklogMs, req);
             }
 
             internal void SetCompositeCursor(bool enable)
@@ -2992,6 +3005,19 @@ namespace DualRemote
                 BoBoCoreInterop.BoBoHostNativeHandle lh = localHandle;
                 if (lh != null) return lh.SetFps(fps);
                 return false;
+            }
+
+            internal void SetTransportBacklogMs(int backlogMs)
+            {
+                if (disposed) return;
+                DesktopHelperClient hc = helperClient;
+                if (hc != null && hc.IsConnected)
+                {
+                    hc.SetTransportBacklogMs(backlogMs);
+                    return;
+                }
+                BoBoCoreInterop.BoBoHostNativeHandle lh = localHandle;
+                if (lh != null) lh.SetTransportBacklogMs(backlogMs);
             }
 
             internal void SetCompositeCursor(bool enable)
