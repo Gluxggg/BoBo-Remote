@@ -527,6 +527,17 @@ namespace DualRemote
             return name.IndexOf("WSL", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    name.IndexOf("Tailscale", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    name.IndexOf("vEthernet", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("Clash", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("Mihomo", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("FlClash", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("Meta", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("Sing-box", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("singbox", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("aTrust", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("Sangfor", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("Nekoray", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("V2ray", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   name.IndexOf("utun", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    description.IndexOf("Hyper-V", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    description.IndexOf("vEthernet", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    description.IndexOf("VirtualBox", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -536,6 +547,17 @@ namespace DualRemote
                    description.IndexOf("ZeroTier", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    description.IndexOf("WireGuard", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    description.IndexOf("TAP-Windows", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("Clash", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("Mihomo", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("FlClash", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("Meta", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("Sing-box", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("singbox", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("aTrust", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("Sangfor", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("Nekoray", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("V2ray", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                   description.IndexOf("utun", StringComparison.OrdinalIgnoreCase) >= 0 ||
                    description.IndexOf("Loopback", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
@@ -565,6 +587,7 @@ namespace DualRemote
                         if (b.Length != 4) continue;
                         if (b[0] == 127) continue;
                         if (b[0] == 169 && b[1] == 254) continue;
+                        if (b[0] == 198 && (b[1] == 18 || b[1] == 19)) continue;
                         string ipStr = uni.Address.ToString();
                         if (b[0] == 100 && b[1] >= 64 && b[1] <= 127)
                         {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -543,3 +544,43 @@ func (c *slowTimeoutConn) RemoteAddr() net.Addr             { return &net.UDPAdd
 func (c *slowTimeoutConn) SetDeadline(time.Time) error      { return nil }
 func (c *slowTimeoutConn) SetReadDeadline(time.Time) error  { return nil }
 func (c *slowTimeoutConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestShouldUseSystemProxySplitHorizon(t *testing.T) {
+	directUrls := []string{
+		"https://derp4b.tailscale.com/",
+		"https://derp20b.tailscale.com/derp",
+		"https://103.21.244.1/derp",
+		"https://[2409:8900::1]:443/",
+		"https://bobo-laptop.tail0b2cf3.ts.net/",
+		"http://127.0.0.1:49813/",
+	}
+	for _, raw := range directUrls {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if shouldUseSystemProxy(u) {
+			t.Fatalf("expected direct bypass for %s", raw)
+		}
+		req := &http.Request{URL: u}
+		p, err := boboSmartProxyFromEnv(req)
+		if err != nil || p != nil {
+			t.Fatalf("expected nil proxy for %s, got %v (%v)", raw, p, err)
+		}
+	}
+
+	proxyUrls := []string{
+		"https://controlplane.tailscale.com/ts2021",
+		"https://login.tailscale.com/a/test",
+		"https://log.tailscale.io/c/tailnode",
+	}
+	for _, raw := range proxyUrls {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !shouldUseSystemProxy(u) {
+			t.Fatalf("expected controlplane/login proxy eligibility for %s", raw)
+		}
+	}
+}

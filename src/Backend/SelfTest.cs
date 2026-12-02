@@ -656,6 +656,7 @@ namespace DualRemote
             RunV7621ClarityTierAndRefreshClosureSelfTests();
             RunV7622CongestionSmoothnessAndClaritySelfTests();
             RunV7623WeakNetFrameDropperBannerAndHostLifecycleSelfTests();
+            RunV7624ProxyBypassAppLimitedAndJitterToleranceSelfTests();
             RunDualUiDesignModeSelfTests();
 
             Log("");
@@ -4454,6 +4455,92 @@ namespace DualRemote
                 weakAbrOk && bannerOk && bgGateOk && backlogPipeOk,
                 "abr=" + weakAbr.CurrentBitrateKbps + "@" + weakAbr.CurrentFps + "/fecG=" + cleanWanGroup +
                 " banner=" + bannerOk + " bgGate=" + bgGateOk + " pipe=" + backlogPipeOk);
+        }
+
+        private static void RunV7624ProxyBypassAppLimitedAndJitterToleranceSelfTests()
+        {
+            Log("");
+            Log("—— v7.6.24 代理分流隔离 + 静态桌面防 2M 自锁 + 2.5% 丢包高抖动抗坍缩与回升自检 ——");
+
+            // 1. Application-limited static screen (~2 Mbps encode) with 2.5% loss must NOT latch bottleneck at 2M
+            var appAbr = new BoBoAdaptiveBitrateController(false, 45000, 144, 30.0, false);
+            long t0 = Stopwatch.GetTimestamp();
+            int bpsOut, fpsOut;
+            for (int i = 0; i < 20; i++)
+            {
+                long st = t0 + (long)(i * 0.25 * Stopwatch.Frequency);
+                appAbr.OnTelemetry(45.0, 2.5, 18.0, 2050, 2100, st, out bpsOut, out fpsOut);
+            }
+            bool appLimitedOk = appAbr.CurrentBitrateKbps == 45000 && appAbr.CurrentFps == 144 && !appAbr.IsBandwidthLimited;
+
+            // 2. UU-like cross-ISP wireless link: 30ms baseline, 2.5% standing loss, isolated 480ms single spikes every 3s
+            var uuAbr = new BoBoAdaptiveBitrateController(false, 45000, 144, 30.0, false);
+            long u0 = Stopwatch.GetTimestamp();
+            for (int i = 0; i < 36; i++)
+            {
+                long st = u0 + (long)(i * 0.30 * Stopwatch.Frequency);
+                bool spike = (i == 10 || i == 20 || i == 30);
+                double simRtt = spike ? 480.0 : 35.0;
+                double simJit = spike ? 120.0 : 22.0;
+                int simRecv = spike ? 25000 : 42000;
+                int simSend = spike ? 26000 : 43000;
+                uuAbr.OnTelemetry(simRtt, 2.5, simJit, simRecv, simSend, st, out bpsOut, out fpsOut);
+            }
+            bool spikeImmuneOk = uuAbr.CurrentBitrateKbps >= 20000 && uuAbr.CurrentFps >= 90;
+
+            // 3. Forced collapse to <= 3M followed by recovery on 2.5% standing loss / 34ms healthy baseline
+            var recAbr = new BoBoAdaptiveBitrateController(false, 45000, 144, 30.0, false);
+            long r0 = Stopwatch.GetTimestamp();
+            for (int i = 0; i < 8; i++)
+            {
+                long st = r0 + (long)(i * 0.50 * Stopwatch.Frequency);
+                recAbr.OnTelemetry(520.0, 10.0, 140.0, 2000, 12000, st, out bpsOut, out fpsOut);
+            }
+            int collapsedBps = recAbr.CurrentBitrateKbps;
+            long recStart = r0 + Stopwatch.Frequency * 4L;
+            for (int i = 0; i < 40; i++)
+            {
+                long st = recStart + (long)(i * 0.60 * Stopwatch.Frequency);
+                int curWire = Math.Max(1800, recAbr.CurrentBitrateKbps);
+                recAbr.OnTelemetry(34.0, 2.5, 25.0, curWire, curWire, st, out bpsOut, out fpsOut);
+            }
+            bool recoveredAbove15M = collapsedBps <= 3500 && recAbr.CurrentBitrateKbps >= 15000 && recAbr.CurrentFps >= 90;
+
+            // 4. WeakNetworkAdvisoryEvaluator must stay silent on quiet static desktop (45M target, 2M recv, healthy link)
+            var eval = new NativeStreamForm.WeakNetworkAdvisoryEvaluator();
+            string evalReason = "";
+            long ev0 = Stopwatch.GetTimestamp();
+            for (int i = 0; i < 10; i++)
+            {
+                var quietStat = new NativeStreamStats
+                {
+                    RttMs = 30.0,
+                    PacketLossPct = 0.5,
+                    JitterMs = 8.0,
+                    TargetBitrateKbps = 45000,
+                    EncoderBitrateKbps = 45000,
+                    MeasuredRecvKbps = 2000,
+                    BandwidthLimited = false
+                };
+                eval.EvaluateSample(quietStat, ev0 + (long)(i * 0.5 * Stopwatch.Frequency), out evalReason);
+            }
+            bool staticSilentOk = !eval.BannerVisible;
+
+            // 5. Reject Clash/Mihomo 198.18.0.0/15 Fake-IP & verify TS_DISABLE_FEATURE=useproxy child env builder
+            bool fakeIpRejected = !BoBoNatTraversal.IsAllowedRemoteCandidateIp(System.Net.IPAddress.Parse("198.18.0.1"))
+                && !BoBoNatTraversal.IsAllowedRemoteCandidateIp(System.Net.IPAddress.Parse("198.19.255.254"))
+                && BoBoNatTraversal.IsAllowedRemoteCandidateIp(System.Net.IPAddress.Parse("223.104.41.106"));
+            string feat1 = BoBoEmbeddedTailnet.BuildChildDisableFeatureValue(null);
+            string feat2 = BoBoEmbeddedTailnet.BuildChildDisableFeatureValue("custom,UseProxy");
+            bool featureEnvOk = string.Equals(feat1, "useproxy", StringComparison.Ordinal)
+                && string.Equals(feat2, "custom,UseProxy", StringComparison.Ordinal);
+
+            Check("V7.6.24 静态防2M锁死 + 2.5%丢包/480ms单峰抗坍缩回升 + FakeIP过滤与tsnet代理隔离",
+                appLimitedOk && spikeImmuneOk && recoveredAbove15M && staticSilentOk && fakeIpRejected && featureEnvOk,
+                "app=" + appAbr.CurrentBitrateKbps + "@" + appAbr.CurrentFps +
+                " spike=" + uuAbr.CurrentBitrateKbps + "@" + uuAbr.CurrentFps +
+                " rec=" + collapsedBps + "->" + recAbr.CurrentBitrateKbps + "@" + recAbr.CurrentFps +
+                " bannerSilent=" + staticSilentOk + " fakeIp=" + fakeIpRejected + " feat=" + feat1);
         }
 
         private static void RunDualUiDesignModeSelfTests()

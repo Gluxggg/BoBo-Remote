@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -25,7 +26,9 @@ import (
 	"time"
 
 	"tailscale.com/client/local"
+	"tailscale.com/feature"
 	"tailscale.com/ipn"
+	"tailscale.com/net/tshttpproxy"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
 )
@@ -39,6 +42,50 @@ var (
 	tsnetIPv4Prefix = netip.MustParsePrefix("100.64.0.0/10")
 	tsnetIPv6Prefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 )
+
+func shouldUseSystemProxy(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" || net.ParseIP(host) != nil {
+		return false
+	}
+	return host == "controlplane.tailscale.com" ||
+		host == "login.tailscale.com" ||
+		host == "log.tailscale.io" ||
+		host == "controlplane.tailscale.io" ||
+		host == "login.tailscale.io" ||
+		strings.HasSuffix(host, ".controlplane.tailscale.com")
+}
+
+func boboSmartProxyFromEnv(req *http.Request) (*url.URL, error) {
+	if req == nil || !shouldUseSystemProxy(req.URL) {
+		return nil, nil
+	}
+	return tshttpproxy.ProxyFromEnvironment(req)
+}
+
+func init() {
+	// BoBoEmbeddedTailnet passes TS_DISABLE_FEATURE=useproxy so Tailscale's blanket system proxy hook
+	// stays unset; register split-horizon hooks so DERP relays/IPs bypass Clash/FlClash 127.0.0.1:7890
+	// while controlplane/login auth still works when direct DNS/443 is filtered.
+	if !feature.HookProxyFromEnvironment.IsSet() {
+		feature.HookProxyFromEnvironment.Set(boboSmartProxyFromEnv)
+	}
+	if !feature.HookProxyInvalidateCache.IsSet() {
+		feature.HookProxyInvalidateCache.Set(tshttpproxy.InvalidateCache)
+	}
+	if !feature.HookProxyGetAuthHeader.IsSet() {
+		feature.HookProxyGetAuthHeader.Set(tshttpproxy.GetAuthHeader)
+	}
+	if !feature.HookProxySetSelfProxy.IsSet() {
+		feature.HookProxySetSelfProxy.Set(tshttpproxy.SetSelfProxy)
+	}
+	if !feature.HookProxySetTransportGetProxyConnectHeader.IsSet() {
+		feature.HookProxySetTransportGetProxyConnectHeader.Set(tshttpproxy.SetTransportGetProxyConnectHeader)
+	}
+}
 
 type PeerDTO struct {
 	ID        string `json:"id"`

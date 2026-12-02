@@ -2754,12 +2754,15 @@ namespace DualRemote
                     else
                     {
                         string ipStr = targetIp.ToString();
-                        bool isTrueLan = !Tailscale.IsTailnetAddress(ipStr) && BoBoProtocol.IsPrivateLanIp(ipStr);
+                        bool isTailnetIp = Tailscale.IsTailnetAddress(ipStr);
+                        bool isTrueLan = !isTailnetIp && BoBoProtocol.IsPrivateLanIp(ipStr);
                         initKind = isTrueLan
                             ? BoBoUdpCandidate.KindLan
-                            : (targetIp.AddressFamily == AddressFamily.InterNetworkV6
-                                ? BoBoUdpCandidate.KindDirectIPv6
-                                : BoBoUdpCandidate.KindDirectIPv4);
+                            : (isTailnetIp
+                                ? BoBoUdpCandidate.KindTsNet
+                                : (targetIp.AddressFamily == AddressFamily.InterNetworkV6
+                                    ? BoBoUdpCandidate.KindDirectIPv6
+                                    : BoBoUdpCandidate.KindDirectIPv4));
                         initPort = udpPort;
                     }
                     UdpProbeCandidate initCand = RegisterUdpCandidate(initKind, new IPEndPoint(targetIp, initPort));

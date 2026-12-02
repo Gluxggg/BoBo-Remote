@@ -171,6 +171,7 @@ namespace DualRemote
                 byte[] b = ip.GetAddressBytes();
                 if (b[0] == 0) return false;                  // 0.0.0.0/8
                 if (b[0] == 169 && b[1] == 254) return false; // Link-local APIPA
+                if (b[0] == 198 && (b[1] == 18 || b[1] == 19)) return false; // Proxy Fake-IP (RFC 2544 / Clash)
                 if (b[0] >= 224) return false;                // Multicast / reserved
                 return true;
             }

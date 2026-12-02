@@ -87,6 +87,30 @@ namespace DualRemote
 
         private BoBoEmbeddedTailnet() { }
 
+        internal static string BuildChildDisableFeatureValue(string existing)
+        {
+            var items = new List<string>();
+            bool hasUseProxy = false;
+            if (!string.IsNullOrWhiteSpace(existing))
+            {
+                string[] parts = existing.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries);
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    string item = parts[i].Trim();
+                    if (item.Length == 0) continue;
+                    bool dup = false;
+                    for (int j = 0; j < items.Count; j++)
+                    {
+                        if (string.Equals(items[j], item, StringComparison.OrdinalIgnoreCase)) { dup = true; break; }
+                    }
+                    if (!dup) items.Add(item);
+                    if (string.Equals(item, "useproxy", StringComparison.OrdinalIgnoreCase)) hasUseProxy = true;
+                }
+            }
+            if (!hasUseProxy) items.Add("useproxy");
+            return string.Join(",", items);
+        }
+
         internal static string TsNetRootDir
         {
             get { return Path.Combine(RecentStore.DirPath, "tsnet"); }
@@ -298,6 +322,7 @@ namespace DualRemote
                 StandardErrorEncoding = Encoding.UTF8
             };
             psi.EnvironmentVariables["BOBO_TSNET_TOKEN"] = tok;
+            psi.EnvironmentVariables["TS_DISABLE_FEATURE"] = BuildChildDisableFeatureValue(Environment.GetEnvironmentVariable("TS_DISABLE_FEATURE"));
 
             Process proc = null;
             IntPtr job = IntPtr.Zero;

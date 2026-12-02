@@ -4213,9 +4213,11 @@ namespace DualRemote
                     return false;
                 }
 
+                bool hostThrottled = s.BandwidthLimited || (s.EncoderBitrateKbps > 0 && s.EncoderBitrateKbps < s.TargetBitrateKbps * 0.65);
                 bool starved = s.TargetBitrateKbps >= 14000 && s.MeasuredRecvKbps >= 500 &&
-                    s.MeasuredRecvKbps < (s.TargetBitrateKbps * 0.45);
-                bool poor = s.RttMs >= 120.0 || s.JitterMs >= 35.0 || s.PacketLossPct >= 3.5 || starved;
+                    s.MeasuredRecvKbps < (s.TargetBitrateKbps * 0.45) &&
+                    (hostThrottled || s.RttMs >= 110.0 || s.PacketLossPct >= 3.0);
+                bool poor = s.RttMs >= 135.0 || s.JitterMs >= 45.0 || s.PacketLossPct >= 4.0 || starved;
                 if (poor)
                 {
                     healthyTicks = 0;

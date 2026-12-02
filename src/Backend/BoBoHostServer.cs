@@ -1026,6 +1026,9 @@ namespace DualRemote
             conn.OnFrameSent = delegate { Interlocked.Exchange(ref lastActivityTicks, Stopwatch.GetTimestamp()); };
             bool inputPausedForReconfigure = false;
             long tcpSentMediaBytesTotal = 0;
+            long prevTelSendSampleTicks = Stopwatch.GetTimestamp();
+            long prevTelTcpBytes = 0;
+            int cachedTcpSendKbps = -1;
             long wanPixelBudget = long.MaxValue;
 
             try
@@ -1584,8 +1587,10 @@ namespace DualRemote
                                         BoBoSystemService.BoBoSecureDesktopBridge h = nativeHost;
                                         HostUdpSession curU = activeUdpSession;
                                         if (abr == null || h == null || !hostStarted) return;
+                                        long telNow = Stopwatch.GetTimestamp();
+                                        int actualSendKbps = curU != null ? curU.GetRecentSendKbps(telNow) : -1;
                                         int nextBps, nextFps;
-                                        bool changed = abr.OnTelemetry(rttMs, lossPct, jitterMs, recvKbps, Stopwatch.GetTimestamp(), out nextBps, out nextFps);
+                                        bool changed = abr.OnTelemetry(rttMs, lossPct, jitterMs, recvKbps, actualSendKbps, telNow, out nextBps, out nextFps);
                                         int effEnc = nextBps;
                                         if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abr, curU, nextBps), abr.CurrentSignal, out effEnc);
                                         if (changed)
@@ -2136,10 +2141,22 @@ namespace DualRemote
 
                             if (abrController != null)
                             {
-                                int nextBps, nextFps;
-                                bool changed = abrController.OnTelemetry(rttMs, lossPct, 0.0, recvKbps, Stopwatch.GetTimestamp(), out nextBps, out nextFps);
-                                int effEnc = nextBps;
+                                long telNow = Stopwatch.GetTimestamp();
+                                long curTcpBytes = Interlocked.Read(ref tcpSentMediaBytesTotal);
+                                double telElapsed = (telNow - prevTelSendSampleTicks) / (double)Stopwatch.Frequency;
+                                if (telElapsed >= 0.20)
+                                {
+                                    long dBytes = curTcpBytes - prevTelTcpBytes;
+                                    if (dBytes < 0) dBytes = 0;
+                                    cachedTcpSendKbps = (int)Math.Round((dBytes * 8.0) / (telElapsed * 1000.0));
+                                    prevTelSendSampleTicks = telNow;
+                                    prevTelTcpBytes = curTcpBytes;
+                                }
                                 HostUdpSession curU = activeUdpSession;
+                                int actualSendKbps = (curU != null && curU.IsActivated) ? curU.GetRecentSendKbps(telNow) : cachedTcpSendKbps;
+                                int nextBps, nextFps;
+                                bool changed = abrController.OnTelemetry(rttMs, lossPct, 0.0, recvKbps, actualSendKbps, telNow, out nextBps, out nextFps);
+                                int effEnc = nextBps;
                                 if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, curU, nextBps), abrController.CurrentSignal, out effEnc);
                                 if (changed)
                                 {
@@ -3743,6 +3760,9 @@ namespace DualRemote
             private double recentJitterMs;
             private int burstLossStreak;
             private long sentWireBytesTotal;
+            private long sendRateSampleTicks = Stopwatch.GetTimestamp();
+            private long sendRateSampleBytes;
+            private int recentSendKbps;
 
             internal HostUdpSession(
                 uint sessionId,
@@ -3792,6 +3812,22 @@ namespace DualRemote
             internal uint SessionId { get { return crypto.SessionId; } }
             internal bool IsActivated { get { return activated && !disposed && remoteEp != null; } }
             internal long TotalSentWireBytes { get { return Interlocked.Read(ref sentWireBytesTotal); } }
+
+            internal int GetRecentSendKbps(long nowTicks)
+            {
+                long prevTicks = Interlocked.Read(ref sendRateSampleTicks);
+                long curBytes = Interlocked.Read(ref sentWireBytesTotal);
+                double sec = (nowTicks - prevTicks) / (double)Stopwatch.Frequency;
+                if (sec >= 0.20 && Interlocked.CompareExchange(ref sendRateSampleTicks, nowTicks, prevTicks) == prevTicks)
+                {
+                    long prevBytes = Interlocked.Exchange(ref sendRateSampleBytes, curBytes);
+                    long dBytes = curBytes - prevBytes;
+                    if (dBytes < 0) dBytes = 0;
+                    int kbps = (int)Math.Round((dBytes * 8.0) / (sec * 1000.0));
+                    Volatile.Write(ref recentSendKbps, kbps);
+                }
+                return Volatile.Read(ref recentSendKbps);
+            }
 
             internal void AttachRouterLease(BoBoNatTraversal.RouterPortMappingLease lease)
             {
@@ -4179,8 +4215,8 @@ namespace DualRemote
 
                 if (ptype == BoBoUdpPacketType.Nack && nackEnabled && retransmitCache != null && plain != null)
                 {
-                    // High-RTT / severe-loss circuit breaker: skip NACK retransmissions during congestion collapse
-                    if (Volatile.Read(ref recentRttMs) >= 280.0 || Volatile.Read(ref recentLossPct) >= 18.0) return;
+                    // High-RTT / severe-loss circuit breaker aligned with client 450/550ms NACK window
+                    if (Volatile.Read(ref recentRttMs) >= 550.0 || Volatile.Read(ref recentLossPct) >= 22.0) return;
                     List<BoBoUdpNackRequest> requests = BoBoUdpNackCodec.Decode(plain);
                     if (requests.Count > 0)
                     {
