@@ -2759,7 +2759,7 @@ namespace DualRemote
                         initKind = isTrueLan
                             ? BoBoUdpCandidate.KindLan
                             : (isTailnetIp
-                                ? BoBoUdpCandidate.KindTsNet
+                                ? BoBoUdpCandidate.KindTailscale
                                 : (targetIp.AddressFamily == AddressFamily.InterNetworkV6
                                     ? BoBoUdpCandidate.KindDirectIPv6
                                     : BoBoUdpCandidate.KindDirectIPv4));
@@ -2776,7 +2776,7 @@ namespace DualRemote
                         int tsPort = (tsnetUdpPort > 0 && tsnetUdpPort <= 65535) ? tsnetUdpPort : BoBoProtocol.DefaultUdpPort;
                         if (tsPort != initPort)
                         {
-                            UdpProbeCandidate tsCand = RegisterUdpCandidate(BoBoUdpCandidate.KindTsNet, new IPEndPoint(targetIp, tsPort));
+                            UdpProbeCandidate tsCand = RegisterUdpCandidate(BoBoUdpCandidate.KindTailscale, new IPEndPoint(targetIp, tsPort));
                             if (tsCand != null && fallbackEp == null) fallbackEp = tsCand.EndPoint;
                         }
                     }
@@ -3073,9 +3073,7 @@ namespace DualRemote
                     if (!udpActive) continue;
 
                     IPEndPoint curActiveEp = udpRemoteEp;
-                    bool fromActivePath = string.Equals(activeUdpPathKind, BoBoUdpCandidate.KindTsNet, StringComparison.OrdinalIgnoreCase)
-                        ? (pktSender != null && IPAddress.IsLoopback(pktSender.Address))
-                        : (curActiveEp == null || (pktSender != null && pktSender.Equals(curActiveEp)));
+                    bool fromActivePath = IsPacketFromActiveUdpPath(activeUdpPathKind, curActiveEp, pktSender);
                     if (!fromActivePath) continue;
 
                     Interlocked.Exchange(ref lastUdpRxTicks, rxNow);
@@ -3318,6 +3316,15 @@ namespace DualRemote
                 }
                 catch { break; }
             }
+        }
+
+        internal static bool IsPacketFromActiveUdpPath(string activePathKind, IPEndPoint activeEp, IPEndPoint pktSender)
+        {
+            bool isLocalBridgePath = string.Equals(activePathKind, BoBoUdpCandidate.KindTsNet, StringComparison.OrdinalIgnoreCase)
+                && (activeEp == null || IPAddress.IsLoopback(activeEp.Address));
+            return isLocalBridgePath
+                ? (pktSender != null && IPAddress.IsLoopback(pktSender.Address))
+                : (activeEp == null || (pktSender != null && pktSender.Equals(activeEp)));
         }
 
         private void SendUdpNacks(UdpClient uc, BoBoUdpCrypto crypto, List<BoBoUdpNackRequest> requests)

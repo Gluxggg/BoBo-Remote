@@ -118,7 +118,7 @@ Host → Client:
   "deviceCode": "987654321",
   "deviceName": "Workstation",
   "certThumbprint": "<64-hex>",
-  "version": "7.6.24",
+  "version": "7.6.25",
   "allowIncoming": true,
   "authorized": true,
   "tcpPort": 49810,

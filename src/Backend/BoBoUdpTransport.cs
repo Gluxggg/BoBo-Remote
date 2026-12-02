@@ -1059,12 +1059,12 @@ namespace DualRemote
     }
 
     /// <summary>
-    /// 主机端短时视频分片重传环形缓存（最多保留 36 帧 / 4 MiB，供选择性 NACK 在高刷高 RTT 下精准补发）。
+    /// 主机端短时视频分片重传环形缓存（最多保留 160 帧 / 24 MiB，匹配高刷与 550 ms 跨网 NACK 补发窗口）。
     /// </summary>
     internal sealed class BoBoUdpRetransmitCache
     {
-        internal const int MaxCachedFrames = 64;
-        internal const int MaxCachedBytes = 16 * 1024 * 1024;
+        internal const int MaxCachedFrames = 160;
+        internal const int MaxCachedBytes = 24 * 1024 * 1024;
 
         private sealed class CachedFrame
         {
@@ -1969,6 +1969,9 @@ namespace DualRemote
         private double smoothedRttMs = -1.0;
         private double prevRttMs = -1.0;
         private double rttJitterMs;
+        private double rttWin0 = -1.0;
+        private double rttWin1 = -1.0;
+        private double rttWin2 = -1.0;
         private double clientJitterMs;
         private double delayTrendMs;
         private double overuseThresholdMs = 12.0;
@@ -2032,6 +2035,9 @@ namespace DualRemote
                 currentBucketMinRtt = initialRttMs;
                 smoothedRttMs = initialRttMs;
                 prevRttMs = initialRttMs;
+                rttWin0 = initialRttMs;
+                rttWin1 = initialRttMs;
+                rttWin2 = initialRttMs;
             }
             long now = Stopwatch.GetTimestamp();
             lastIncreaseTicks = now;
@@ -2131,6 +2137,9 @@ namespace DualRemote
                 prevBucketMinRtt = -1.0;
                 smoothedRttMs = -1.0;
                 prevRttMs = -1.0;
+                rttWin0 = -1.0;
+                rttWin1 = -1.0;
+                rttWin2 = -1.0;
                 rttJitterMs = 0.0;
                 clientJitterMs = 0.0;
                 delayTrendMs = 0.0;
@@ -2272,7 +2281,7 @@ namespace DualRemote
                     {
                         double signedDelta = rttMs - prevRttMs;
                         double absDelta = Math.Abs(signedDelta);
-                        rttJitterMs = rttJitterMs * 0.75 + absDelta * 0.25;
+                        rttJitterMs = rttJitterMs * 0.75 + Math.Min(absDelta, 120.0) * 0.25;
                         // GCC-inspired smoothed delay gradient (+ = queue growing, <=0 = draining)
                         double clampedGrad = Math.Max(-80.0, Math.Min(80.0, signedDelta));
                         delayTrendMs = delayTrendMs * 0.75 + clampedGrad * 0.25;
@@ -2298,6 +2307,19 @@ namespace DualRemote
                         overuseThresholdMs = overuseThresholdMs * 0.92 + targetGamma * 0.08;
                     }
                     prevRttMs = rttMs;
+                    if (rttWin0 <= 0.1)
+                    {
+                        rttWin0 = rttMs;
+                        rttWin1 = rttMs;
+                        rttWin2 = rttMs;
+                    }
+                    else
+                    {
+                        rttWin2 = rttWin1;
+                        rttWin1 = rttWin0;
+                        rttWin0 = rttMs;
+                    }
+                    double filteredRttMs = Median3(rttWin0, rttWin1, rttWin2);
                     if (currentBucketMinRtt < 0 || rttMs < currentBucketMinRtt) currentBucketMinRtt = rttMs;
 
                     if (currentBucketMinRtt > 0 && prevBucketMinRtt > 0)
@@ -2307,7 +2329,7 @@ namespace DualRemote
                     else if (prevBucketMinRtt > 0)
                         minRttMs = prevBucketMinRtt;
 
-                    smoothedRttMs = (smoothedRttMs < 0) ? rttMs : (smoothedRttMs * 0.65 + rttMs * 0.35);
+                    smoothedRttMs = (smoothedRttMs < 0) ? filteredRttMs : (smoothedRttMs * 0.65 + filteredRttMs * 0.35);
                 }
                 if (lossPct >= 0.0 && lossPct <= 100.0)
                 {
@@ -2401,7 +2423,7 @@ namespace DualRemote
                             currentBitrateKbps = next;
                             changed = true;
                         }
-                        if (!appLimited && smoothedRecvKbps >= 600.0)
+                        if (!appLimited && smoothedRecvKbps >= 600.0 && (deliveryGap || !hasSendSample))
                         {
                             bottleneckCeilingKbps = ClampBitrate(Math.Max(1800, currentBitrateKbps));
                             bottleneckHoldUntilTicks = now + (long)(Stopwatch.Frequency * 3.5);
@@ -2460,7 +2482,7 @@ namespace DualRemote
                             currentBitrateKbps = next;
                             changed = true;
                         }
-                        if (!appLimited && smoothedRecvKbps >= 600.0)
+                        if (!appLimited && smoothedRecvKbps >= 600.0 && (deliveryGap || !hasSendSample))
                         {
                             bottleneckCeilingKbps = ClampBitrate(Math.Max(1800, (int)Math.Round(currentBitrateKbps * 1.06)));
                             bottleneckHoldUntilTicks = now + (long)(Stopwatch.Frequency * 3.0);
@@ -2485,7 +2507,7 @@ namespace DualRemote
                             currentBitrateKbps = next;
                             changed = true;
                         }
-                        if (!appLimited && smoothedRecvKbps >= 600.0)
+                        if (!appLimited && smoothedRecvKbps >= 600.0 && (deliveryGap || !hasSendSample))
                         {
                             bottleneckCeilingKbps = ClampBitrate(Math.Max(1800, (int)Math.Round(currentBitrateKbps * 1.06)));
                             bottleneckHoldUntilTicks = now + (long)(Stopwatch.Frequency * 3.0);
@@ -2701,6 +2723,17 @@ namespace DualRemote
         private static double ElapsedMs(long fromTicks, long toTicks)
         {
             return (toTicks - fromTicks) * 1000.0 / Stopwatch.Frequency;
+        }
+
+        private static double Median3(double a, double b, double c)
+        {
+            if (a > b)
+            {
+                if (b > c) return b;
+                return a > c ? c : a;
+            }
+            if (a > c) return a;
+            return b > c ? c : b;
         }
     }
 

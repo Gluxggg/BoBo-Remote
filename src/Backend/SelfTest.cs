@@ -657,6 +657,7 @@ namespace DualRemote
             RunV7622CongestionSmoothnessAndClaritySelfTests();
             RunV7623WeakNetFrameDropperBannerAndHostLifecycleSelfTests();
             RunV7624ProxyBypassAppLimitedAndJitterToleranceSelfTests();
+            RunV7625AuditFixesSelfTests();
             RunDualUiDesignModeSelfTests();
 
             Log("");
@@ -4388,7 +4389,7 @@ namespace DualRemote
             bool weakAbrOk = weakAbr.CurrentBitrateKbps >= 2200 && weakAbr.CurrentBitrateKbps <= 3800
                 && weakAbr.CurrentFps <= 60
                 && cleanWanEmit && cleanWanGroup == 5
-                && maxAhead110 >= 16 && BoBoUdpRetransmitCache.MaxCachedFrames == 64;
+                && maxAhead110 >= 16 && BoBoUdpRetransmitCache.MaxCachedFrames >= 64;
 
             // 2. WeakNetworkAdvisoryEvaluator state machine (trigger on 6 bad ticks, auto-hide on 8 healthy ticks, dismiss cooldown, smart target)
             var eval = new NativeStreamForm.WeakNetworkAdvisoryEvaluator();
@@ -4541,6 +4542,98 @@ namespace DualRemote
                 " spike=" + uuAbr.CurrentBitrateKbps + "@" + uuAbr.CurrentFps +
                 " rec=" + collapsedBps + "->" + recAbr.CurrentBitrateKbps + "@" + recAbr.CurrentFps +
                 " bannerSilent=" + staticSilentOk + " fakeIp=" + fakeIpRejected + " feat=" + feat1);
+        }
+
+        private static void RunV7625AuditFixesSelfTests()
+        {
+            Log("");
+            Log("—— v7.6.25 独立审核四项收口（54s反复480ms尖峰不降档 / 系统Tailscale收包路径 / 160帧缓存 / 静态高RTT防误判）自检 ——");
+
+            // 1. 54-second repeated 480ms single-spike replay (every 3.0s) + 2.5% loss with send/recv tracking currentBitrate
+            var replayAbr = new BoBoAdaptiveBitrateController(false, 45000, 144, 30.0, false);
+            long rt0 = Stopwatch.GetTimestamp();
+            int rb, rf;
+            for (int i = 0; i < 180; i++)
+            {
+                long st = rt0 + (long)(i * 0.30 * Stopwatch.Frequency);
+                bool spike = (i > 0 && (i % 10) == 0);
+                double simRtt = spike ? 480.0 : 35.0;
+                double simJit = spike ? 120.0 : 22.0;
+                int curWire = Math.Max(1800, replayAbr.CurrentBitrateKbps);
+                replayAbr.OnTelemetry(simRtt, 2.5, simJit, curWire, curWire, st, out rb, out rf);
+            }
+            bool replay54sOk = replayAbr.CurrentBitrateKbps >= 35000 && replayAbr.CurrentFps == 144;
+
+            // 2. System Tailscale uses KindTailscale (Rank 30) and validates peer IP rather than loopback-only KindTsNet
+            int rTsNet = BoBoUdpCandidate.GetRankForKind(BoBoUdpCandidate.KindTsNet);
+            int rTailscale = BoBoUdpCandidate.GetRankForKind(BoBoUdpCandidate.KindTailscale);
+            int rStun = BoBoUdpCandidate.GetRankForKind(BoBoUdpCandidate.KindStunSrflx);
+            var sysEp = new System.Net.IPEndPoint(System.Net.IPAddress.Parse("100.122.116.56"), 49811);
+            var otherEp = new System.Net.IPEndPoint(System.Net.IPAddress.Parse("100.88.26.70"), 49811);
+            var loEp = new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 52001);
+            bool sysTsFilterOk = rTailscale == 30 && rTailscale > rTsNet && rTailscale < rStun
+                && BoBoStreamClient.IsPacketFromActiveUdpPath(BoBoUdpCandidate.KindTailscale, sysEp, sysEp)
+                && !BoBoStreamClient.IsPacketFromActiveUdpPath(BoBoUdpCandidate.KindTailscale, sysEp, otherEp)
+                && BoBoStreamClient.IsPacketFromActiveUdpPath(BoBoUdpCandidate.KindTsNet, loEp, loEp)
+                && !BoBoStreamClient.IsPacketFromActiveUdpPath(BoBoUdpCandidate.KindTsNet, loEp, sysEp);
+
+            // 3. 160-frame / 24 MiB retransmit cache retains frame 1 across 140 high-fps frames (> 240fps * 550ms)
+            bool rtxCapOk = BoBoUdpRetransmitCache.MaxCachedFrames == 160
+                && BoBoUdpRetransmitCache.MaxCachedBytes == 24 * 1024 * 1024;
+            var rtxCache = new BoBoUdpRetransmitCache();
+            byte[] tinyFrame = new byte[400];
+            for (uint fid = 1u; fid <= 140u; fid++)
+            {
+                tinyFrame[0] = (byte)(fid & 0xFF);
+                List<byte[]> sh = BoBoUdpFec.BuildVideoShards(fid, fid * 4u, 1920, 1080, fid == 1u, tinyFrame, 0.0, false, true, 40.0, 2.0, 0, false);
+                rtxCache.StoreFrame(fid, sh);
+            }
+            byte[] retainedF1 = rtxCache.TryGetForRetransmit(1u, 0, Stopwatch.GetTimestamp() + Stopwatch.Frequency / 5, 0.0, 1);
+            bool rtx140Ok = rtxCapOk && retainedF1 != null;
+
+            // 4. Static quiet desktop above 110ms RTT never falsely warns "链路带宽约 2.0M"
+            var staticEval = new NativeStreamForm.WeakNetworkAdvisoryEvaluator();
+            string sReason120 = "";
+            long se0 = Stopwatch.GetTimestamp();
+            for (int i = 0; i < 10; i++)
+            {
+                var st120 = new NativeStreamStats
+                {
+                    RttMs = 120.0,
+                    PacketLossPct = 0.5,
+                    JitterMs = 12.0,
+                    TargetBitrateKbps = 45000,
+                    EncoderBitrateKbps = 45000,
+                    MeasuredSendKbps = 2100,
+                    MeasuredRecvKbps = 2000,
+                    BandwidthLimited = false
+                };
+                staticEval.EvaluateSample(st120, se0 + (long)(i * 0.5 * Stopwatch.Frequency), out sReason120);
+            }
+            bool silentAt120Ok = !staticEval.BannerVisible;
+            string sReason150 = "";
+            for (int i = 0; i < 10; i++)
+            {
+                var st150 = new NativeStreamStats
+                {
+                    RttMs = 150.0,
+                    PacketLossPct = 0.5,
+                    JitterMs = 12.0,
+                    TargetBitrateKbps = 45000,
+                    EncoderBitrateKbps = 45000,
+                    MeasuredSendKbps = 2100,
+                    MeasuredRecvKbps = 2000,
+                    BandwidthLimited = false
+                };
+                staticEval.EvaluateSample(st150, se0 + Stopwatch.Frequency * 10L + (long)(i * 0.5 * Stopwatch.Frequency), out sReason150);
+            }
+            bool noFakeBwAt150Ok = staticEval.BannerVisible && sReason150.IndexOf("链路带宽约", StringComparison.Ordinal) < 0;
+
+            Check("V7.6.25 54s重复480ms尖峰抗降档 + 系统Tailscale收包过滤 + 160帧NACK缓存 + 静态高RTT防2M误判",
+                replay54sOk && sysTsFilterOk && rtx140Ok && silentAt120Ok && noFakeBwAt150Ok,
+                "replay=" + replayAbr.CurrentBitrateKbps + "@" + replayAbr.CurrentFps +
+                " sysTs=" + sysTsFilterOk + " rtx140=" + rtx140Ok +
+                " silent120=" + silentAt120Ok + " r150=" + sReason150);
         }
 
         private static void RunDualUiDesignModeSelfTests()

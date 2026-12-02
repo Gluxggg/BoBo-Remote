@@ -22,6 +22,7 @@ namespace DualRemote
         internal const string KindDirectIPv4 = "direct4";
         internal const string KindDirectIPv6 = "ipv6";
         internal const string KindStunSrflx = "srflx";
+        internal const string KindTailscale = "tailscale";
         internal const string KindRelay = "relay";
         internal const string KindTsNet = "tsnet";
 
@@ -48,6 +49,7 @@ namespace DualRemote
             if (string.Equals(kind, KindDirectIPv6, StringComparison.OrdinalIgnoreCase)) return 50;
             if (string.Equals(kind, KindDirectIPv4, StringComparison.OrdinalIgnoreCase)) return 45;
             if (string.Equals(kind, KindStunSrflx, StringComparison.OrdinalIgnoreCase)) return 40;
+            if (string.Equals(kind, KindTailscale, StringComparison.OrdinalIgnoreCase)) return 30;
             if (string.Equals(kind, KindRelay, StringComparison.OrdinalIgnoreCase)) return 20;
             if (string.Equals(kind, KindTsNet, StringComparison.OrdinalIgnoreCase)) return 10;
             return 0;
@@ -59,6 +61,7 @@ namespace DualRemote
             if (string.Equals(kind, KindDirectIPv6, StringComparison.OrdinalIgnoreCase)) return "直连 IPv6";
             if (string.Equals(kind, KindDirectIPv4, StringComparison.OrdinalIgnoreCase)) return "直连 IPv4";
             if (string.Equals(kind, KindStunSrflx, StringComparison.OrdinalIgnoreCase)) return "STUN 打洞直连";
+            if (string.Equals(kind, KindTailscale, StringComparison.OrdinalIgnoreCase)) return "Tailscale UDP";
             if (string.Equals(kind, KindRelay, StringComparison.OrdinalIgnoreCase)) return "VPS UDP 中转";
             if (string.Equals(kind, KindTsNet, StringComparison.OrdinalIgnoreCase)) return "内置跨网 UDP";
             return "UDP";

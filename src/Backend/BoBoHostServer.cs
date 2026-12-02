@@ -1026,6 +1026,17 @@ namespace DualRemote
             conn.OnFrameSent = delegate { Interlocked.Exchange(ref lastActivityTicks, Stopwatch.GetTimestamp()); };
             bool inputPausedForReconfigure = false;
             long tcpSentMediaBytesTotal = 0;
+            conn.OnFrameWritten = delegate(BoBoPacketType fType, int frameWireBytes)
+            {
+                if (frameWireBytes > 0 &&
+                    (fType == BoBoPacketType.VideoH264 ||
+                     fType == BoBoPacketType.VideoHevc ||
+                     fType == BoBoPacketType.AudioAdpcm ||
+                     fType == BoBoPacketType.AudioAac))
+                {
+                    Interlocked.Add(ref tcpSentMediaBytesTotal, frameWireBytes);
+                }
+            };
             long prevTelSendSampleTicks = Stopwatch.GetTimestamp();
             long prevTelTcpBytes = 0;
             int cachedTcpSendKbps = -1;
@@ -1714,7 +1725,6 @@ namespace DualRemote
                                     }
 
                                     byte[] payload = BoBoProtocol.BuildVideoPayload(w, h, isKey, h264);
-                                    Interlocked.Add(ref tcpSentMediaBytesTotal, payload.Length + BoBoProtocol.HeaderBytes);
                                     int framePeriodMs = Math.Max(16, 1000 / Math.Max(15, curTcpFps));
                                     if (curNh != null)
                                     {
@@ -1756,7 +1766,6 @@ namespace DualRemote
                                         return;
                                     }
                                     byte[] payload = BoBoProtocol.BuildAudioPayload(sr, ch, samples, audioBytes);
-                                    Interlocked.Add(ref tcpSentMediaBytesTotal, payload.Length + BoBoProtocol.HeaderBytes);
                                     conn.SendFrameFireAndForget(
                                         isAac ? BoBoPacketType.AudioAac : BoBoPacketType.AudioAdpcm,
                                         0, payload, false, delegate
@@ -4547,6 +4556,7 @@ namespace DualRemote
             private SslStream ssl;
 
             internal Action OnFrameSent;
+            internal Action<BoBoPacketType, int> OnFrameWritten;
 
             internal ActiveClientConnection(TcpClient client)
             {
@@ -4684,6 +4694,12 @@ namespace DualRemote
                     try
                     {
                         await BoBoProtocol.WriteFrameAsync(s, item.Type, item.FlagsOrTs, item.Payload, 0, item.Payload.Length, connCts.Token).ConfigureAwait(false);
+                        Action<BoBoPacketType, int> writtenCb = OnFrameWritten;
+                        if (writtenCb != null)
+                        {
+                            int wireBytes = (item.Payload != null ? item.Payload.Length : 0) + BoBoProtocol.HeaderBytes;
+                            try { writtenCb(item.Type, wireBytes); } catch { }
+                        }
                         Action sentCb = OnFrameSent;
                         if (sentCb != null) { try { sentCb(); } catch { } }
                         if (item.Completion != null) item.Completion.TrySetResult(true);
