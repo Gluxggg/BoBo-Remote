@@ -310,7 +310,7 @@ class StreamActivity : ComponentActivity() {
         nodeId: String,
         thumbprint: String,
         isReconnect: Boolean = false,
-        attemptOutcome: AtomicReference<ReconnectAttemptOutcome>? = null,
+        attemptOutcome: AtomicReference<ReconnectAttemptOutcome?>? = null,
         attemptLatch: CountDownLatch? = null
     ) {
         val dm = resources.displayMetrics
