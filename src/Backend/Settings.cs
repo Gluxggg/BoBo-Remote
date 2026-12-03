@@ -202,6 +202,21 @@ namespace DualRemote
             HiddenKeys.Clear();
         }
 
+        internal bool Unhide(string address, string hostName)
+        {
+            bool changed = false;
+            string addr = (address ?? "").Trim();
+            if (addr.Length > 0)
+            {
+                if (HiddenKeys.Remove(addr)) changed = true;
+                string addrKey = NormalizePeerKey(addr);
+                if (addrKey.Length > 0 && HiddenKeys.Remove("host:" + addrKey)) changed = true;
+            }
+            string hostKey = NormalizePeerKey(hostName);
+            if (hostKey.Length > 0 && HiddenKeys.Remove("host:" + hostKey)) changed = true;
+            return changed;
+        }
+
         internal void AddOrUpdateManual(string address, string alias, bool isMobile)
         {
             string addr = (address ?? "").Trim();

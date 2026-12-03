@@ -663,6 +663,7 @@ namespace DualRemote
             RunDualUiDesignModeSelfTests();
             RunOpticalUiEffectsSelfTests();
             RunV7629PrivacyBandwidthSuperDisplaySelfTests();
+            RunV7630ConnectedDeviceRefreshVisibilitySelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -5540,6 +5541,73 @@ namespace DualRemote
             Check("V7.6.29 带宽 2-3M 修复：热身不误报带宽受限、12ms 正常抖动下静态桌面解除天花板回升、HUD 标明静止省流",
                 noFalseWarmLimited && recoveredFrom2M && staticTagOk,
                 "warmNoLim=" + noFalseWarmLimited + " drop=" + droppedBps + " rec=" + recoveredBps + " hud=" + staticHud);
+        }
+
+        private static void RunV7630ConnectedDeviceRefreshVisibilitySelfTests()
+        {
+            Log("");
+            Log("—— v7.6.30 全部设备刷新收录刚连主机（活跃远控 + 临时协助内存表不落盘 + 重连自动解除隐藏）自检 ——");
+
+            string dir = Path.Combine(Path.GetTempPath(), "bobo-v7630-dev-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(dir);
+                var store = new BoBoIdentityStore(dir);
+                store.EnsureLoaded();
+
+                string peerNode = "node-temp-host-001";
+                string peerThumb = new string('a', 64);
+                var tempPeer = new BoBoAuthorizedPeer
+                {
+                    NodeId = peerNode,
+                    DeviceCode = "812345678",
+                    DeviceName = "Friend-PC",
+                    CertThumbprint = peerThumb,
+                    LastHost = "100.88.12.34",
+                    LastPort = 49810,
+                    IsSessionOnly = true
+                };
+                tempPeer.KnownEndpoints.Add("192.168.50.88:49810");
+                bool authed = store.AuthorizeSessionPeer(tempPeer);
+                var persisted = store.ListAuthorizedPeers();
+                var sessions = store.ListSessionPeers();
+                bool isolationOk = authed
+                    && persisted.Count == 0
+                    && sessions.Count == 1
+                    && sessions[0].IsSessionOnly
+                    && sessions[0].KnownEndpoints.Count >= 2
+                    && store.FindPeerByAddress("100.88.12.34") != null;
+
+                // Verify MergeDedupPeer displays active stream peer & deduplicates with session peer by NodeId
+                var merged = new List<TsPeer>();
+                var idMap = new Dictionary<string, int>(StringComparer.Ordinal);
+                var epMap = new Dictionary<string, int>(StringComparer.Ordinal);
+                var localSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var catalog = new DeviceCatalogStore();
+                catalog.HideDevice("100.88.12.34", "Friend-PC");
+                bool wasHidden = catalog.IsHidden("100.88.12.34", "Friend-PC");
+                bool unhid = catalog.Unhide("100.88.12.34", "Friend-PC");
+                bool nowVisible = !catalog.IsHidden("100.88.12.34", "Friend-PC");
+
+                TsPeer activePeer = MainForm.BuildActiveStreamPeer(
+                    "Friend-PC", "100.88.12.34", 49810, peerNode, "812345678", peerThumb, BoBoProtocol.PlatformWindows, true);
+                TsPeer sessionPeer = MainForm.BuildSessionOnlyPeer(sessions[0]);
+                MainForm.MergeDedupPeer(merged, idMap, epMap, localSet, "self-node", "000000000", catalog, activePeer);
+                MainForm.MergeDedupPeer(merged, idMap, epMap, localSet, "self-node", "000000000", catalog, sessionPeer);
+                bool mergedOk = merged.Count == 1
+                    && merged[0].Online
+                    && merged[0].ExplicitPresence == DevicePresenceState.Online
+                    && merged[0].LinkText.IndexOf("当前远控中", StringComparison.Ordinal) >= 0
+                    && merged[0].Endpoints.Count >= 2;
+
+                Check("V7.6.30 刚连主机在全部设备刷新可见（活跃远控置在线、临时会话不落盘且按 NodeId 去重、重连解除隐藏）",
+                    isolationOk && wasHidden && unhid && nowVisible && mergedOk,
+                    "iso=" + isolationOk + " unhide=" + (wasHidden && unhid && nowVisible) + " merged=" + merged.Count + "/" + (merged.Count > 0 ? merged[0].LinkText : ""));
+            }
+            finally
+            {
+                try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
+            }
         }
 
         private static bool IcmpUsable()

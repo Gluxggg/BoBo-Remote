@@ -980,6 +980,38 @@ namespace DualRemote
                     MergeDedupPeer(merged, identityIndexMap, endpointIndexMap, localIps, selfNodeId, selfDeviceCode, deviceCatalog, authPeer);
                 }
 
+                // 3b. Active connected remote stream host: always visible immediately as Online in All Devices
+                NativeStreamForm activeStream = activeNativeStreamForm;
+                if (activeStream != null && !activeStream.IsDisposed && activeStream.IsRemoteSessionConnected && !string.IsNullOrWhiteSpace(activeStream.Host))
+                {
+                    TsPeer activePeer = BuildActiveStreamPeer(
+                        activeStream.HostDisplayName,
+                        activeStream.Host,
+                        activeStream.TargetPort,
+                        activeStream.PinnedHostNodeId,
+                        activeStream.ConnectedHostDeviceCode,
+                        activeStream.PinnedHostThumbprint,
+                        activeStream.ConnectedRemotePlatform,
+                        activeStream.IsSessionOnlyHost);
+                    MergeDedupPeer(merged, identityIndexMap, endpointIndexMap, localIps, selfNodeId, selfDeviceCode, deviceCatalog, activePeer);
+                }
+
+                // 3c. In-memory session-only peers (default temporary pairing): visible during this app run without persisting to DPAPI
+                foreach (BoBoAuthorizedPeer sp in BoBoIdentityStore.Default.ListSessionPeers())
+                {
+                    TsPeer sessionPeer = BuildSessionOnlyPeer(sp);
+                    if (sessionPeer != null)
+                        MergeDedupPeer(merged, identityIndexMap, endpointIndexMap, localIps, selfNodeId, selfDeviceCode, deviceCatalog, sessionPeer);
+                }
+
+                // 3d. Recently connected hosts during this app run (display-only, grants zero auth; keeps just-connected temp hosts visible after disconnect)
+                for (int i = 0; i < recentSessionDisplayPeers.Count; i++)
+                {
+                    TsPeer recentCopy = CloneRecentDisplayPeer(recentSessionDisplayPeers[i]);
+                    if (recentCopy != null)
+                        MergeDedupPeer(merged, identityIndexMap, endpointIndexMap, localIps, selfNodeId, selfDeviceCode, deviceCatalog, recentCopy);
+                }
+
                 // 4. Manually added devices from DeviceCatalogStore (also Unverified until confirmed online)
                 if (deviceCatalog != null)
                 {
@@ -1043,6 +1075,134 @@ namespace DualRemote
                     SetDevicesHint("暂未获取同网列表 · 可点右上角「添加设备」或「开始协助」直连", Theme.Warning);
             }
             finally { if (!IsDisposed) refreshDevices.Enabled = true; }
+        }
+
+        internal static TsPeer BuildActiveStreamPeer(
+            string hostDisplayName, string host, int port, string nodeId, string deviceCode, string thumbprint, string remotePlatform, bool sessionOnly)
+        {
+            int p = (port > 0 && port <= 65535) ? port : BoBoProtocol.DefaultTcpPort;
+            string platTag = "Windows";
+            if (string.Equals(remotePlatform, BoBoProtocol.PlatformMacOS, StringComparison.OrdinalIgnoreCase)) platTag = "macOS";
+            else if (string.Equals(remotePlatform, BoBoProtocol.PlatformAndroid, StringComparison.OrdinalIgnoreCase)) platTag = "Android";
+            else if (string.Equals(remotePlatform, BoBoProtocol.PlatformIOS, StringComparison.OrdinalIgnoreCase)) platTag = "iOS";
+            string codePart = !string.IsNullOrWhiteSpace(deviceCode)
+                ? (" · 码 " + BoBoIdentityStore.FormatDeviceCode(deviceCode))
+                : "";
+            string portPart = p != BoBoProtocol.DefaultTcpPort ? (" · 端口 " + p) : "";
+            return new TsPeer
+            {
+                HostName = string.IsNullOrWhiteSpace(hostDisplayName) ? host : hostDisplayName,
+                Ip = host,
+                Port = p,
+                NodeId = nodeId ?? "",
+                DeviceCode = deviceCode ?? "",
+                CertThumbprint = thumbprint ?? "",
+                Os = platTag,
+                Online = true,
+                ExplicitPresence = DevicePresenceState.Online,
+                LinkText = "当前远控中 · " + (sessionOnly ? "临时协助（不记住）" : platTag) + codePart + portPart
+            };
+        }
+
+        internal static TsPeer BuildSessionOnlyPeer(BoBoAuthorizedPeer sp)
+        {
+            if (sp == null || string.IsNullOrWhiteSpace(sp.LastHost)) return null;
+            int spPort = (sp.LastPort > 0 && sp.LastPort <= 65535) ? sp.LastPort : BoBoProtocol.DefaultTcpPort;
+            string spPortTag = spPort != BoBoProtocol.DefaultTcpPort ? (" · 端口 " + spPort) : "";
+            string codeTag = !string.IsNullOrWhiteSpace(sp.DeviceCode)
+                ? (" · 码 " + BoBoIdentityStore.FormatDeviceCode(sp.DeviceCode))
+                : "";
+            var peer = new TsPeer
+            {
+                HostName = string.IsNullOrWhiteSpace(sp.DeviceName) ? sp.LastHost : sp.DeviceName,
+                Ip = sp.LastHost,
+                Port = spPort,
+                NodeId = sp.NodeId ?? "",
+                DeviceCode = sp.DeviceCode ?? "",
+                CertThumbprint = sp.CertThumbprint ?? "",
+                Online = false,
+                ExplicitPresence = DevicePresenceState.Unverified,
+                LinkText = "本次临时协助（不记住）" + codeTag + spPortTag
+            };
+            if (sp.KnownEndpoints != null)
+            {
+                for (int k = 0; k < sp.KnownEndpoints.Count; k++)
+                {
+                    string kh;
+                    int kp;
+                    string ke;
+                    if (Engines.TryNormalizeHostAndPort(sp.KnownEndpoints[k], BoBoProtocol.DefaultTcpPort, out kh, out kp, out ke))
+                        peer.AddEndpoint(kh, kp);
+                }
+            }
+            return peer;
+        }
+
+        private void RecordRecentSessionDisplayPeer(NativeStreamForm form)
+        {
+            if (form == null || form.IsDisposed || string.IsNullOrWhiteSpace(form.Host)) return;
+            string host = form.Host.Trim();
+            int port = (form.TargetPort > 0 && form.TargetPort <= 65535) ? form.TargetPort : BoBoProtocol.DefaultTcpPort;
+            string nodeId = form.PinnedHostNodeId ?? "";
+            string code = form.ConnectedHostDeviceCode ?? "";
+            string thumb = form.PinnedHostThumbprint ?? "";
+            bool sessionOnly = form.IsSessionOnlyHost;
+            string platTag = "Windows";
+            if (string.Equals(form.ConnectedRemotePlatform, BoBoProtocol.PlatformMacOS, StringComparison.OrdinalIgnoreCase)) platTag = "macOS";
+            else if (string.Equals(form.ConnectedRemotePlatform, BoBoProtocol.PlatformAndroid, StringComparison.OrdinalIgnoreCase)) platTag = "Android";
+            else if (string.Equals(form.ConnectedRemotePlatform, BoBoProtocol.PlatformIOS, StringComparison.OrdinalIgnoreCase)) platTag = "iOS";
+            string codeTag = !string.IsNullOrWhiteSpace(code) ? (" · 码 " + BoBoIdentityStore.FormatDeviceCode(code)) : "";
+            string portTag = port != BoBoProtocol.DefaultTcpPort ? (" · 端口 " + port) : "";
+            var entry = new TsPeer
+            {
+                HostName = string.IsNullOrWhiteSpace(form.HostDisplayName) ? host : form.HostDisplayName,
+                Ip = host,
+                Port = port,
+                NodeId = nodeId,
+                DeviceCode = code,
+                CertThumbprint = thumb,
+                Os = platTag,
+                Online = false,
+                ExplicitPresence = DevicePresenceState.Unverified,
+                LinkText = (sessionOnly ? "最近临时协助（重连需新配对码）" : "最近连接") + codeTag + portTag
+            };
+            entry.AddEndpoint(host, port);
+
+            recentSessionDisplayPeers.RemoveAll(delegate(TsPeer p)
+            {
+                if (!string.IsNullOrEmpty(nodeId) && string.Equals(p.NodeId, nodeId, StringComparison.OrdinalIgnoreCase)) return true;
+                return string.Equals(p.Ip, host, StringComparison.OrdinalIgnoreCase) && p.Port == port;
+            });
+            recentSessionDisplayPeers.Insert(0, entry);
+            if (recentSessionDisplayPeers.Count > 8)
+                recentSessionDisplayPeers.RemoveRange(8, recentSessionDisplayPeers.Count - 8);
+        }
+
+        private static TsPeer CloneRecentDisplayPeer(TsPeer src)
+        {
+            if (src == null || string.IsNullOrWhiteSpace(src.Ip)) return null;
+            var copy = new TsPeer
+            {
+                HostName = src.HostName,
+                Ip = src.Ip,
+                Port = src.Port,
+                NodeId = src.NodeId,
+                DeviceCode = src.DeviceCode,
+                CertThumbprint = src.CertThumbprint,
+                Os = src.Os,
+                Online = false,
+                ExplicitPresence = DevicePresenceState.Unverified,
+                LinkText = src.LinkText
+            };
+            for (int i = 0; i < src.Endpoints.Count; i++)
+            {
+                string h;
+                int p;
+                string err;
+                if (Engines.TryNormalizeHostAndPort(src.Endpoints[i], BoBoProtocol.DefaultTcpPort, out h, out p, out err))
+                    copy.AddEndpoint(h, p);
+            }
+            return copy;
         }
 
         private async Task ProbeTailscalePeersReadinessAsync(int refreshGen, List<TsPeer> snapshot)

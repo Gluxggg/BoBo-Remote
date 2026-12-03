@@ -204,6 +204,19 @@ namespace DualRemote
         internal string HostDisplayName { get { return hostDisplayName; } }
         internal string PinnedHostNodeId { get { return pinnedHostNodeId ?? ""; } }
         internal string PinnedHostThumbprint { get { return pinnedHostThumbprint ?? ""; } }
+        internal bool IsRemoteSessionConnected { get { return remoteSessionConnected; } }
+        internal bool IsSessionOnlyHost { get { BoBoStreamClient sc = streamClient; return sc != null && sc.IsSessionOnly; } }
+        internal string ConnectedRemotePlatform { get { BoBoStreamClient sc = streamClient; return sc != null ? (sc.RemotePlatform ?? BoBoProtocol.PlatformWindows) : BoBoProtocol.PlatformWindows; } }
+        internal string ConnectedHostDeviceCode
+        {
+            get
+            {
+                BoBoStreamClient sc = streamClient;
+                string nid = sc != null && !string.IsNullOrEmpty(sc.ConnectedHostNodeId) ? sc.ConnectedHostNodeId : pinnedHostNodeId;
+                BoBoAuthorizedPeer peer = !string.IsNullOrEmpty(nid) ? BoBoIdentityStore.Default.FindPeerByNodeId(nid) : null;
+                return peer != null ? (peer.DeviceCode ?? "") : "";
+            }
+        }
         internal bool IsWindowedMode { get { return windowedMode; } }
         internal bool IsFreeMouseMode { get { return freeMouseMode; } }
         internal bool IsHudVisible { get { return hudVisible; } }

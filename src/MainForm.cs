@@ -155,6 +155,7 @@ namespace DualRemote
         private WindowMessageFilter windowFilter;
         private SmoothWindowDragger windowDragger;
         private NativeStreamForm activeNativeStreamForm;
+        private readonly List<TsPeer> recentSessionDisplayPeers = new List<TsPeer>();
         private StreamToolbarOverlay activeStreamToolbar;
         private string activeStreamHost = "";
         private int activeStreamPid;
@@ -2442,6 +2443,12 @@ namespace DualRemote
                     {
                         activeStreamToolbar.NotifyStreamConnected();
                     }
+                    if (deviceCatalog != null && deviceCatalog.Unhide(nativeForm.Host, nativeForm.HostDisplayName))
+                    {
+                        try { deviceCatalog.Save(); } catch { }
+                    }
+                    RecordRecentSessionDisplayPeer(nativeForm);
+                    Task _refreshOnConn = RefreshNetworkDevices();
                 }));
             };
 
@@ -2641,6 +2648,7 @@ namespace DualRemote
                             activeStreamToolbar = null;
                         }
                         SyncActiveControlIndicators();
+                        Task _refreshOnEnd = RefreshNetworkDevices();
                     }
                 }));
             };

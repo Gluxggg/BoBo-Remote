@@ -656,11 +656,29 @@ namespace DualRemote
                     {
                         if (!FixedTimeEqualsHex(sessionPeers[i].CertThumbprint, peer.CertThumbprint)) return false;
                         if (!string.IsNullOrWhiteSpace(peer.DeviceName)) sessionPeers[i].DeviceName = peer.DeviceName;
+                        if (!string.IsNullOrWhiteSpace(peer.DeviceCode)) sessionPeers[i].DeviceCode = peer.DeviceCode;
                         if (!string.IsNullOrWhiteSpace(peer.LastHost)) sessionPeers[i].LastHost = peer.LastHost;
                         if (peer.LastPort > 0 && peer.LastPort <= 65535) sessionPeers[i].LastPort = peer.LastPort;
+                        if (sessionPeers[i].KnownEndpoints == null) sessionPeers[i].KnownEndpoints = new List<string>();
+                        if (!string.IsNullOrWhiteSpace(sessionPeers[i].LastHost))
+                            PrependUniqueEndpoint(sessionPeers[i].KnownEndpoints, Engines.FormatHostPort(sessionPeers[i].LastHost, sessionPeers[i].LastPort));
+                        if (peer.KnownEndpoints != null)
+                        {
+                            for (int k = 0; k < peer.KnownEndpoints.Count; k++)
+                                PrependUniqueEndpoint(sessionPeers[i].KnownEndpoints, peer.KnownEndpoints[k]);
+                        }
                         return true;
                     }
                 }
+                int spPort = (peer.LastPort > 0 && peer.LastPort <= 65535) ? peer.LastPort : BoBoProtocol.DefaultTcpPort;
+                var spEndpoints = new List<string>();
+                if (peer.KnownEndpoints != null)
+                {
+                    for (int k = 0; k < peer.KnownEndpoints.Count; k++)
+                        PrependUniqueEndpoint(spEndpoints, peer.KnownEndpoints[k]);
+                }
+                if (!string.IsNullOrWhiteSpace(peer.LastHost))
+                    PrependUniqueEndpoint(spEndpoints, Engines.FormatHostPort(peer.LastHost, spPort));
                 sessionPeers.Add(new BoBoAuthorizedPeer
                 {
                     NodeId = peer.NodeId,
@@ -668,7 +686,8 @@ namespace DualRemote
                     DeviceName = string.IsNullOrWhiteSpace(peer.DeviceName) ? peer.NodeId : peer.DeviceName,
                     CertThumbprint = peer.CertThumbprint,
                     LastHost = peer.LastHost ?? "",
-                    LastPort = (peer.LastPort > 0 && peer.LastPort <= 65535) ? peer.LastPort : BoBoProtocol.DefaultTcpPort,
+                    LastPort = spPort,
+                    KnownEndpoints = spEndpoints,
                     IsSessionOnly = true
                 });
                 return true;
@@ -799,6 +818,37 @@ namespace DualRemote
             }
         }
 
+        /// <summary>返回当前进程内临时协助（不落盘）的已连设备快照，供「全部设备」展示而不写入持久化授权名单。</summary>
+        internal List<BoBoAuthorizedPeer> ListSessionPeers()
+        {
+            EnsureLoaded();
+            lock (gate)
+            {
+                var copy = new List<BoBoAuthorizedPeer>(sessionPeers.Count);
+                for (int i = 0; i < sessionPeers.Count; i++)
+                {
+                    BoBoAuthorizedPeer p = sessionPeers[i];
+                    var eps = new List<string>();
+                    if (p.KnownEndpoints != null)
+                    {
+                        for (int k = 0; k < p.KnownEndpoints.Count; k++) eps.Add(p.KnownEndpoints[k]);
+                    }
+                    copy.Add(new BoBoAuthorizedPeer
+                    {
+                        NodeId = p.NodeId,
+                        DeviceCode = p.DeviceCode,
+                        DeviceName = p.DeviceName,
+                        CertThumbprint = p.CertThumbprint,
+                        LastHost = p.LastHost,
+                        LastPort = (p.LastPort > 0 && p.LastPort <= 65535) ? p.LastPort : BoBoProtocol.DefaultTcpPort,
+                        KnownEndpoints = eps,
+                        IsSessionOnly = true
+                    });
+                }
+                return copy;
+            }
+        }
+
         internal BoBoAuthorizedPeer FindPeerByAddress(string hostOrEndpoint)
         {
             if (string.IsNullOrWhiteSpace(hostOrEndpoint)) return null;
@@ -813,6 +863,26 @@ namespace DualRemote
                 for (int i = 0; i < peers.Count; i++)
                 {
                     BoBoAuthorizedPeer p = peers[i];
+                    if (string.Equals(p.LastHost, cleanHost, StringComparison.OrdinalIgnoreCase))
+                        return p;
+                    if (p.KnownEndpoints != null)
+                    {
+                        for (int k = 0; k < p.KnownEndpoints.Count; k++)
+                        {
+                            string epHost;
+                            int epPort;
+                            string epErr;
+                            if (Engines.TryNormalizeHostAndPort(p.KnownEndpoints[k], BoBoProtocol.DefaultTcpPort, out epHost, out epPort, out epErr) &&
+                                string.Equals(epHost, cleanHost, StringComparison.OrdinalIgnoreCase))
+                            {
+                                return p;
+                            }
+                        }
+                    }
+                }
+                for (int i = 0; i < sessionPeers.Count; i++)
+                {
+                    BoBoAuthorizedPeer p = sessionPeers[i];
                     if (string.Equals(p.LastHost, cleanHost, StringComparison.OrdinalIgnoreCase))
                         return p;
                     if (p.KnownEndpoints != null)

@@ -26,7 +26,11 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v7.6.29`）
+### 核心速览（`v7.6.30`）
+
+- **「全部设备」实时收录刚连上的被控主机（不破坏临时协助不落盘隔离，`v7.6.30`）**：
+  - **活跃远控会话与本次临时协助主机立即可见**：[BoBoIdentity.cs](src/Backend/BoBoIdentity.cs) 新增内存级 `ListSessionPeers()` 快照（保持 `ListAuthorizedPeers()` 仅返回持久化授权列表，临时协助仍绝不写入 `authorized-peers.dpapi`）；[MainForm.Devices.cs](src/MainForm.Devices.cs) 刷新「全部设备」时合并当前活跃远控主机（在线标注 `当前远控中`）、进程内临时协助主机（`本次临时协助（不记住）`）与本次运行最近连接展示条目（不授予免密信任，断开后重连仍须新配对码），并按 `NodeId` 自动去重合并多端点。
+  - **连上即自动解除隐藏并刷新列表**：[Settings.cs](src/Backend/Settings.cs) 新增 `DeviceCatalogStore.Unhide()`，[MainForm.cs](src/MainForm.cs) 在 `StreamConnected` 与 `SessionEnded` 时自动解除此前手动隐藏状态并即时刷新「全部设备」，解决跨网直连或默认「仅允许本次」连上后刷新列表不见主机的问题。
 
 - **防窥零闪帧与自启可靠闭环、带宽 2–3M 锁死与静止省流区分、超级屏「跟随主控 / 跟随被控」重构与黑白极简连接动效（`v7.6.29`）**：
   - **彻底根除防窥屏在桌面刷新 (F5) 与打输入法 (IME) 时的 1 帧闪屏**：[PrivacyCurtainForm.cs](src/PrivacyCurtainForm.cs) 为防窥幕布引入 `32bppPArgb` 离屏缓存位图并按分钟刷新（消除每秒 4K 全屏重绘与擦底闪烁），`WndProc` 吞掉 `WM_ERASEBKGND` 并拦截 `SWP_HIDEWINDOW`，所有 Z 序重申带 `SWP_NOREDRAW`，换屏重绘先 `Update()` 再替换旧窗；补全 Win10/11 现代 IME（`Windows.UI.Core.CoreWindow` / `Xaml_WindowedPopupClass` / `MSCTFIME UI` / `CiceroUIWndFrame` / `TextInputHost`）及桌面刷新（`Progman` / `WorkerW` / `SysListView32` / `F5`）监控类并启用 `1 ms` 高频突发守卫。
@@ -157,7 +161,7 @@
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.6.29`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.6.30`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转（含时间窗丢包监测）** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端、高速传文件常设会员付费墙 | 缺少防窥、双向文件浏览器或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2.8K/4K @ 240 Hz（最高 200 Mbps + GPU CAS 锐化）**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、**会内双向文件浏览/多选拖拽/跨重启断点续传 (2 GiB)** 全部开放 |
@@ -205,7 +209,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v7.6.29` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v7.6.30` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航、iOS 观看与双向文件浏览器 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（240 Hz / 200M + `GPU CAS` + `CABAC`/静止精修 + 原子防抖双击 + `Per-Monitor v2`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + 会内双向/批量断点续传 + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、统一 `RECONFIGURED` 回滚、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -218,11 +222,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v7.6.29`）
+### 当前已落地架构（`BoBo6.2` · `v7.6.30`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.6.29)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.6.30)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]
@@ -322,7 +326,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**`v7.6.29` 已验证测试矩阵**：
+**`v7.6.30` 已验证测试矩阵**：
 - **本地 Windows 与纯 Go 全量回归**：
   - 原生 `BoBoCore.dll` 自检 **`26/26`** 通过（涵盖 `v7.6.23` 编码前积压门控 + 1440p 2.5M VBV 下限兼 `v7.6.22`–`v7.6.18` 全量媒体与渲染用例，MSVC `/W4 /WX` 零警告）
   - 纯 Go `native/bobo-tsnet` **`12/12`** 单测（含 `TestShouldUseSystemProxySplitHorizon` 分流代理绕过校验 + `/udp-bridge` `128` 槽突发回归）+ `--self-test` 通过；纯 Go `tools/bobo-relay` **`7/7`** 单测通过
