@@ -951,12 +951,44 @@ namespace DualRemote
 
         internal sealed class StyledChoiceBox : ComboBox
         {
+            private const int WmPaint = 0x000F;
+            private const int WmEraseBkgnd = 0x0014;
+            private const int WmKeyDown = 0x0100;
+            private const int WmSysKeyDown = 0x0104;
+            private const int CbShowDropDown = 0x014F;
+            private const int CbGetDroppedState = 0x0157;
+            private const int WmLButtonDown = 0x0201;
+            private const int WmLButtonDblClk = 0x0203;
+            private const int WmMouseWheel = 0x020A;
+            private const int WmPrint = 0x0317;
+            private const int WmPrintClient = 0x0318;
+            private const int DefaultMaxVisibleItems = 10;
+
+            internal struct ChoicePopupLayout
+            {
+                internal Rectangle Bounds;
+                internal int RowHeight;
+                internal int RowGap;
+                internal int PadX;
+                internal int PadY;
+                internal int ContentHeight;
+                internal int ViewportHeight;
+                internal bool NeedsScroll;
+                internal bool OpensUpward;
+                internal int ScrollbarReserve;
+                internal int VisibleItemCount;
+            }
+
             [ThreadStatic]
             private static StyledChoiceBox activeDroppedChoice;
 
             private readonly UiTransition hoverTransition;
             private readonly UiTransition openTransition;
+            private StyledChoicePopup activePopup;
+            private PopupMessageFilter popupFilter;
+            private Form hookedOwnerForm;
             private bool hovered;
+            private long suppressReopenUntilTicks;
 
             internal StyledChoiceBox()
             {
@@ -965,14 +997,24 @@ namespace DualRemote
                 Dock = DockStyle.None;
                 DropDownStyle = ComboBoxStyle.DropDownList;
                 FlatStyle = FlatStyle.Flat;
-                DrawMode = DrawMode.OwnerDrawVariable;
+                DrawMode = DrawMode.OwnerDrawFixed;
                 IntegralHeight = false;
-                MaxDropDownItems = 10;
+                MaxDropDownItems = DefaultMaxVisibleItems;
                 BackColor = Paper;
                 ForeColor = Ink;
                 Font = BodyFont;
                 Cursor = Cursors.Hand;
                 Margin = Padding.Empty;
+            }
+
+            internal bool IsPopupOpen
+            {
+                get { return activePopup != null && !activePopup.IsDisposed && activePopup.Visible; }
+            }
+
+            internal StyledChoicePopup ActivePopupForTest
+            {
+                get { return activePopup; }
             }
 
             protected override void OnHandleCreated(EventArgs e)
@@ -1023,25 +1065,36 @@ namespace DualRemote
                 base.OnLostFocus(e);
             }
 
+            protected override void OnVisibleChanged(EventArgs e)
+            {
+                if (!Visible && IsPopupOpen) ClosePopup();
+                base.OnVisibleChanged(e);
+            }
+
             internal static StyledChoiceBox ActiveDroppedChoice
             {
-                get { return activeDroppedChoice != null && !activeDroppedChoice.IsDisposed && activeDroppedChoice.DroppedDown ? activeDroppedChoice : null; }
+                get { return activeDroppedChoice != null && !activeDroppedChoice.IsDisposed && activeDroppedChoice.IsPopupOpen ? activeDroppedChoice : null; }
             }
 
             internal static void CloseAnyDroppedDown()
             {
-                StyledChoiceBox active = ActiveDroppedChoice;
-                if (active != null)
+                StyledChoiceBox active = activeDroppedChoice;
+                if (active != null && !active.IsDisposed)
                 {
-                    try { active.DroppedDown = false; } catch { }
+                    active.ClosePopup();
                 }
-                if (activeDroppedChoice != null && (activeDroppedChoice.IsDisposed || !activeDroppedChoice.DroppedDown))
-                    activeDroppedChoice = null;
+                activeDroppedChoice = null;
             }
 
             internal static ComboBox FindDroppedComboBox(Control root)
             {
                 if (root == null || root.IsDisposed) return null;
+                var styled = root as StyledChoiceBox;
+                if (styled != null)
+                {
+                    if (styled.IsPopupOpen) return styled;
+                    return null;
+                }
                 var cb = root as ComboBox;
                 if (cb != null && cb.DroppedDown) return cb;
                 foreach (Control child in root.Controls)
@@ -1052,31 +1105,264 @@ namespace DualRemote
                 return null;
             }
 
-            internal void SyncDropDownWidth()
+            internal static ChoicePopupLayout ComputePopupLayout(
+                Rectangle anchorScreen,
+                Rectangle workingArea,
+                int itemCount,
+                int maxMeasuredTextWidth,
+                float dpiScale,
+                int maxVisibleItems)
             {
-                float scale = GetDpiScale(this);
+                float scale = Math.Max(1f, Math.Min(2.5f, dpiScale));
+                int count = Math.Max(0, itemCount);
+                int rowH = Math.Max(30, (int)Math.Round(34f * scale));
+                int rowGap = Math.Max(2, (int)Math.Round(2f * scale));
+                int padX = Math.Max(5, (int)Math.Round(6f * scale));
+                int padY = Math.Max(5, (int)Math.Round(6f * scale));
+                int gap = Math.Max(4, (int)Math.Round(5f * scale));
+                int margin = Math.Max(8, (int)Math.Round(10f * scale));
+                const int border = 2;
+
+                int contentH = count > 0 ? count * rowH + (count - 1) * rowGap : rowH;
+                int capItems = Math.Max(4, maxVisibleItems);
+                int cappedCount = Math.Min(Math.Max(1, count), capItems);
+                int idealViewportH = cappedCount * rowH + Math.Max(0, cappedCount - 1) * rowGap;
+                int idealPopupH = idealViewportH + padY * 2 + border;
+
+                int spaceBelow = Math.Max(0, workingArea.Bottom - (anchorScreen.Bottom + gap) - margin);
+                int spaceAbove = Math.Max(0, (anchorScreen.Top - gap) - workingArea.Top - margin);
+                bool opensUpward = (spaceBelow < idealPopupH) && (spaceAbove > spaceBelow);
+                int minH = rowH + padY * 2 + border;
+                int availSpace = Math.Max(minH, opensUpward ? spaceAbove : spaceBelow);
+                int maxScreenH = Math.Max(minH, workingArea.Height - margin * 2);
+                int popupH = Math.Min(idealPopupH, Math.Min(availSpace, maxScreenH));
+                int viewportH = Math.Max(rowH, popupH - padY * 2 - border);
+                bool needsScroll = contentH > viewportH;
+                if (!needsScroll && count > 0)
+                {
+                    viewportH = contentH;
+                    popupH = contentH + padY * 2 + border;
+                }
+
+                int scrollReserve = needsScroll ? Math.Max(10, (int)Math.Round(12f * scale)) : 0;
+                int visibleCount = count <= 0
+                    ? 0
+                    : (needsScroll ? Math.Max(1, (viewportH + rowGap) / Math.Max(1, rowH + rowGap)) : count);
+
+                int innerLeftPad = Math.Max(10, (int)Math.Round(12f * scale));
+                int rightCheckReserve = Math.Max(26, (int)Math.Round(30f * scale));
+                int safetyPad = Math.Max(4, (int)Math.Round(6f * scale));
+                int contentNeededW = border + padX * 2 + innerLeftPad + Math.Max(0, maxMeasuredTextWidth)
+                    + rightCheckReserve + scrollReserve + safetyPad;
+                int maxScreenW = Math.Max(anchorScreen.Width, workingArea.Width - margin * 2);
+                int popupW = Math.Min(maxScreenW, Math.Max(anchorScreen.Width, contentNeededW));
+
+                int x = anchorScreen.Left;
+                if (x + popupW > workingArea.Right - margin)
+                    x = workingArea.Right - margin - popupW;
+                if (x < workingArea.Left + margin)
+                    x = workingArea.Left + margin;
+
+                int y = opensUpward ? (anchorScreen.Top - gap - popupH) : (anchorScreen.Bottom + gap);
+                if (y < workingArea.Top + margin)
+                    y = workingArea.Top + margin;
+                if (y + popupH > workingArea.Bottom - margin)
+                    y = Math.Max(workingArea.Top + margin, workingArea.Bottom - margin - popupH);
+
+                return new ChoicePopupLayout
+                {
+                    Bounds = new Rectangle(x, y, popupW, popupH),
+                    RowHeight = rowH,
+                    RowGap = rowGap,
+                    PadX = padX,
+                    PadY = padY,
+                    ContentHeight = contentH,
+                    ViewportHeight = viewportH,
+                    NeedsScroll = needsScroll,
+                    OpensUpward = opensUpward,
+                    ScrollbarReserve = scrollReserve,
+                    VisibleItemCount = visibleCount
+                };
+            }
+
+            private int MeasureMaxItemTextWidth(out string[] labels)
+            {
+                int count = Items.Count;
+                labels = new string[count];
                 int maxItemW = 0;
                 TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
-                for (int i = 0; i < Items.Count; i++)
+                for (int i = 0; i < count; i++)
                 {
-                    string itemText = GetItemText(Items[i]);
-                    if (string.IsNullOrEmpty(itemText)) continue;
+                    string itemText = GetItemText(Items[i]) ?? "";
+                    labels[i] = itemText;
+                    if (itemText.Length == 0) continue;
                     Size sz = TextRenderer.MeasureText(itemText, LabelBoldFont, new Size(int.MaxValue, int.MaxValue), flags);
                     if (sz.Width > maxItemW) maxItemW = sz.Width;
                 }
-                int desired = Math.Max(Math.Max(Width, DropDownWidth), maxItemW + (int)Math.Ceiling(48f * scale));
-                if (IsHandleCreated)
+                return maxItemW;
+            }
+
+            internal void SyncDropDownWidth()
+            {
+                float scale = GetDpiScale(this);
+                string[] labels;
+                int maxItemW = MeasureMaxItemTextWidth(out labels);
+                int anchorW = (Parent is InputShell && Parent.Width > 0) ? Parent.Width : Width;
+                Rectangle wa = IsHandleCreated
+                    ? Screen.FromControl(this).WorkingArea
+                    : Screen.PrimaryScreen.WorkingArea;
+                ChoicePopupLayout layout = ComputePopupLayout(
+                    new Rectangle(0, 0, Math.Max(16, anchorW), Math.Max(24, Height)),
+                    wa,
+                    labels.Length,
+                    maxItemW,
+                    scale,
+                    Math.Max(DefaultMaxVisibleItems, MaxDropDownItems));
+                DropDownWidth = Math.Max(16, layout.Bounds.Width);
+            }
+
+            internal bool IsPopupScrollableAt(Point screenPt)
+            {
+                return IsPopupOpen && activePopup.HasOverflow && activePopup.Bounds.Contains(screenPt);
+            }
+
+            internal void TogglePopupFromUserClick()
+            {
+                if (IsPopupOpen)
                 {
-                    Screen scr = Screen.FromControl(this);
-                    if (scr != null)
-                        desired = Math.Min(desired, Math.Max(Width, scr.WorkingArea.Width - 32));
+                    ClosePopup(true);
+                    return;
                 }
-                DropDownWidth = Math.Max(16, desired);
+                if (System.Diagnostics.Stopwatch.GetTimestamp() < suppressReopenUntilTicks) return;
+                OpenPopup();
+            }
+
+            internal void OpenPopup()
+            {
+                if (IsDisposed || !Enabled || Items.Count == 0 || !IsHandleCreated) return;
+                if (IsPopupOpen) return;
+
+                CloseAnyDroppedDown();
+                float scale = GetDpiScale(this);
+                string[] labels;
+                int maxItemW = MeasureMaxItemTextWidth(out labels);
+                if (labels.Length == 0) return;
+
+                Control anchorCtrl = (Parent is InputShell && !Parent.IsDisposed && Parent.IsHandleCreated)
+                    ? Parent
+                    : (Control)this;
+                Rectangle anchorScreen = anchorCtrl.RectangleToScreen(anchorCtrl.ClientRectangle);
+                Screen scr = Screen.FromControl(anchorCtrl);
+                Rectangle workingArea = scr != null ? scr.WorkingArea : Screen.PrimaryScreen.WorkingArea;
+                int maxVis = Math.Max(DefaultMaxVisibleItems, MaxDropDownItems);
+                ChoicePopupLayout layout = ComputePopupLayout(
+                    anchorScreen,
+                    workingArea,
+                    labels.Length,
+                    maxItemW,
+                    scale,
+                    maxVis);
+                DropDownWidth = Math.Max(16, layout.Bounds.Width);
+
+                OnDropDown(EventArgs.Empty);
+                var popup = new StyledChoicePopup(this, labels, SelectedIndex, layout, scale, Font);
+                activePopup = popup;
+                activeDroppedChoice = this;
+
+                Form ownerForm = FindForm();
+                if (ownerForm != null && !ownerForm.IsDisposed)
+                {
+                    hookedOwnerForm = ownerForm;
+                    hookedOwnerForm.Deactivate += OnOwnerWindowDismiss;
+                    hookedOwnerForm.Move += OnOwnerWindowDismiss;
+                    hookedOwnerForm.Resize += OnOwnerWindowDismiss;
+                    hookedOwnerForm.FormClosing += OnOwnerFormClosing;
+                }
+
+                popupFilter = new PopupMessageFilter(this, popup, anchorCtrl);
+                Application.AddMessageFilter(popupFilter);
+
+                if (ownerForm != null && !ownerForm.IsDisposed && ownerForm.Visible)
+                    popup.Show(ownerForm);
+                else
+                    popup.Show();
+                popup.EnsureTopMost();
+            }
+
+            internal void ClosePopup(bool suppressImmediateReopen = false)
+            {
+                if (suppressImmediateReopen)
+                {
+                    suppressReopenUntilTicks = System.Diagnostics.Stopwatch.GetTimestamp()
+                        + (System.Diagnostics.Stopwatch.Frequency * 180L) / 1000L;
+                }
+
+                bool wasOpen = activePopup != null;
+                PopupMessageFilter filter = popupFilter;
+                popupFilter = null;
+                if (filter != null)
+                {
+                    try { Application.RemoveMessageFilter(filter); } catch { }
+                }
+
+                Form ownerForm = hookedOwnerForm;
+                hookedOwnerForm = null;
+                if (ownerForm != null)
+                {
+                    try
+                    {
+                        ownerForm.Deactivate -= OnOwnerWindowDismiss;
+                        ownerForm.Move -= OnOwnerWindowDismiss;
+                        ownerForm.Resize -= OnOwnerWindowDismiss;
+                        ownerForm.FormClosing -= OnOwnerFormClosing;
+                    }
+                    catch { }
+                }
+
+                StyledChoicePopup popup = activePopup;
+                activePopup = null;
+                if (object.ReferenceEquals(activeDroppedChoice, this)) activeDroppedChoice = null;
+
+                if (popup != null)
+                {
+                    try { popup.Hide(); } catch { }
+                    try { popup.Close(); } catch { }
+                    try { popup.Dispose(); } catch { }
+                }
+
+                if (wasOpen && !IsDisposed)
+                {
+                    OnDropDownClosed(EventArgs.Empty);
+                }
+            }
+
+            internal void CommitPopupSelection(int index)
+            {
+                ClosePopup(false);
+                if (IsDisposed || index < 0 || index >= Items.Count) return;
+                if (SelectedIndex != index)
+                {
+                    SelectedIndex = index;
+                    OnSelectionChangeCommitted(EventArgs.Empty);
+                }
+                else
+                {
+                    Invalidate();
+                }
+            }
+
+            private void OnOwnerWindowDismiss(object sender, EventArgs e)
+            {
+                ClosePopup(false);
+            }
+
+            private void OnOwnerFormClosing(object sender, FormClosingEventArgs e)
+            {
+                ClosePopup(false);
             }
 
             protected override void OnDropDown(EventArgs e)
             {
-                SyncDropDownWidth();
                 activeDroppedChoice = this;
                 openTransition.AnimateTo(1f, 170, UiEase.EaseOutQuint);
                 Invalidate();
@@ -1093,8 +1379,12 @@ namespace DualRemote
 
             protected override void Dispose(bool disposing)
             {
-                if (disposing && object.ReferenceEquals(activeDroppedChoice, this))
-                    activeDroppedChoice = null;
+                if (disposing)
+                {
+                    ClosePopup(false);
+                    if (object.ReferenceEquals(activeDroppedChoice, this))
+                        activeDroppedChoice = null;
+                }
                 base.Dispose(disposing);
             }
 
@@ -1106,6 +1396,7 @@ namespace DualRemote
 
             protected override void OnEnabledChanged(EventArgs e)
             {
+                if (!Enabled && IsPopupOpen) ClosePopup(false);
                 BackColor = Enabled ? Paper : SurfaceSubtle;
                 ForeColor = Enabled ? Ink : Muted;
                 Invalidate();
@@ -1119,90 +1410,11 @@ namespace DualRemote
                 base.OnTextChanged(e);
             }
 
-            protected override void OnMeasureItem(MeasureItemEventArgs e)
-            {
-                base.OnMeasureItem(e);
-                float scale = GetDpiScale(this);
-                e.ItemHeight = Math.Max(26, (int)Math.Round(32f * scale));
-            }
-
             protected override void OnDrawItem(DrawItemEventArgs e)
             {
                 if ((e.State & DrawItemState.ComboBoxEdit) != 0)
                 {
                     PaintClosedFace(e.Graphics, e.Bounds);
-                    return;
-                }
-                if (e.Index < 0 || e.Index >= Items.Count) return;
-
-                Graphics g = e.Graphics;
-                bool highContrast = SystemInformation.HighContrast;
-                bool hot = (e.State & DrawItemState.Selected) != 0 || (e.State & DrawItemState.HotLight) != 0;
-                bool isCurrent = e.Index == SelectedIndex;
-                float scale = Math.Max(1f, g.DpiX / 96f);
-
-                Color rowBg = highContrast ? SystemColors.Window : Paper;
-                Color cellBg = rowBg;
-                FillBg(g, e.Bounds, rowBg);
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-
-                if (hot)
-                {
-                    if (highContrast)
-                    {
-                        cellBg = SystemColors.Highlight;
-                        FillBg(g, e.Bounds, cellBg);
-                    }
-                    else
-                    {
-                        var pill = new RectangleF(
-                            e.Bounds.X + 4f * scale,
-                            e.Bounds.Y + 2f * scale,
-                            Math.Max(8f, e.Bounds.Width - 8f * scale),
-                            Math.Max(8f, e.Bounds.Height - 4f * scale));
-                        Color pillFill = CurrentMode == UiDesignMode.CodexInset ? NavHover : AccentLight;
-                        Color pillStroke = CurrentMode == UiDesignMode.CodexInset ? StrokeStrong : AccentBorder;
-                        Surface(g, pill, 5f * scale, pillFill, pillStroke, 1f);
-                        cellBg = pillFill;
-                    }
-                }
-                else if (isCurrent && !highContrast && CurrentMode == UiDesignMode.CodexInset)
-                {
-                    var pill = new RectangleF(
-                        e.Bounds.X + 4f * scale,
-                        e.Bounds.Y + 2f * scale,
-                        Math.Max(8f, e.Bounds.Width - 8f * scale),
-                        Math.Max(8f, e.Bounds.Height - 4f * scale));
-                    Surface(g, pill, 5f * scale, SurfaceSubtle, Stroke, 1f);
-                    cellBg = SurfaceSubtle;
-                }
-
-                int leftPad = (int)Math.Round(12f * scale);
-                int rightReserve = isCurrent ? (int)Math.Round(28f * scale) : (int)Math.Round(12f * scale);
-                var textRect = new Rectangle(
-                    e.Bounds.X + leftPad,
-                    e.Bounds.Y,
-                    Math.Max(8, e.Bounds.Width - leftPad - rightReserve),
-                    e.Bounds.Height);
-                Color fg = highContrast
-                    ? (hot ? SystemColors.HighlightText : SystemColors.WindowText)
-                    : (isCurrent ? Accent : Ink);
-                string text = GetItemText(Items[e.Index]);
-                TextRenderer.DrawText(g, text, (isCurrent && !highContrast) ? LabelBoldFont : Font, textRect, fg, cellBg,
-                    TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine
-                    | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-
-                if (isCurrent)
-                {
-                    float checkSize = (float)Math.Round(13f * scale);
-                    var checkRect = new RectangleF(
-                        e.Bounds.Right - 10f * scale - checkSize,
-                        e.Bounds.Y + (e.Bounds.Height - checkSize) * 0.5f,
-                        checkSize,
-                        checkSize);
-                    DrawGlyph(g, Glyph.Check, checkRect, highContrast && hot ? SystemColors.HighlightText : Accent);
                 }
             }
 
@@ -1238,7 +1450,7 @@ namespace DualRemote
                     | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
 
                 float hoverT = Enabled ? Math.Max(hoverTransition.Value, hovered && !hoverTransition.IsRunning ? 1f : 0f) : 0f;
-                float openT = openTransition.IsRunning ? openTransition.Value : (DroppedDown ? 1f : openTransition.Value);
+                float openT = openTransition.IsRunning ? openTransition.Value : (IsPopupOpen ? 1f : openTransition.Value);
                 float activeAccent = Math.Max(hoverT, Math.Max(openT, Focused ? 1f : 0f));
                 Color chevColor = highContrast
                     ? (Enabled ? SystemColors.WindowText : SystemColors.GrayText)
@@ -1253,34 +1465,71 @@ namespace DualRemote
 
             protected override void WndProc(ref Message m)
             {
-                const int WmPaint = 0x000F;
-                const int WmEraseBkgnd = 0x0014;
-                const int WmMouseWheel = 0x020A;
-                const int WmPrint = 0x0317;
-                const int WmPrintClient = 0x0318;
-                if (m.Msg == WmMouseWheel)
+                if (m.Msg == CbGetDroppedState)
                 {
-                    int delta = (short)((long)m.WParam >> 16);
-                    if (!DroppedDown || Items.Count <= MaxDropDownItems)
+                    m.Result = IsPopupOpen ? new IntPtr(1) : IntPtr.Zero;
+                    return;
+                }
+                if (m.Msg == CbShowDropDown)
+                {
+                    if (m.WParam != IntPtr.Zero) OpenPopup();
+                    else ClosePopup(false);
+                    m.Result = new IntPtr(1);
+                    return;
+                }
+                if (m.Msg == WmLButtonDown || m.Msg == WmLButtonDblClk)
+                {
+                    if (CanFocus) Focus();
+                    TogglePopupFromUserClick();
+                    m.Result = IntPtr.Zero;
+                    return;
+                }
+                if (m.Msg == WmKeyDown || m.Msg == WmSysKeyDown)
+                {
+                    Keys key = (Keys)(m.WParam.ToInt32() & 0xFFFF);
+                    bool altDown = (Control.ModifierKeys & Keys.Alt) != 0;
+                    if (key == Keys.F4 || (altDown && (key == Keys.Down || key == Keys.Up)))
                     {
-                        if (DroppedDown)
-                        {
-                            try { DroppedDown = false; } catch { }
-                        }
-                        Control cur = Parent;
-                        while (cur != null)
-                        {
-                            var vp = cur as SlimScrollViewport;
-                            if (vp != null)
-                            {
-                                vp.ScrollByWheel(delta);
-                                break;
-                            }
-                            cur = cur.Parent;
-                        }
+                        if (IsPopupOpen) ClosePopup(false);
+                        else OpenPopup();
                         m.Result = IntPtr.Zero;
                         return;
                     }
+                    if (!IsPopupOpen && key == Keys.Space)
+                    {
+                        OpenPopup();
+                        m.Result = IntPtr.Zero;
+                        return;
+                    }
+                    if (IsPopupOpen && activePopup != null && activePopup.HandleKeyDown(key))
+                    {
+                        m.Result = IntPtr.Zero;
+                        return;
+                    }
+                }
+                if (m.Msg == WmMouseWheel)
+                {
+                    int delta = (short)((long)m.WParam >> 16);
+                    if (IsPopupOpen && activePopup != null && activePopup.HasOverflow && activePopup.Bounds.Contains(Control.MousePosition))
+                    {
+                        activePopup.ScrollByWheel(delta);
+                        m.Result = IntPtr.Zero;
+                        return;
+                    }
+                    if (IsPopupOpen) ClosePopup(false);
+                    Control cur = Parent;
+                    while (cur != null)
+                    {
+                        var vp = cur as SlimScrollViewport;
+                        if (vp != null)
+                        {
+                            vp.ScrollByWheel(delta);
+                            break;
+                        }
+                        cur = cur.Parent;
+                    }
+                    m.Result = IntPtr.Zero;
+                    return;
                 }
                 if (m.Msg == WmEraseBkgnd)
                 {
@@ -1342,6 +1591,665 @@ namespace DualRemote
 
             [DllImport("user32.dll")]
             private static extern bool EndPaint(IntPtr hWnd, ref PaintStruct lpPaint);
+
+            private sealed class PopupMessageFilter : IMessageFilter
+            {
+                private const int MsgLButtonDown = 0x0201;
+                private const int MsgRButtonDown = 0x0204;
+                private const int MsgMButtonDown = 0x0207;
+                private const int MsgNcLButtonDown = 0x00A1;
+                private const int MsgNcRButtonDown = 0x00A4;
+                private const int MsgMouseWheel = 0x020A;
+                private const int MsgKeyDown = 0x0100;
+                private const int MsgSysKeyDown = 0x0104;
+
+                private readonly StyledChoiceBox owner;
+                private readonly StyledChoicePopup popup;
+                private readonly Control anchor;
+
+                internal PopupMessageFilter(StyledChoiceBox owner, StyledChoicePopup popup, Control anchor)
+                {
+                    this.owner = owner;
+                    this.popup = popup;
+                    this.anchor = anchor;
+                }
+
+                public bool PreFilterMessage(ref Message m)
+                {
+                    if (owner.IsDisposed || popup.IsDisposed || !popup.Visible) return false;
+
+                    if (m.Msg == MsgLButtonDown || m.Msg == MsgRButtonDown || m.Msg == MsgMButtonDown
+                        || m.Msg == MsgNcLButtonDown || m.Msg == MsgNcRButtonDown)
+                    {
+                        Point pt = Control.MousePosition;
+                        if (popup.Bounds.Contains(pt)) return false;
+
+                        bool clickedAnchor = anchor != null && !anchor.IsDisposed && anchor.IsHandleCreated
+                            && anchor.RectangleToScreen(anchor.ClientRectangle).Contains(pt);
+                        if (clickedAnchor)
+                        {
+                            owner.ClosePopup(true);
+                            return m.Msg == MsgLButtonDown;
+                        }
+                        owner.ClosePopup(false);
+                        return false;
+                    }
+
+                    if (m.Msg == MsgMouseWheel)
+                    {
+                        Point pt = Control.MousePosition;
+                        if (popup.HasOverflow && popup.Bounds.Contains(pt))
+                        {
+                            int delta = (short)((long)m.WParam >> 16);
+                            popup.ScrollByWheel(delta);
+                            return true;
+                        }
+                        owner.ClosePopup(false);
+                        return false;
+                    }
+
+                    if (m.Msg == MsgKeyDown || m.Msg == MsgSysKeyDown)
+                    {
+                        Keys key = (Keys)(m.WParam.ToInt32() & 0xFFFF);
+                        if (popup.HandleKeyDown(key)) return true;
+                    }
+                    return false;
+                }
+            }
+
+            internal sealed class StyledChoicePopup : Form
+            {
+                private const int WsExTopMost = 0x00000008;
+                private const int WsExToolWindow = 0x00000080;
+                private const int WsExNoActivate = 0x08000000;
+                private const int CsDropShadow = 0x00020000;
+                private const int WmMouseActivate = 0x0021;
+                private const int MaNoActivate = 3;
+                private const int DwmwaWindowCornerPreference = 33;
+                private const int DwmwcpRound = 2;
+                private const uint SwpNoSize = 0x0001;
+                private const uint SwpNoMove = 0x0002;
+                private const uint SwpNoActivate = 0x0010;
+                private static readonly IntPtr HwndTopMost = new IntPtr(-1);
+
+                private readonly StyledChoiceBox owner;
+                private readonly string[] labels;
+                private readonly int committedIndex;
+                private readonly ChoicePopupLayout layout;
+                private readonly float dpiScale;
+                private readonly Font itemFont;
+                private readonly Rectangle viewportRect;
+                private readonly int slideDistance;
+
+                private readonly UiTransition openTransition;
+                private readonly UiTransition hoverBarY;
+                private readonly UiTransition hoverBarAlpha;
+                private readonly UiTransition scrollTransition;
+                private readonly UiTransition thumbEmphasis;
+
+                private bool hoverBarInitialized;
+                private int hoveredIndex = -1;
+                private int pressedIndex = -1;
+                private float targetScrollOffset;
+                private bool thumbHot;
+                private bool draggingThumb;
+                private float dragStartMouseY;
+                private float dragStartOffset;
+                private bool dwmRoundedApplied;
+
+                internal StyledChoicePopup(
+                    StyledChoiceBox owner,
+                    string[] labels,
+                    int committedIndex,
+                    ChoicePopupLayout layout,
+                    float dpiScale,
+                    Font itemFont)
+                {
+                    this.owner = owner;
+                    this.labels = labels ?? new string[0];
+                    this.committedIndex = committedIndex;
+                    this.layout = layout;
+                    this.dpiScale = Math.Max(1f, Math.Min(2.5f, dpiScale));
+                    this.itemFont = itemFont ?? BodyFont;
+                    slideDistance = Math.Max(4, (int)Math.Round(6f * this.dpiScale));
+                    viewportRect = new Rectangle(
+                        1 + layout.PadX,
+                        1 + layout.PadY,
+                        Math.Max(16, layout.Bounds.Width - 2 - layout.PadX * 2 - layout.ScrollbarReserve),
+                        Math.Max(layout.RowHeight, layout.Bounds.Height - 2 - layout.PadY * 2));
+
+                    FormBorderStyle = FormBorderStyle.None;
+                    ShowInTaskbar = false;
+                    StartPosition = FormStartPosition.Manual;
+                    TopMost = true;
+                    BackColor = Paper;
+                    DoubleBuffered = true;
+                    Cursor = Cursors.Hand;
+                    SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+
+                    float initialScroll = ComputeInitialScrollOffset();
+                    targetScrollOffset = initialScroll;
+
+                    openTransition = new UiTransition(this, 1f, OnOpenTick);
+                    hoverBarY = new UiTransition(this);
+                    hoverBarAlpha = new UiTransition(this);
+                    scrollTransition = new UiTransition(this, initialScroll, delegate { Invalidate(); });
+                    thumbEmphasis = new UiTransition(this);
+
+                    Bounds = layout.Bounds;
+                }
+
+                internal int CommittedIndex { get { return committedIndex; } }
+                internal int HoveredIndex { get { return hoveredIndex; } }
+                internal bool HasOverflow { get { return layout.NeedsScroll && MaxScrollOffset > 0.5f; } }
+                internal ChoicePopupLayout LayoutInfo { get { return layout; } }
+
+                private float MaxScrollOffset
+                {
+                    get { return Math.Max(0f, layout.ContentHeight - layout.ViewportHeight); }
+                }
+
+                internal bool ShouldDrawCheckmark(int index)
+                {
+                    return index >= 0 && index < labels.Length && index == committedIndex;
+                }
+
+                internal void SetHoveredIndexForTest(int index)
+                {
+                    UpdateHoverIndex(index, true);
+                }
+
+                internal RectangleF GetScrollbarThumbForTest()
+                {
+                    RectangleF track;
+                    RectangleF thumb;
+                    GetScrollbarGeometry(out track, out thumb);
+                    return thumb;
+                }
+
+                protected override bool ShowWithoutActivation { get { return true; } }
+
+                protected override CreateParams CreateParams
+                {
+                    get
+                    {
+                        CreateParams cp = base.CreateParams;
+                        cp.ExStyle |= WsExTopMost | WsExToolWindow | WsExNoActivate;
+                        cp.ClassStyle |= CsDropShadow;
+                        return cp;
+                    }
+                }
+
+                protected override void OnHandleCreated(EventArgs e)
+                {
+                    base.OnHandleCreated(e);
+                    try
+                    {
+                        int pref = DwmwcpRound;
+                        dwmRoundedApplied = DwmSetWindowAttribute(Handle, DwmwaWindowCornerPreference, ref pref, sizeof(int)) == 0;
+                    }
+                    catch { dwmRoundedApplied = false; }
+                    if (!dwmRoundedApplied) ApplyRoundedRegion();
+                }
+
+                protected override void OnShown(EventArgs e)
+                {
+                    base.OnShown(e);
+                    if (UiTransition.AreAnimationsEnabled() && layout.Bounds.Left > -2000 && layout.Bounds.Top > -2000)
+                    {
+                        Opacity = 0.08;
+                        Top = layout.Bounds.Y + (layout.OpensUpward ? slideDistance : -slideDistance);
+                        openTransition.RestartFrom(0f, 1f, 135, UiEase.EaseOutQuint);
+                    }
+                    else
+                    {
+                        Opacity = 1.0;
+                        Top = layout.Bounds.Y;
+                        openTransition.SnapTo(1f);
+                    }
+                }
+
+                protected override void WndProc(ref Message m)
+                {
+                    if (m.Msg == WmMouseActivate)
+                    {
+                        m.Result = new IntPtr(MaNoActivate);
+                        return;
+                    }
+                    base.WndProc(ref m);
+                }
+
+                internal void EnsureTopMost()
+                {
+                    if (IsDisposed || !IsHandleCreated) return;
+                    try { SetWindowPos(Handle, HwndTopMost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate); }
+                    catch { }
+                }
+
+                private void OnOpenTick()
+                {
+                    if (IsDisposed) return;
+                    float t = Math.Max(0f, Math.Min(1f, openTransition.Value));
+                    Opacity = 0.08 + 0.92 * t;
+                    int offsetY = (int)Math.Round((1f - t) * (layout.OpensUpward ? slideDistance : -slideDistance));
+                    int nextY = layout.Bounds.Y + offsetY;
+                    if (Top != nextY) Top = nextY;
+                }
+
+                private void ApplyRoundedRegion()
+                {
+                    if (Width <= 4 || Height <= 4) return;
+                    try
+                    {
+                        using (GraphicsPath path = Round(new Rectangle(0, 0, Width, Height), Math.Max(6, (int)Math.Round(10f * dpiScale))))
+                        {
+                            Region old = Region;
+                            Region = new Region(path);
+                            if (old != null) old.Dispose();
+                        }
+                    }
+                    catch { }
+                }
+
+                private float ComputeInitialScrollOffset()
+                {
+                    if (!HasOverflow || committedIndex < 0 || committedIndex >= labels.Length) return 0f;
+                    float rowTop = GetRowTop(committedIndex);
+                    float rowBottom = rowTop + layout.RowHeight;
+                    if (rowBottom <= layout.ViewportHeight) return 0f;
+                    float centered = rowTop - (layout.ViewportHeight - layout.RowHeight) * 0.5f;
+                    return Math.Max(0f, Math.Min(MaxScrollOffset, centered));
+                }
+
+                private float GetRowTop(int index)
+                {
+                    return index * (layout.RowHeight + layout.RowGap);
+                }
+
+                private int HitTestRow(Point pt)
+                {
+                    if (!viewportRect.Contains(pt)) return -1;
+                    float y = (pt.Y - viewportRect.Y) + scrollTransition.Value;
+                    if (y < 0f || y >= layout.ContentHeight) return -1;
+                    int stride = layout.RowHeight + layout.RowGap;
+                    int idx = (int)(y / stride);
+                    if (idx < 0 || idx >= labels.Length) return -1;
+                    float inRow = y - idx * stride;
+                    return inRow <= layout.RowHeight ? idx : -1;
+                }
+
+                private void UpdateHoverIndex(int nextIndex, bool snapIfUninitialized)
+                {
+                    if (nextIndex < 0 || nextIndex >= labels.Length)
+                    {
+                        if (hoveredIndex != -1)
+                        {
+                            hoveredIndex = -1;
+                            hoverBarAlpha.AnimateTo(0f, 110, UiEase.EaseOutExpo);
+                            Invalidate();
+                        }
+                        return;
+                    }
+                    bool changed = hoveredIndex != nextIndex;
+                    hoveredIndex = nextIndex;
+                    float rowTop = GetRowTop(nextIndex);
+                    if (!hoverBarInitialized && snapIfUninitialized)
+                    {
+                        hoverBarInitialized = true;
+                        hoverBarY.SnapTo(rowTop);
+                    }
+                    else
+                    {
+                        hoverBarInitialized = true;
+                        hoverBarY.AnimateTo(rowTop, 115, UiEase.EaseOutQuint);
+                    }
+                    hoverBarAlpha.AnimateTo(1f, 90, UiEase.EaseOutExpo);
+                    if (changed) Invalidate();
+                }
+
+                private void EnsureRowVisible(int index)
+                {
+                    if (!HasOverflow || index < 0 || index >= labels.Length) return;
+                    float rowTop = GetRowTop(index);
+                    float rowBottom = rowTop + layout.RowHeight;
+                    float cur = targetScrollOffset;
+                    if (rowTop < cur)
+                        ScrollTo(rowTop, true);
+                    else if (rowBottom > cur + layout.ViewportHeight)
+                        ScrollTo(rowBottom - layout.ViewportHeight, true);
+                }
+
+                internal void ScrollByWheel(int wheelDelta)
+                {
+                    if (!HasOverflow || wheelDelta == 0) return;
+                    float steps = wheelDelta / 120f;
+                    float stride = (layout.RowHeight + layout.RowGap) * 2.2f;
+                    ScrollTo(targetScrollOffset - steps * stride, true);
+                    thumbEmphasis.AnimateTo(1f, 90, UiEase.EaseOutExpo);
+                }
+
+                private void ScrollTo(float nextOffset, bool animated)
+                {
+                    float clamped = Math.Max(0f, Math.Min(MaxScrollOffset, nextOffset));
+                    targetScrollOffset = clamped;
+                    if (animated && UiTransition.AreAnimationsEnabled())
+                        scrollTransition.AnimateTo(clamped, 120, UiEase.EaseOutQuint);
+                    else
+                        scrollTransition.SnapTo(clamped);
+                    Invalidate();
+                }
+
+                internal bool HandleKeyDown(Keys key)
+                {
+                    if (key == Keys.Escape || key == Keys.F4)
+                    {
+                        owner.ClosePopup(false);
+                        return true;
+                    }
+                    if (key == Keys.Tab)
+                    {
+                        owner.ClosePopup(false);
+                        return false;
+                    }
+                    if (key == Keys.Enter || key == Keys.Space)
+                    {
+                        int target = hoveredIndex >= 0 ? hoveredIndex : committedIndex;
+                        if (target >= 0 && target < labels.Length)
+                            owner.CommitPopupSelection(target);
+                        else
+                            owner.ClosePopup(false);
+                        return true;
+                    }
+                    if (labels.Length == 0) return false;
+                    int baseIdx = hoveredIndex >= 0 ? hoveredIndex : (committedIndex >= 0 ? committedIndex : 0);
+                    int next = -1;
+                    if (key == Keys.Down) next = Math.Min(labels.Length - 1, baseIdx + 1);
+                    else if (key == Keys.Up) next = Math.Max(0, baseIdx - 1);
+                    else if (key == Keys.Home) next = 0;
+                    else if (key == Keys.End) next = labels.Length - 1;
+                    else if (key == Keys.PageDown) next = Math.Min(labels.Length - 1, baseIdx + Math.Max(1, layout.VisibleItemCount - 1));
+                    else if (key == Keys.PageUp) next = Math.Max(0, baseIdx - Math.Max(1, layout.VisibleItemCount - 1));
+                    if (next < 0) return false;
+
+                    UpdateHoverIndex(next, true);
+                    EnsureRowVisible(next);
+                    return true;
+                }
+
+                private void GetScrollbarGeometry(out RectangleF track, out RectangleF thumb)
+                {
+                    float idleW = 4f * dpiScale;
+                    float hotW = 5.5f * dpiScale;
+                    float emphasis = draggingThumb ? 1f : thumbEmphasis.Value;
+                    float thumbW = idleW + (hotW - idleW) * emphasis;
+                    float rightPad = Math.Max(3f, 4f * dpiScale);
+                    float trackTop = viewportRect.Y + 2f * dpiScale;
+                    float trackH = Math.Max(12f, viewportRect.Height - 4f * dpiScale);
+                    float trackX = Width - 1f - rightPad - hotW;
+                    track = new RectangleF(trackX, trackTop, hotW, trackH);
+
+                    float ratio = layout.ContentHeight > 0
+                        ? Math.Min(1f, (float)layout.ViewportHeight / layout.ContentHeight)
+                        : 1f;
+                    float thumbH = Math.Max(22f * dpiScale, trackH * ratio);
+                    thumbH = Math.Min(trackH, thumbH);
+                    float maxTravel = Math.Max(0f, trackH - thumbH);
+                    float progress = MaxScrollOffset > 0.5f ? Math.Max(0f, Math.Min(1f, scrollTransition.Value / MaxScrollOffset)) : 0f;
+                    float thumbX = Width - 1f - rightPad - thumbW;
+                    thumb = new RectangleF(thumbX, trackTop + maxTravel * progress, thumbW, thumbH);
+                }
+
+                private RectangleF GetScrollbarHitZone()
+                {
+                    return new RectangleF(viewportRect.Right, viewportRect.Y, Math.Max(10, Width - viewportRect.Right), viewportRect.Height);
+                }
+
+                protected override void OnMouseMove(MouseEventArgs e)
+                {
+                    base.OnMouseMove(e);
+                    if (draggingThumb && HasOverflow)
+                    {
+                        RectangleF track;
+                        RectangleF thumb;
+                        GetScrollbarGeometry(out track, out thumb);
+                        float travel = Math.Max(1f, track.Height - thumb.Height);
+                        float deltaOffset = ((e.Y - dragStartMouseY) / travel) * MaxScrollOffset;
+                        ScrollTo(dragStartOffset + deltaOffset, false);
+                        return;
+                    }
+
+                    bool overBar = HasOverflow && GetScrollbarHitZone().Contains(e.Location);
+                    if (overBar != thumbHot)
+                    {
+                        thumbHot = overBar;
+                        thumbEmphasis.AnimateTo(thumbHot ? 1f : 0f, 110, UiEase.EaseOutExpo);
+                    }
+                    if (overBar)
+                    {
+                        Cursor = Cursors.Default;
+                        UpdateHoverIndex(-1, true);
+                        return;
+                    }
+
+                    Cursor = Cursors.Hand;
+                    UpdateHoverIndex(HitTestRow(e.Location), true);
+                }
+
+                protected override void OnMouseLeave(EventArgs e)
+                {
+                    base.OnMouseLeave(e);
+                    if (!draggingThumb)
+                    {
+                        pressedIndex = -1;
+                        if (thumbHot)
+                        {
+                            thumbHot = false;
+                            thumbEmphasis.AnimateTo(0f, 120, UiEase.EaseOutExpo);
+                        }
+                        UpdateHoverIndex(-1, true);
+                    }
+                }
+
+                protected override void OnMouseDown(MouseEventArgs e)
+                {
+                    base.OnMouseDown(e);
+                    if (e.Button != MouseButtons.Left) return;
+
+                    if (HasOverflow && GetScrollbarHitZone().Contains(e.Location))
+                    {
+                        RectangleF track;
+                        RectangleF thumb;
+                        GetScrollbarGeometry(out track, out thumb);
+                        if (e.Y >= thumb.Top - 4f && e.Y <= thumb.Bottom + 4f)
+                        {
+                            draggingThumb = true;
+                            dragStartMouseY = e.Y;
+                            dragStartOffset = scrollTransition.Value;
+                            thumbEmphasis.AnimateTo(1f, 70, UiEase.EaseOutExpo);
+                            Capture = true;
+                            Invalidate();
+                        }
+                        else
+                        {
+                            float travel = Math.Max(1f, track.Height - thumb.Height);
+                            float targetRatio = Math.Max(0f, Math.Min(1f, (e.Y - track.Top - thumb.Height * 0.5f) / travel));
+                            ScrollTo(targetRatio * MaxScrollOffset, true);
+                        }
+                        return;
+                    }
+
+                    int hit = HitTestRow(e.Location);
+                    pressedIndex = hit;
+                    if (hit >= 0) UpdateHoverIndex(hit, true);
+                    Invalidate();
+                }
+
+                protected override void OnMouseUp(MouseEventArgs e)
+                {
+                    base.OnMouseUp(e);
+                    if (draggingThumb)
+                    {
+                        draggingThumb = false;
+                        Capture = false;
+                        thumbHot = HasOverflow && GetScrollbarHitZone().Contains(e.Location);
+                        thumbEmphasis.AnimateTo(thumbHot ? 1f : 0f, 120, UiEase.EaseOutExpo);
+                        Invalidate();
+                        return;
+                    }
+                    if (e.Button != MouseButtons.Left) return;
+
+                    int hit = HitTestRow(e.Location);
+                    int prevPressed = pressedIndex;
+                    pressedIndex = -1;
+                    if (hit >= 0 && (prevPressed < 0 || hit == prevPressed))
+                    {
+                        owner.CommitPopupSelection(hit);
+                    }
+                    else
+                    {
+                        Invalidate();
+                    }
+                }
+
+                protected override void OnPaint(PaintEventArgs e)
+                {
+                    Graphics g = e.Graphics;
+                    bool highContrast = SystemInformation.HighContrast;
+                    Color cardBg = highContrast ? SystemColors.Window : Paper;
+                    Color cardBorder = highContrast
+                        ? SystemColors.WindowFrame
+                        : (CurrentMode == UiDesignMode.CodexInset ? StrokeStrong : Stroke);
+
+                    FillBg(g, ClientRectangle, cardBg);
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+                    float cornerRadius = dwmRoundedApplied ? 8f * dpiScale : 10f * dpiScale;
+                    float scrollY = scrollTransition.Value;
+                    float rowRadius = 6f * dpiScale;
+
+                    GraphicsState savedClip = g.Save();
+                    g.SetClip(viewportRect);
+
+                    // 1. Committed selection subtle resting pill (strictly ONLY for committedIndex)
+                    if (!highContrast && committedIndex >= 0 && committedIndex < labels.Length)
+                    {
+                        float selY = viewportRect.Y + GetRowTop(committedIndex) - scrollY;
+                        if (selY + layout.RowHeight >= viewportRect.Top - 2 && selY <= viewportRect.Bottom + 2)
+                        {
+                            var selPill = new RectangleF(viewportRect.X, selY, viewportRect.Width, layout.RowHeight);
+                            Color selFill = CurrentMode == UiDesignMode.CodexInset ? SurfaceSubtle : Color.FromArgb(244, 248, 255);
+                            Color selStroke = CurrentMode == UiDesignMode.CodexInset ? Stroke : Color.FromArgb(215, 228, 248);
+                            Surface(g, selPill, rowRadius, selFill, selStroke, 1f);
+                        }
+                    }
+
+                    // 2. Smoothly gliding hover / keyboard highlight pill
+                    float hoverAlpha = Math.Max(0f, Math.Min(1f, hoverBarAlpha.Value));
+                    if (hoverAlpha > 0.01f && hoverBarInitialized)
+                    {
+                        float pillY = viewportRect.Y + hoverBarY.Value - scrollY;
+                        var hoverPill = new RectangleF(viewportRect.X, pillY, viewportRect.Width, layout.RowHeight);
+                        if (highContrast)
+                        {
+                            using (var b = new SolidBrush(SystemColors.Highlight))
+                            {
+                                g.FillRectangle(b, hoverPill);
+                            }
+                        }
+                        else
+                        {
+                            bool isPressed = pressedIndex >= 0 && pressedIndex == hoveredIndex;
+                            Color baseFill = CurrentMode == UiDesignMode.CodexInset
+                                ? (isPressed ? Stroke : NavHover)
+                                : (isPressed ? AccentBorder : AccentLight);
+                            Color baseStroke = CurrentMode == UiDesignMode.CodexInset
+                                ? StrokeStrong
+                                : AccentBorder;
+                            Color fillCol = Color.FromArgb(Math.Max(1, Math.Min(255, (int)Math.Round(255f * hoverAlpha))), baseFill);
+                            Color strokeCol = Color.FromArgb(Math.Max(1, Math.Min(255, (int)Math.Round(185f * hoverAlpha))), baseStroke);
+                            Surface(g, hoverPill, rowRadius, fillCol, strokeCol, 1f);
+                        }
+                    }
+
+                    // 3. Item text and EXCLUSIVE checkmark on committedIndex
+                    int leftPad = Math.Max(10, (int)Math.Round(12f * dpiScale));
+                    int rightCheckZone = Math.Max(26, (int)Math.Round(30f * dpiScale));
+                    float checkSize = (float)Math.Round(13f * dpiScale);
+                    TextFormatFlags textFlags = TextFormatFlags.VerticalCenter | TextFormatFlags.Left
+                        | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis
+                        | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+
+                    for (int i = 0; i < labels.Length; i++)
+                    {
+                        float ry = viewportRect.Y + GetRowTop(i) - scrollY;
+                        if (ry + layout.RowHeight < viewportRect.Top - 2) continue;
+                        if (ry > viewportRect.Bottom + 2) break;
+
+                        bool isCommitted = ShouldDrawCheckmark(i);
+                        bool isHovered = i == hoveredIndex && hoverAlpha > 0.25f;
+                        int rightReserve = isCommitted ? rightCheckZone : leftPad;
+                        var textRect = new Rectangle(
+                            viewportRect.X + leftPad,
+                            (int)Math.Round(ry),
+                            Math.Max(8, viewportRect.Width - leftPad - rightReserve),
+                            layout.RowHeight);
+
+                        Color fg = highContrast
+                            ? (isHovered ? SystemColors.HighlightText : SystemColors.WindowText)
+                            : (CurrentMode == UiDesignMode.CodexInset
+                                ? (isCommitted || isHovered ? Ink : BodyInk)
+                                : (isCommitted ? Accent : Ink));
+                        Font drawFont = (isCommitted && !highContrast) ? LabelBoldFont : itemFont;
+                        TextRenderer.DrawText(g, labels[i], drawFont, textRect, fg, textFlags);
+
+                        if (isCommitted)
+                        {
+                            var checkRect = new RectangleF(
+                                viewportRect.Right - 10f * dpiScale - checkSize,
+                                ry + (layout.RowHeight - checkSize) * 0.5f,
+                                checkSize,
+                                checkSize);
+                            Color checkCol = highContrast
+                                ? (isHovered ? SystemColors.HighlightText : SystemColors.WindowText)
+                                : Accent;
+                            DrawGlyph(g, Glyph.Check, checkRect, checkCol);
+                        }
+                    }
+
+                    g.Restore(savedClip);
+
+                    // 4. Sleek floating capsule scrollbar (ONLY when items exceed visible height)
+                    if (HasOverflow)
+                    {
+                        RectangleF track;
+                        RectangleF thumb;
+                        GetScrollbarGeometry(out track, out thumb);
+                        Color idleThumb = highContrast ? SystemColors.ControlDark : Color.FromArgb(120, StrokeStrong);
+                        Color hotThumb = highContrast ? SystemColors.ControlDarkDark : Muted;
+                        Color thumbCol = draggingThumb
+                            ? (highContrast ? SystemColors.WindowText : BodyInk)
+                            : Mix(idleThumb, hotThumb, thumbEmphasis.Value);
+                        thumb.Y = (float)Math.Round(thumb.Y);
+                        Surface(g, thumb, thumb.Width * 0.5f, thumbCol, Color.Transparent);
+                    }
+
+                    // 5. Crisp 1px rounded outer card border
+                    var outerBorder = new RectangleF(0.5f, 0.5f, Math.Max(2f, Width - 1f), Math.Max(2f, Height - 1f));
+                    using (GraphicsPath borderPath = Round(outerBorder, Math.Max(4f, cornerRadius)))
+                    using (var pen = new Pen(cardBorder, 1f))
+                    {
+                        g.DrawPath(pen, borderPath);
+                    }
+                }
+
+                [DllImport("dwmapi.dll")]
+                private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+                [DllImport("user32.dll")]
+                private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+            }
         }
 
         internal static TextBox InputBox(string name, string text)
@@ -1445,7 +2353,7 @@ namespace DualRemote
                     inner.Focus();
                     var choice = inner as StyledChoiceBox;
                     if (choice != null && choice.Enabled)
-                        choice.DroppedDown = !choice.DroppedDown;
+                        choice.TogglePopupFromUserClick();
                 }
             }
 

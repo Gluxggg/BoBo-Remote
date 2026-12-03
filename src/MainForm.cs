@@ -3775,8 +3775,10 @@ namespace DualRemote
                 Control target = Control.FromHandle(m.HWnd);
                 if (target != null)
                 {
+                    var styledTarget = target as Theme.StyledChoiceBox;
+                    if (styledTarget != null && styledTarget.IsPopupScrollableAt(cursor)) return false;
                     var combo = target as ComboBox;
-                    if (combo != null && combo.DroppedDown && combo.Items.Count > combo.MaxDropDownItems) return false;
+                    if (combo != null && !(combo is Theme.StyledChoiceBox) && combo.DroppedDown && combo.Items.Count > combo.MaxDropDownItems) return false;
                 }
                 ComboBox openCombo = Theme.StyledChoiceBox.ActiveDroppedChoice ?? Theme.StyledChoiceBox.FindDroppedComboBox(owner);
                 bool hasOpenCombo = openCombo != null && openCombo.DroppedDown;
@@ -3787,8 +3789,17 @@ namespace DualRemote
                 }
                 if (hasOpenCombo)
                 {
-                    if (openCombo.Items.Count > openCombo.MaxDropDownItems) return false;
-                    try { openCombo.DroppedDown = false; } catch { }
+                    var styledOpen = openCombo as Theme.StyledChoiceBox;
+                    if (styledOpen != null)
+                    {
+                        if (styledOpen.IsPopupScrollableAt(cursor)) return false;
+                        styledOpen.ClosePopup(false);
+                    }
+                    else
+                    {
+                        if (openCombo.Items.Count > openCombo.MaxDropDownItems) return false;
+                        try { openCombo.DroppedDown = false; } catch { }
+                    }
                 }
                 if (!owner.Bounds.Contains(cursor)) return false;
 

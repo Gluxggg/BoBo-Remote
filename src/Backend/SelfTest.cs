@@ -665,6 +665,7 @@ namespace DualRemote
             RunV7629PrivacyBandwidthSuperDisplaySelfTests();
             RunV7630ConnectedDeviceRefreshVisibilitySelfTests();
             RunV771ContextMenuSysFaderPrivacySelfTests();
+            RunV772StyledChoiceDropdownSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -5677,6 +5678,94 @@ namespace DualRemote
             Check("V7.7.1 防窥桌面右键刷新修复（SysFader/PopupWindowSiteBridge 类名、菜单事件识别与淡出开关幂等抑制/还原）",
                 menuClassesCovered && menuEventsCovered && suppressedCorrectly && idempotentSuppress && restoredCorrectly && restoreOrderOk,
                 "cls=" + menuClassesCovered + " evt=" + menuEventsCovered + " sup=" + suppressedCorrectly + " idem=" + idempotentSuppress + " res=" + restoredCorrectly + " ord=" + restoreOrderOk + " ops=" + string.Join(",", setOrder.ToArray()));
+        }
+
+        private static void RunV772StyledChoiceDropdownSelfTests()
+        {
+            Log("");
+            Log("—— v7.7.2 全局二级下拉栏重构（完整高度零裁切、仅选中项打勾、极细胶囊滑块与交互动效）自检 ——");
+
+            var wa = new System.Drawing.Rectangle(0, 0, 1920, 1080);
+            var midAnchor = new System.Drawing.Rectangle(600, 220, 260, 34);
+            var twoLayout = RemoteTheme.StyledChoiceBox.ComputePopupLayout(midAnchor, wa, 2, 180, 1f, 10);
+            var threeLayout = RemoteTheme.StyledChoiceBox.ComputePopupLayout(midAnchor, wa, 3, 120, 1f, 10);
+            var eightLayout = RemoteTheme.StyledChoiceBox.ComputePopupLayout(midAnchor, wa, 8, 320, 1f, 10);
+            bool fitsAllShort = !twoLayout.NeedsScroll && twoLayout.VisibleItemCount == 2 && twoLayout.ScrollbarReserve == 0
+                && !threeLayout.NeedsScroll && threeLayout.VisibleItemCount == 3 && threeLayout.ScrollbarReserve == 0
+                && !eightLayout.NeedsScroll && eightLayout.VisibleItemCount == 8 && eightLayout.Bounds.Width >= 370;
+
+            var bottomAnchor = new System.Drawing.Rectangle(600, 960, 280, 34);
+            var flippedLayout = RemoteTheme.StyledChoiceBox.ComputePopupLayout(bottomAnchor, wa, 8, 280, 1f, 10);
+            bool flipsUpCleanly = flippedLayout.OpensUpward && !flippedLayout.NeedsScroll
+                && flippedLayout.Bounds.Bottom < bottomAnchor.Top && flippedLayout.Bounds.Top >= wa.Top;
+
+            var longLayout = RemoteTheme.StyledChoiceBox.ComputePopupLayout(midAnchor, wa, 14, 240, 1f, 10);
+            bool overflowSlimReserve = longLayout.NeedsScroll && longLayout.VisibleItemCount == 10
+                && longLayout.ScrollbarReserve > 0 && longLayout.ScrollbarReserve <= 14;
+
+            Check("V7.7.2 下拉几何：2/3/8 项完整展示零裁切、底边自动上翻、超长列表仅留极细滚动区",
+                fitsAllShort && flipsUpCleanly && overflowSlimReserve,
+                "short=" + fitsAllShort + " flip=" + flipsUpCleanly + " ovf=" + overflowSlimReserve
+                + " 2h=" + twoLayout.Bounds.Height + " 8w=" + eightLayout.Bounds.Width + " 14res=" + longLayout.ScrollbarReserve);
+
+            bool singleCheckOnHover = false;
+            bool slimThumbOk = false;
+            bool keyNavAndCloseOk = false;
+            bool zeroTimerLeak = false;
+            using (var host = new System.Windows.Forms.Form
+            {
+                ShowInTaskbar = false,
+                StartPosition = System.Windows.Forms.FormStartPosition.Manual,
+                Location = new System.Drawing.Point(-3200, -3200),
+                Size = new System.Drawing.Size(460, 220)
+            })
+            using (var choice = (RemoteTheme.StyledChoiceBox)RemoteTheme.Choice("默认串流画质测试", false))
+            {
+                for (int i = 0; i < 14; i++)
+                    choice.Items.Add("档位 " + (i + 1) + " · 2560×1600 · 90 帧 · 24 Mbps");
+                choice.SelectedIndex = 1;
+                choice.Bounds = new System.Drawing.Rectangle(16, 16, 260, 28);
+                host.Controls.Add(choice);
+                IntPtr h = choice.Handle;
+                if (h != IntPtr.Zero) choice.OpenPopup();
+
+                var popup = choice.ActivePopupForTest;
+                if (popup != null && choice.DroppedDown)
+                {
+                    for (int i = 0; i < 6; i++) popup.SetHoveredIndexForTest(i);
+                    int checkMarks = 0;
+                    for (int i = 0; i < choice.Items.Count; i++)
+                    {
+                        if (popup.ShouldDrawCheckmark(i)) checkMarks++;
+                    }
+                    singleCheckOnHover = choice.SelectedIndex == 1
+                        && popup.CommittedIndex == 1
+                        && popup.HoveredIndex == 5
+                        && checkMarks == 1
+                        && popup.ShouldDrawCheckmark(1)
+                        && !popup.ShouldDrawCheckmark(5);
+
+                    System.Drawing.RectangleF thumb = popup.GetScrollbarThumbForTest();
+                    slimThumbOk = popup.HasOverflow && thumb.Width >= 3.5f && thumb.Width <= 6.5f && thumb.Height >= 20f;
+
+                    using (var bmp = new System.Drawing.Bitmap(Math.Max(16, popup.Width), Math.Max(16, popup.Height)))
+                    {
+                        popup.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, bmp.Width, bmp.Height));
+                    }
+
+                    // Keyboard Down moves hover without mutating selection; Enter commits cleanly
+                    popup.HandleKeyDown(System.Windows.Forms.Keys.Down);
+                    bool downNoCommit = choice.SelectedIndex == 1 && popup.HoveredIndex == 6;
+                    popup.HandleKeyDown(System.Windows.Forms.Keys.Enter);
+                    keyNavAndCloseOk = downNoCommit && choice.SelectedIndex == 6 && !choice.DroppedDown;
+                }
+                choice.ClosePopup(false);
+                zeroTimerLeak = !choice.DroppedDown && UiTransition.ActiveHighResCount == 0;
+            }
+
+            Check("V7.7.2 下拉交互：划过多行仅原选中项保留单对钩、极细胶囊滑块(<=6.5px)、键盘导航与关闭零残留",
+                singleCheckOnHover && slimThumbOk && keyNavAndCloseOk && zeroTimerLeak,
+                "singleChk=" + singleCheckOnHover + " thumb=" + slimThumbOk + " keyNav=" + keyNavAndCloseOk + " leak0=" + zeroTimerLeak);
         }
 
         private static bool IcmpUsable()
