@@ -5759,11 +5759,38 @@ namespace DualRemote
                     popup.HandleKeyDown(System.Windows.Forms.Keys.Enter);
                     keyNavAndCloseOk = downNoCommit && choice.SelectedIndex == 6 && !choice.DroppedDown;
                 }
-                choice.ClosePopup(false);
-                zeroTimerLeak = !choice.DroppedDown && UiTransition.ActiveHighResCount == 0;
+                System.Windows.Forms.Application.DoEvents();
+
+                // Real Win32 WM_LBUTTONDOWN + WM_LBUTTONUP click on StyledChoiceBox & StyledChoicePopup must NOT throw ObjectDisposedException
+                bool realMouseClickSafe = false;
+                IntPtr boxCenter = new IntPtr(((choice.Height / 2) << 16) | ((choice.Width / 2) & 0xFFFF));
+                SendMessage(choice.Handle, 0x0201, new IntPtr(1), boxCenter);
+                SendMessage(choice.Handle, 0x0202, IntPtr.Zero, boxCenter);
+                var popup2 = choice.ActivePopupForTest;
+                if (popup2 != null && popup2.IsHandleCreated)
+                {
+                    int clickX = Math.Max(20, popup2.Width / 2);
+                    int stride = popup2.LayoutInfo.RowHeight + popup2.LayoutInfo.RowGap;
+                    // Move across rows 0..3 via real WM_MOUSEMOVE, then click row 2 via real WM_LBUTTONDOWN + WM_LBUTTONUP
+                    for (int r = 0; r < 4; r++)
+                    {
+                        int moveY = 1 + popup2.LayoutInfo.PadY + r * stride + popup2.LayoutInfo.RowHeight / 2;
+                        SendMessage(popup2.Handle, 0x0200, IntPtr.Zero, new IntPtr((moveY << 16) | (clickX & 0xFFFF)));
+                    }
+                    int clickY = 1 + popup2.LayoutInfo.PadY + 2 * stride + popup2.LayoutInfo.RowHeight / 2;
+                    IntPtr lParam = new IntPtr((clickY << 16) | (clickX & 0xFFFF));
+                    SendMessage(popup2.Handle, 0x0201, new IntPtr(1), lParam);
+                    SendMessage(popup2.Handle, 0x0202, IntPtr.Zero, lParam);
+                    bool closedAfterClick = !choice.DroppedDown && choice.SelectedIndex == 2;
+                    System.Windows.Forms.Application.DoEvents();
+                    realMouseClickSafe = closedAfterClick && popup2.IsDisposed;
+                }
+                choice.ClosePopup(false, true);
+                System.Windows.Forms.Application.DoEvents();
+                zeroTimerLeak = !choice.DroppedDown && UiTransition.ActiveHighResCount == 0 && realMouseClickSafe;
             }
 
-            Check("V7.7.2 下拉交互：划过多行仅原选中项保留单对钩、极细胶囊滑块(<=6.5px)、键盘导航与关闭零残留",
+            Check("V7.7.3 下拉交互：划过多行仅原选中项保留单对钩、极细胶囊滑块(<=6.5px)、真鼠标点击无 ObjectDisposedException 与零残留",
                 singleCheckOnHover && slimThumbOk && keyNavAndCloseOk && zeroTimerLeak,
                 "singleChk=" + singleCheckOnHover + " thumb=" + slimThumbOk + " keyNav=" + keyNavAndCloseOk + " leak0=" + zeroTimerLeak);
         }

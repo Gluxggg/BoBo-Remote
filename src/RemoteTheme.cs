@@ -958,6 +958,7 @@ namespace DualRemote
             private const int CbShowDropDown = 0x014F;
             private const int CbGetDroppedState = 0x0157;
             private const int WmLButtonDown = 0x0201;
+            private const int WmLButtonUp = 0x0202;
             private const int WmLButtonDblClk = 0x0203;
             private const int WmMouseWheel = 0x020A;
             private const int WmPrint = 0x0317;
@@ -1191,13 +1192,25 @@ namespace DualRemote
                 labels = new string[count];
                 int maxItemW = 0;
                 TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
-                for (int i = 0; i < count; i++)
+                var limit = new Size(int.MaxValue, int.MaxValue);
+                Graphics g = null;
+                try
                 {
-                    string itemText = GetItemText(Items[i]) ?? "";
-                    labels[i] = itemText;
-                    if (itemText.Length == 0) continue;
-                    Size sz = TextRenderer.MeasureText(itemText, LabelBoldFont, new Size(int.MaxValue, int.MaxValue), flags);
-                    if (sz.Width > maxItemW) maxItemW = sz.Width;
+                    if (IsHandleCreated) g = CreateGraphics();
+                    for (int i = 0; i < count; i++)
+                    {
+                        string itemText = GetItemText(Items[i]) ?? "";
+                        labels[i] = itemText;
+                        if (itemText.Length == 0) continue;
+                        Size sz = g != null
+                            ? TextRenderer.MeasureText(g, itemText, LabelBoldFont, limit, flags)
+                            : TextRenderer.MeasureText(itemText, LabelBoldFont, limit, flags);
+                        if (sz.Width > maxItemW) maxItemW = sz.Width;
+                    }
+                }
+                finally
+                {
+                    if (g != null) g.Dispose();
                 }
                 return maxItemW;
             }
@@ -1270,6 +1283,14 @@ namespace DualRemote
                 activeDroppedChoice = this;
 
                 Form ownerForm = FindForm();
+                if (ownerForm != null && !ownerForm.IsDisposed && ownerForm.Visible)
+                    popup.Show(ownerForm);
+                else
+                    popup.Show();
+                popup.EnsureTopMost();
+
+                if (IsDisposed || !object.ReferenceEquals(activePopup, popup) || popup.IsDisposed) return;
+
                 if (ownerForm != null && !ownerForm.IsDisposed)
                 {
                     hookedOwnerForm = ownerForm;
@@ -1281,15 +1302,9 @@ namespace DualRemote
 
                 popupFilter = new PopupMessageFilter(this, popup, anchorCtrl);
                 Application.AddMessageFilter(popupFilter);
-
-                if (ownerForm != null && !ownerForm.IsDisposed && ownerForm.Visible)
-                    popup.Show(ownerForm);
-                else
-                    popup.Show();
-                popup.EnsureTopMost();
             }
 
-            internal void ClosePopup(bool suppressImmediateReopen = false)
+            internal void ClosePopup(bool suppressImmediateReopen = false, bool immediateDispose = false)
             {
                 if (suppressImmediateReopen)
                 {
@@ -1297,7 +1312,6 @@ namespace DualRemote
                         + (System.Diagnostics.Stopwatch.Frequency * 180L) / 1000L;
                 }
 
-                bool wasOpen = activePopup != null;
                 PopupMessageFilter filter = popupFilter;
                 popupFilter = null;
                 if (filter != null)
@@ -1325,15 +1339,36 @@ namespace DualRemote
 
                 if (popup != null)
                 {
-                    try { popup.Hide(); } catch { }
-                    try { popup.Close(); } catch { }
-                    try { popup.Dispose(); } catch { }
+                    popup.StopAnimationsAndHide();
+                    // Defer Close/Dispose past the active WinForms message frame (e.g. Control.WmMouseUp) to prevent ObjectDisposedException.
+                    if (immediateDispose || IsDisposed || Disposing || !IsHandleCreated)
+                    {
+                        DisposePopupSafely(popup);
+                    }
+                    else
+                    {
+                        try
+                        {
+                            BeginInvoke(new Action(delegate { DisposePopupSafely(popup); }));
+                        }
+                        catch
+                        {
+                            DisposePopupSafely(popup);
+                        }
+                    }
                 }
 
-                if (wasOpen && !IsDisposed)
+                if (popup != null && !IsDisposed)
                 {
                     OnDropDownClosed(EventArgs.Empty);
                 }
+            }
+
+            private static void DisposePopupSafely(StyledChoicePopup popup)
+            {
+                if (popup == null || popup.IsDisposed) return;
+                try { popup.Close(); } catch { }
+                try { if (!popup.IsDisposed) popup.Dispose(); } catch { }
             }
 
             internal void CommitPopupSelection(int index)
@@ -1381,7 +1416,7 @@ namespace DualRemote
             {
                 if (disposing)
                 {
-                    ClosePopup(false);
+                    ClosePopup(false, true);
                     if (object.ReferenceEquals(activeDroppedChoice, this))
                         activeDroppedChoice = null;
                 }
@@ -1481,6 +1516,11 @@ namespace DualRemote
                 {
                     if (CanFocus) Focus();
                     TogglePopupFromUserClick();
+                    m.Result = IntPtr.Zero;
+                    return;
+                }
+                if (m.Msg == WmLButtonUp)
+                {
                     m.Result = IntPtr.Zero;
                     return;
                 }
@@ -1696,6 +1736,8 @@ namespace DualRemote
                 private float dragStartMouseY;
                 private float dragStartOffset;
                 private bool dwmRoundedApplied;
+                private bool closing;
+                private readonly bool animateEntrance;
 
                 internal StyledChoicePopup(
                     StyledChoiceBox owner,
@@ -1712,12 +1754,14 @@ namespace DualRemote
                     this.dpiScale = Math.Max(1f, Math.Min(2.5f, dpiScale));
                     this.itemFont = itemFont ?? BodyFont;
                     slideDistance = Math.Max(4, (int)Math.Round(6f * this.dpiScale));
+                    animateEntrance = UiTransition.AreAnimationsEnabled() && layout.Bounds.Left > -2000 && layout.Bounds.Top > -2000;
                     viewportRect = new Rectangle(
                         1 + layout.PadX,
                         1 + layout.PadY,
                         Math.Max(16, layout.Bounds.Width - 2 - layout.PadX * 2 - layout.ScrollbarReserve),
                         Math.Max(layout.RowHeight, layout.Bounds.Height - 2 - layout.PadY * 2));
 
+                    AutoScaleMode = AutoScaleMode.None;
                     FormBorderStyle = FormBorderStyle.None;
                     ShowInTaskbar = false;
                     StartPosition = FormStartPosition.Manual;
@@ -1730,13 +1774,40 @@ namespace DualRemote
                     float initialScroll = ComputeInitialScrollOffset();
                     targetScrollOffset = initialScroll;
 
-                    openTransition = new UiTransition(this, 1f, OnOpenTick);
+                    openTransition = new UiTransition(this, animateEntrance ? 0f : 1f, OnOpenTick);
                     hoverBarY = new UiTransition(this);
                     hoverBarAlpha = new UiTransition(this);
-                    scrollTransition = new UiTransition(this, initialScroll, delegate { Invalidate(); });
+                    scrollTransition = new UiTransition(this, initialScroll, OnScrollTick);
                     thumbEmphasis = new UiTransition(this);
 
-                    Bounds = layout.Bounds;
+                    if (animateEntrance)
+                    {
+                        Opacity = 0.08;
+                        Bounds = new Rectangle(
+                            layout.Bounds.X,
+                            layout.Bounds.Y + (layout.OpensUpward ? slideDistance : -slideDistance),
+                            layout.Bounds.Width,
+                            layout.Bounds.Height);
+                    }
+                    else
+                    {
+                        Opacity = 1.0;
+                        Bounds = layout.Bounds;
+                    }
+                }
+
+                internal void StopAnimationsAndHide()
+                {
+                    closing = true;
+                    draggingThumb = false;
+                    pressedIndex = -1;
+                    try { if (!IsDisposed && !Disposing && Capture) Capture = false; } catch { }
+                    try { openTransition.SnapTo(1f); } catch { }
+                    try { hoverBarY.SnapTo(hoverBarY.Value); } catch { }
+                    try { hoverBarAlpha.SnapTo(0f); } catch { }
+                    try { scrollTransition.SnapTo(scrollTransition.Value); } catch { }
+                    try { thumbEmphasis.SnapTo(0f); } catch { }
+                    try { if (!IsDisposed && !Disposing && Visible) Hide(); } catch { }
                 }
 
                 internal int CommittedIndex { get { return committedIndex; } }
@@ -1792,13 +1863,18 @@ namespace DualRemote
                     if (!dwmRoundedApplied) ApplyRoundedRegion();
                 }
 
+                protected override void OnSizeChanged(EventArgs e)
+                {
+                    base.OnSizeChanged(e);
+                    if (!closing && !dwmRoundedApplied && IsHandleCreated) ApplyRoundedRegion();
+                }
+
                 protected override void OnShown(EventArgs e)
                 {
                     base.OnShown(e);
-                    if (UiTransition.AreAnimationsEnabled() && layout.Bounds.Left > -2000 && layout.Bounds.Top > -2000)
+                    if (closing || IsDisposed || Disposing) return;
+                    if (animateEntrance)
                     {
-                        Opacity = 0.08;
-                        Top = layout.Bounds.Y + (layout.OpensUpward ? slideDistance : -slideDistance);
                         openTransition.RestartFrom(0f, 1f, 135, UiEase.EaseOutQuint);
                     }
                     else
@@ -1821,19 +1897,34 @@ namespace DualRemote
 
                 internal void EnsureTopMost()
                 {
-                    if (IsDisposed || !IsHandleCreated) return;
+                    if (closing || IsDisposed || Disposing || !IsHandleCreated) return;
                     try { SetWindowPos(Handle, HwndTopMost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate); }
                     catch { }
                 }
 
                 private void OnOpenTick()
                 {
-                    if (IsDisposed) return;
+                    if (closing || IsDisposed || Disposing || !IsHandleCreated) return;
                     float t = Math.Max(0f, Math.Min(1f, openTransition.Value));
                     Opacity = 0.08 + 0.92 * t;
                     int offsetY = (int)Math.Round((1f - t) * (layout.OpensUpward ? slideDistance : -slideDistance));
                     int nextY = layout.Bounds.Y + offsetY;
                     if (Top != nextY) Top = nextY;
+                }
+
+                private void OnScrollTick()
+                {
+                    if (closing || IsDisposed || Disposing || !IsHandleCreated) return;
+                    if (!draggingThumb && Visible)
+                    {
+                        Point clientPt = PointToClient(Control.MousePosition);
+                        if (viewportRect.Contains(clientPt))
+                        {
+                            int hit = HitTestRow(clientPt);
+                            if (hit >= 0 && hit != hoveredIndex) UpdateHoverIndex(hit, true);
+                        }
+                    }
+                    Invalidate();
                 }
 
                 private void ApplyRoundedRegion()
@@ -1921,11 +2012,10 @@ namespace DualRemote
 
                 internal void ScrollByWheel(int wheelDelta)
                 {
-                    if (!HasOverflow || wheelDelta == 0) return;
+                    if (closing || IsDisposed || Disposing || !HasOverflow || wheelDelta == 0) return;
                     float steps = wheelDelta / 120f;
                     float stride = (layout.RowHeight + layout.RowGap) * 2.2f;
                     ScrollTo(targetScrollOffset - steps * stride, true);
-                    thumbEmphasis.AnimateTo(1f, 90, UiEase.EaseOutExpo);
                 }
 
                 private void ScrollTo(float nextOffset, bool animated)
@@ -2007,6 +2097,7 @@ namespace DualRemote
                 protected override void OnMouseMove(MouseEventArgs e)
                 {
                     base.OnMouseMove(e);
+                    if (closing || IsDisposed || Disposing) return;
                     if (draggingThumb && HasOverflow)
                     {
                         RectangleF track;
@@ -2038,6 +2129,7 @@ namespace DualRemote
                 protected override void OnMouseLeave(EventArgs e)
                 {
                     base.OnMouseLeave(e);
+                    if (closing || IsDisposed || Disposing) return;
                     if (!draggingThumb)
                     {
                         pressedIndex = -1;
@@ -2053,7 +2145,7 @@ namespace DualRemote
                 protected override void OnMouseDown(MouseEventArgs e)
                 {
                     base.OnMouseDown(e);
-                    if (e.Button != MouseButtons.Left) return;
+                    if (closing || IsDisposed || Disposing || e.Button != MouseButtons.Left) return;
 
                     if (HasOverflow && GetScrollbarHitZone().Contains(e.Location))
                     {
@@ -2087,6 +2179,7 @@ namespace DualRemote
                 protected override void OnMouseUp(MouseEventArgs e)
                 {
                     base.OnMouseUp(e);
+                    if (closing || IsDisposed || Disposing) return;
                     if (draggingThumb)
                     {
                         draggingThumb = false;
@@ -2113,6 +2206,7 @@ namespace DualRemote
 
                 protected override void OnPaint(PaintEventArgs e)
                 {
+                    if (closing || IsDisposed || Disposing) return;
                     Graphics g = e.Graphics;
                     bool highContrast = SystemInformation.HighContrast;
                     Color cardBg = highContrast ? SystemColors.Window : Paper;

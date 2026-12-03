@@ -26,7 +26,11 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v7.7.2`）
+### 核心速览（`v7.7.3`）
+
+- **紧急修复下拉弹出层点击崩溃（`ObjectDisposedException: StyledChoicePopup`）与入场首帧细节（`v7.7.3`）**：
+  - **异步延迟销毁弹出窗，彻底根除鼠标点击选项时 `Control.WmMouseUp` 访问已释放对象崩溃**：[RemoteTheme.cs](src/RemoteTheme.cs) 在 `StyledChoiceBox.ClosePopup` 中改为立即停表隐藏（`StopAnimationsAndHide()`）并通过 `BeginInvoke` 延后至下一消息循环执行 `Close + Dispose`，并将主窗 `Deactivate/Move/Resize` 监听移至 `popup.Show` 之后、拦截孤立 `WM_LBUTTONUP`、构造阶段预设入场透明度与偏移并设 `AutoScaleMode.None`，同时在滚轮滚动时实时更新悬停条与滑块状态。
+  - **补齐真实 Win32 鼠标消息派发自检**：[SelfTest.cs](src/Backend/SelfTest.cs) 直接向活体 `StyledChoiceBox` 与 `StyledChoicePopup` 句柄派发 `WM_LBUTTONDOWN` / `WM_MOUSEMOVE` / `WM_LBUTTONUP` 回归验证零异常、单对钩、正确提交选中与延迟释放归零。
 
 - **全局二级下拉选择栏重构：自定义圆角悬浮层、单选中对钩、极细胶囊滚动条与 120Hz 交互动效（`v7.7.2`）**：
   - **彻底告别原生 `ComboLBox` 的裁切窄窗与蓝框粗滚动条**：[RemoteTheme.cs](src/RemoteTheme.cs) 重构 `StyledChoiceBox` 并内置自定义无激活圆角弹出窗 `StyledChoicePopup`（覆盖全部 13 处二级下拉选择栏），统一按真实展开行高计算高度与防截断宽度，2～10 项全量完整展示零滚动条，底边空间不足时自动向上翻转展开，超出可视高度时仅显示 4px 极细悬浮胶囊滑块（悬停/拖拽平滑加粗至 5.5px）。
@@ -169,7 +173,7 @@
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.7.2`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.7.3`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转（含时间窗丢包监测）** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端、高速传文件常设会员付费墙 | 缺少防窥、双向文件浏览器或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2.8K/4K @ 240 Hz（最高 200 Mbps + GPU CAS 锐化）**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、**会内双向文件浏览/多选拖拽/跨重启断点续传 (2 GiB)** 全部开放 |
@@ -217,7 +221,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v7.7.2` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v7.7.3` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航、iOS 观看与双向文件浏览器 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（240 Hz / 200M + `GPU CAS` + `CABAC`/静止精修 + 原子防抖双击 + `Per-Monitor v2`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + 会内双向/批量断点续传 + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、统一 `RECONFIGURED` 回滚、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -230,11 +234,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v7.7.2`）
+### 当前已落地架构（`BoBo6.2` · `v7.7.3`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.7.2)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.7.3)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]
@@ -334,7 +338,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**`v7.7.2` 已验证测试矩阵**：
+**`v7.7.3` 已验证测试矩阵**：
 - **本地 Windows 与纯 Go 全量回归**：
   - 原生 `BoBoCore.dll` 自检 **`26/26`** 通过（涵盖 `v7.6.23` 编码前积压门控 + 1440p 2.5M VBV 下限兼 `v7.6.22`–`v7.6.18` 全量媒体与渲染用例，MSVC `/W4 /WX` 零警告）
   - 纯 Go `native/bobo-tsnet` **`12/12`** 单测（含 `TestShouldUseSystemProxySplitHorizon` 分流代理绕过校验 + `/udp-bridge` `128` 槽突发回归）+ `--self-test` 通过；纯 Go `tools/bobo-relay` **`7/7`** 单测通过
