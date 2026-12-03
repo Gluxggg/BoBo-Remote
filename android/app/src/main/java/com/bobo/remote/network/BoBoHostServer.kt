@@ -169,12 +169,12 @@ class BoBoHostServer(
         }
     }
 
-    private fun revokeEphemeralGrant(grant: EphemeralPeerGrant?) {
+    private fun revokeEphemeralGrant(grant: EphemeralPeerGrant?, exclude: ClientConn? = null) {
         if (grant == null) return
         grant.revoke()
         ephemeralGrants.remove(grant.nodeId.lowercase(), grant)
         for (c in connections) {
-            if (!c.streaming.get() && c.peerNodeId.equals(grant.nodeId, ignoreCase = true)) {
+            if (c !== exclude && !c.streaming.get() && c.peerNodeId.equals(grant.nodeId, ignoreCase = true)) {
                 c.forceClose("ephemeral grant revoked")
             }
         }
@@ -505,7 +505,7 @@ class BoBoHostServer(
                                         break
                                     }
                                     val key = clientNodeId.trim().lowercase()
-                                    ephemeralGrants[key]?.let { revokeEphemeralGrant(it) }
+                                    ephemeralGrants[key]?.let { revokeEphemeralGrant(it, exclude = conn) }
                                     val grant = EphemeralPeerGrant(
                                         nodeId = clientNodeId.trim(),
                                         certThumbprint = clientThumb.trim().lowercase(),

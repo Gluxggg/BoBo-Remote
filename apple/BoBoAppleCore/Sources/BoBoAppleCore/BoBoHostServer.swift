@@ -303,7 +303,7 @@ public final class BoBoHostServer: @unchecked Sendable {
         for s in toClose { s.close() }
     }
 
-    private func revokeEphemeralGrant(_ grant: EphemeralPeerGrant?) {
+    private func revokeEphemeralGrant(_ grant: EphemeralPeerGrant?, excluding: ClientSession? = nil) {
         guard let grant else { return }
         grant.revoke()
         let norm = grant.nodeId.lowercased()
@@ -311,7 +311,9 @@ public final class BoBoHostServer: @unchecked Sendable {
             if ephemeralGrants[norm] === grant {
                 ephemeralGrants.removeValue(forKey: norm)
             }
-            return sessions.values.filter { !$0.isStreaming && $0.peerNodeId.caseInsensitiveCompare(grant.nodeId) == .orderedSame }
+            return sessions.values.filter {
+                $0 !== excluding && !$0.isStreaming && $0.peerNodeId.caseInsensitiveCompare(grant.nodeId) == .orderedSame
+            }
         }
         for s in toClose { s.close() }
     }
@@ -719,7 +721,7 @@ public final class BoBoHostServer: @unchecked Sendable {
                             }
                             let normNode = clientNodeId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                             let oldGrant = stateLock.withLock { ephemeralGrants[normNode] }
-                            if let oldGrant { revokeEphemeralGrant(oldGrant) }
+                            if let oldGrant { revokeEphemeralGrant(oldGrant, excluding: session) }
                             let grant = EphemeralPeerGrant(
                                 nodeId: clientNodeId.trimmingCharacters(in: .whitespacesAndNewlines),
                                 certThumbprint: clientThumb,
