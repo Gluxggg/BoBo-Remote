@@ -34,11 +34,13 @@ namespace DualRemote
         private bool localPairPinVisible = true;
         private string localPairPin;
         private Button localCopyShareBtn;
+        private ComboBox localPairModeChoice;
+        private CheckBox localPairAllowFilesCheck;
         private BoBoLocalPairSession localPairSession;
         private BoBoHostServer boboHostServer;
         private bool allowIncomingControl = true;
-        private bool allowRemoteFileRead = true;
-        private bool allowRemoteFileWrite = true;
+        private bool allowRemoteFileRead = false;
+        private bool allowRemoteFileWrite = false;
         private bool allowFullDriveBrowse = false;
         private bool fileTransferBusy;
 
@@ -200,9 +202,9 @@ namespace DualRemote
             privacyConfig = PrivacyWallpaperConfig.Load();
             streamModeBadge.AlignRight = true;
             remoteId.MaxLength = 64;
-            streamHost.MaxLength = 253;
+            streamHost.MaxLength = 512;
             Theme.Cue(remoteId, "请输入对方的 9 位 BoBo 设备码或局域网/Tailscale IP");
-            Theme.Cue(streamHost, "请输入对方 9 位 BoBo 设备码、局域网 IP 或 Tailscale IP");
+            Theme.Cue(streamHost, "粘贴对方邀请口令，或输入跨网 IP / 局域网 IP / 9 位设备码");
             streamHint.AutoEllipsis = true;
             streamHint.UseMnemonic = false;
             LoadPreferences();
@@ -287,6 +289,8 @@ namespace DualRemote
         {
             float scale = CurrentDpiScale();
             quality.DropDownWidth = (int)Math.Round(400f * scale);
+            if (localPairModeChoice != null)
+                localPairModeChoice.DropDownWidth = (int)Math.Round(250f * scale);
             if (connectionRouteChoice != null)
                 connectionRouteChoice.DropDownWidth = (int)Math.Round(300f * scale);
             if (customRelayChoice != null)
@@ -926,7 +930,7 @@ namespace DualRemote
             // Card 1: 本设备
             var localCard = BuildLocalDeviceAssistCard();
             assistLocalCard = localCard;
-            Theme.Row(desk, 208, localCard);
+            Theme.Row(desk, 256, localCard);
             Theme.Row(desk, 16);
 
             // Card 2: 远控伙伴设备（高级线路与画质默认折叠）
@@ -1088,6 +1092,52 @@ namespace DualRemote
             Theme.Row(body, 104, addrCol, null, pinCol, null, actionCol);
             Theme.FillRow(body);
             Theme.Row(root, 138, body);
+            Theme.Row(root, 1, Theme.Rule());
+
+            var trustBar = Theme.Grid(5);
+            trustBar.Padding = new Padding(22, 6, 22, 6);
+            Theme.FixedColumn(trustBar, 68);
+            Theme.FixedColumn(trustBar, 8);
+            Theme.FixedColumn(trustBar, 246);
+            Theme.FixedColumn(trustBar, 14);
+            Theme.FillColumn(trustBar);
+
+            localPairModeChoice = Theme.Choice("配对授权范围", false);
+            localPairModeChoice.Items.AddRange(new object[]
+            {
+                "仅允许本次（临时协助，不记住）",
+                "记住此设备（长期授权，免重配）"
+            });
+            localPairModeChoice.DropDownWidth = 250;
+            localPairModeChoice.SelectedIndex = 0;
+
+            localPairAllowFilesCheck = new CheckBox
+            {
+                Text = "临时会话允许传文件",
+                Checked = false,
+                AutoSize = false,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                ForeColor = Theme.BodyInk,
+                BackColor = Theme.Paper,
+                Font = Theme.GetFont(Theme.TextSize.Small),
+                Cursor = Cursors.Hand,
+                Margin = Padding.Empty
+            };
+            localPairModeChoice.SelectedIndexChanged += delegate
+            {
+                bool tempMode = localPairModeChoice.SelectedIndex == 0;
+                if (localPairAllowFilesCheck != null)
+                {
+                    localPairAllowFilesCheck.Visible = tempMode;
+                    if (!tempMode) localPairAllowFilesCheck.Checked = false;
+                }
+            };
+            Theme.Row(trustBar, 34,
+                Theme.Text("授权方式", Theme.TextSize.Small, Theme.Muted), null,
+                Theme.WrapInput(localPairModeChoice), null,
+                localPairAllowFilesCheck);
+            Theme.Row(root, 46, trustBar);
             Theme.FillRow(root);
 
             card.Controls.Add(root);
@@ -1165,22 +1215,54 @@ namespace DualRemote
         private void CopyLocalShareInfo()
         {
             string code = BoBoIdentityStore.Default.FormattedDeviceCode;
-            string addr = !string.IsNullOrEmpty(hostSnapshot.TailscaleIpv4)
-                ? hostSnapshot.TailscaleIpv4
-                : !string.IsNullOrEmpty(hostSnapshot.LanIpv4)
-                    ? hostSnapshot.LanIpv4
-                    : hostSnapshot.PublicIpv6;
+            int listenPort = (boboHostServer != null && boboHostServer.IsRunning && boboHostServer.ListeningPort > 0)
+                ? boboHostServer.ListeningPort
+                : BoBoProtocol.DefaultTcpPort;
+            var endpoints = new List<string>();
+            Action<string, int> addEp = delegate(string h, int p)
+            {
+                if (string.IsNullOrWhiteSpace(h)) return;
+                string ep = Engines.FormatHostPort(h.Trim(), p);
+                if (string.IsNullOrEmpty(ep)) return;
+                for (int i = 0; i < endpoints.Count; i++)
+                {
+                    if (string.Equals(endpoints[i], ep, StringComparison.OrdinalIgnoreCase)) return;
+                }
+                endpoints.Add(ep);
+            };
+            if (!string.IsNullOrEmpty(hostSnapshot.TailscaleIpv4))
+                addEp(hostSnapshot.TailscaleIpv4, BoBoEmbeddedTailnet.Default.IsRunning ? BoBoProtocol.DefaultTcpPort : listenPort);
+            if (!string.IsNullOrEmpty(hostSnapshot.PublicIpv6))
+                addEp(hostSnapshot.PublicIpv6, listenPort);
+            if (!string.IsNullOrEmpty(hostSnapshot.LanIpv4))
+                addEp(hostSnapshot.LanIpv4, listenPort);
+
+            string primaryAddr = endpoints.Count > 0 ? endpoints[0] : "";
+            string backupText = "";
+            if (endpoints.Count > 1)
+            {
+                var alts = new List<string>();
+                for (int i = 1; i < endpoints.Count && alts.Count < 2; i++) alts.Add(endpoints[i]);
+                backupText = "  备用地址：" + string.Join(",", alts.ToArray());
+            }
+
             bool hasPin = !string.IsNullOrEmpty(localPairPin);
+            string scopeHint = "";
+            if (hasPin && localPairSession != null)
+            {
+                scopeHint = localPairSession.PersistTrust ? "（记住设备）" : "（仅本次）";
+            }
             string share = "BoBo设备码：" + code
-                + (string.IsNullOrEmpty(addr) ? "" : ("  连接地址：" + addr))
-                + (hasPin ? ("  4位配对码：" + localPairPin) : "");
+                + (string.IsNullOrEmpty(primaryAddr) ? "" : ("  连接地址：" + primaryAddr))
+                + backupText
+                + (hasPin ? ("  4位配对码：" + localPairPin + scopeHint) : "");
             try
             {
                 Clipboard.SetText(share);
                 TriggerCopyButtonFlash(localCopyShareBtn, "复制并分享");
                 SetStatus(hasPin
-                    ? "已将本机 BoBo 设备码、地址与 4 位临时配对码复制到剪贴板。"
-                    : "已将本机 BoBo 设备码与连接地址复制到剪贴板。",
+                    ? "已复制完整邀请口令（含地址、备用地址与 4 位配对码），对方直接粘贴到「远控伙伴设备」即可一键连入。"
+                    : "已将本机 BoBo 设备码与连接地址复制到剪贴板（先点「生成配对码」可一并分享 4 位码）。",
                     Theme.PillTone.Success);
             }
             catch
@@ -1552,12 +1634,55 @@ namespace DualRemote
                             {
                                 if (IsDisposed) return;
                                 string name = string.IsNullOrEmpty(peer.DeviceName) ? peer.LastHost : peer.DeviceName;
-                                CancelLocalPairing("已双向授权：" + name + "，对方现在可直接连控本机。");
-                                SetStatus("双向授权完成：" + name + " 已加入本机 BoBo 可信名单。", Theme.PillTone.Success);
+                                if (peer.IsSessionOnly)
+                                {
+                                    CancelLocalPairing("已临时授权（仅本次）：" + name + "，未写入长期名单。");
+                                    SetStatus("已临时授权「" + name + "」（仅本次协助，断开即失效，不记住设备）。", Theme.PillTone.Success);
+                                }
+                                else
+                                {
+                                    CancelLocalPairing("已双向授权：" + name + "，对方现在可直接连控本机。");
+                                    SetStatus("双向授权完成：" + name + " 已加入本机 BoBo 可信名单。", Theme.PillTone.Success);
+                                }
                                 UpdateDiagnosticsUi();
                             }));
                         }
                         catch { }
+                    };
+                    boboHostServer.ConfirmTemporaryFileAccess = delegate(string peerName, string actionDesc)
+                    {
+                        var tcs = new TaskCompletionSource<bool>();
+                        if (isHeadlessSelfTest || IsDisposed || !IsHandleCreated)
+                        {
+                            tcs.TrySetResult(false);
+                            return tcs.Task;
+                        }
+                        try
+                        {
+                            BeginInvoke(new Action(delegate
+                            {
+                                bool approved = false;
+                                try
+                                {
+                                    if (!IsDisposed)
+                                    {
+                                        DialogResult dr = MessageBox.Show(
+                                            this,
+                                            "临时协助设备「" + (string.IsNullOrEmpty(peerName) ? "远端设备" : peerName) + "」请求" + actionDesc + "。\r\n\r\n"
+                                            + "当前为「仅允许本次」临时会话，默认已关闭文件权限。\r\n是否允许该设备在本次临时协助期间传输/访问共享文件？",
+                                            "BoBo远程 · 临时会话文件权限确认",
+                                            MessageBoxButtons.YesNo,
+                                            MessageBoxIcon.Question,
+                                            MessageBoxDefaultButton.Button2);
+                                        approved = (dr == DialogResult.Yes);
+                                    }
+                                }
+                                catch { approved = false; }
+                                tcs.TrySetResult(approved);
+                            }));
+                        }
+                        catch { tcs.TrySetResult(false); }
+                        return tcs.Task;
                     };
                     boboHostServer.ClipboardTextReceived += delegate(string text)
                     {
@@ -1873,7 +1998,9 @@ namespace DualRemote
                 return Task.FromResult(0);
             }
 
-            BoBoLocalPairSession session = boboHostServer.BeginPairing(LocalPairLifetimeSeconds);
+            bool persistTrust = localPairModeChoice != null && localPairModeChoice.SelectedIndex == 1;
+            bool allowTempFiles = !persistTrust && localPairAllowFilesCheck != null && localPairAllowFilesCheck.Checked;
+            BoBoLocalPairSession session = boboHostServer.BeginPairing(LocalPairLifetimeSeconds, persistTrust, allowTempFiles);
             localPairSession = session;
             localPairPin = session.Pin;
             localPairPinVisible = true;
@@ -1889,9 +2016,12 @@ namespace DualRemote
             localPairGenerateButton.AccessibleName = "刷新本机 4 位临时配对码";
             localPairStatusLabel.ForeColor = Theme.Success;
             string portHint = boboHostServer.IsUsingFallbackPort ? ("（端口 " + boboHostServer.ListeningPort + "）") : "";
-            localPairStatusLabel.Text = "已生成临时码" + portHint + " · 还剩 " + session.RemainingSeconds + " 秒";
+            string scopeTag = persistTrust
+                ? "记住此设备"
+                : (allowTempFiles ? "仅本次·允许传文件" : "仅本次·禁传文件");
+            localPairStatusLabel.Text = "已生成（" + scopeTag + "）" + portHint + " · 剩 " + session.RemainingSeconds + " 秒";
             localPairTimer.Start();
-            SetStatus("已即时生成 4 位临时配对码（有效期 120 秒）：" + session.Pin + "，对方输入即可完成双向授权。", Theme.PillTone.Success);
+            SetStatus("已生成 4 位配对码（" + scopeTag + "，120 秒有效）：" + session.Pin + "，可点「复制并分享」发给对方。", Theme.PillTone.Success);
             ApplyHostSnapshotToUi();
             return Task.FromResult(0);
         }

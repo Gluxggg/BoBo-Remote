@@ -1040,7 +1040,7 @@ namespace DualRemote
                     }
                     if (string.IsNullOrEmpty(cleanHost))
                     {
-                        error = "未在同局域网或已授权记录中找到设备码 " + BoBoIdentityStore.FormatDeviceCode(raw) + " 对应的地址；请先点「发现设备」或输入对方 IP 地址。";
+                        error = "当前为去中心化直连架构，9 位设备码仅用于局域网自动发现与已授权设备；首次跨网协助请直接粘贴对方「复制并分享」的完整邀请信息，或输入对方 IP 地址。";
                         return false;
                     }
                 }
@@ -1110,11 +1110,60 @@ namespace DualRemote
             return rawInput.Trim();
         }
 
+        internal static string FormatActionableProbeFailure(BoBoHostProbeResult probe, string targetHost, int targetPort, int totalTriedCount)
+        {
+            if (probe != null && probe.Reachable && probe.IsBoBoHost && !probe.AllowIncoming)
+            {
+                if (string.Equals(probe.AllowIncomingReason, "HOST_CLIENT_CLOSED", StringComparison.OrdinalIgnoreCase))
+                {
+                    return "【请在被控端操作】对方电脑在线，但 BoBo远程 仅在托盘静默且未开启后台被控；请让对方打开 BoBo远程 主窗口，或在设置中开启「后台无人值守被控」。";
+                }
+                return "【请在被控端操作】对方已关闭「允许本机被控」；请在对方 BoBo远程「设置 → 网络与服务」或右侧栏开启后重试。";
+            }
+            if (probe != null && probe.IdentityConflict)
+            {
+                return "【请在本机核对】该地址响应的设备身份与已保存记录不一致；请核对对方最新地址，或在「管理授权」移除旧记录后重新配对。";
+            }
+            if (probe != null && probe.ConnectionRefused)
+            {
+                return "【请在被控端操作】对方设备在线，但未检测到 BoBo远程 运行（端口 " + targetPort + " 未开放）；请先在被控端打开 BoBo远程。";
+            }
+            string triedTag = totalTriedCount > 1 ? ("（已依次探测 " + totalTriedCount + " 个地址）") : "";
+            if (!string.IsNullOrEmpty(targetHost) && Tailscale.IsTailnetAddress(targetHost))
+            {
+                return "【请检查双端跨网通道】无法连通对方组网地址 " + targetHost + triedTag + "：请确认双端已加入同一跨网通道，且被控端已打开 BoBo远程。";
+            }
+            if (!string.IsNullOrEmpty(targetHost) && BoBoProtocol.IsPrivateLanIp(targetHost))
+            {
+                return "【请检查双端网络】连接局域网地址 " + targetHost + " 失败" + triedTag + "：请确认双端处于同一局域网，且被控端已打开 BoBo远程 并放行防火墙。";
+            }
+            string baseErr = (probe != null && !string.IsNullOrEmpty(probe.Error))
+                ? probe.Error
+                : "未检测到对方打开 BoBo远程。";
+            return "【请检查被控端与网络】" + baseErr + triedTag + " 请确认被控端已打开 BoBo远程，或改用跨网通道 / 自建中转重试。";
+        }
+
         private async Task ConnectToDeviceAsync(string host, string hostName, TsPeer sourcePeer = null)
         {
             BoBoRoutePreference preference = SelectedConnectionRoute;
             BoBoCustomRelay activeRelay = customRelayStore != null ? customRelayStore.ActiveRelay : null;
             string rawTrimmed = (host ?? "").Trim();
+            string inviteAutoPin = "";
+            var inviteBackupEndpoints = new System.Collections.Generic.List<string>();
+
+            if (sourcePeer == null && !string.IsNullOrWhiteSpace(rawTrimmed))
+            {
+                string invPrimary;
+                System.Collections.Generic.List<string> invAlts;
+                string invPin;
+                string invCode;
+                if (BoBoProtocol.TryParseShareInvite(rawTrimmed, out invPrimary, out invAlts, out invPin, out invCode))
+                {
+                    rawTrimmed = invPrimary;
+                    inviteAutoPin = invPin ?? "";
+                    if (invAlts != null && invAlts.Count > 0) inviteBackupEndpoints.AddRange(invAlts);
+                }
+            }
 
             bool directToRelayOnly = string.IsNullOrWhiteSpace(rawTrimmed)
                 && sourcePeer == null
@@ -1135,6 +1184,17 @@ namespace DualRemote
                     SetStatus(error, Theme.PillTone.Warning);
                     streamHost.Focus();
                     return;
+                }
+                string primaryFmt = Engines.FormatHostPort(cleanHost, targetPort);
+                for (int bi = 0; bi < inviteBackupEndpoints.Count; bi++)
+                {
+                    string bh;
+                    int bp;
+                    string berr;
+                    if (Engines.TryNormalizeHostAndPort(inviteBackupEndpoints[bi], BoBoProtocol.DefaultTcpPort, out bh, out bp, out berr))
+                    {
+                        AddUniqueEndpoint(alternateEndpoints, bh, bp, primaryFmt);
+                    }
                 }
 
                 if (!MatchesRoutePreference(preference, cleanHost))
@@ -1205,6 +1265,7 @@ namespace DualRemote
             BoBoRelayProbeSnapshot selectedRelaySnap = null;
             BoBoCustomRelay selectedRelay = null;
 
+            int totalEndpointsTried = 1;
             if (!directToRelayOnly)
             {
                 string targetLabel = string.IsNullOrEmpty(hostName) ? clientPairDisplayInput : hostName;
@@ -1258,6 +1319,7 @@ namespace DualRemote
                             continue;
                         if (!MatchesRoutePreference(preference, altHost))
                             continue;
+                        totalEndpointsTried++;
                         SetStatus("主地址未响应或身份不匹配，正在尝试备选地址 " + Engines.FormatHostPort(altHost, altPort) + "…", Theme.PillTone.Info);
                         int altTimeoutMs = Tailscale.IsTailnetAddress(altHost) ? 7000 : 3500;
                         BoBoHostProbeResult altProbe;
@@ -1406,9 +1468,13 @@ namespace DualRemote
 
             if (!probe.Reachable || !probe.IsBoBoHost)
             {
-                string offlineMsg = string.IsNullOrEmpty(probe.Error)
-                    ? "未检测到对方打开 BoBo远程（必须双方同时打开 BoBo远程 才可连控）。"
-                    : probe.Error;
+                if (sourcePeer != null)
+                {
+                    ApplyProbeOutcomeToPeer(sourcePeer, probe);
+                    DrawPeerRows(cachedPeers);
+                    UpdateQuickDeviceShortcut();
+                }
+                string offlineMsg = FormatActionableProbeFailure(probe, cleanHost, targetPort, totalEndpointsTried);
                 SetStatus(offlineMsg, Theme.PillTone.Alert);
                 deviceBanner.Set(offlineMsg, Theme.PillTone.Alert);
                 return;
@@ -1416,10 +1482,20 @@ namespace DualRemote
 
             if (!probe.AllowIncoming)
             {
-                string disabledMsg = "对方 BoBo远程 当前关闭了「允许本机被控」，请在被控端开启后再连。";
+                if (sourcePeer != null)
+                {
+                    ApplyProbeOutcomeToPeer(sourcePeer, probe);
+                    DrawPeerRows(cachedPeers);
+                    UpdateQuickDeviceShortcut();
+                }
+                string disabledMsg = FormatActionableProbeFailure(probe, cleanHost, targetPort, totalEndpointsTried);
                 SetStatus(disabledMsg, Theme.PillTone.Warning);
                 deviceBanner.Set(disabledMsg, Theme.PillTone.Warning);
                 return;
+            }
+            if (sourcePeer != null)
+            {
+                ApplyProbeOutcomeToPeer(sourcePeer, probe);
             }
 
             if (!string.IsNullOrEmpty(probe.HostName))
@@ -1541,6 +1617,12 @@ namespace DualRemote
             }
 
             ShowClientPairPrompt(effectiveHost, clientPairHostName, true, route.Label + " · 请输入对方生成的 4 位临时配对码。", route);
+            if (IsFourDigitPin(inviteAutoPin))
+            {
+                clientPairPinText.Text = inviteAutoPin;
+                SetClientPairStatus("已从邀请口令自动提取 4 位配对码，正在完成双向加密验证…", Theme.Accent);
+                await StartClientPairingAsync();
+            }
         }
 
         private void ShowClientPairPrompt(string cleanHost, string hostName, bool readable, string detail, BoBoConnectionRoute route)
@@ -1614,9 +1696,12 @@ namespace DualRemote
                 if (res.Item1)
                 {
                     if (!string.IsNullOrEmpty(res.Item2)) clientPairHostName = res.Item2;
+                    bool isTempSession = string.Equals(res.Item3, "SESSION_ONLY", StringComparison.Ordinal);
                     SetClientPairPanelVisible(false);
-                    SetClientPairStatus("双向配对授权完成。", Theme.Success);
-                    SetStatus("双向配对授权完成，正在建立全内置加密远程桌面…", Theme.PillTone.Success);
+                    SetClientPairStatus(isTempSession ? "临时协助授权完成（仅本次有效）。" : "双向配对授权完成。", Theme.Success);
+                    SetStatus(isTempSession
+                        ? "临时协助授权完成（对方选择仅允许本次，断开后失效），正在建立加密远程桌面…"
+                        : "双向配对授权完成，正在建立全内置加密远程桌面…", Theme.PillTone.Success);
                     await StartStreamAsync(host, route);
                     return;
                 }

@@ -91,6 +91,9 @@ class BoBoStreamClient(private val identity: BoBoIdentityStore) {
         fun onHostCursorCompositedChanged(composited: Boolean) {}
         fun onError(code: String, message: String)
         fun onDisconnected(reason: String)
+        fun onDisconnected(reason: String, allowAutoReconnect: Boolean) {
+            onDisconnected(reason)
+        }
     }
 
     private data class QueuedFrame(val type: BoBoPacketType, val flags: Long, val payload: ByteArray)
@@ -116,14 +119,24 @@ class BoBoStreamClient(private val identity: BoBoIdentityStore) {
         private set
     @Volatile var hostCursorComposited: Boolean = false
         private set
+    @Volatile var lastDisconnectCode: String = ""
+        private set
+    @Volatile var lastDisconnectAllowsAutoReconnect: Boolean = true
+        private set
+    @Volatile var isSessionOnly: Boolean = false
+        private set
 
     val isConnected: Boolean get() = connected.get()
 
     fun connectAndStartStream(options: BoBoStreamOptions, listener: Listener) {
         val request = resetConnection()
+        lastDisconnectCode = ""
+        lastDisconnectAllowsAutoReconnect = true
+        isSessionOnly = false
         identity.ensureLoaded()
         Thread({
             var disconnectReason = "连接已断开"
+            var allowAutoReconnect = true
             var failed = false
             var currentSocket: SSLSocket? = null
             try {
@@ -195,10 +208,12 @@ class BoBoStreamClient(private val identity: BoBoIdentityStore) {
                 remoteHostControlMode = ack.optString("hostControlMode", BoBoProtocol.CONTROL_MODE_FULL)
                 remoteMonitors = BoBoProtocol.parseMonitors(ack)
 
+                val ackSessionOnly = ack.optBoolean("sessionOnly", false)
+                isSessionOnly = ackSessionOnly
                 if (hostNodeId.isNotBlank()) {
-                    identity.authorizeOrUpdatePeer(
-                        BoBoAuthorizedPeer(hostNodeId, hostCode, hostName, serverThumb, options.host)
-                    )
+                    val peerObj = BoBoAuthorizedPeer(hostNodeId, hostCode, hostName, serverThumb, options.host)
+                    if (ackSessionOnly) identity.authorizeSessionPeer(peerObj)
+                    else identity.authorizeOrUpdatePeer(peerObj)
                 }
 
                 val startReq = JSONObject().apply {
@@ -321,14 +336,28 @@ class BoBoStreamClient(private val identity: BoBoIdentityStore) {
                                         if (rtt in 0.0..10_000.0) listener.onRttUpdated(rtt)
                                     }
                                 }
+                                "SESSION_ENDED" -> {
+                                    val code = msg.optString("code", "SESSION_ENDED")
+                                    lastDisconnectCode = code
+                                    allowAutoReconnect = msg.optBoolean("allowAutoReconnect", false)
+                                    lastDisconnectAllowsAutoReconnect = allowAutoReconnect
+                                    disconnectReason = msg.optString("reason", "对方已结束本次远控会话")
+                                    break
+                                }
                                 "ERROR" -> {
                                     val code = msg.optString("code", "ERROR")
                                     val emsg = msg.optString("message", "远端返回错误")
+                                    lastDisconnectCode = code
+                                    allowAutoReconnect = isRetriableReconnectError(code, emsg)
+                                    lastDisconnectAllowsAutoReconnect = allowAutoReconnect
                                     failed = true
                                     listener.onError(code, emsg)
                                     break
                                 }
                                 "DISCONNECT" -> {
+                                    lastDisconnectCode = "HOST_DISCONNECTED"
+                                    allowAutoReconnect = false
+                                    lastDisconnectAllowsAutoReconnect = false
                                     disconnectReason = "对方已断开远控"
                                     break
                                 }
@@ -340,6 +369,9 @@ class BoBoStreamClient(private val identity: BoBoIdentityStore) {
             } catch (ex: Exception) {
                 if (generation.get() != request) return@Thread
                 if (connected.get()) {
+                    lastDisconnectCode = "NETWORK_INTERRUPTED"
+                    allowAutoReconnect = true
+                    lastDisconnectAllowsAutoReconnect = true
                     disconnectReason = ex.message ?: "网络连接中断"
                 } else {
                     listener.onError("CONNECT_FAILED", "连接被控端失败：${ex.message}")
@@ -353,7 +385,7 @@ class BoBoStreamClient(private val identity: BoBoIdentityStore) {
                     }
                 }
                 try { currentSocket?.close() } catch (_: Exception) {}
-                if (notify) listener.onDisconnected(disconnectReason)
+                if (notify) listener.onDisconnected(disconnectReason, allowAutoReconnect)
             }
         }, "BoBo6-Client-Rx").apply { isDaemon = true; start() }
     }
@@ -719,10 +751,13 @@ class BoBoStreamClient(private val identity: BoBoIdentityStore) {
                     return Triple(false, hostName, res.optString("error", "4 位配对码校验失败"))
                 }
 
-                if (!identity.authorizeOrUpdatePeer(BoBoAuthorizedPeer(hostNodeId, hostCode, hostName, serverThumb, host))) {
+                val sessionOnly = res.optBoolean("sessionOnly", false)
+                val peerObj = BoBoAuthorizedPeer(hostNodeId, hostCode, hostName, serverThumb, host)
+                val savedOk = if (sessionOnly) identity.authorizeSessionPeer(peerObj) else identity.authorizeOrUpdatePeer(peerObj)
+                if (!savedOk) {
                     return Triple(false, hostName, PIN_MISMATCH_MESSAGE)
                 }
-                Triple(true, hostName, "")
+                Triple(true, hostName, if (sessionOnly) "SESSION_ONLY" else "")
             } catch (ex: Exception) {
                 Triple(false, "", "配对失败：${ex.message}")
             } finally {
@@ -825,6 +860,25 @@ class BoBoStreamClient(private val identity: BoBoIdentityStore) {
             } finally {
                 try { sock?.close() } catch (_: Exception) {}
             }
+        }
+
+        fun isRetriableReconnectError(code: String, message: String): Boolean {
+            val norm = code.trim().uppercase()
+            if (norm in setOf(
+                    "PEER_IDENTITY_CHANGED", "CERT_MISMATCH", "CERT_MISSING", "TLS_CERT_MISSING",
+                    "PAIR_REQUIRED", "REJECTED", "ALLOW_INCOMING_OFF", "HOST_DISABLED",
+                    "HOST_CLIENT_CLOSED", "HOST_USER_DISCONNECT", "AUTH_REVOKED", "AUTH_FAILED",
+                    "SESSION_SUPERSEDED", "HOST_SHUTDOWN", "HOST_DISCONNECTED", "SESSION_ENDED",
+                    "NOT_BOBO", "INVALID_PORT", "CAPTURE_FAILED"
+                )
+            ) return false
+            if (message.isNotBlank()) {
+                val nonRetriableHints = listOf(
+                    "指纹", "配对", "设备身份", "不允许被控", "关闭了「允许", "主动断开", "授权已被", "另一台主控"
+                )
+                if (nonRetriableHints.any { message.contains(it) }) return false
+            }
+            return true
         }
 
         private fun sendHello(out: OutputStream, identity: BoBoIdentityStore) {

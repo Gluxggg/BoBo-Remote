@@ -80,6 +80,22 @@ class H264HardwareDecoder(
         }
     }
 
+    fun resetForReconnect() {
+        synchronized(queueLock) {
+            if (closed) return
+            queue.clear()
+            queuedBytes = 0
+            queueOverflowed = false
+            handler.post {
+                releaseCodec()
+                handler.removeCallbacks(askForKeyframe)
+                pendingIdr = null
+                lastRenderedSize = null
+                awaitingIdr = true
+            }
+        }
+    }
+
     fun release() {
         synchronized(queueLock) {
             if (closed) return

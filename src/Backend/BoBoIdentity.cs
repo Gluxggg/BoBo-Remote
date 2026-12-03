@@ -21,6 +21,7 @@ namespace DualRemote
         internal List<string> KnownEndpoints = new List<string>();
         internal string PairedAtUtc = "";
         internal string LastConnectedUtc = "";
+        internal bool IsSessionOnly;
     }
 
     /// <summary>
@@ -47,6 +48,7 @@ namespace DualRemote
         private string deviceName = "";
         private string certThumbprint = "";
         private List<BoBoAuthorizedPeer> peers = new List<BoBoAuthorizedPeer>();
+        private readonly List<BoBoAuthorizedPeer> sessionPeers = new List<BoBoAuthorizedPeer>();
 
         internal static BoBoIdentityStore Default
         {
@@ -581,7 +583,30 @@ namespace DualRemote
                     if (string.Equals(peers[i].NodeId, peerNodeId, StringComparison.OrdinalIgnoreCase))
                         return peers[i];
                 }
+                for (int i = 0; i < sessionPeers.Count; i++)
+                {
+                    if (string.Equals(sessionPeers[i].NodeId, peerNodeId, StringComparison.OrdinalIgnoreCase))
+                        return sessionPeers[i];
+                }
                 return null;
+            }
+        }
+
+        internal bool IsPersistentlyAuthorized(string peerNodeId, string peerCertThumbprint)
+        {
+            if (string.IsNullOrWhiteSpace(peerNodeId) || string.IsNullOrWhiteSpace(peerCertThumbprint)) return false;
+            EnsureLoaded();
+            lock (gate)
+            {
+                for (int i = 0; i < peers.Count; i++)
+                {
+                    if (string.Equals(peers[i].NodeId, peerNodeId, StringComparison.OrdinalIgnoreCase) &&
+                        FixedTimeEqualsHex(peers[i].CertThumbprint, peerCertThumbprint))
+                    {
+                        return true;
+                    }
+                }
+                return false;
             }
         }
 
@@ -594,12 +619,71 @@ namespace DualRemote
                 for (int i = 0; i < peers.Count; i++)
                 {
                     if (string.Equals(peers[i].NodeId, peerNodeId, StringComparison.OrdinalIgnoreCase) &&
-                        string.Equals(peers[i].CertThumbprint, peerCertThumbprint, StringComparison.OrdinalIgnoreCase))
+                        FixedTimeEqualsHex(peers[i].CertThumbprint, peerCertThumbprint))
+                    {
+                        return true;
+                    }
+                }
+                for (int i = 0; i < sessionPeers.Count; i++)
+                {
+                    if (string.Equals(sessionPeers[i].NodeId, peerNodeId, StringComparison.OrdinalIgnoreCase) &&
+                        FixedTimeEqualsHex(sessionPeers[i].CertThumbprint, peerCertThumbprint))
                     {
                         return true;
                     }
                 }
                 return false;
+            }
+        }
+
+        internal bool AuthorizeSessionPeer(BoBoAuthorizedPeer peer)
+        {
+            if (peer == null || string.IsNullOrWhiteSpace(peer.NodeId) || !BoBoProtocol.IsValidHexSha256(peer.CertThumbprint)) return false;
+            EnsureLoaded();
+            lock (gate)
+            {
+                for (int i = 0; i < peers.Count; i++)
+                {
+                    if (string.Equals(peers[i].NodeId, peer.NodeId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return FixedTimeEqualsHex(peers[i].CertThumbprint, peer.CertThumbprint);
+                    }
+                    if (FixedTimeEqualsHex(peers[i].CertThumbprint, peer.CertThumbprint)) return false;
+                }
+                for (int i = 0; i < sessionPeers.Count; i++)
+                {
+                    if (string.Equals(sessionPeers[i].NodeId, peer.NodeId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (!FixedTimeEqualsHex(sessionPeers[i].CertThumbprint, peer.CertThumbprint)) return false;
+                        if (!string.IsNullOrWhiteSpace(peer.DeviceName)) sessionPeers[i].DeviceName = peer.DeviceName;
+                        if (!string.IsNullOrWhiteSpace(peer.LastHost)) sessionPeers[i].LastHost = peer.LastHost;
+                        if (peer.LastPort > 0 && peer.LastPort <= 65535) sessionPeers[i].LastPort = peer.LastPort;
+                        return true;
+                    }
+                }
+                sessionPeers.Add(new BoBoAuthorizedPeer
+                {
+                    NodeId = peer.NodeId,
+                    DeviceCode = peer.DeviceCode ?? "",
+                    DeviceName = string.IsNullOrWhiteSpace(peer.DeviceName) ? peer.NodeId : peer.DeviceName,
+                    CertThumbprint = peer.CertThumbprint,
+                    LastHost = peer.LastHost ?? "",
+                    LastPort = (peer.LastPort > 0 && peer.LastPort <= 65535) ? peer.LastPort : BoBoProtocol.DefaultTcpPort,
+                    IsSessionOnly = true
+                });
+                return true;
+            }
+        }
+
+        internal bool RevokeSessionPeer(string peerNodeId)
+        {
+            if (string.IsNullOrWhiteSpace(peerNodeId)) return false;
+            lock (gate)
+            {
+                return sessionPeers.RemoveAll(delegate(BoBoAuthorizedPeer p)
+                {
+                    return string.Equals(p.NodeId, peerNodeId, StringComparison.OrdinalIgnoreCase);
+                }) > 0;
             }
         }
 
@@ -671,6 +755,10 @@ namespace DualRemote
             EnsureLoaded();
             lock (gate)
             {
+                sessionPeers.RemoveAll(delegate(BoBoAuthorizedPeer p)
+                {
+                    return string.Equals(p.NodeId, peerNodeId, StringComparison.OrdinalIgnoreCase);
+                });
                 int removed = peers.RemoveAll(delegate(BoBoAuthorizedPeer p)
                 {
                     return string.Equals(p.NodeId, peerNodeId, StringComparison.OrdinalIgnoreCase);

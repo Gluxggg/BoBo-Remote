@@ -140,7 +140,7 @@ public struct BoBoFileChunk: Equatable, Sendable {
 public enum BoBoProtocol {
     public static let protocolMagic = "BOBO6"
     public static let protocolVersion = "6.2"
-    public static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "7.6.25"
+    public static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "7.6.26"
     public static let tlsSniHost = "BoBoRemote-V6-Node"
 
     public static let platformWindows = "windows"
@@ -481,6 +481,34 @@ public enum BoBoProtocol {
             result.append(character)
         }
         return result.isEmpty ? "received.bin" : result
+    }
+
+    public static func parseShareInvite(_ raw: String) -> (endpoint: String, pin: String)? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        let ns = text as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+
+        func firstCapture(_ pattern: String) -> String? {
+            guard let regex = try? NSRegularExpression(pattern: pattern, options: []),
+                  let m = regex.firstMatch(in: text, options: [], range: fullRange),
+                  m.numberOfRanges >= 2 else { return nil }
+            let r = m.range(at: 1)
+            guard r.location != NSNotFound else { return nil }
+            return ns.substring(with: r).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        if let addr = firstCapture("连接地址\\s*[:：]\\s*([^\\s,，;；]+)"), !addr.isEmpty {
+            let pin = firstCapture("(?:4位)?配对码\\s*[:：]\\s*(\\d{4})") ?? ""
+            return (addr, pin)
+        }
+
+        let parts = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        if parts.count == 2 && parts[1].utf8.count == 4 && parts[1].utf8.allSatisfy({ (48...57).contains($0) }) &&
+            (parts[0].contains(".") || parts[0].contains(":")) {
+            return (parts[0], parts[1])
+        }
+        return nil
     }
 
     public static func isValidHexSha256(_ value: String) -> Bool {

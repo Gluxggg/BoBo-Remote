@@ -121,18 +121,18 @@ class BoBoHostServer(
 
     fun cancelPairing() = synchronized(pairLock) { activePairSession = null }
 
-    fun disconnectAllStreams(reason: String) {
+    fun disconnectAllStreams(reason: String, code: String = "HOST_USER_DISCONNECT") {
         for (c in connections) {
-            c.forceClose(reason)
+            c.sendSessionEndedAndClose(code, reason)
         }
         connections.clear()
-        disconnectActiveStream(reason)
+        disconnectActiveStream(reason, code)
     }
 
-    fun disconnectActiveStream(reason: String) {
+    fun disconnectActiveStream(reason: String, code: String = "HOST_USER_DISCONNECT") {
         synchronized(streamLock) {
             val conn = activeStream ?: return
-            conn.forceClose(reason)
+            conn.sendSessionEndedAndClose(code, reason)
             releaseStreamLocked(conn)
         }
     }
@@ -752,6 +752,26 @@ class BoBoHostServer(
             } catch (_: Exception) {
                 audioQueueDepth.decrementAndGet()
             }
+        }
+
+        fun sendSessionEndedAndClose(code: String, reason: String) {
+            if (closed.get()) return
+            val payload = JSONObject().apply {
+                put("type", "SESSION_ENDED")
+                put("code", code)
+                put("reason", reason)
+                put("allowAutoReconnect", false)
+            }
+            Thread({
+                try {
+                    synchronized(writeLock) {
+                        BoBoProtocol.writeJson(out, payload)
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    forceClose(reason)
+                }
+            }, "BoBo6-Host-End").apply { isDaemon = true; start() }
         }
 
         fun forceClose(reason: String) {

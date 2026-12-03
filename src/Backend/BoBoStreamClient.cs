@@ -20,7 +20,9 @@ namespace DualRemote
         internal bool Reachable;
         internal bool IsBoBoHost;
         internal bool AllowIncoming;
+        internal string AllowIncomingReason = "";
         internal bool Authorized;
+        internal bool SessionOnly;
         internal string Host = "";
         internal int Port = BoBoProtocol.DefaultTcpPort;
         internal string HostNodeId = "";
@@ -40,6 +42,7 @@ namespace DualRemote
         internal IPAddress ConnectedAddress;
         internal IPAddress LocalAddress;
         internal bool TransientFailure;
+        internal bool ConnectionRefused;
         internal bool IdentityConflict;
         internal string Error = "";
     }
@@ -217,6 +220,9 @@ namespace DualRemote
         private volatile int activeVideoCodecId = BoBoCoreInterop.VideoCodecH264;
         private volatile string activeUdpPathKind = "";
         private volatile int activeUdpPathRank;
+        private volatile uint activeUdpProbeId;
+        private volatile bool hostSupportsQualityRouting;
+        private readonly BoBoUdpPathQualitySelector udpPathSelector = new BoBoUdpPathQualitySelector();
         private int embeddedUdpBridgePort;
         private UdpClient preBoundUdp;
         private readonly BoBoNatTraversal.StunProbeSession clientStunSession = new BoBoNatTraversal.StunProbeSession();
@@ -225,6 +231,7 @@ namespace DualRemote
         private int nextUdpProbeId;
         private volatile bool udpCandidatesUpdated;
         private long lastUdpRxTicks;
+        private long lastRecoveryPollTicks;
         private long udpFallbackSuppressUntilTicks;
         private long lastUdpMoveSentTicks;
         private bool hasDeferredUdpAbsMove;
@@ -271,6 +278,7 @@ namespace DualRemote
         internal bool RemotePrivacyActive { get { return remotePrivacyActive; } }
         internal string LastDisconnectCode { get { return lastDisconnectCode ?? ""; } }
         internal bool LastDisconnectAllowsAutoReconnect { get { return lastDisconnectAllowsAutoReconnect; } }
+        internal bool IsSessionOnly { get; private set; }
 
         internal BoBoStreamClient(BoBoIdentityStore identityStore)
         {
@@ -451,6 +459,25 @@ namespace DualRemote
             friendlyError = "连接" + targetLabel + "失败：" + (ex != null ? ex.Message : "未知异常");
         }
 
+        internal static bool IsConnectionRefusedException(Exception ex)
+        {
+            var agg = ex as AggregateException;
+            if (agg != null)
+            {
+                AggregateException flat = agg.Flatten();
+                for (int i = 0; i < flat.InnerExceptions.Count; i++)
+                {
+                    if (IsConnectionRefusedException(flat.InnerExceptions[i])) return true;
+                }
+            }
+            for (Exception cur = ex; cur != null; cur = cur.InnerException)
+            {
+                var se = cur as SocketException;
+                if (se != null && se.SocketErrorCode == SocketError.ConnectionRefused) return true;
+            }
+            return false;
+        }
+
         private static bool HasPinMismatch(BoBoIdentityStore store, string nodeId, string serverThumb)
         {
             BoBoAuthorizedPeer peer = store.FindPeerByNodeId(nodeId);
@@ -557,6 +584,8 @@ namespace DualRemote
                             res.HostName = BoBoProtocol.GetStr(ack, "deviceName", res.Host);
                             res.HostThumbprint = serverThumb;
                             res.AllowIncoming = BoBoProtocol.GetBool(ack, "allowIncoming", true);
+                            res.AllowIncomingReason = BoBoProtocol.GetStr(ack, "allowIncomingReason", "");
+                            res.SessionOnly = BoBoProtocol.GetBool(ack, "sessionOnly", false);
                             res.Authorized = BoBoProtocol.GetBool(ack, "authorized", false)
                                 && id.IsPeerAuthorized(res.HostNodeId, serverThumb);
                             res.Platform = BoBoProtocol.GetStr(ack, "platform", BoBoProtocol.PlatformWindows);
@@ -579,6 +608,7 @@ namespace DualRemote
                         string msg;
                         ClassifyHandshakeException(ex, timeoutCts.Token, ct, res.Port, "对方 BoBo远程", out callerCanceled, out transient, out msg);
                         res.TransientFailure = transient;
+                        res.ConnectionRefused = IsConnectionRefusedException(ex);
                         res.Error = msg;
                         return res;
                     }
@@ -803,16 +833,22 @@ namespace DualRemote
                                 return Tuple.Create(false, hostName, err);
                             }
 
-                            if (!id.AuthorizeOrUpdatePeer(new BoBoAuthorizedPeer
+                            bool sessionOnly = BoBoProtocol.GetBool(result, "sessionOnly", false);
+                            var pairedPeer = new BoBoAuthorizedPeer
                             {
                                 NodeId = hostNodeId,
                                 DeviceCode = hostCode,
                                 DeviceName = hostName,
                                 CertThumbprint = hostThumb,
                                 LastHost = host,
-                                LastPort = targetPort
-                            })) return Tuple.Create(false, hostName, PinMismatchMessage);
-                            return Tuple.Create(true, hostName, "");
+                                LastPort = targetPort,
+                                IsSessionOnly = sessionOnly
+                            };
+                            bool savedOk = sessionOnly
+                                ? id.AuthorizeSessionPeer(pairedPeer)
+                                : id.AuthorizeOrUpdatePeer(pairedPeer);
+                            if (!savedOk) return Tuple.Create(false, hostName, PinMismatchMessage);
+                            return Tuple.Create(true, hostName, sessionOnly ? "SESSION_ONLY" : "");
                         }
                     }
                     catch (Exception ex)
@@ -2076,17 +2112,24 @@ namespace DualRemote
 
                     connectedHostNodeId = hostNodeId;
                     connectedHostThumbprint = serverThumb;
+                    bool ackSessionOnly = BoBoProtocol.GetBool(ack, "sessionOnly", false);
+                    IsSessionOnly = ackSessionOnly;
                     if (!string.IsNullOrEmpty(hostNodeId))
                     {
-                        identity.AuthorizeOrUpdatePeer(new BoBoAuthorizedPeer
+                        var peerRec = new BoBoAuthorizedPeer
                         {
                             NodeId = hostNodeId,
                             DeviceCode = hostCode,
                             DeviceName = hostName,
                             CertThumbprint = serverThumb,
                             LastHost = options.Host,
-                            LastPort = targetPort
-                        });
+                            LastPort = targetPort,
+                            IsSessionOnly = ackSessionOnly
+                        };
+                        if (ackSessionOnly)
+                            identity.AuthorizeSessionPeer(peerRec);
+                        else
+                            identity.AuthorizeOrUpdatePeer(peerRec);
                     }
 
                     lastStartOptions = options;
@@ -2325,10 +2368,11 @@ namespace DualRemote
                                 ? BoBoUdpCipherMode.Aes128Gcm
                                 : BoBoUdpCipherMode.Aes128CtrHmac;
                             bool hostUdpNack = BoBoProtocol.GetBool(msg, "udpNack", false);
+                            bool hostQualityRouting = BoBoProtocol.GetBool(msg, "udpQualityRouting", false);
                             List<BoBoUdpCandidate> hostInitCands = BoBoNatTraversal.ParseCandidatesFromKey(msg, "udpCandidates");
                             if (udpPort > 0 && udpSidLong != 0 && !string.IsNullOrEmpty(udpKeyB64))
                             {
-                                TryStartUdpChannel(udpPort, tsnetUdpPort, unchecked((uint)udpSidLong), udpKeyB64, hostUdpNack, udpCipherMode, hostInitCands, ct);
+                                TryStartUdpChannel(udpPort, tsnetUdpPort, unchecked((uint)udpSidLong), udpKeyB64, hostUdpNack, hostQualityRouting, udpCipherMode, hostInitCands, ct);
                             }
 
                             Action<List<BoBoMonitorDescriptor>, int, int, int> ev = StreamStarted;
@@ -2571,7 +2615,12 @@ namespace DualRemote
             }
         }
 
-        private static byte[] BuildBo74HelloPayload(uint probeId, byte rank, bool forceSelect)
+        private static uint CurrentMonotonicStampMs()
+        {
+            return unchecked((uint)(Stopwatch.GetTimestamp() * 1000L / Stopwatch.Frequency));
+        }
+
+        private static byte[] BuildBo74HelloPayload(uint probeId, byte rank, byte flags, uint stampMs = 0u)
         {
             byte[] p = new byte[14];
             p[0] = 0x42; // B
@@ -2580,8 +2629,61 @@ namespace DualRemote
             p[3] = 0x34; // 4
             BoBoUdpCrypto.WriteUInt32LE(p, 4, probeId);
             p[8] = rank;
-            p[9] = (byte)(forceSelect ? 1 : 0);
+            p[9] = flags;
+            BoBoUdpCrypto.WriteUInt32LE(p, 10, stampMs);
             return p;
+        }
+
+        private void SendUdpHelloProbe(UdpClient uc, BoBoUdpCrypto crypto, UdpProbeCandidate cand, byte flags)
+        {
+            if (uc == null || crypto == null || cand == null || cand.EndPoint == null) return;
+            long nowTicks = Stopwatch.GetTimestamp();
+            uint stampMs = CurrentMonotonicStampMs();
+            byte rankByte = (byte)Math.Max(0, Math.Min(255, cand.Rank));
+            byte[] payload = BuildBo74HelloPayload(cand.ProbeId, rankByte, flags, stampMs);
+            udpPathSelector.RecordProbeSent(cand.ProbeId, cand.Kind, cand.Rank, stampMs, nowTicks);
+            SendUdpRaw(uc, crypto, BoBoUdpPacketType.Hello, payload, cand.EndPoint);
+        }
+
+        private void ActivateOrSwitchUdpCandidate(
+            UdpClient uc,
+            BoBoUdpCrypto crypto,
+            BoBoUdpVideoAssembler assembler,
+            UdpProbeCandidate cand,
+            IPEndPoint effectiveEp,
+            long nowTicks,
+            bool useExplicitSwitch)
+        {
+            bool wasUdpActive = udpActive;
+            bool switchedEp = !udpActive || udpRemoteEp == null || !effectiveEp.Equals(udpRemoteEp) || activeUdpProbeId != cand.ProbeId;
+            udpRemoteEp = effectiveEp;
+            activeUdpProbeId = cand.ProbeId;
+            activeUdpPathKind = cand.Kind;
+            activeUdpPathRank = cand.Rank;
+            udpActive = true;
+            if (switchedEp)
+            {
+                udpPathSelector.SetActivePath(cand.ProbeId, cand.Kind, cand.Rank, nowTicks,
+                    Interlocked.Read(ref videoFramesReceived),
+                    assembler != null ? assembler.DroppedIncompleteFrames : 0);
+                latestRttMs = 0.0;
+                prevUdpRttMs = 0.0;
+                latestJitterMs = 0.0;
+                if (!wasUdpActive)
+                {
+                    assembler.ResetForRecovery(nowTicks);
+                    Interlocked.Exchange(ref lastRecoveryPollTicks, nowTicks);
+                }
+                else
+                {
+                    assembler.ResetLossBaseline(nowTicks);
+                }
+                byte selFlags = (byte)(useExplicitSwitch ? 0x05 : 0x01); // ForceSelect | ExplicitSwitch
+                SendUdpHelloProbe(uc, crypto, cand, selFlags);
+                byte[] immediatePing = new byte[8];
+                BoBoUdpCrypto.WriteInt64LE(immediatePing, 0, Stopwatch.GetTimestamp());
+                SendUdpRaw(uc, crypto, BoBoUdpPacketType.Ping, immediatePing, effectiveEp);
+            }
         }
 
         private UdpProbeCandidate RegisterUdpCandidate(string kind, IPEndPoint ep)
@@ -2606,10 +2708,11 @@ namespace DualRemote
                 EndPoint = normEp,
                 Kind = kind ?? BoBoUdpCandidate.KindDirectIPv4,
                 Rank = rankInt,
-                HelloPayload = BuildBo74HelloPayload(pid, rankByte, false),
-                ForceHelloPayload = BuildBo74HelloPayload(pid, rankByte, true)
+                HelloPayload = BuildBo74HelloPayload(pid, rankByte, 0x00),
+                ForceHelloPayload = BuildBo74HelloPayload(pid, rankByte, 0x01)
             };
             udpProbeTable[pid] = cand;
+            udpPathSelector.RegisterCandidate(pid, cand.Kind, cand.Rank);
             udpCandidatesUpdated = true;
             return cand;
         }
@@ -2668,10 +2771,11 @@ namespace DualRemote
             if (uc == null || cr == null) return;
 
             List<UdpProbeCandidate> newlyAdded = RegisterCandidateList(candidates);
+            byte probeFlags = (udpActive && hostSupportsQualityRouting) ? (byte)0x02 : (byte)0x00;
             for (int i = 0; i < newlyAdded.Count; i++)
             {
                 UdpProbeCandidate p = newlyAdded[i];
-                SendUdpRaw(uc, cr, BoBoUdpPacketType.Hello, p.HelloPayload, p.EndPoint);
+                SendUdpHelloProbe(uc, cr, p, probeFlags);
             }
         }
 
@@ -2681,6 +2785,7 @@ namespace DualRemote
             uint udpSessionId,
             string udpKeyB64,
             bool hostUdpNack,
+            bool hostQualityRouting,
             BoBoUdpCipherMode cipherMode,
             List<BoBoUdpCandidate> hostInitCands,
             CancellationToken ct)
@@ -2727,9 +2832,11 @@ namespace DualRemote
                     udpInputCodec = inCodec;
                     udpActive = false;
                     udpNackNegotiated = hostUdpNack;
+                    hostSupportsQualityRouting = hostQualityRouting;
                     latestJitterMs = 0.0;
                     prevUdpRttMs = 0.0;
                     lastUdpRxTicks = 0;
+                    Interlocked.Exchange(ref lastRecoveryPollTicks, 0);
                     Interlocked.Exchange(ref udpFallbackSuppressUntilTicks, 0);
                     lastCursorSeq = 0;
                 }
@@ -2915,7 +3022,7 @@ namespace DualRemote
                 sock.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
             var readyFrames = new List<BoBoReassembledVideoFrame>(4);
             var nackRequests = new List<BoBoUdpNackRequest>(16);
-            long lastRecoveryPollTicks = 0;
+            Interlocked.Exchange(ref lastRecoveryPollTicks, 0);
 
             try
             {
@@ -2967,7 +3074,8 @@ namespace DualRemote
                             UdpProbeCandidate dynCand = RegisterUdpCandidate(dynKind, pktSender);
                             if (dynCand != null)
                             {
-                                SendUdpRaw(uc, crypto, BoBoUdpPacketType.Hello, dynCand.HelloPayload, pktSender);
+                                byte dynFlags = (udpActive && hostSupportsQualityRouting) ? (byte)0x02 : (byte)0x00;
+                                SendUdpHelloProbe(uc, crypto, dynCand, dynFlags);
                             }
                         }
                         continue;
@@ -2992,7 +3100,8 @@ namespace DualRemote
                             UdpProbeCandidate dynCand = RegisterUdpCandidate(dynKind, pktSender);
                             if (dynCand != null)
                             {
-                                SendUdpRaw(uc, crypto, BoBoUdpPacketType.Hello, dynCand.HelloPayload, pktSender);
+                                byte dynFlags = (udpActive && hostSupportsQualityRouting) ? (byte)0x02 : (byte)0x00;
+                                SendUdpHelloProbe(uc, crypto, dynCand, dynFlags);
                             }
                         }
                         if (plain != null && plain.Length >= 8)
@@ -3018,43 +3127,43 @@ namespace DualRemote
 
                             if (matchedCand != null)
                             {
+                                uint echoStampMs = BoBoUdpCrypto.ReadUInt32LE(plain, 10);
+                                double probeRttMs = 0.0;
+                                if (echoStampMs != 0u)
+                                {
+                                    uint diffMs = unchecked(CurrentMonotonicStampMs() - echoStampMs);
+                                    if (diffMs < 8000u) probeRttMs = diffMs;
+                                }
                                 IPEndPoint effectiveEp = matchedCand.EndPoint;
                                 if (!string.Equals(matchedCand.Kind, BoBoUdpCandidate.KindTsNet, StringComparison.OrdinalIgnoreCase) &&
                                     pktSender != null && !IPAddress.IsLoopback(pktSender.Address) &&
                                     BoBoNatTraversal.IsAllowedRemoteCandidateIp(pktSender.Address))
                                 {
                                     effectiveEp = pktSender;
+                                    matchedCand.EndPoint = pktSender;
                                 }
-                                bool shouldPromote = !udpActive || matchedCand.Rank > activeUdpPathRank ||
-                                    (matchedCand.Rank == activeUdpPathRank && udpRemoteEp != null && effectiveEp.Equals(udpRemoteEp));
-                                if (shouldPromote)
+                                udpPathSelector.RecordProbeAck(matchedCand.ProbeId, matchedCand.Kind, matchedCand.Rank, echoStampMs, probeRttMs, rxNow);
+
+                                if (!udpActive)
                                 {
-                                    bool wasUdpActive = udpActive;
-                                    bool switchedEp = !udpActive || udpRemoteEp == null || !effectiveEp.Equals(udpRemoteEp);
-                                    udpRemoteEp = effectiveEp;
-                                    activeUdpPathKind = matchedCand.Kind;
-                                    activeUdpPathRank = matchedCand.Rank;
-                                    udpActive = true;
-                                    if (switchedEp)
+                                    if (!udpPathSelector.IsCandidateDemoted(matchedCand.ProbeId, rxNow))
                                     {
-                                        latestRttMs = 0.0;
-                                        prevUdpRttMs = 0.0;
-                                        latestJitterMs = 0.0;
-                                        if (!wasUdpActive)
-                                        {
-                                            assembler.ResetForRecovery(rxNow);
-                                            lastRecoveryPollTicks = rxNow;
-                                        }
-                                        else
-                                        {
-                                            assembler.ResetLossBaseline(rxNow);
-                                        }
-                                        SendUdpRaw(uc, crypto, BoBoUdpPacketType.Hello, matchedCand.ForceHelloPayload, effectiveEp);
-                                        byte[] immediatePing = new byte[8];
-                                        BoBoUdpCrypto.WriteInt64LE(immediatePing, 0, Stopwatch.GetTimestamp());
-                                        SendUdpRaw(uc, crypto, BoBoUdpPacketType.Ping, immediatePing, effectiveEp);
+                                        ActivateOrSwitchUdpCandidate(uc, crypto, assembler, matchedCand, effectiveEp, rxNow, hostSupportsQualityRouting);
                                     }
                                 }
+                                else if (!hostSupportsQualityRouting)
+                                {
+                                    // Legacy host fallback: avoid single-packet takeover if active path is clearly lower-RTT than challenger
+                                    bool challengerClearlyWorse = latestRttMs > 0.1 && probeRttMs > 0.1 && probeRttMs > (latestRttMs + 25.0);
+                                    bool shouldPromote = !challengerClearlyWorse &&
+                                        (matchedCand.Rank > activeUdpPathRank ||
+                                         (matchedCand.Rank == activeUdpPathRank && udpRemoteEp != null && effectiveEp.Equals(udpRemoteEp)));
+                                    if (shouldPromote)
+                                    {
+                                        ActivateOrSwitchUdpCandidate(uc, crypto, assembler, matchedCand, effectiveEp, rxNow, false);
+                                    }
+                                }
+                                // Quality-routing hosts never hijack on a single HelloAck; sustained comparison runs in UdpHeartbeatAndFeedbackLoopAsync.
                             }
                             else
                             {
@@ -3194,20 +3303,23 @@ namespace DualRemote
             CancellationToken ct)
         {
             byte[] legacyHello = new byte[] { 0x42, 0x4F, 0x36, 0x33 };
-            // 1. Rapid continuous bidirectional ICE check (~3.4s) until Direct LAN/IPv6/IPv4/STUN (Rank >= 40) activates
-            for (int attempt = 0; attempt < 75 && !ct.IsCancellationRequested && connected; attempt++)
+            // 1. Rapid initial ICE discovery (~2.0s) to activate first reachable path and gather baseline probe samples
+            for (int attempt = 0; attempt < 45 && !ct.IsCancellationRequested && connected; attempt++)
             {
-                if (udpActive && activeUdpPathRank >= 40 && !udpCandidatesUpdated) break;
+                if (udpActive && attempt >= 16 && !udpCandidatesUpdated) break;
                 udpCandidatesUpdated = false;
                 bool sentAny = false;
-                int minRank = udpActive ? activeUdpPathRank + 1 : 0;
+                bool qualityMode = hostSupportsQualityRouting;
+                int minRank = (!qualityMode && udpActive) ? activeUdpPathRank + 1 : 0;
                 foreach (UdpProbeCandidate cand in udpProbeTable.Values)
                 {
-                    if (cand != null && cand.EndPoint != null && cand.Rank >= minRank)
-                    {
-                        SendUdpRaw(uc, crypto, BoBoUdpPacketType.Hello, cand.HelloPayload, cand.EndPoint);
-                        sentAny = true;
-                    }
+                    if (cand == null || cand.EndPoint == null) continue;
+                    if (udpActive && cand.ProbeId == activeUdpProbeId) continue;
+                    if (!qualityMode && cand.Rank < minRank) continue;
+                    if (udpActive && qualityMode && (attempt % 4) != 0) continue;
+                    byte flags = (udpActive && qualityMode) ? (byte)0x02 : (byte)0x00;
+                    SendUdpHelloProbe(uc, crypto, cand, flags);
+                    sentAny = true;
                 }
                 if (!udpActive && !sentAny && fallbackEp != null)
                 {
@@ -3229,7 +3341,7 @@ namespace DualRemote
                 try { await Task.Delay(45, ct).ConfigureAwait(false); } catch { return; }
             }
 
-            // 2. Steady-state 200ms RTT ping + loss/ABR feedback + opportunistic direct-path upgrade & UDP-silence fallback
+            // 2. Steady-state 200ms RTT ping + loss/ABR feedback + quality-based path switching & degraded-UDP fallback
             int tick = 0;
             int burstRemaining = 0;
             while (!ct.IsCancellationRequested && connected)
@@ -3239,18 +3351,21 @@ namespace DualRemote
                     if (udpCandidatesUpdated)
                     {
                         udpCandidatesUpdated = false;
-                        if (activeUdpPathRank < 40) burstRemaining = 25;
+                        burstRemaining = 12;
                     }
                     if (udpActive)
                     {
+                        long nowTicks = Stopwatch.GetTimestamp();
                         long rxTicks = Interlocked.Read(ref lastUdpRxTicks);
-                        double silenceMs = rxTicks == 0 ? 0.0 : ((Stopwatch.GetTimestamp() - rxTicks) * 1000.0 / Stopwatch.Frequency);
+                        double silenceMs = rxTicks == 0 ? 0.0 : ((nowTicks - rxTicks) * 1000.0 / Stopwatch.Frequency);
                         if (silenceMs > 4800.0)
                         {
-                            // UDP path dropped (e.g. campus NAT rebind/block): gracefully fall back to TCP+TLS without disconnecting!
+                            // UDP path dropped completely: gracefully fall back to TCP+TLS without disconnecting!
+                            udpPathSelector.DemotePath(activeUdpProbeId, nowTicks);
                             Interlocked.Exchange(ref udpFallbackSuppressUntilTicks,
-                                Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * 2.5));
+                                nowTicks + (long)(Stopwatch.Frequency * 2.5));
                             udpActive = false;
+                            activeUdpProbeId = 0;
                             activeUdpPathKind = "";
                             activeUdpPathRank = 0;
                             latestPacketLossPct = 0.0;
@@ -3274,20 +3389,73 @@ namespace DualRemote
                                     BoBoUdpCrypto.WriteInt64LE(pingBuf, 0, Stopwatch.GetTimestamp());
                                     SendUdpRaw(uc, crypto, BoBoUdpPacketType.Ping, pingBuf, activeEp);
 
-                                    assembler.RefreshLossWindow(Stopwatch.GetTimestamp());
+                                    assembler.RefreshLossWindow(nowTicks);
                                     latestPacketLossPct = assembler.LatestLossPct;
                                     SendUdpFeedback(uc, crypto, assembler, false);
+
+                                    BoBoUdpPathDecision decision = udpPathSelector.EvaluateActivePath(
+                                        latestRttMs,
+                                        latestJitterMs,
+                                        latestPacketLossPct,
+                                        Interlocked.Read(ref videoFramesReceived),
+                                        assembler.DroppedIncompleteFrames,
+                                        nowTicks);
+
+                                    if (decision.Kind == BoBoUdpPathDecisionKind.SwitchCandidate && decision.TargetProbeId != 0)
+                                    {
+                                        UdpProbeCandidate nextCand;
+                                        if (udpProbeTable.TryGetValue(decision.TargetProbeId, out nextCand) &&
+                                            nextCand != null && nextCand.EndPoint != null)
+                                        {
+                                            ActivateOrSwitchUdpCandidate(uc, crypto, assembler, nextCand, nextCand.EndPoint, nowTicks, hostSupportsQualityRouting);
+                                        }
+                                    }
+                                    else if (decision.Kind == BoBoUdpPathDecisionKind.FallbackToTcp)
+                                    {
+                                        // Sustained jitter/loss/frame-stall while shards still trickle in: fall back to reliable TCP+TLS
+                                        Interlocked.Exchange(ref udpFallbackSuppressUntilTicks,
+                                            nowTicks + (long)(Stopwatch.Frequency * 8.0));
+                                        udpActive = false;
+                                        activeUdpProbeId = 0;
+                                        activeUdpPathKind = "";
+                                        activeUdpPathRank = 0;
+                                        latestPacketLossPct = 0.0;
+                                        latestJitterMs = 0.0;
+                                        prevUdpRttMs = 0.0;
+                                        if (latestTlsRttMs > 0.1) latestRttMs = latestTlsRttMs;
+                                        tick = 1;
+                                        var fb = new Dictionary<string, object>();
+                                        fb["type"] = "TRANSPORT_FALLBACK";
+                                        SendJsonFireAndForget(fb);
+                                    }
                                 }
                             }
 
-                            // While connected over relay/tsnet (<40 rank), race higher-rank direct candidates (burst or every ~1.4s)
-                            if (activeUdpPathRank < 40 && (burstRemaining > 0 || (tick % 7) == 0))
+                            // Non-disruptive ProbeOnly measurement of alternate paths (both higher and lower rank) so switching compares real RTT/loss
+                            if (udpActive)
                             {
-                                foreach (UdpProbeCandidate cand in udpProbeTable.Values)
+                                bool activeHealthyLowRtt = latestRttMs > 0.1 && latestRttMs < 45.0 && latestPacketLossPct < 1.5 && latestJitterMs < 20.0;
+                                int probeModulo = activeHealthyLowRtt ? 10 : 3; // every ~2.0s when smooth, ~600ms when elevated RTT/loss
+                                if (hostSupportsQualityRouting && (burstRemaining > 0 || (tick % probeModulo) == 0))
                                 {
-                                    if (cand != null && cand.Rank > activeUdpPathRank && cand.EndPoint != null)
+                                    int probedCount = 0;
+                                    foreach (UdpProbeCandidate cand in udpProbeTable.Values)
                                     {
-                                        SendUdpRaw(uc, crypto, BoBoUdpPacketType.Hello, cand.HelloPayload, cand.EndPoint);
+                                        if (cand == null || cand.EndPoint == null || cand.ProbeId == activeUdpProbeId) continue;
+                                        if (udpPathSelector.IsCandidateDemoted(cand.ProbeId, nowTicks)) continue;
+                                        SendUdpHelloProbe(uc, crypto, cand, 0x02); // ProbeOnly
+                                        probedCount++;
+                                        if (probedCount >= 6) break;
+                                    }
+                                }
+                                else if (!hostSupportsQualityRouting && activeUdpPathRank < 40 && (burstRemaining > 0 || (tick % 7) == 0))
+                                {
+                                    foreach (UdpProbeCandidate cand in udpProbeTable.Values)
+                                    {
+                                        if (cand != null && cand.Rank > activeUdpPathRank && cand.EndPoint != null)
+                                        {
+                                            SendUdpHelloProbe(uc, crypto, cand, 0x00);
+                                        }
                                     }
                                 }
                             }
@@ -3295,12 +3463,13 @@ namespace DualRemote
                     }
                     else if (burstRemaining > 0 || (tick % 10) == 0)
                     {
+                        long nowTicks = Stopwatch.GetTimestamp();
                         bool sentAny = false;
                         foreach (UdpProbeCandidate cand in udpProbeTable.Values)
                         {
-                            if (cand != null && cand.EndPoint != null)
+                            if (cand != null && cand.EndPoint != null && !udpPathSelector.IsCandidateDemoted(cand.ProbeId, nowTicks))
                             {
-                                SendUdpRaw(uc, crypto, BoBoUdpPacketType.Hello, cand.HelloPayload, cand.EndPoint);
+                                SendUdpHelloProbe(uc, crypto, cand, 0x00);
                                 sentAny = true;
                             }
                         }
@@ -3374,6 +3543,9 @@ namespace DualRemote
             udpNackNegotiated = false;
             activeUdpPathKind = "";
             activeUdpPathRank = 0;
+            activeUdpProbeId = 0;
+            hostSupportsQualityRouting = false;
+            udpPathSelector.Reset();
             udpCandidatesUpdated = false;
             udpProbeTable.Clear();
             int oldBridge = Interlocked.Exchange(ref embeddedUdpBridgePort, 0);

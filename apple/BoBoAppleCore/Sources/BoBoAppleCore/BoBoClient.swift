@@ -71,9 +71,13 @@ public protocol BoBoStreamClientDelegate: AnyObject, Sendable {
     )
     func streamClientDidFail(code: String, message: String)
     func streamClientDidDisconnect(reason: String)
+    func streamClientDidDisconnect(reason: String, allowAutoReconnect: Bool)
 }
 
 public extension BoBoStreamClientDelegate {
+    func streamClientDidDisconnect(reason: String, allowAutoReconnect: Bool) {
+        streamClientDidDisconnect(reason: reason)
+    }
     func streamClientDidUpdateRtt(_ rttMs: Double) {}
     func streamClientDidUpdatePrivacy(active: Bool) {}
     func streamClientDidUpdateSuperDisplay(active: Bool, nativeMatch: Bool, width: Int, height: Int) {}
@@ -111,6 +115,10 @@ public final class BoBoStreamClient: @unchecked Sendable {
     private var _remoteHostControlMode: String = BoBoProtocol.controlModeFull
     private var _remoteMonitors: [BoBoMonitorDescriptor] = []
     private var _hostCursorComposited: Bool = true
+    private var _lastDisconnectCode: String = ""
+    private var _lastDisconnectAllowsAutoReconnect: Bool = true
+    private var _isSessionOnly: Bool = false
+    private var _connectedHostNodeId: String = ""
 
     // Coalescing buffer for high-frequency mouse moves (MouseAbs / MouseRel)
     private var pendingAbs: BoBoInputPacket?
@@ -130,6 +138,37 @@ public final class BoBoStreamClient: @unchecked Sendable {
     }
     public var hostCursorComposited: Bool {
         lock.lock(); defer { lock.unlock() }; return _hostCursorComposited
+    }
+    public var lastDisconnectCode: String {
+        lock.lock(); defer { lock.unlock() }; return _lastDisconnectCode
+    }
+    public var lastDisconnectAllowsAutoReconnect: Bool {
+        lock.lock(); defer { lock.unlock() }; return _lastDisconnectAllowsAutoReconnect
+    }
+    public var isSessionOnly: Bool {
+        lock.lock(); defer { lock.unlock() }; return _isSessionOnly
+    }
+    public var connectedHostNodeId: String {
+        lock.lock(); defer { lock.unlock() }; return _connectedHostNodeId
+    }
+
+    public static func isRetriableReconnectError(code: String, message: String) -> Bool {
+        let norm = code.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let nonRetriableCodes: Set<String> = [
+            "PEER_IDENTITY_CHANGED", "CERT_MISMATCH", "CERT_MISSING", "TLS_CERT_MISSING",
+            "PAIR_REQUIRED", "REJECTED", "ALLOW_INCOMING_OFF", "HOST_DISABLED",
+            "HOST_CLIENT_CLOSED", "HOST_USER_DISCONNECT", "AUTH_REVOKED", "AUTH_FAILED",
+            "SESSION_SUPERSEDED", "HOST_SHUTDOWN", "HOST_DISCONNECTED", "SESSION_ENDED",
+            "NOT_BOBO", "INVALID_PORT", "CAPTURE_FAILED"
+        ]
+        if nonRetriableCodes.contains(norm) { return false }
+        let nonRetriableHints = [
+            "指纹", "配对", "设备身份", "不允许被控", "关闭了「允许", "主动断开", "授权已被", "另一台主控"
+        ]
+        for hint in nonRetriableHints where message.contains(hint) {
+            return false
+        }
+        return true
     }
 
     public var isConnected: Bool {
@@ -154,15 +193,20 @@ public final class BoBoStreamClient: @unchecked Sendable {
                                   using: BoBoFramedConnection.makeClientParameters { thumbBox.set($0) })
         let conn = BoBoFramedConnection(connection: nwConn, queueLabel: "com.bobo.remote.client")
         lock.lock()
+        _lastDisconnectCode = ""
+        _lastDisconnectAllowsAutoReconnect = true
+        _isSessionOnly = false
+        _connectedHostNodeId = ""
         framedConn = conn
         rxTask = Task.detached(priority: .userInteractive) { [weak self, weak delegate] in
             guard let self else { conn.close(); return }
             var disconnectReason = "连接已断开"
+            var allowAutoReconnect = true
             var endedWithError = false
             defer {
                 let wasConnected = self.finishConnection(conn)
                 if wasConnected && !endedWithError {
-                    delegate?.streamClientDidDisconnect(reason: disconnectReason)
+                    delegate?.streamClientDidDisconnect(reason: disconnectReason, allowAutoReconnect: allowAutoReconnect)
                 }
             }
             do {
@@ -231,21 +275,29 @@ public final class BoBoStreamClient: @unchecked Sendable {
                     }
                 }
 
+                let ackSessionOnly = (ack["sessionOnly"] as? NSNumber)?.boolValue ?? false
                 self.lock.lock()
                 self._remotePlatform = (ack["platform"] as? String) ?? BoBoProtocol.platformWindows
                 self._remoteHostControlMode = (ack["hostControlMode"] as? String) ?? BoBoProtocol.controlModeFull
                 self._remoteMonitors = BoBoProtocol.parseMonitors(from: ack)
                 self._hostCursorComposited = true
+                self._isSessionOnly = ackSessionOnly
+                self._connectedHostNodeId = hostNodeId
                 self.lock.unlock()
 
                 if !hostNodeId.isEmpty {
-                    self.identity.authorizeOrUpdatePeer(BoBoAuthorizedPeer(
+                    let peerRec = BoBoAuthorizedPeer(
                         nodeId: hostNodeId,
                         deviceCode: hostCode,
                         deviceName: hostName,
                         certThumbprint: serverThumb,
                         lastHost: options.host
-                    ))
+                    )
+                    if ackSessionOnly {
+                        self.identity.authorizeSessionPeer(peerRec)
+                    } else {
+                        self.identity.authorizeOrUpdatePeer(peerRec)
+                    }
                 }
 
                 let startReq: [String: Any] = [
@@ -380,13 +432,35 @@ public final class BoBoStreamClient: @unchecked Sendable {
                                     delegate?.streamClientDidUpdateRtt(rtt)
                                 }
                             }
+                        case "SESSION_ENDED":
+                            let code = (msg["code"] as? String) ?? "SESSION_ENDED"
+                            let allowRec = (msg["allowAutoReconnect"] as? NSNumber)?.boolValue ?? false
+                            let reason = (msg["reason"] as? String) ?? "对方已结束本次远控会话"
+                            self.lock.withLock {
+                                self._lastDisconnectCode = code
+                                self._lastDisconnectAllowsAutoReconnect = allowRec
+                            }
+                            allowAutoReconnect = allowRec
+                            disconnectReason = reason
+                            return
                         case "ERROR":
                             let code = (msg["code"] as? String) ?? "ERROR"
                             let emsg = (msg["message"] as? String) ?? "远端返回错误"
+                            let retriable = Self.isRetriableReconnectError(code: code, message: emsg)
+                            self.lock.withLock {
+                                self._lastDisconnectCode = code
+                                self._lastDisconnectAllowsAutoReconnect = retriable
+                            }
+                            allowAutoReconnect = retriable
                             endedWithError = true
                             delegate?.streamClientDidFail(code: code, message: emsg)
                             return
                         case "DISCONNECT":
+                            self.lock.withLock {
+                                self._lastDisconnectCode = "HOST_DISCONNECTED"
+                                self._lastDisconnectAllowsAutoReconnect = false
+                            }
+                            allowAutoReconnect = false
                             disconnectReason = "对方已断开远控"
                             return
                         default:
@@ -792,16 +866,21 @@ public final class BoBoStreamClient: @unchecked Sendable {
             guard ((res["ok"] as? NSNumber)?.boolValue ?? false) else {
                 return (false, hostName, (res["error"] as? String) ?? "4 位配对码校验失败")
             }
-            guard identity.authorizeOrUpdatePeer(BoBoAuthorizedPeer(
+            let sessionOnly = (res["sessionOnly"] as? NSNumber)?.boolValue ?? false
+            let peerObj = BoBoAuthorizedPeer(
                 nodeId: hostNodeId,
                 deviceCode: hostCode,
                 deviceName: hostName,
                 certThumbprint: srvThumb,
                 lastHost: host
-            )) else {
+            )
+            let savedOk = sessionOnly
+                ? identity.authorizeSessionPeer(peerObj)
+                : identity.authorizeOrUpdatePeer(peerObj)
+            guard savedOk else {
                 return (false, hostName, "目标设备证书与已配对记录不一致（CERT_MISMATCH）")
             }
-            return (true, hostName, "")
+            return (true, hostName, sessionOnly ? "SESSION_ONLY" : "")
         } catch {
             return (false, "", "配对失败：\(error.localizedDescription)")
         }

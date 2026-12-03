@@ -243,17 +243,17 @@ public final class BoBoHostServer: @unchecked Sendable {
         pairLock.unlock()
     }
 
-    public func disconnectAllStreams(reason: String) {
+    public func disconnectAllStreams(reason: String, code: String = "HOST_USER_DISCONNECT") {
         stateLock.lock()
         let copy = Array(sessions.values)
         sessions.removeAll()
         stateLock.unlock()
-        for s in copy { s.close() }
+        for s in copy { s.sendSessionEndedAndClose(code: code, reason: reason) }
     }
 
-    public func disconnectStreamingSessions(reason: String) {
+    public func disconnectStreamingSessions(reason: String, code: String = "HOST_USER_DISCONNECT") {
         let session = stateLock.withLock { activeStream }
-        session?.close()
+        session?.sendSessionEndedAndClose(code: code, reason: reason)
     }
 
     public func notifyStreamReconfigured(monitorIndex: Int, width: Int, height: Int, fps: Int, bitrateKbps: Int) {
@@ -915,6 +915,29 @@ public final class BoBoHostServer: @unchecked Sendable {
                 self?.lock.lock()
                 self?.audioInFlight = max(0, (self?.audioInFlight ?? 1) - 1)
                 self?.lock.unlock()
+            }
+        }
+
+        func sendSessionEndedAndClose(code: String, reason: String) {
+            let shouldSend = lock.withLock { () -> Bool in
+                if closed { return false }
+                _streaming = false
+                closed = true
+                return true
+            }
+            guard shouldSend else { return }
+            let msg: [String: Any] = [
+                "type": "SESSION_ENDED",
+                "code": code,
+                "reason": reason,
+                "allowAutoReconnect": false
+            ]
+            if let payload = try? JSONSerialization.data(withJSONObject: msg) {
+                conn.sendFrameFireAndForget(type: .controlJson, payload: payload) { [conn] in
+                    conn.close()
+                }
+            } else {
+                conn.close()
             }
         }
 

@@ -16,15 +16,28 @@ public final class MacStreamSessionModel: ObservableObject, BoBoStreamClientDele
     public let hostName: String
     public let displayLayer = AVSampleBufferDisplayLayer()
 
+    private let identity: BoBoIdentityStore
+    private let host: String
+    private let port: Int
+    private let autoPrivacy: Bool
+    private let expectedHostThumbprint: String
     private let client: BoBoStreamClient
     private let media = MacStreamMedia()
     private var quality = MacStreamQuality()
     private var requestedQuality: MacStreamQuality?
     private var reconfigureTimeout: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var reconnectAttemptContinuation: CheckedContinuation<(started: Bool, code: String, message: String, allowAutoReconnect: Bool), Never>?
     private var lastKeyframeRequest: TimeInterval = -.infinity
+    private var hasEverConnected = false
     private var finished = false
 
     @Published public private(set) var connected = false
+    @Published public private(set) var reconnecting = false
+    @Published public private(set) var canRetry = false
+    @Published public private(set) var statusMessage: String?
+    @Published public private(set) var fileSending = false
+    @Published public private(set) var fileTransferNotice: String?
     @Published public private(set) var rttMs: Double = 0
     @Published public private(set) var remotePlatform = BoBoProtocol.platformWindows
     @Published public private(set) var viewOnly = false
@@ -48,14 +61,26 @@ public final class MacStreamSessionModel: ObservableObject, BoBoStreamClientDele
 
     public init(identity: BoBoIdentityStore, host: String, port: Int, hostName: String, autoPrivacy: Bool,
                 expectedHostThumbprint: String) {
+        self.identity = identity
+        self.host = host
+        self.port = port
         self.hostName = hostName
+        self.autoPrivacy = autoPrivacy
+        self.expectedHostThumbprint = expectedHostThumbprint
         client = BoBoStreamClient(identity: identity)
+        statusMessage = "正在建立加密连接…"
+        startStreamAttempt(isReconnect: false)
+    }
+
+    private func startStreamAttempt(isReconnect: Bool) {
         var options = BoBoStreamOptions(host: host, port: port)
+        options.monitorIndex = activeMonitorIndex
         options.width = quality.width
         options.height = quality.height
         options.fps = quality.fps
         options.bitrateKbps = quality.bitrateKbps
-        options.requestPrivacy = autoPrivacy
+        options.requestPrivacy = isReconnect ? privacyActive : autoPrivacy
+        options.superDisplay = isReconnect ? superDisplayActive : true
         options.expectedHostThumbprint = expectedHostThumbprint
         if let screen = NSScreen.main {
             options.clientWidth = Int(screen.frame.width * screen.backingScaleFactor)
@@ -122,19 +147,181 @@ public final class MacStreamSessionModel: ObservableObject, BoBoStreamClientDele
 
     func lockHost() { if inputEnabled { client.sendLockWorkstation() } }
 
+    func sendFileWithPanel() {
+        guard !fileSending, connected, !finished else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.title = "选择要发送到 \(hostName) 的文件"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        fileSending = true
+        let fileName = url.lastPathComponent
+        fileTransferNotice = "正在发送「\(fileName)」…"
+        let targetHost = host
+        let targetPort = port
+        let idStore = identity
+        Task { [weak self] in
+            let result = await BoBoStreamClient.sendFile(
+                host: targetHost,
+                port: targetPort,
+                fileURL: url,
+                identity: idStore
+            )
+            await MainActor.run {
+                guard let self else { return }
+                self.fileSending = false
+                self.fileTransferNotice = result.ok
+                    ? "文件「\(fileName)」已通过 SHA-256 校验送达对方"
+                    : "文件发送失败：\(result.info)"
+            }
+        }
+    }
+
+    func retryReconnect() {
+        guard !finished else { return }
+        beginAutoReconnect(reason: "正在重新建立加密连接…", forceRestart: true)
+    }
+
     func disconnect() { endSession(reason: nil, sendRelease: true) }
+
+    private func resolveReconnectAttempt(started: Bool, code: String, message: String, allowAutoReconnect: Bool) -> Bool {
+        guard let cont = reconnectAttemptContinuation else { return false }
+        reconnectAttemptContinuation = nil
+        cont.resume(returning: (started, code, message, allowAutoReconnect))
+        return true
+    }
+
+    private func cancelReconnectLoop() {
+        _ = resolveReconnectAttempt(started: false, code: "CANCELED", message: "", allowAutoReconnect: false)
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnecting = false
+    }
+
+    private func beginAutoReconnect(reason: String, forceRestart: Bool = false) {
+        guard !finished else { return }
+        if reconnecting && !forceRestart { return }
+        cancelReconnectLoop()
+        reconnecting = true
+        canRetry = false
+        connected = false
+        media.resetVideo()
+        displayLayer.flushAndRemoveImage()
+        videoSize = .zero
+        statusMessage = "网络波动，正在自动重连（已保留画质与输入设置）…"
+
+        reconnectTask = Task { [weak self] in
+            guard let self else { return }
+            let backoffsSec: [Double] = [1, 2, 3, 5, 5, 8, 10, 12]
+            let totalBudgetSec = 45.0
+            let startUptime = ProcessInfo.processInfo.systemUptime
+            var lastErr = reason.isEmpty ? "网络波动导致连接中断" : reason
+
+            for (round, delaySec) in backoffsSec.enumerated() {
+                if Task.isCancelled || self.finished { return }
+                let elapsed = ProcessInfo.processInfo.systemUptime - startUptime
+                if elapsed >= totalBudgetSec { break }
+
+                if round > 0 {
+                    let remain = max(0.0, totalBudgetSec - elapsed)
+                    let waitSec = min(delaySec, remain)
+                    if waitSec > 0.05 {
+                        self.statusMessage = "\(lastErr)\n将在 \(max(1, Int(waitSec.rounded()))) 秒后进行第 \(round + 1)/\(backoffsSec.count) 次重连（已保留画质与输入设置）…"
+                        do { try await Task.sleep(nanoseconds: UInt64(waitSec * 1_000_000_000)) } catch { return }
+                        if Task.isCancelled || self.finished { return }
+                    }
+                }
+
+                self.connected = false
+                self.media.resetVideo()
+                self.displayLayer.flushAndRemoveImage()
+                self.videoSize = .zero
+                self.statusMessage = "正在自动重连 \(self.hostName)（第 \(round + 1)/\(backoffsSec.count) 轮 · 已锁定设备身份）…"
+                self.client.disconnect()
+
+                let outcome = await withCheckedContinuation { (cont: CheckedContinuation<(started: Bool, code: String, message: String, allowAutoReconnect: Bool), Never>) in
+                    self.reconnectAttemptContinuation = cont
+                    self.startStreamAttempt(isReconnect: true)
+                    Task { [weak self] in
+                        do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
+                        await MainActor.run {
+                            _ = self?.resolveReconnectAttempt(started: false, code: "TIMEOUT", message: "连接超时", allowAutoReconnect: true)
+                        }
+                    }
+                }
+                if Task.isCancelled || self.finished { return }
+
+                if outcome.started {
+                    self.statusMessage = "控制已连通，等待真实桌面首帧上屏…"
+                    let waitStart = ProcessInfo.processInfo.systemUptime
+                    let frameBudget = min(5.5, max(1.5, totalBudgetSec - (waitStart - startUptime)))
+                    var idrNudged = false
+                    var frameShown = false
+                    while !Task.isCancelled && !self.finished {
+                        if self.connected && self.videoSize != .zero {
+                            frameShown = true
+                            break
+                        }
+                        if !self.client.lastDisconnectAllowsAutoReconnect {
+                            self.endSession(reason: "对方已主动结束远控会话，已停止自动重连。", sendRelease: false)
+                            return
+                        }
+                        let waited = ProcessInfo.processInfo.systemUptime - waitStart
+                        if waited >= frameBudget || (!self.client.isConnected && waited >= 0.3) { break }
+                        if !idrNudged && waited >= 1.8 && self.client.isConnected {
+                            idrNudged = true
+                            self.requestKeyframe()
+                        }
+                        do { try await Task.sleep(nanoseconds: 120_000_000) } catch { return }
+                    }
+                    if frameShown {
+                        self.reconnecting = false
+                        self.canRetry = false
+                        self.statusMessage = nil
+                        self.reconnectTask = nil
+                        return
+                    }
+                    lastErr = "控制已连通但首帧上屏超时"
+                    self.client.disconnect()
+                    continue
+                }
+
+                if !outcome.message.isEmpty { lastErr = outcome.message }
+                if !outcome.allowAutoReconnect || !BoBoStreamClient.isRetriableReconnectError(code: outcome.code, message: outcome.message) {
+                    self.endSession(reason: lastErr, sendRelease: false)
+                    return
+                }
+                self.client.disconnect()
+            }
+
+            if !Task.isCancelled && !self.finished {
+                self.client.disconnect()
+                self.reconnecting = false
+                self.canRetry = true
+                self.statusMessage = "已保留画质与输入设置并尝试多轮自动重连，仍未能恢复真实画面：\n\(lastErr)"
+                self.reconnectTask = nil
+            }
+        }
+    }
 
     private func endSession(reason: String?, sendRelease: Bool) {
         guard !finished else { return }
         if sendRelease && connected { client.sendInput(BoBoProtocol.buildReleaseAll()) }
         finished = true
+        cancelReconnectLoop()
+        canRetry = false
         reconfigureTimeout?.cancel()
+        if client.isSessionOnly && !client.connectedHostNodeId.isEmpty {
+            identity.revokeSessionPeer(nodeId: client.connectedHostNodeId)
+        }
         client.disconnect()
         media.finish()
         displayLayer.flushAndRemoveImage()
         videoSize = .zero
         connected = false
         closedReason = reason
+        statusMessage = reason
     }
 
     private func requestKeyframe() {
@@ -155,13 +342,18 @@ public final class MacStreamSessionModel: ObservableObject, BoBoStreamClientDele
                                                 remotePlatform: String, hostControlMode: String) {
         DispatchQueue.main.async { [weak self] in
             guard let self, !self.finished else { return }
+            let wasFirstStart = !self.hasEverConnected
+            self.hasEverConnected = true
             self.monitors = monitors
             self.remotePlatform = remotePlatform
             self.viewOnly = hostControlMode == BoBoProtocol.controlModeViewOnly
-            self.mapCommandToControl = remotePlatform != BoBoProtocol.platformMacOS
+            if wasFirstStart {
+                self.mapCommandToControl = remotePlatform != BoBoProtocol.platformMacOS
+            }
             self.receivedFPS = fps
             self.connected = true
             self.requestKeyframe()
+            _ = self.resolveReconnectAttempt(started: true, code: "OK", message: "", allowAutoReconnect: true)
         }
     }
 
@@ -252,11 +444,39 @@ public final class MacStreamSessionModel: ObservableObject, BoBoStreamClientDele
     }
 
     nonisolated public func streamClientDidFail(code: String, message: String) {
-        DispatchQueue.main.async { [weak self] in self?.endSession(reason: message, sendRelease: false) }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.finished else { return }
+            let retriable = BoBoStreamClient.isRetriableReconnectError(code: code, message: message)
+            if self.resolveReconnectAttempt(started: false, code: code, message: message, allowAutoReconnect: retriable) {
+                return
+            }
+            if self.hasEverConnected && retriable {
+                self.beginAutoReconnect(reason: message)
+            } else {
+                self.endSession(reason: message, sendRelease: false)
+            }
+        }
     }
 
     nonisolated public func streamClientDidDisconnect(reason: String) {
-        DispatchQueue.main.async { [weak self] in self?.endSession(reason: reason, sendRelease: false) }
+        let allow = client.lastDisconnectAllowsAutoReconnect
+        streamClientDidDisconnect(reason: reason, allowAutoReconnect: allow)
+    }
+
+    nonisolated public func streamClientDidDisconnect(reason: String, allowAutoReconnect: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.finished else { return }
+            let code = self.client.lastDisconnectCode
+            let canRetryNow = allowAutoReconnect && BoBoStreamClient.isRetriableReconnectError(code: code, message: reason)
+            if self.resolveReconnectAttempt(started: false, code: code, message: reason, allowAutoReconnect: canRetryNow) {
+                return
+            }
+            if !canRetryNow {
+                self.endSession(reason: reason, sendRelease: false)
+            } else if !self.reconnecting {
+                self.beginAutoReconnect(reason: reason)
+            }
+        }
     }
 }
 
@@ -371,11 +591,20 @@ public struct MacStreamView: View {
                                    mapCommandToControl: model.mapCommandToControl, onInput: model.sendInput, onClose: close)
                 if !model.connected || model.videoSize == .zero {
                     VStack(spacing: 12) {
-                        if model.closedReason == nil { ProgressView() }
-                        Text(model.closedReason ?? (model.connected ? "正在等待远端画面…" : "正在建立加密连接…"))
+                        if model.closedReason == nil && !model.canRetry { ProgressView() }
+                        Text(model.closedReason ?? model.statusMessage ?? (model.connected ? "正在等待远端画面…" : "正在建立加密连接…"))
                             .font(.headline)
                             .foregroundStyle(.white)
-                        if model.closedReason != nil { Button("返回主界面", action: close) }
+                            .multilineTextAlignment(.center)
+                        HStack(spacing: 10) {
+                            if model.canRetry {
+                                Button("立即重试") { model.retryReconnect() }
+                                    .buttonStyle(.borderedProminent)
+                            }
+                            if model.closedReason != nil || model.canRetry {
+                                Button("返回主界面", action: close)
+                            }
+                        }
                     }
                     .padding(24)
                     .background(.black.opacity(0.78), in: RoundedRectangle(cornerRadius: 12))
@@ -430,18 +659,27 @@ public struct MacStreamView: View {
                 }
                 if let notice = model.reconfigureNotice { Text(notice).font(.caption).foregroundStyle(.secondary) }
             }
-            if model.connected && !model.viewOnly {
+            if model.connected {
                 Divider()
                 HStack {
-                    Button("同步剪贴板", action: model.syncClipboardToRemote)
-                    if model.remotePlatform == BoBoProtocol.platformWindows || model.remotePlatform == BoBoProtocol.platformMacOS {
-                        Button("锁定远端", action: model.lockHost)
-                    }
-                    if model.remotePlatform == BoBoProtocol.platformWindows {
-                        Button("Ctrl+Alt+Del") { model.sendKeyCombo([0x11, 0x12, 0x2E]) }
+                    Button(model.fileSending ? "正在发送…" : "发送文件", action: model.sendFileWithPanel)
+                        .disabled(model.fileSending)
+                    if !model.viewOnly {
+                        Button("同步剪贴板", action: model.syncClipboardToRemote)
+                            .disabled(!model.inputEnabled)
+                        if model.remotePlatform == BoBoProtocol.platformWindows || model.remotePlatform == BoBoProtocol.platformMacOS {
+                            Button("锁定远端", action: model.lockHost)
+                                .disabled(!model.inputEnabled)
+                        }
+                        if model.remotePlatform == BoBoProtocol.platformWindows {
+                            Button("Ctrl+Alt+Del") { model.sendKeyCombo([0x11, 0x12, 0x2E]) }
+                                .disabled(!model.inputEnabled)
+                        }
                     }
                 }
-                .disabled(!model.inputEnabled)
+                if let fileNotice = model.fileTransferNotice {
+                    Text(fileNotice).font(.caption).foregroundStyle(.secondary)
+                }
             }
         }
         .padding(16)

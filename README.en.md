@@ -26,7 +26,13 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v7.6.25`)
+### At a Glance (`v7.6.26`)
+
+- **Least-Privilege Temporary Pairing, Honest Device Readiness States, Quality-Based UDP Path Switching, Mobile/macOS Auto-Reconnect & File-Send UI (`v7.6.26` · [Architecture Investigation Record](docs/STREAMING-QOS-AND-CLARITY-ARCHITECTURE.md))**:
+  - **[P0] Explicit "Session-Only" vs "Remember Device" Pairing & Temporary File Permission Gate**: Windows host pairing now defaults to in-memory **Session-Only** trust (never written to `authorized-peers.dpapi`, immediately revoked on normal disconnect with a 60s drop-reconnect grace window) and defaults fresh installs to remote file read/write OFF; temporary sessions block file access unless explicitly opted in or approved via a separate host confirmation dialog, with pre-auth guards added to `FILE_LIST_REQ`/`FILE_PULL_REQ` and in-memory session peer trust mirrored on Android & Apple.
+  - **[P1] Honest Device Readiness States, Side-Specific Failure Guidance & One-Paste Invite**: `DevicePresenceState` distinguishes `可远控` (Remote-Ready), `设备在线，远控未就绪` (Host Not Ready), `待验证` (Unverified), and `离线` (Offline); online Tailscale peers are asynchronously probed instead of shown green unconditionally, connection failures tell the user exactly which side needs action, and pasting the host's copied share invite extracts primary/backup addresses + 4-digit PIN in one step across Windows, Android, iOS, and macOS.
+  - **[P1] Quality-Aware Bidirectional UDP Path Selection & Sustained-Jitter Fallback**: Adds `BoBoUdpPathQualitySelector` plus `BO74` non-disruptive `ProbeOnly` and `ExplicitSwitch` flags so congested IPv6 no longer hijacks smooth System Tailscale on a single packet; compares sustained RTT, jitter, probe loss, and actual rendered/dropped video frames, and proactively switches paths or falls back to TCP+TLS on chronic jitter/loss/frame-stall even while packets still trickle in.
+  - **[P1/P2] Android / iOS / macOS Auto-Reconnect, Mobile/macOS File-Send UI & Go `1.27.4+` Build Docs**: Brings Windows' backoff auto-reconnect (preserving quality/monitor/input state, verifying real frame presentation, and aborting immediately on `SESSION_ENDED` host disconnect/revocation/takeover) to Android, iOS, and macOS; exposes "Send File" directly inside Android/iOS/macOS stream controls; updates Go build prerequisite to `Go 1.27.4+`.
 
 - **Repeated-Spike Median Filter, System Tailscale UDP Receive Fix, `160-Frame` RTX Cache & True TCP Accounting (`v7.6.25` · [Architecture Investigation Record](docs/STREAMING-QOS-AND-CLARITY-ARCHITECTURE.md))**:
   - **3-Sample RTT Median Filter (`Median3`) Stops Repeated `480 ms` Spikes From Dragging Bitrate to `2.7M`**: `BoBoAdaptiveBitrateController` in [BoBoUdpTransport.cs](file:///e:/各类文件/DSH%20工作文件夹/双端远程/src/Backend/BoBoUdpTransport.cs) filters single-sample RTT spikes via `Median3(rttWin0, rttWin1, rttWin2)` before updating `smoothedRttMs`, caps single-tick jitter deltas at `120 ms`, and gates `Overuse` ceiling latching on `deliveryGap`; prevents periodic `480 ms` spikes every 3s across 54s with `2.5%` loss from dragging `45 Mbps / 144 Hz` down to `2.73 Mbps / 30 Hz`.
@@ -130,7 +136,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.6.25`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.6.26`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -172,7 +178,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v7.6.25` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v7.6.26` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -185,11 +191,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v7.6.25`)
+### Shipped Architecture (`BoBo6.2` · `v7.6.26`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.6.25)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.6.26)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]
@@ -271,7 +277,7 @@ Download the artifact for your platform from [**GitHub Releases (latest)**](http
 Run platform builds from the repository root ([CI workflow](.github/workflows/ci.yml) · [Release workflow](.github/workflows/release.yml)):
 
 ```powershell
-# Windows x64 (requires MSVC Build Tools, Windows SDK 10.0.19041, Go 1.26+/GOTOOLCHAIN=auto, and .NET 4.8 csc.exe)
+# Windows x64 (requires MSVC Build Tools, Windows SDK 10.0.19041, Go 1.27.4+/GOTOOLCHAIN=auto, and .NET 4.8 csc.exe)
 .\ci\build.ps1        # Builds BoBoCore.dll.gz + BoBoTsNet.exe.gz + BoBoRemote.exe + Setup and runs self-tests
 .\build.ps1           # Assembles portable ZIP, light update ZIP, and GUI installer
 ```
@@ -289,7 +295,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**Verified Test Coverage (`v7.6.25`)**
+**Verified Test Coverage (`v7.6.26`)**
 - **Local Windows & Pure-Go suite**:
   - **`26/26`** native `BoBoCore.dll` self-tests (`MSVC /W4 /WX` zero warnings, covering `v7.6.23` pre-encode backlog gating & 1440p 2.5M VBV floor through `v7.6.18` encoder/renderer suites)
   - **`12/12`** pure-Go `native/bobo-tsnet` unit tests (including `TestShouldUseSystemProxySplitHorizon` + `/udp-bridge` `128`-slot burst stall-drop regression) + `--self-test`, and **`7/7`** pure-Go `tools/bobo-relay` unit tests

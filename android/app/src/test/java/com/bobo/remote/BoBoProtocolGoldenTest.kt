@@ -337,4 +337,39 @@ class BoBoProtocolGoldenTest {
             rootDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun verifyV7626SessionOnlyTrustAndReconnectErrorClassification() {
+        val rootDir = Files.createTempDirectory("bobo-android-v7626-test").toFile()
+        try {
+            val id = BoBoIdentityStore(File(rootDir, "id"), "AndroidClient")
+            id.ensureLoaded()
+            val peerThumb = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            val peer = com.bobo.remote.protocol.BoBoAuthorizedPeer(
+                nodeId = "temp-host-01",
+                deviceCode = "987654321",
+                deviceName = "FamilyPC",
+                certThumbprint = peerThumb,
+                lastHost = "100.83.253.84"
+            )
+            assertTrue(id.authorizeSessionPeer(peer))
+            assertTrue(id.isPeerAuthorized("temp-host-01", peerThumb))
+            assertFalse(id.isPersistentlyAuthorized("temp-host-01", peerThumb))
+            assertTrue(id.listAuthorizedPeers().isEmpty())
+
+            id.revokeSessionPeer("temp-host-01")
+            assertFalse(id.isPeerAuthorized("temp-host-01", peerThumb))
+
+            assertFalse(BoBoStreamClient.isRetriableReconnectError("AUTH_REVOKED", "授权已被撤销"))
+            assertFalse(BoBoStreamClient.isRetriableReconnectError("HOST_USER_DISCONNECT", "对方已主动断开"))
+            assertFalse(BoBoStreamClient.isRetriableReconnectError("HOST_DISABLED", "对方关闭被控"))
+            assertFalse(BoBoStreamClient.isRetriableReconnectError("SESSION_SUPERSEDED", "被另一台主控接管"))
+            assertFalse(BoBoStreamClient.isRetriableReconnectError("PAIR_REQUIRED", "需要配对"))
+            assertFalse(BoBoStreamClient.isRetriableReconnectError("CERT_MISMATCH", "证书指纹不匹配"))
+            assertTrue(BoBoStreamClient.isRetriableReconnectError("NETWORK_INTERRUPTED", "Socket closed"))
+            assertTrue(BoBoStreamClient.isRetriableReconnectError("CONNECT_FAILED", "timeout"))
+        } finally {
+            rootDir.deleteRecursively()
+        }
+    }
 }

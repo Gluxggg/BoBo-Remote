@@ -57,6 +57,7 @@ namespace DualRemote
         private int mobileListRow = -1;
         private bool hasMobilePeers;
         private Label devicesHintLabel;
+        private int deviceRefreshGeneration;
 
         // Quick-access sidebar device & Detail Page state
         private string quickDeviceName = "";
@@ -823,18 +824,18 @@ namespace DualRemote
                     prev.AddEndpoint(cHost, cPort);
             }
 
-            bool prevOnline = prev.EffectivePresence == DevicePresenceState.Online;
-            bool candOnline = candidate.EffectivePresence == DevicePresenceState.Online;
-            if ((!prevOnline && candOnline) ||
-                (prev.EffectivePresence == DevicePresenceState.Offline && candidate.EffectivePresence == DevicePresenceState.Unverified))
+            DevicePresenceState prevPres = prev.EffectivePresence;
+            DevicePresenceState candPres = candidate.EffectivePresence;
+            if (candidate.TailscaleOnline) prev.TailscaleOnline = true;
+            if (candPres > prevPres)
             {
                 prev.Ip = candidate.Ip;
                 prev.Port = candidate.Port;
                 prev.Online = candidate.Online;
-                prev.ExplicitPresence = candidate.EffectivePresence;
+                prev.ExplicitPresence = candPres;
                 if (!string.IsNullOrWhiteSpace(candidate.LinkText)) prev.LinkText = candidate.LinkText;
             }
-            else if (prev.EffectivePresence == DevicePresenceState.Online && candOnline &&
+            else if (prevPres == DevicePresenceState.Online && candPres == DevicePresenceState.Online &&
                      !BoBoProtocol.IsPrivateLanIp(prev.Ip) && BoBoProtocol.IsPrivateLanIp(candidate.Ip))
             {
                 // Prefer verified direct LAN address as primary route while keeping Tailnet endpoint in Endpoints
@@ -904,23 +905,33 @@ namespace DualRemote
                             DeviceCode = lp.DeviceCode ?? "",
                             Os = platTag,
                             Online = lp.AllowIncoming,
-                            ExplicitPresence = lp.AllowIncoming ? DevicePresenceState.Online : DevicePresenceState.Offline,
+                            ExplicitPresence = lp.AllowIncoming ? DevicePresenceState.Online : DevicePresenceState.HostNotReady,
                             LinkText = lp.AllowIncoming
-                                ? (platTag + (isViewOnly ? " · 仅投屏观看" : " · 局域网直连") + portTag + " · 码 " + BoBoIdentityStore.FormatDeviceCode(lp.DeviceCode))
-                                : (platTag + " · 局域网 · 对方已关闭被控" + portTag)
+                                ? (platTag + (isViewOnly ? " · 仅投屏观看" : " · 局域网直连可远控") + portTag + " · 码 " + BoBoIdentityStore.FormatDeviceCode(lp.DeviceCode))
+                                : (platTag + " · 局域网设备在线，对方已关闭被控" + portTag)
                         };
                         MergeDedupPeer(merged, identityIndexMap, endpointIndexMap, localIps, selfNodeId, selfDeviceCode, deviceCatalog, lanPeer);
                     }
                 }
 
-                // 2. Tailscale peers (enrich verified NodeId/DeviceCode when previously paired at that address)
+                // 2. Tailscale peers: network online != BoBo ready; mark Unverified until background BoBo probe confirms!
                 if (result.Ok && result.Peers != null)
                 {
                     foreach (TsPeer tp in result.Peers)
                     {
                         if (tp == null) continue;
                         tp.Port = BoBoProtocol.DefaultTcpPort;
-                        tp.ExplicitPresence = tp.Online ? DevicePresenceState.Online : DevicePresenceState.Offline;
+                        tp.TailscaleOnline = tp.Online;
+                        if (tp.Online)
+                        {
+                            tp.Online = false;
+                            tp.ExplicitPresence = DevicePresenceState.Unverified;
+                            tp.LinkText = "组网在线 · 正在验证 BoBo 服务…";
+                        }
+                        else
+                        {
+                            tp.ExplicitPresence = DevicePresenceState.Offline;
+                        }
                         BoBoAuthorizedPeer matchedAuth = BoBoIdentityStore.Default.FindPeerByAddress(tp.Ip);
                         if (matchedAuth != null)
                         {
@@ -999,10 +1010,15 @@ namespace DualRemote
                     }
                 }
 
+                int refreshGen = ++deviceRefreshGeneration;
                 cachedPeers.Clear();
                 cachedPeers.AddRange(merged);
                 DrawPeerRows(merged, merged.Count == 0 && !result.Ok ? result.Error : null);
                 UpdateQuickDeviceShortcut();
+                if (!isHeadlessSelfTest)
+                {
+                    Task _probeBg = ProbeTailscalePeersReadinessAsync(refreshGen, new List<TsPeer>(merged));
+                }
 
                 bool serverReady = boboHostServer != null && boboHostServer.IsRunning && boboHostServer.AllowIncomingControl;
                 if (boboHostServer != null && boboHostServer.IsRunning)
@@ -1027,6 +1043,99 @@ namespace DualRemote
                     SetDevicesHint("暂未获取同网列表 · 可点右上角「添加设备」或「开始协助」直连", Theme.Warning);
             }
             finally { if (!IsDisposed) refreshDevices.Enabled = true; }
+        }
+
+        private async Task ProbeTailscalePeersReadinessAsync(int refreshGen, List<TsPeer> snapshot)
+        {
+            if (snapshot == null || snapshot.Count == 0) return;
+            var toProbe = new List<TsPeer>();
+            for (int i = 0; i < snapshot.Count && toProbe.Count < 8; i++)
+            {
+                TsPeer p = snapshot[i];
+                if (p != null && p.TailscaleOnline && p.EffectivePresence == DevicePresenceState.Unverified && !string.IsNullOrWhiteSpace(p.Ip))
+                {
+                    toProbe.Add(p);
+                }
+            }
+            if (toProbe.Count == 0) return;
+
+            var sem = new System.Threading.SemaphoreSlim(4, 4);
+            var tasks = new List<Task>(toProbe.Count);
+            for (int i = 0; i < toProbe.Count; i++)
+            {
+                TsPeer peer = toProbe[i];
+                tasks.Add(Task.Run(async delegate
+                {
+                    await sem.WaitAsync().ConfigureAwait(false);
+                    try
+                    {
+                        BoBoHostProbeResult probe = await BoBoStreamClient.ProbeHostAsync(
+                            peer.Ip, peer.Port, BoBoIdentityStore.Default, 2400, System.Threading.CancellationToken.None,
+                            peer.NodeId, peer.CertThumbprint).ConfigureAwait(false);
+                        ApplyProbeOutcomeToPeer(peer, probe);
+                    }
+                    catch
+                    {
+                        peer.Online = false;
+                        peer.ExplicitPresence = DevicePresenceState.HostNotReady;
+                        peer.LinkText = "设备在线，远控未就绪 · 未检测到对方运行 BoBo远程";
+                    }
+                    finally
+                    {
+                        sem.Release();
+                    }
+                }));
+            }
+            try { await Task.WhenAll(tasks.ToArray()).ConfigureAwait(false); } catch { }
+            sem.Dispose();
+            if (IsDisposed || !IsHandleCreated || refreshGen != deviceRefreshGeneration) return;
+            try
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    if (IsDisposed || refreshGen != deviceRefreshGeneration) return;
+                    DrawPeerRows(cachedPeers);
+                    UpdateQuickDeviceShortcut();
+                }));
+            }
+            catch { }
+        }
+
+        internal static void ApplyProbeOutcomeToPeer(TsPeer peer, BoBoHostProbeResult probe)
+        {
+            if (peer == null) return;
+            if (probe != null && probe.Reachable && probe.IsBoBoHost && probe.AllowIncoming)
+            {
+                peer.Online = true;
+                peer.ExplicitPresence = DevicePresenceState.Online;
+                if (string.IsNullOrEmpty(peer.NodeId) && !string.IsNullOrEmpty(probe.HostNodeId))
+                    peer.NodeId = probe.HostNodeId;
+                if (string.IsNullOrEmpty(peer.DeviceCode) && !string.IsNullOrEmpty(probe.HostDeviceCode))
+                    peer.DeviceCode = probe.HostDeviceCode;
+                if (string.IsNullOrEmpty(peer.CertThumbprint) && !string.IsNullOrEmpty(probe.HostThumbprint))
+                    peer.CertThumbprint = probe.HostThumbprint;
+                if (probe.Port > 0 && probe.Port <= 65535) peer.Port = probe.Port;
+                string codeTag = !string.IsNullOrEmpty(peer.DeviceCode)
+                    ? (" · 码 " + BoBoIdentityStore.FormatDeviceCode(peer.DeviceCode))
+                    : "";
+                peer.LinkText = "跨网可远控" + codeTag;
+            }
+            else if (probe != null && probe.Reachable && probe.IsBoBoHost && !probe.AllowIncoming)
+            {
+                peer.Online = false;
+                peer.ExplicitPresence = DevicePresenceState.HostNotReady;
+                peer.LinkText = string.Equals(probe.AllowIncomingReason, "HOST_CLIENT_CLOSED", StringComparison.OrdinalIgnoreCase)
+                    ? "设备在线，远控未就绪 · 对方仅托盘静默且未开启后台被控"
+                    : "设备在线，远控未就绪 · 对方已关闭「允许本机被控」";
+            }
+            else
+            {
+                peer.Online = false;
+                peer.ExplicitPresence = DevicePresenceState.HostNotReady;
+                peer.LinkText = (probe != null && probe.ConnectionRefused)
+                    ? "设备在线，远控未就绪 · 对方未启动 BoBo远程"
+                    : "设备在线，远控未就绪 · BoBo 端口暂未响应";
+            }
         }
 
         private void UpdateQuickDeviceShortcut()
@@ -1235,8 +1344,9 @@ namespace DualRemote
             bool hasLanTag = !string.IsNullOrEmpty(peer.LinkText) && peer.LinkText.IndexOf("局域网", StringComparison.Ordinal) >= 0;
             DevicePresenceState presence = peer.EffectivePresence;
             bool isOnline = presence == DevicePresenceState.Online;
+            bool isHostNotReady = presence == DevicePresenceState.HostNotReady;
             bool isUnverified = presence == DevicePresenceState.Unverified;
-            bool canConnect = isOnline || isUnverified;
+            bool canConnect = isOnline || isUnverified || isHostNotReady;
             string endpoint = peer.PrimaryEndpoint;
 
             var row = Theme.Grid(9);
@@ -1244,7 +1354,7 @@ namespace DualRemote
             Theme.FixedColumn(row, 14);
             Theme.FillColumn(row);
             Theme.FixedColumn(row, 10);
-            Theme.FixedColumn(row, 78);
+            Theme.FixedColumn(row, 84);
             Theme.FixedColumn(row, 6);
             Theme.FixedColumn(row, 32);
             Theme.FixedColumn(row, 2);
@@ -1258,10 +1368,12 @@ namespace DualRemote
                 8f);
             icon.Status = isOnline
                 ? Theme.TileStatus.Online
-                : (isUnverified ? Theme.TileStatus.None : Theme.TileStatus.Offline);
+                : (isHostNotReady ? Theme.TileStatus.Warning : (isUnverified ? Theme.TileStatus.None : Theme.TileStatus.Offline));
 
-            Theme.PillTone stateTone = isOnline ? Theme.PillTone.Success : Theme.PillTone.Neutral;
-            string primaryPill = isOnline ? "在线" : (isUnverified ? "待验证" : "离线");
+            Theme.PillTone stateTone = isOnline
+                ? Theme.PillTone.Success
+                : (isHostNotReady ? Theme.PillTone.Warning : Theme.PillTone.Neutral);
+            string primaryPill = TsPeer.FormatPresenceLabel(presence, false);
             string secondaryPill = (isOnline && hasLanTag) ? "局域网" : null;
             var titleCtrl = new Theme.SelfDeviceTitle(displayName, primaryPill, stateTone, secondaryPill);
             titleCtrl.Cursor = Cursors.Hand;
@@ -1270,10 +1382,10 @@ namespace DualRemote
             {
                 if (canConnect) await ConnectToDeviceAsync(endpoint, displayName, peer);
             };
-            deviceCardToolTip.SetToolTip(titleCtrl, endpoint + " · " + peer.LinkText);
+            deviceCardToolTip.SetToolTip(titleCtrl, TsPeer.FormatPresenceLabel(presence, true) + " · " + endpoint + " · " + peer.LinkText);
 
             var connectBtn = Theme.Action(
-                canConnect ? "连接" : "离线",
+                isOnline ? "连接" : (isHostNotReady ? "重试" : (isUnverified ? "连接" : "离线")),
                 isOnline ? Theme.ButtonStyle.AccentSoft : Theme.ButtonStyle.Secondary,
                 canConnect ? Theme.Glyph.Arrow : Theme.Glyph.None);
             connectBtn.Enabled = canConnect;
@@ -1357,9 +1469,10 @@ namespace DualRemote
             menu.Items.Add(infoHeader);
             menu.Items.Add(new ToolStripSeparator());
 
-            if (presence == DevicePresenceState.Online || presence == DevicePresenceState.Unverified)
+            if (presence == DevicePresenceState.Online || presence == DevicePresenceState.Unverified || presence == DevicePresenceState.HostNotReady)
             {
-                AddPopupItem(menu, "连接远程桌面", async delegate { await ConnectToDeviceAsync(endpoint, displayName, peer); }, Theme.Glyph.Arrow);
+                AddPopupItem(menu, presence == DevicePresenceState.HostNotReady ? "重新检测并连接" : "连接远程桌面",
+                    async delegate { await ConnectToDeviceAsync(endpoint, displayName, peer); }, Theme.Glyph.Arrow);
             }
             AddPopupItem(menu, "发送文件到此设备", delegate
             {
@@ -1575,9 +1688,9 @@ namespace DualRemote
             detailViewport = CreatePage(640, out desk);
             detailDesk = desk;
 
-            // Header: [在线/离线] DEVICE-NAME  ...  [收藏] [移除]
+            // Header: [可远控/远控未就绪/待验证/离线] DEVICE-NAME  ...  [收藏] [移除]
             var head = Theme.Grid(7);
-            Theme.FixedColumn(head, 62);
+            Theme.FixedColumn(head, 146);
             Theme.FixedColumn(head, 12);
             Theme.FillColumn(head);
             Theme.FixedColumn(head, 12);
@@ -1585,7 +1698,7 @@ namespace DualRemote
             Theme.FixedColumn(head, 8);
             Theme.FixedColumn(head, 76);
 
-            detailStatusBadge = new Theme.Badge("在线", Theme.PillTone.Success);
+            detailStatusBadge = new Theme.Badge("可远控", Theme.PillTone.Success);
             detailTitleLabel = Theme.Text("未选择设备", Theme.TextSize.Title, Theme.Ink);
             detailFavButton = Theme.Action("收藏", Theme.ButtonStyle.Secondary, Theme.Glyph.Star);
             detailFavButton.Margin = new Padding(0, 4, 0, 4);
@@ -1790,10 +1903,11 @@ namespace DualRemote
             if (detailTitleLabel != null) detailTitleLabel.Text = detailDeviceName;
             if (detailStatusBadge != null)
             {
-                string pillText = presence == DevicePresenceState.Online ? "在线"
-                    : (presence == DevicePresenceState.Unverified ? "待验证" : "离线");
-                detailStatusBadge.UpdateStatus(pillText,
-                    presence == DevicePresenceState.Online ? Theme.PillTone.Success : Theme.PillTone.Neutral);
+                string pillText = TsPeer.FormatPresenceLabel(presence, true);
+                Theme.PillTone tone = presence == DevicePresenceState.Online
+                    ? Theme.PillTone.Success
+                    : (presence == DevicePresenceState.HostNotReady ? Theme.PillTone.Warning : Theme.PillTone.Neutral);
+                detailStatusBadge.UpdateStatus(pillText, tone);
             }
             if (detailPreviewCanvas != null)
                 detailPreviewCanvas.SetDevice(detailDeviceName, detailDeviceAddress, detailDeviceLink, presence);
@@ -2033,7 +2147,8 @@ namespace DualRemote
                     // Centered clean CTA pill (connect or exit remote control)
                     string ctaText = controlling ? "退出远程控制"
                         : (presence == DevicePresenceState.Online ? "进入远程桌面"
-                        : (presence == DevicePresenceState.Unverified ? "连接并验证" : "设备离线"));
+                        : (presence == DevicePresenceState.HostNotReady ? "重新检测并连接"
+                        : (presence == DevicePresenceState.Unverified ? "连接并验证" : "设备离线")));
                     float ctaH = 42f * scale;
                     float iconSz = (float)Math.Round(16f * scale);
                     float gap = (float)Math.Round(8f * scale);
@@ -2057,10 +2172,14 @@ namespace DualRemote
                             Color hotAlert = ControlPaint.Dark(Theme.Alert, 0.08f);
                             ctaBg = MixPreviewColor(Theme.Alert, hotAlert, Math.Max(ctaHover, ctaPress));
                         }
-                        else if (presence == DevicePresenceState.Unverified)
+                        else if (presence == DevicePresenceState.Unverified || presence == DevicePresenceState.HostNotReady)
                         {
-                            Color neutralBase = Color.FromArgb(228, 44, 62, 88);
-                            Color neutralHot = Color.FromArgb(242, 37, 99, 235);
+                            Color neutralBase = presence == DevicePresenceState.HostNotReady
+                                ? Color.FromArgb(232, 180, 83, 9)
+                                : Color.FromArgb(228, 44, 62, 88);
+                            Color neutralHot = presence == DevicePresenceState.HostNotReady
+                                ? Color.FromArgb(245, 217, 119, 6)
+                                : Color.FromArgb(242, 37, 99, 235);
                             ctaBg = MixPreviewColor(neutralBase, neutralHot, Math.Max(ctaHover, ctaPress));
                         }
                         else if (!online)

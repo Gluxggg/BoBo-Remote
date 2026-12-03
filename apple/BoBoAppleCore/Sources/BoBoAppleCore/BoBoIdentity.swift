@@ -66,6 +66,7 @@ public final class BoBoIdentityStore: @unchecked Sendable {
     public private(set) var deviceName: String = ""
 
     private var peers: [String: BoBoAuthorizedPeer] = [:]
+    private var sessionPeers: [String: BoBoAuthorizedPeer] = [:]
     private var cachedSecIdentity: SecIdentity?
 
     public var formattedDeviceCode: String { Self.formatDeviceCode(deviceCode) }
@@ -237,11 +238,51 @@ public final class BoBoIdentityStore: @unchecked Sendable {
         guard !normThumb.isEmpty, !normNode.isEmpty else { return false }
         lock.lock()
         defer { lock.unlock() }
-        if let p = peers[normThumb] {
-            return p.nodeId.caseInsensitiveCompare(normNode) == .orderedSame
+        if let p = peers[normThumb], p.nodeId.caseInsensitiveCompare(normNode) == .orderedSame {
+            return true
         }
-        return peers.values.contains {
+        if peers.values.contains(where: {
             $0.nodeId.caseInsensitiveCompare(normNode) == .orderedSame && $0.certThumbprint == normThumb
+        }) {
+            return true
+        }
+        if let sp = sessionPeers[normThumb], sp.nodeId.caseInsensitiveCompare(normNode) == .orderedSame {
+            return true
+        }
+        return sessionPeers.values.contains {
+            $0.nodeId.caseInsensitiveCompare(normNode) == .orderedSame && $0.certThumbprint == normThumb
+        }
+    }
+
+    @discardableResult
+    public func authorizeSessionPeer(_ peer: BoBoAuthorizedPeer) -> Bool {
+        ensureLoaded()
+        let thumb = peer.certThumbprint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let node = peer.nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !node.isEmpty, BoBoProtocol.isValidHexSha256(thumb) else { return false }
+        return lock.withLock {
+            let conflict = peers.values.contains {
+                ($0.nodeId.caseInsensitiveCompare(node) == .orderedSame) != ($0.certThumbprint.caseInsensitiveCompare(thumb) == .orderedSame)
+            }
+            guard !conflict else { return false }
+            sessionPeers = sessionPeers.filter { _, val in
+                val.nodeId.caseInsensitiveCompare(node) != .orderedSame || val.certThumbprint.caseInsensitiveCompare(thumb) == .orderedSame
+            }
+            var copy = peer
+            copy.nodeId = node
+            copy.certThumbprint = thumb
+            sessionPeers[thumb] = copy
+            return true
+        }
+    }
+
+    public func revokeSessionPeer(nodeId: String) {
+        let norm = nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !norm.isEmpty else { return }
+        lock.withLock {
+            sessionPeers = sessionPeers.filter { _, val in
+                val.nodeId.caseInsensitiveCompare(norm) != .orderedSame
+            }
         }
     }
 
@@ -252,6 +293,7 @@ public final class BoBoIdentityStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return peers.values.first { $0.nodeId.caseInsensitiveCompare(norm) == .orderedSame }
+            ?? sessionPeers.values.first { $0.nodeId.caseInsensitiveCompare(norm) == .orderedSame }
     }
 
     /// 使用本机 RSA 私钥对会话挑战签名（RSASSA-PKCS1-v1_5 + SHA-256），证明本机真正持有配对证书对应的私钥。

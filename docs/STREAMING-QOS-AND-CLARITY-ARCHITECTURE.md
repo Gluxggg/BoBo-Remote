@@ -181,3 +181,17 @@ ISP OLT / 路由器浅队列瞬间打满 ──▶ Bufferbloat: RTT 飙升至 42
 | **[P1] 系统 Tailscale UDP 收包被回环过滤丢弃** | `v7.6.24` 把系统 Tailscale `100.64/10` 候选标成 `KindTsNet`，但接收过滤对所有 `KindTsNet` 强制要求源地址为 `127.0.0.1` 回环，导致系统 Tailscale UDP 握手后丢弃对端发来的 `VideoShard` 并退回 TCP | `BoBoNatTraversal.cs` 新增专用候选类型 **`KindTailscale`（Rank `30`，低于 STUN/IPv6/LAN、高于 Relay/`KindTsNet`）**；`BoBoStreamClient.cs` 改为校验 `IsPacketFromActiveUdpPath`（仅本机回环桥接 `KindTsNet + Loopback` 限回环源，系统 Tailscale 正常放行对端 `100.x` IP） |
 | **[P2] 240 fps 下 64 帧重传缓存短于 550 ms** | 主机 NACK 放宽至 `550 ms`，但 `BoBoUdpRetransmitCache` 上限仍为 `64 帧`（`240 fps` 仅留存 `267 ms`），NACK 到达时帧已被淘汰 | 将 `BoBoUdpRetransmitCache` 扩容至 **`160 帧 / 24 MiB`**（`240 fps` 覆盖 `667 ms`、`144 fps` 超 `1.1 s`），完整匹配 `550 ms` 跨网 NACK 周期 |
 | **[P2] 静态高 RTT 误报“带宽约 2M”兼 TCP 发速虚高** | ① 静态桌面（发 `2.1M` / 收 `2.0M`）当 `RTT >= 110 ms` 时仍满足 `starved` 条件误报带宽受限；② TCP 路径在 `Enqueue` 时即累加 `tcpSentMediaBytesTotal`，阻塞时会高估真实发送速率 | ① `WeakNetworkAdvisoryEvaluator` 新增 `appQuiet` 判定，发收基本一致的应用限速静帧永不触发带宽饥饿提示（高 RTT 时仅客观提示波动 RTT）；② `BoBoHostServer.cs` 改为在 `DrainSendQueueAsync` 中 `WriteFrameAsync` 真正完成后通过 `OnFrameWritten` 累加 `tcpSentMediaBytesTotal` |
+
+---
+
+## 九、v7.6.26 产品与全端审核收口（临时信任隔离、诚实就绪态、实测质量选路、移动端恢复与发文件）
+
+针对 `v7.6.25` 全面产品与架构审核（1×P0 + 3×P1 + 2×P2），在 `v7.6.26` 同步落地以下收口：
+
+| 审核项 | 问题根因 | `v7.6.26` 落地修复 |
+| :--- | :--- | :--- |
+| **[P0] 临时配对码写入长期信任 + 默认开放文件权限** | `BoBoHostServer.cs` 配对成功后一律调用 `AuthorizeOrUpdatePeer` 落盘持久化，`MainForm.cs` 默认 `allowRemoteFileRead/Write = true`；且 `FILE_LIST_REQ` / `FILE_PULL_REQ` 缺少认证前置校验 | ① 新增「仅允许本次（不记住设备）」与「记住此设备」显式选项（默认临时会话，采用进程内 `EphemeralPeerGrant` 不落盘，正常断开即撤权、意外掉网保 60s 重连宽限）；② 新安装默认关闭远程文件读写，临时会话默认禁用文件访问，需勾选「允许本次传文件」或经被控端独立确认弹窗放行；③ 补齐 `FILE_LIST_REQ`/`FILE_PULL_REQ` 认证拦截，并在 Android/Apple 客户端镜像内存级临时信任 |
+| **[P1] 设备绿标「在线」但 BoBo 未就绪** | Windows 将 Tailscale 在线直接标为绿色 `Online`，点入后才逐一探测失败 | `DevicePresenceState` 细分为 `可远控` / `设备在线，远控未就绪` / `待验证` / `离线`；Tailscale 在线节点先标 `待验证` 并异步探测 BoBo 端口就绪态；失败文案按【请在被控端操作】/【请检查双端跨网通道】明确分端指引，并新增「复制并分享」完整邀请口令一键粘贴解析 |
+| **[P1] 高优先级线路单包抢占更稳线路 + 持续抖动不退避** | `BoBoHostServer` 收到高 `Rank` `Hello` 立即切走 `remoteEp` 且拒绝切回低 `Rank`；客户端仅在 4.8s 完全断包后回退 TCP | 新增 `BoBoUdpPathQualitySelector` 与 `BO74` `ProbeOnly (0x02)` / `ExplicitSwitch (0x04)` 标志：多拍对比 RTT、抖动、探针丢包与真实视频成帧/残帧丢弃率，支持双向质量切路；在持续高丢包/高抖动或残帧停滞时自动切换健康备选路或优雅回退可靠 TCP+TLS（静态桌面 0 残帧不误触发） |
+| **[P1] 切换网络打断 Android / iOS / macOS 会话** | 非 Windows 端未处理 `SESSION_ENDED` 且断线直接关闭会话 | 三端均接入 `SESSION_ENDED` 与 `isRetriableReconnectError`，实现与 Windows 一致的多轮退避自动重连（保留画质/屏幕/输入设置、重置解码器并等待真实首帧上屏、对方主动断开或撤权立即止损） |
+| **[P2] 移动端/macOS 缺发文件入口 & README Go 版本偏差** | Android/Apple 已有 `sendFile` 协议但无界面入口；README 写 Go `1.26+` 与 `go.mod` 的 `1.27.4` 不符 | 在 Android/iOS/macOS 串流控制中心正式开放「发送文件」入口；修正中英文 README 为 `Go 1.27.4+`。（注：真彩 `4:4:4` 涉及跨厂商硬编/移动端硬解兼容性，需独立真机编解码验证后再单独立项，不盲改现有稳定的 NV12 + GPU CAS 管线。） |

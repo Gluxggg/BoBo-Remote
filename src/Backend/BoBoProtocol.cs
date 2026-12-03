@@ -53,6 +53,8 @@ namespace DualRemote
         internal DateTime CreatedUtc;
         internal DateTime ExpiresUtc;
         internal int FailedAttempts;
+        internal bool PersistTrust = true;
+        internal bool AllowFileAccess = true;
 
         internal int RemainingSeconds
         {
@@ -705,6 +707,108 @@ namespace DualRemote
         private static short ReadInt16LE(byte[] b, int o)
         {
             return (short)(b[o] | (b[o + 1] << 8));
+        }
+
+        internal static bool TryParseShareInvite(
+            string rawInput,
+            out string primaryEndpoint,
+            out List<string> backupEndpoints,
+            out string pin,
+            out string deviceCode)
+        {
+            primaryEndpoint = "";
+            backupEndpoints = new List<string>();
+            pin = "";
+            deviceCode = "";
+            if (string.IsNullOrWhiteSpace(rawInput)) return false;
+
+            string text = rawInput.Trim();
+            if (text.StartsWith("bobo://", StringComparison.OrdinalIgnoreCase))
+            {
+                string body = text.Substring(7).Trim();
+                int qIdx = body.IndexOf('?');
+                string hostPart = qIdx >= 0 ? body.Substring(0, qIdx).Trim('/') : body.Trim('/');
+                if (!string.IsNullOrEmpty(hostPart)) primaryEndpoint = hostPart;
+                if (qIdx >= 0 && qIdx + 1 < body.Length)
+                {
+                    string[] pairs = body.Substring(qIdx + 1).Split('&');
+                    for (int i = 0; i < pairs.Length; i++)
+                    {
+                        int eq = pairs[i].IndexOf('=');
+                        if (eq <= 0) continue;
+                        string k = pairs[i].Substring(0, eq).Trim().ToLowerInvariant();
+                        string v = Uri.UnescapeDataString(pairs[i].Substring(eq + 1).Trim());
+                        if (k == "pin" && v.Length == 4) pin = v;
+                        else if (k == "code") deviceCode = v;
+                        else if (k == "alt" && !string.IsNullOrEmpty(v))
+                        {
+                            string[] alts = v.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries);
+                            for (int j = 0; j < alts.Length; j++) backupEndpoints.Add(alts[j].Trim());
+                        }
+                    }
+                }
+                return !string.IsNullOrEmpty(primaryEndpoint);
+            }
+
+            bool hasInviteLabels =
+                text.IndexOf("连接地址", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("备用地址", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("配对码", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("设备码", StringComparison.Ordinal) >= 0;
+
+            if (hasInviteLabels)
+            {
+                var addrMatch = System.Text.RegularExpressions.Regex.Match(text, @"连接地址\s*[:：]\s*([^\s,，;；]+)");
+                if (addrMatch.Success) primaryEndpoint = addrMatch.Groups[1].Value.Trim();
+
+                var altMatches = System.Text.RegularExpressions.Regex.Matches(text, @"备用地址\s*[:：]\s*([^\s;；]+)");
+                for (int i = 0; i < altMatches.Count; i++)
+                {
+                    string[] parts = altMatches[i].Groups[1].Value.Split(new[] { ',', '，' }, StringSplitOptions.RemoveEmptyEntries);
+                    for (int j = 0; j < parts.Length; j++)
+                    {
+                        string ep = parts[j].Trim();
+                        if (ep.Length > 0 && !string.Equals(ep, primaryEndpoint, StringComparison.OrdinalIgnoreCase))
+                            backupEndpoints.Add(ep);
+                    }
+                }
+
+                var pinMatch = System.Text.RegularExpressions.Regex.Match(text, @"(?:4位)?配对码\s*[:：]\s*(\d{4})");
+                if (pinMatch.Success) pin = pinMatch.Groups[1].Value;
+
+                var codeMatch = System.Text.RegularExpressions.Regex.Match(text, @"设备码\s*[:：]\s*(\d{3}[\s\-]?\d{3}[\s\-]?\d{3})");
+                if (codeMatch.Success) deviceCode = codeMatch.Groups[1].Value.Trim();
+
+                if (string.IsNullOrEmpty(primaryEndpoint) && backupEndpoints.Count > 0)
+                {
+                    primaryEndpoint = backupEndpoints[0];
+                    backupEndpoints.RemoveAt(0);
+                }
+                if (string.IsNullOrEmpty(primaryEndpoint) && !string.IsNullOrEmpty(deviceCode))
+                {
+                    primaryEndpoint = deviceCode;
+                }
+                return !string.IsNullOrEmpty(primaryEndpoint);
+            }
+
+            // Compact "<host[:port]> <4-digit-pin>" shorthand (e.g. "100.83.253.84 5829")
+            string[] tokens = text.Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length == 2 && tokens[1].Length == 4)
+            {
+                bool allDigits = true;
+                for (int i = 0; i < 4; i++)
+                {
+                    if (tokens[1][i] < '0' || tokens[1][i] > '9') { allDigits = false; break; }
+                }
+                if (allDigits && (tokens[0].IndexOf('.') >= 0 || tokens[0].IndexOf(':') >= 0))
+                {
+                    primaryEndpoint = tokens[0].Trim();
+                    pin = tokens[1];
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         private static void WriteUInt16LE(byte[] b, int o, ushort v)

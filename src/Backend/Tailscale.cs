@@ -12,7 +12,8 @@ namespace DualRemote
     {
         Offline = 0,
         Unverified = 1,
-        Online = 2
+        HostNotReady = 2,
+        Online = 3
     }
 
     /// <summary>一个 Tailscale 或本地/跨网设备的只读快照。</summary>
@@ -23,6 +24,7 @@ namespace DualRemote
         internal string Ip = "";
         internal int Port = BoBoProtocol.DefaultTcpPort;
         internal bool Online;
+        internal bool TailscaleOnline;
         internal DevicePresenceState? ExplicitPresence;
         internal string NodeId = "";
         internal string DeviceCode = "";
@@ -79,9 +81,23 @@ namespace DualRemote
         internal string DisplayText()
         {
             string name = HostName.Length > 0 ? HostName : DnsName;
-            string statusText = EffectivePresence == DevicePresenceState.Online ? "在线"
-                : (EffectivePresence == DevicePresenceState.Unverified ? "待验证" : "离线");
+            string statusText = FormatPresenceLabel(EffectivePresence, true);
             return name + "  ·  " + PrimaryEndpoint + "  ·  " + statusText + "  ·  " + LinkText;
+        }
+
+        internal static string FormatPresenceLabel(DevicePresenceState state, bool verbose)
+        {
+            switch (state)
+            {
+                case DevicePresenceState.Online:
+                    return "可远控";
+                case DevicePresenceState.HostNotReady:
+                    return verbose ? "设备在线，远控未就绪" : "远控未就绪";
+                case DevicePresenceState.Unverified:
+                    return "待验证";
+                default:
+                    return "离线";
+            }
         }
     }
 

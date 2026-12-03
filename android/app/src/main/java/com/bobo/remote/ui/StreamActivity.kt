@@ -3,9 +3,11 @@ package com.bobo.remote.ui
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.ActivityInfo
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.OpenableColumns
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -17,6 +19,12 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -107,11 +115,24 @@ class StreamActivity : ComponentActivity() {
     )
     private val audioPlayer = AudioPlayer()
     private var sessionStarted = false
+    private var hasEverConnected = false
     private var closing = false
     private var surfaceAvailable = false
+    private var targetHost = ""
+    private var targetPort = BoBoProtocol.DEFAULT_TCP_PORT
+    private var targetName = ""
+    private var targetAutoPrivacy = true
+    private var targetNodeId = ""
+    private var targetThumbprint = ""
+    @Volatile private var reconnectGen = 0L
+    @Volatile private var reconnectThread: Thread? = null
 
     private val connected = mutableStateOf(false)
     private val frameReady = mutableStateOf(false)
+    private val reconnecting = mutableStateOf(false)
+    private val reconnectExhausted = mutableStateOf(false)
+    private val statusText = mutableStateOf("正在建立 BoBo 加密连接…")
+    private val fileSending = mutableStateOf(false)
     private val rttMs = mutableDoubleStateOf(0.0)
     private val remoteWidth = mutableIntStateOf(1920)
     private val remoteHeight = mutableIntStateOf(1080)
@@ -152,6 +173,12 @@ class StreamActivity : ComponentActivity() {
     private var trackpadMoved = false
     private var trackpadActive = false
 
+    private val pickFileLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) sendPickedFile(uri)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val host = intent.getStringExtra(EXTRA_HOST).orEmpty()
@@ -173,13 +200,22 @@ class StreamActivity : ComponentActivity() {
         val autoPrivacy = intent.getBooleanExtra(EXTRA_PRIVACY, true)
         val nodeId = intent.getStringExtra(EXTRA_NODE_ID).orEmpty()
         val thumbprint = intent.getStringExtra(EXTRA_THUMBPRINT).orEmpty()
+        targetHost = host
+        targetPort = port
+        targetName = name
+        targetAutoPrivacy = autoPrivacy
+        targetNodeId = nodeId
+        targetThumbprint = thumbprint
         setContent {
             BoBoTheme {
                 val readyForInput = connected.value && frameReady.value && !viewOnly.value
                 StreamScreen(
                     hostName = name,
-                    connected = connected.value,
-                    statusText = "正在建立 BoBo 加密连接…",
+                    connected = connected.value && frameReady.value,
+                    reconnecting = reconnecting.value,
+                    canRetry = reconnectExhausted.value,
+                    statusText = statusText.value,
+                    fileSending = fileSending.value,
                     rttMs = rttMs.doubleValue,
                     remotePlatform = remotePlatform.value,
                     viewOnly = viewOnly.value,
@@ -226,6 +262,11 @@ class StreamActivity : ComponentActivity() {
                     onSendKeyCombo = { if (canControl()) streamClient.sendKeyCombo(it) },
                     onSendText = { if (canControl()) streamClient.sendClipboardText(it, true) },
                     onSyncClipboard = ::syncPhoneClipboardToRemote,
+                    onPickFileToSend = {
+                        if (!fileSending.value) {
+                            pickFileLauncher.launch(arrayOf("*/*"))
+                        }
+                    },
                     onSendMobileNav = { if (canControl()) streamClient.sendInput(BoBoProtocol.buildMobileNav(it)) },
                     onLockHost = { if (canControl()) streamClient.sendLockWorkstation() },
                     onToggleOrientation = {
@@ -236,23 +277,55 @@ class StreamActivity : ComponentActivity() {
                             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                         }
                     },
+                    onRetryReconnect = {
+                        if (!closing) beginAutoReconnect("正在重新建立加密连接…", forceRestart = true)
+                    },
                     onDisconnect = ::closeSession
                 )
             }
         }
     }
 
-    private fun startStreamSession(host: String, port: Int, autoPrivacy: Boolean, nodeId: String, thumbprint: String) {
+    private fun cancelReconnectLoop() {
+        reconnectGen++
+        val old = reconnectThread
+        reconnectThread = null
+        old?.interrupt()
+        onActiveUi {
+            reconnecting.value = false
+        }
+    }
+
+    private data class ReconnectAttemptOutcome(
+        val started: Boolean = false,
+        val errorCode: String = "",
+        val errorMessage: String = "",
+        val allowAutoReconnect: Boolean = true
+    )
+
+    private fun startStreamSession(
+        host: String,
+        port: Int,
+        autoPrivacy: Boolean,
+        nodeId: String,
+        thumbprint: String,
+        isReconnect: Boolean = false,
+        attemptOutcome: AtomicReference<ReconnectAttemptOutcome>? = null,
+        attemptLatch: CountDownLatch? = null
+    ) {
         val dm = resources.displayMetrics
+        val activeQuality = if (isReconnect) confirmedQuality else quality
+        val activeMonitor = if (isReconnect) confirmedMonitorIndex else monitorIndex.intValue
         val options = BoBoStreamOptions(
             host = host,
             port = port,
-            width = quality.width,
-            height = quality.height,
-            fps = quality.fps,
-            bitrateKbps = quality.bitrate,
-            requestPrivacy = autoPrivacy,
-            superDisplay = true,
+            monitorIndex = activeMonitor,
+            width = activeQuality.width,
+            height = activeQuality.height,
+            fps = activeQuality.fps,
+            bitrateKbps = activeQuality.bitrate,
+            requestPrivacy = if (isReconnect) privacy.value else autoPrivacy,
+            superDisplay = if (isReconnect) superDisplay.value else true,
             clientWidth = maxOf(dm.widthPixels, dm.heightPixels),
             clientHeight = minOf(dm.widthPixels, dm.heightPixels),
             expectedHostThumbprint = thumbprint,
@@ -264,6 +337,9 @@ class StreamActivity : ComponentActivity() {
                 remotePlatform: String, hostControlMode: String
             ) {
                 BoBoAppRuntime.refreshAuthorizedPeers()
+                hasEverConnected = true
+                attemptOutcome?.compareAndSet(null, ReconnectAttemptOutcome(started = true))
+                attemptLatch?.countDown()
                 onActiveUi {
                     if (!frameReady.value) updateDimensions(width, height)
                     this@StreamActivity.remotePlatform.value = remotePlatform
@@ -272,14 +348,19 @@ class StreamActivity : ComponentActivity() {
                     monitorIndex.intValue = monitors.firstOrNull { it.index == options.monitorIndex }?.index
                         ?: monitors.firstOrNull { it.isPrimary }?.index ?: options.monitorIndex
                     confirmedMonitorIndex = monitorIndex.intValue
-                    confirmedQuality = quality
+                    confirmedQuality = activeQuality
+                    quality = activeQuality
                     connected.value = true
-                    if (remotePlatform == BoBoProtocol.PLATFORM_ANDROID || remotePlatform == BoBoProtocol.PLATFORM_IOS) {
-                        touchpad.value = false
-                        superDisplay.value = false
-                    } else {
-                        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    if (!isReconnect) {
+                        statusText.value = "连接已建立，正在等待首帧画面…"
+                        if (remotePlatform == BoBoProtocol.PLATFORM_ANDROID || remotePlatform == BoBoProtocol.PLATFORM_IOS) {
+                            touchpad.value = false
+                            superDisplay.value = false
+                        } else {
+                            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        }
                     }
+                    streamClient.sendRequestKeyframe()
                 }
             }
 
@@ -335,15 +416,232 @@ class StreamActivity : ComponentActivity() {
                     Toast.makeText(this@StreamActivity, message, Toast.LENGTH_SHORT).show()
                 }
             }
-            override fun onError(code: String, message: String) = onActiveUi {
-                Toast.makeText(this@StreamActivity, message, Toast.LENGTH_LONG).show()
-                if (!connected.value || code == "CAPTURE_FAILED") closeSession()
+            override fun onError(code: String, message: String) {
+                val retriable = BoBoStreamClient.isRetriableReconnectError(code, message)
+                if (attemptLatch != null && attemptLatch.count > 0L) {
+                    attemptOutcome?.compareAndSet(null, ReconnectAttemptOutcome(false, code, message, retriable))
+                    attemptLatch.countDown()
+                    return
+                }
+                onActiveUi {
+                    releaseRemoteInput()
+                    connected.value = false
+                    frameReady.value = false
+                    if (hasEverConnected && retriable && !closing) {
+                        beginAutoReconnect(message.ifBlank { "网络连接波动" })
+                    } else {
+                        Toast.makeText(this@StreamActivity, message, Toast.LENGTH_LONG).show()
+                        closeSession()
+                    }
+                }
             }
-            override fun onDisconnected(reason: String) = onActiveUi {
-                Toast.makeText(this@StreamActivity, "远控已结束：$reason", Toast.LENGTH_SHORT).show()
-                closeSession()
+            override fun onDisconnected(reason: String) = onDisconnected(reason, streamClient.lastDisconnectAllowsAutoReconnect)
+            override fun onDisconnected(reason: String, allowAutoReconnect: Boolean) {
+                if (attemptLatch != null && attemptLatch.count > 0L) {
+                    attemptOutcome?.compareAndSet(null, ReconnectAttemptOutcome(false, streamClient.lastDisconnectCode, reason, allowAutoReconnect))
+                    attemptLatch.countDown()
+                    return
+                }
+                onActiveUi {
+                    releaseRemoteInput()
+                    connected.value = false
+                    frameReady.value = false
+                    if (!allowAutoReconnect || !BoBoStreamClient.isRetriableReconnectError(streamClient.lastDisconnectCode, reason)) {
+                        cancelReconnectLoop()
+                        Toast.makeText(this@StreamActivity, "远控已结束：$reason", Toast.LENGTH_LONG).show()
+                        closeSession()
+                    } else if (!closing && !reconnecting.value) {
+                        beginAutoReconnect(reason.ifBlank { "网络切换或波动导致连接中断" })
+                    }
+                }
             }
         })
+    }
+
+    private fun beginAutoReconnect(reason: String, forceRestart: Boolean = false) {
+        if (closing || isFinishing || isDestroyed) return
+        if (reconnecting.value && !forceRestart) return
+        cancelReconnectLoop()
+        val myGen = reconnectGen
+        onActiveUi {
+            reconnecting.value = true
+            reconnectExhausted.value = false
+            connected.value = false
+            frameReady.value = false
+            statusText.value = "网络波动，正在准备自动重连（已保留画质与输入设置）…"
+        }
+        val worker = Thread({
+            val backoffsMs = longArrayOf(1000L, 2000L, 3000L, 5000L, 5000L, 8000L, 10000L, 12000L)
+            val totalBudgetMs = 45_000L
+            val startNs = System.nanoTime()
+            var lastErr = reason.ifBlank { "网络波动导致连接中断" }
+
+            for (round in backoffsMs.indices) {
+                if (closing || reconnectGen != myGen || Thread.currentThread().isInterrupted) return@Thread
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+                if (elapsedMs >= totalBudgetMs) break
+
+                if (round > 0) {
+                    val delayMs = minOf(backoffsMs[round], (totalBudgetMs - elapsedMs).coerceAtLeast(0L))
+                    if (delayMs > 0L) {
+                        val waitSec = maxOf(1L, (delayMs + 500L) / 1000L)
+                        onActiveUi {
+                            statusText.value = "$lastErr\n将在 ${waitSec} 秒后进行第 ${round + 1}/${backoffsMs.size} 次重连（已保留画质与输入设置）…"
+                        }
+                        try {
+                            Thread.sleep(delayMs)
+                        } catch (_: InterruptedException) {
+                            return@Thread
+                        }
+                        if (closing || reconnectGen != myGen) return@Thread
+                    }
+                }
+
+                onActiveUi {
+                    frameReady.value = false
+                    connected.value = false
+                    statusText.value = "正在自动重连 $targetName（第 ${round + 1}/${backoffsMs.size} 轮 · 已锁定设备身份）…"
+                }
+                videoDecoder.resetForReconnect()
+                streamClient.disconnect()
+
+                val outcomeRef = AtomicReference<ReconnectAttemptOutcome?>(null)
+                val latch = CountDownLatch(1)
+                startStreamSession(
+                    targetHost, targetPort, targetAutoPrivacy, targetNodeId, targetThumbprint,
+                    isReconnect = true, attemptOutcome = outcomeRef, attemptLatch = latch
+                )
+                val remMs = (totalBudgetMs - (System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1500L)
+                val signaled = try {
+                    latch.await(minOf(10_000L, remMs), TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                if (closing || reconnectGen != myGen) return@Thread
+
+                val outcome = outcomeRef.get()
+                if (signaled && outcome != null && outcome.started) {
+                    onActiveUi {
+                        statusText.value = "控制已连通，等待真实桌面首帧上屏…"
+                    }
+                    val frameWaitStart = System.nanoTime()
+                    val frameBudgetMs = minOf(5500L, (totalBudgetMs - (System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1500L))
+                    var idrNudged = false
+                    var frameShown = false
+                    while (!closing && reconnectGen == myGen) {
+                        if (frameReady.value) {
+                            frameShown = true
+                            break
+                        }
+                        if (!streamClient.lastDisconnectAllowsAutoReconnect) {
+                            onActiveUi {
+                                cancelReconnectLoop()
+                                Toast.makeText(this@StreamActivity, "对方已主动结束远控会话，已停止自动重连。", Toast.LENGTH_LONG).show()
+                                closeSession()
+                            }
+                            return@Thread
+                        }
+                        val waitedMs = (System.nanoTime() - frameWaitStart) / 1_000_000L
+                        if (waitedMs >= frameBudgetMs || (!streamClient.isConnected && waitedMs >= 300L)) break
+                        if (!idrNudged && waitedMs >= 1800L && streamClient.isConnected) {
+                            idrNudged = true
+                            streamClient.sendRequestKeyframe()
+                        }
+                        try {
+                            Thread.sleep(120L)
+                        } catch (_: InterruptedException) {
+                            return@Thread
+                        }
+                    }
+                    if (frameShown) {
+                        onActiveUi {
+                            reconnecting.value = false
+                            reconnectExhausted.value = false
+                            statusText.value = ""
+                            Toast.makeText(this@StreamActivity, "网络已恢复，远控画面已重连", Toast.LENGTH_SHORT).show()
+                        }
+                        return@Thread
+                    }
+                    lastErr = "控制已连通但首帧上屏超时"
+                    streamClient.disconnect()
+                    continue
+                }
+
+                if (outcome != null) {
+                    if (outcome.errorMessage.isNotBlank()) lastErr = outcome.errorMessage
+                    if (!outcome.allowAutoReconnect || !BoBoStreamClient.isRetriableReconnectError(outcome.errorCode, outcome.errorMessage)) {
+                        onActiveUi {
+                            cancelReconnectLoop()
+                            Toast.makeText(this@StreamActivity, lastErr, Toast.LENGTH_LONG).show()
+                            closeSession()
+                        }
+                        return@Thread
+                    }
+                } else {
+                    lastErr = "连接超时，等待网络恢复"
+                    streamClient.disconnect()
+                }
+            }
+
+            if (!closing && reconnectGen == myGen) {
+                streamClient.disconnect()
+                onActiveUi {
+                    reconnecting.value = false
+                    reconnectExhausted.value = true
+                    statusText.value = "已保留画质与输入设置并尝试多轮自动重连，仍未恢复画面：\n$lastErr"
+                }
+            }
+        }, "BoBo6-Android-Reconnect").apply { isDaemon = true }
+        reconnectThread = worker
+        worker.start()
+    }
+
+    private fun sendPickedFile(uri: Uri) {
+        if (fileSending.value || closing) return
+        fileSending.value = true
+        Toast.makeText(this, "正在准备发送文件到 $targetName…", Toast.LENGTH_SHORT).show()
+        Thread({
+            var tempFile: File? = null
+            try {
+                var displayName = "shared_file.bin"
+                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val rawName = c.getString(0)
+                        if (!rawName.isNullOrBlank()) displayName = BoBoProtocol.sanitizeFileName(rawName)
+                    }
+                }
+                val stagingDir = File(cacheDir, "bobo-send-tmp").apply { mkdirs() }
+                tempFile = File(stagingDir, displayName)
+                var copied = 0L
+                contentResolver.openInputStream(uri)?.use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            copied += n
+                            if (copied > BoBoProtocol.MAX_FILE_TRANSFER_BYTES) {
+                                error("文件体积超过 2 GiB 上限")
+                            }
+                            output.write(buf, 0, n)
+                        }
+                    }
+                } ?: error("无法读取所选文件")
+
+                val (ok, info) = BoBoStreamClient.sendFile(targetHost, targetPort, tempFile, BoBoAppRuntime.identity)
+                onActiveUi {
+                    val msg = if (ok) "文件「$displayName」已通过 SHA-256 校验送达对方" else "文件发送失败：$info"
+                    Toast.makeText(this@StreamActivity, msg, Toast.LENGTH_LONG).show()
+                }
+            } catch (ex: Exception) {
+                onActiveUi {
+                    Toast.makeText(this@StreamActivity, "文件发送失败：${ex.message}", Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                try { tempFile?.delete() } catch (_: Exception) {}
+                onActiveUi { fileSending.value = false }
+            }
+        }, "BoBo6-Android-SendFile").apply { isDaemon = true; start() }
     }
 
     private fun onActiveUi(action: () -> Unit) {
@@ -562,7 +860,15 @@ class StreamActivity : ComponentActivity() {
         reconfigureHandler.removeCallbacks(reconfigureTimeoutRunnable)
         pendingReconfigure = false
         closing = true
-        if (::streamClient.isInitialized) streamClient.disconnect()
+        reconnectGen++
+        reconnectThread?.interrupt()
+        reconnectThread = null
+        if (::streamClient.isInitialized) {
+            if (streamClient.isSessionOnly && targetNodeId.isNotBlank()) {
+                BoBoAppRuntime.identity.revokeSessionPeer(targetNodeId)
+            }
+            streamClient.disconnect()
+        }
         finish()
     }
 
@@ -570,7 +876,15 @@ class StreamActivity : ComponentActivity() {
         releaseRemoteInput()
         reconfigureHandler.removeCallbacks(reconfigureTimeoutRunnable)
         pendingReconfigure = false
-        if (!closing && ::streamClient.isInitialized) streamClient.disconnect()
+        reconnectGen++
+        reconnectThread?.interrupt()
+        reconnectThread = null
+        if (!closing && ::streamClient.isInitialized) {
+            if (streamClient.isSessionOnly && targetNodeId.isNotBlank()) {
+                BoBoAppRuntime.identity.revokeSessionPeer(targetNodeId)
+            }
+            streamClient.disconnect()
+        }
         closing = true
         videoDecoder.release()
         audioPlayer.release()
@@ -592,7 +906,10 @@ class StreamActivity : ComponentActivity() {
 private fun StreamScreen(
     hostName: String,
     connected: Boolean,
+    reconnecting: Boolean,
+    canRetry: Boolean,
     statusText: String,
+    fileSending: Boolean,
     rttMs: Double,
     remotePlatform: String,
     viewOnly: Boolean,
@@ -618,9 +935,11 @@ private fun StreamScreen(
     onSendKeyCombo: (IntArray) -> Unit,
     onSendText: (String) -> Unit,
     onSyncClipboard: () -> Unit,
+    onPickFileToSend: () -> Unit,
     onSendMobileNav: (Int) -> Unit,
     onLockHost: () -> Unit,
     onToggleOrientation: () -> Unit,
+    onRetryReconnect: () -> Unit,
     onDisconnect: () -> Unit
 ) {
     var showSheet by remember { mutableStateOf(false) }
@@ -683,12 +1002,26 @@ private fun StreamScreen(
                         modifier = Modifier.padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        Text("正在连接 $hostName", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text(
+                            if (reconnecting) "正在自动重连 $hostName"
+                            else if (canRetry) "连接未能自动恢复"
+                            else "正在连接 $hostName",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 16.sp
+                        )
                         Spacer(Modifier.height(8.dp))
                         Text(statusText, color = Color(0xFFCBD5E1), fontSize = 13.sp)
                         Spacer(Modifier.height(14.dp))
-                        OutlinedButton(onClick = onDisconnect) {
-                            Text("取消连接", color = Color.White)
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            if (canRetry) {
+                                Button(onClick = onRetryReconnect) {
+                                    Text("立即重试")
+                                }
+                            }
+                            OutlinedButton(onClick = onDisconnect) {
+                                Text(if (canRetry) "退出远控" else "取消连接", color = Color.White)
+                            }
                         }
                     }
                 }
@@ -837,10 +1170,21 @@ private fun StreamScreen(
                     OutlinedButton(onClick = { onSyncClipboard(); showSheet = false }, enabled = connected && !viewOnly, modifier = Modifier.weight(1f)) {
                         Text("同步剪贴板")
                     }
+                    OutlinedButton(onClick = { showSheet = false; onPickFileToSend() }, enabled = connected && !fileSending, modifier = Modifier.weight(1f)) {
+                        Text(if (fileSending) "发送中…" else "发送文件")
+                    }
+                }
+
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = onToggleOrientation, modifier = Modifier.weight(1f)) {
                         Icon(painterResource(R.drawable.ic_bobo_rotate), contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("旋屏")
+                    }
+                    OutlinedButton(onClick = { onLockHost(); showSheet = false }, enabled = connected && !viewOnly, modifier = Modifier.weight(1f)) {
+                        Icon(painterResource(R.drawable.ic_bobo_lock), contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("锁屏")
                     }
                 }
 
@@ -870,11 +1214,6 @@ private fun StreamScreen(
                             )
                         }
                     )
-                    OutlinedButton(onClick = { onLockHost(); showSheet = false }, enabled = connected && !viewOnly) {
-                        Icon(painterResource(R.drawable.ic_bobo_lock), contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(3.dp))
-                        Text("锁屏")
-                    }
                 }
 
                 if (monitors.size > 1) {

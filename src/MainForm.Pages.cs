@@ -2054,8 +2054,8 @@ namespace DualRemote
                     if (lines.Length > 24 && int.TryParse(lines[24], out savedCustomBps)
                         && savedCustomBps >= 1000 && savedCustomBps <= BoBoUdpFec.MaxEncoderBitrateKbps)
                         customBitrateKbps = savedCustomBps;
-                    allowRemoteFileRead = ReadFlag(lines, 25, true);
-                    allowRemoteFileWrite = ReadFlag(lines, 26, true);
+                    allowRemoteFileRead = ReadFlag(lines, 25, false);
+                    allowRemoteFileWrite = ReadFlag(lines, 26, false);
                     allowFullDriveBrowse = ReadFlag(lines, 27, false);
                     int uiModeVal;
                     if (lines.Length > 28 && int.TryParse(lines[28], out uiModeVal) && uiModeVal == (int)Theme.UiDesignMode.ClassicCard)

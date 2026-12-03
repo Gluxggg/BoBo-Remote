@@ -100,6 +100,23 @@ namespace DualRemote
         private string activePeerName = "";
         private BoBoLocalPairSession activePairSession;
 
+        private sealed class EphemeralPeerGrant
+        {
+            internal readonly object Sync = new object();
+            internal string NodeId = "";
+            internal string CertThumbprint = "";
+            internal string DeviceName = "";
+            internal bool AllowFileAccess;
+            internal bool FilePromptDenied;
+            internal bool StreamAttached;
+            internal DateTime ExpiresUtc;
+        }
+
+        private readonly ConcurrentDictionary<string, EphemeralPeerGrant> ephemeralGrants =
+            new ConcurrentDictionary<string, EphemeralPeerGrant>(StringComparer.OrdinalIgnoreCase);
+
+        internal Func<string, string, Task<bool>> ConfirmTemporaryFileAccess;
+
         private readonly ConcurrentDictionary<string, BoBoDiscoveredPeer> lanPeers =
             new ConcurrentDictionary<string, BoBoDiscoveredPeer>(StringComparer.OrdinalIgnoreCase);
 
@@ -537,6 +554,13 @@ namespace DualRemote
             {
                 copy = new List<ActiveClientConnection>(activeConnections);
             }
+            if (string.Equals(code, "HOST_DISABLED", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(code, "AUTH_REVOKED", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(code, "HOST_USER_DISCONNECT", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(code, "HOST_SHUTDOWN", StringComparison.OrdinalIgnoreCase))
+            {
+                RevokeAllEphemeralGrants();
+            }
             for (int i = 0; i < copy.Count; i++)
             {
                 copy[i].SendSessionEndedAndClose(code, reason, false);
@@ -544,6 +568,11 @@ namespace DualRemote
         }
 
         internal BoBoLocalPairSession BeginPairing(int lifetimeSeconds)
+        {
+            return BeginPairing(lifetimeSeconds, true, true);
+        }
+
+        internal BoBoLocalPairSession BeginPairing(int lifetimeSeconds, bool persistTrust, bool allowFileAccess)
         {
             identity.EnsureLoaded();
             int ttl = lifetimeSeconds >= 30 && lifetimeSeconds <= 600 ? lifetimeSeconds : 120;
@@ -554,10 +583,109 @@ namespace DualRemote
                 {
                     Pin = BoBoIdentityStore.GenerateFourDigitPin(),
                     CreatedUtc = now,
-                    ExpiresUtc = now.AddSeconds(ttl)
+                    ExpiresUtc = now.AddSeconds(ttl),
+                    PersistTrust = persistTrust,
+                    AllowFileAccess = allowFileAccess
                 };
                 return activePairSession;
             }
+        }
+
+        internal void RevokeAllEphemeralGrants()
+        {
+            ephemeralGrants.Clear();
+        }
+
+        internal bool HasActiveEphemeralGrant(string nodeId, string certThumbprint)
+        {
+            EphemeralPeerGrant g;
+            return TryGetValidEphemeralGrant(nodeId, certThumbprint, out g);
+        }
+
+        private bool TryGetValidEphemeralGrant(string nodeId, string certThumbprint, out EphemeralPeerGrant grant)
+        {
+            grant = null;
+            if (string.IsNullOrWhiteSpace(nodeId) || string.IsNullOrWhiteSpace(certThumbprint)) return false;
+            EphemeralPeerGrant candidate;
+            if (!ephemeralGrants.TryGetValue(nodeId, out candidate) || candidate == null) return false;
+            lock (candidate.Sync)
+            {
+                if (!BoBoIdentityStore.FixedTimeEqualsHex(candidate.CertThumbprint, certThumbprint))
+                    return false;
+                if (!candidate.StreamAttached && DateTime.UtcNow >= candidate.ExpiresUtc)
+                {
+                    EphemeralPeerGrant removed;
+                    ephemeralGrants.TryRemove(nodeId, out removed);
+                    return false;
+                }
+                grant = candidate;
+                return true;
+            }
+        }
+
+        private async Task<Tuple<bool, string>> CheckFileAccessAsync(
+            bool isAuthorized,
+            bool isPersistentPeer,
+            EphemeralPeerGrant ephemGrant,
+            bool isWrite,
+            string peerDisplayName,
+            string actionDesc,
+            CancellationToken ct)
+        {
+            if (!isAuthorized)
+                return Tuple.Create(false, "未完成身份认证，拒绝访问文件。");
+            if (!allowIncomingControl)
+                return Tuple.Create(false, "对方当前已关闭「允许本机被控」，已拒绝文件操作。");
+
+            if (isPersistentPeer)
+            {
+                if (isWrite && !allowRemoteFileWrite)
+                    return Tuple.Create(false, "对方当前未开启「允许接收远程文件」，请在被控端「设置 → 网络与服务」或右侧栏开启后重试。");
+                if (!isWrite && !allowRemoteFileRead)
+                    return Tuple.Create(false, "对方当前未开启「允许远程读取共享文件」，请在被控端「设置 → 网络与服务」或右侧栏开启后重试。");
+                return Tuple.Create(true, "");
+            }
+
+            if (ephemGrant == null)
+                return Tuple.Create(false, "当前临时协助会话授权已失效，无法操作文件。");
+
+            bool allowed;
+            bool alreadyDenied;
+            lock (ephemGrant.Sync)
+            {
+                allowed = ephemGrant.AllowFileAccess;
+                alreadyDenied = ephemGrant.FilePromptDenied;
+            }
+            if (allowed) return Tuple.Create(true, "");
+
+            if (!alreadyDenied)
+            {
+                Func<string, string, Task<bool>> confirmCb = ConfirmTemporaryFileAccess;
+                if (confirmCb != null)
+                {
+                    bool approved = false;
+                    try
+                    {
+                        Task<bool> askTask = confirmCb(peerDisplayName, actionDesc);
+                        if (askTask != null)
+                        {
+                            Task done = await Task.WhenAny(askTask, Task.Delay(30000, ct)).ConfigureAwait(false);
+                            if (done == askTask) approved = await askTask.ConfigureAwait(false);
+                        }
+                    }
+                    catch { approved = false; }
+
+                    lock (ephemGrant.Sync)
+                    {
+                        if (approved) ephemGrant.AllowFileAccess = true;
+                        else ephemGrant.FilePromptDenied = true;
+                    }
+                    if (approved) return Tuple.Create(true, "");
+                    return Tuple.Create(false, "被控端拒绝了临时协助会话的文件权限请求。");
+                }
+            }
+
+            return Tuple.Create(false, "当前为「仅允许本次」临时协助会话，默认已关闭文件传输权限；如需传文件，请在被控端勾选「允许本次传文件」或确认授权。");
         }
 
         internal BoBoLocalPairSession GetActivePairing()
@@ -1041,6 +1169,9 @@ namespace DualRemote
             long prevTelTcpBytes = 0;
             int cachedTcpSendKbps = -1;
             long wanPixelBudget = long.MaxValue;
+            bool persistentPaired = false;
+            EphemeralPeerGrant ephemGrant = null;
+            bool clientSentDisconnect = false;
 
             try
             {
@@ -1076,7 +1207,11 @@ namespace DualRemote
                     clientThumb = BoBoProtocol.GetStr(hello, "certThumbprint", "");
                     string clientCertDer = BoBoProtocol.GetStr(hello, "clientCertDer", "");
 
-                    bool peerPaired = identity.IsPeerAuthorized(clientNodeId, clientThumb);
+                    persistentPaired = identity.IsPersistentlyAuthorized(clientNodeId, clientThumb);
+                    ephemGrant = null;
+                    if (!persistentPaired) TryGetValidEphemeralGrant(clientNodeId, clientThumb, out ephemGrant);
+                    bool peerPaired = persistentPaired || ephemGrant != null;
+                    clientSentDisconnect = false;
                     // Require cryptographic proof-of-possession (AUTH_PROOF or signed PAIR_REQUEST) before any privileged command!
                     bool authorized = false;
                     List<BoBoMonitorDescriptor> monitors = nativeHost.EnumerateMonitors();
@@ -1095,7 +1230,11 @@ namespace DualRemote
                     ack["certThumbprint"] = identity.CertThumbprint;
                     ack["version"] = AppUpdater.CurrentVersion;
                     ack["allowIncoming"] = allowIncomingControl && !backgroundIncomingBlocked;
+                    ack["allowIncomingReason"] = !allowIncomingControl
+                        ? "HOST_DISABLED"
+                        : (backgroundIncomingBlocked ? "HOST_CLIENT_CLOSED" : "");
                     ack["authorized"] = peerPaired;
+                    ack["sessionOnly"] = (!persistentPaired && ephemGrant != null);
                     ack["authChallenge"] = true;
                     ack["nonce"] = sessionNonce;
                     ack["monitors"] = BoBoProtocol.SerializeMonitors(monitors);
@@ -1197,7 +1336,11 @@ namespace DualRemote
                         {
                             if (authorized && activeFileStream != null)
                             {
-                                if (!allowIncomingControl || !allowRemoteFileWrite ||
+                                bool writeStillAllowed = allowIncomingControl &&
+                                    (persistentPaired
+                                        ? allowRemoteFileWrite
+                                        : (ephemGrant != null && ephemGrant.AllowFileAccess));
+                                if (!writeStillAllowed ||
                                     (activeWriteOpCts != null && activeWriteOpCts.IsCancellationRequested))
                                 {
                                     try { activeFileStream.Flush(); activeFileStream.Dispose(); } catch { }
@@ -1264,7 +1407,10 @@ namespace DualRemote
                             }
                             string sigB64 = BoBoProtocol.GetStr(msg, "signature", "");
                             string proofCertDer = BoBoProtocol.GetStr(msg, "clientCertDer", clientCertDer);
-                            bool verified = peerPaired && identity.IsPeerAuthorized(clientNodeId, clientThumb)
+                            bool stillAuthorizedPeer = persistentPaired
+                                ? identity.IsPersistentlyAuthorized(clientNodeId, clientThumb)
+                                : TryGetValidEphemeralGrant(clientNodeId, clientThumb, out ephemGrant);
+                            bool verified = peerPaired && stillAuthorizedPeer
                                 && BoBoIdentityStore.VerifyAuthChallenge(
                                 proofCertDer, clientThumb, sessionNonce, identity.CertThumbprint, sigB64);
                             authResp["ok"] = verified;
@@ -1301,6 +1447,8 @@ namespace DualRemote
                                 pairCertDer, clientThumb, sessionNonce, identity.CertThumbprint, authSig);
                             bool matched = false;
                             bool pinInvalidated = false;
+                            bool pairPersistTrust = true;
+                            bool pairAllowFiles = true;
                             lock (pairGate)
                             {
                                 if (activePairSession != null && !activePairSession.IsExpired)
@@ -1310,6 +1458,8 @@ namespace DualRemote
                                     if (sigOk && BoBoIdentityStore.FixedTimeEqualsHex(proof, expected))
                                     {
                                         matched = true;
+                                        pairPersistTrust = activePairSession.PersistTrust;
+                                        pairAllowFiles = activePairSession.AllowFileAccess;
                                         activePairSession = null; // One-time PIN consumed immediately
                                     }
                                     else
@@ -1341,14 +1491,44 @@ namespace DualRemote
                                 DeviceCode = clientDeviceCode,
                                 DeviceName = clientName,
                                 CertThumbprint = clientThumb,
-                                LastHost = remoteIp
+                                LastHost = remoteIp,
+                                IsSessionOnly = !pairPersistTrust
                             };
-                            if (!identity.AuthorizeOrUpdatePeer(newPeer))
+                            if (pairPersistTrust)
                             {
-                                pairResp["ok"] = false;
-                                pairResp["error"] = "客户端证书与已配对记录不一致。请在被控端核对并移除对应旧授权。";
-                                await conn.SendJsonSafeAsync(pairResp, ct).ConfigureAwait(false);
-                                break;
+                                if (!identity.AuthorizeOrUpdatePeer(newPeer))
+                                {
+                                    pairResp["ok"] = false;
+                                    pairResp["error"] = "客户端证书与已配对记录不一致。请在被控端核对并移除对应旧授权。";
+                                    await conn.SendJsonSafeAsync(pairResp, ct).ConfigureAwait(false);
+                                    break;
+                                }
+                                persistentPaired = true;
+                                ephemGrant = null;
+                            }
+                            else
+                            {
+                                BoBoAuthorizedPeer existingPersistent = identity.FindPeerByNodeId(clientNodeId);
+                                if (existingPersistent != null &&
+                                    !BoBoIdentityStore.FixedTimeEqualsHex(existingPersistent.CertThumbprint, clientThumb))
+                                {
+                                    pairResp["ok"] = false;
+                                    pairResp["error"] = "客户端证书与已配对记录不一致。请在被控端核对并移除对应旧授权。";
+                                    await conn.SendJsonSafeAsync(pairResp, ct).ConfigureAwait(false);
+                                    break;
+                                }
+                                var grant = new EphemeralPeerGrant
+                                {
+                                    NodeId = clientNodeId,
+                                    CertThumbprint = clientThumb,
+                                    DeviceName = clientName,
+                                    AllowFileAccess = pairAllowFiles,
+                                    StreamAttached = false,
+                                    ExpiresUtc = DateTime.UtcNow.AddSeconds(180)
+                                };
+                                ephemeralGrants[clientNodeId] = grant;
+                                persistentPaired = false;
+                                ephemGrant = grant;
                             }
                             peerPaired = true;
                             authorized = true;
@@ -1356,6 +1536,10 @@ namespace DualRemote
                             pairResp["ok"] = true;
                             pairResp["hostName"] = identity.DeviceName;
                             pairResp["hostDeviceCode"] = identity.DeviceCode;
+                            pairResp["sessionOnly"] = !pairPersistTrust;
+                            pairResp["fileAccessAllowed"] = pairPersistTrust
+                                ? (allowRemoteFileRead || allowRemoteFileWrite)
+                                : pairAllowFiles;
                             await conn.SendJsonSafeAsync(pairResp, ct).ConfigureAwait(false);
 
                             Action<BoBoAuthorizedPeer> pairedEv = PeerPaired;
@@ -1381,8 +1565,8 @@ namespace DualRemote
                                 continue;
                             }
 
-                            // Update last known host IP for this authorized peer
-                            if (!string.IsNullOrEmpty(clientNodeId) && !string.IsNullOrEmpty(clientThumb))
+                            // Update last known host IP only for persistently authorized peers (never persist ephemeral grants)
+                            if (persistentPaired && !string.IsNullOrEmpty(clientNodeId) && !string.IsNullOrEmpty(clientThumb))
                             {
                                 identity.AuthorizeOrUpdatePeer(new BoBoAuthorizedPeer
                                 {
@@ -1392,6 +1576,13 @@ namespace DualRemote
                                     CertThumbprint = clientThumb,
                                     LastHost = remoteIp
                                 });
+                            }
+                            else if (!persistentPaired && ephemGrant != null)
+                            {
+                                lock (ephemGrant.Sync)
+                                {
+                                    ephemGrant.StreamAttached = true;
+                                }
                             }
 
                             int reqMon = BoBoProtocol.GetInt(msg, "monitorIndex", 0);
@@ -1876,6 +2067,7 @@ namespace DualRemote
                                 started["udpKey"] = Convert.ToBase64String(udpKeyBytes);
                                 started["udpCipher"] = udpCipherMode == BoBoUdpCipherMode.Aes128Gcm ? "aes-128-gcm" : "aes-128-ctr-hmac";
                                 started["udpNack"] = udpNack;
+                                started["udpQualityRouting"] = true;
                                 Array.Clear(udpKeyBytes, 0, udpKeyBytes.Length);
                                 if (boundUdpPort > 0)
                                 {
@@ -2444,9 +2636,13 @@ namespace DualRemote
                             activeFileTmpPath = "";
                             activeFileRecord = null;
 
-                            if (!authorized || !allowIncomingControl || !allowRemoteFileWrite)
+                            string offeredFileName = BoBoProtocol.SanitizeReceivedFileName(BoBoProtocol.GetStr(msg, "fileName", "received.bin"));
+                            Tuple<bool, string> fileWriteGate = await CheckFileAccessAsync(
+                                authorized, persistentPaired, ephemGrant, true, clientName,
+                                "向本机发送文件「" + offeredFileName + "」", ct).ConfigureAwait(false);
+                            if (!fileWriteGate.Item1)
                             {
-                                await SendErrorAsync(conn, "FILE_REJECTED", "对方当前已关闭「允许本机被控」或「允许接收远程文件」，已拒绝接收。", ct).ConfigureAwait(false);
+                                await SendErrorAsync(conn, "FILE_REJECTED", fileWriteGate.Item2, ct).ConfigureAwait(false);
                                 continue;
                             }
 
@@ -2587,9 +2783,14 @@ namespace DualRemote
                             fAck["type"] = "FILE_ACK";
                             fAck["transferId"] = tid;
                             CancellationToken writeToken = activeWriteOpCts != null ? activeWriteOpCts.Token : ct;
+                            Func<bool> isWritePermitted = delegate
+                            {
+                                return authorized && allowIncomingControl &&
+                                    (persistentPaired ? allowRemoteFileWrite : (ephemGrant != null && ephemGrant.AllowFileAccess));
+                            };
                             try
                             {
-                                if (!authorized || !allowIncomingControl || !allowRemoteFileWrite ||
+                                if (!isWritePermitted() ||
                                     writeToken.IsCancellationRequested)
                                 {
                                     if (activeFileStream != null)
@@ -2617,7 +2818,7 @@ namespace DualRemote
                                             {
                                                 Action cb = conn.OnFrameSent;
                                                 if (cb != null) cb();
-                                                if (!authorized || !allowIncomingControl || !allowRemoteFileWrite)
+                                                if (!isWritePermitted())
                                                     throw new OperationCanceledException();
                                             }).ConfigureAwait(false);
                                         }
@@ -2626,7 +2827,7 @@ namespace DualRemote
                                             revokedDuringVerify = true;
                                         }
                                     }
-                                    if (revokedDuringVerify || !authorized || !allowIncomingControl || !allowRemoteFileWrite ||
+                                    if (revokedDuringVerify || !isWritePermitted() ||
                                         writeToken.IsCancellationRequested)
                                     {
                                         fAck["ok"] = false;
@@ -2701,7 +2902,23 @@ namespace DualRemote
                         if (msgType == "FILE_LIST_REQ")
                         {
                             string reqPath = BoBoProtocol.GetStr(msg, "path", "").Trim();
-                            Dictionary<string, object> listResp = BuildFileListResponse(reqPath);
+                            Tuple<bool, string> listGate = await CheckFileAccessAsync(
+                                authorized, persistentPaired, ephemGrant, false, clientName,
+                                "浏览本机共享文件目录", ct).ConfigureAwait(false);
+                            Dictionary<string, object> listResp;
+                            if (!listGate.Item1)
+                            {
+                                listResp = new Dictionary<string, object>
+                                {
+                                    { "type", "FILE_LIST_RESP" },
+                                    { "ok", false },
+                                    { "error", listGate.Item2 }
+                                };
+                            }
+                            else
+                            {
+                                listResp = BuildFileListResponse(reqPath, !persistentPaired);
+                            }
                             await conn.SendJsonSafeAsync(listResp, ct).ConfigureAwait(false);
                             continue;
                         }
@@ -2713,12 +2930,28 @@ namespace DualRemote
                             long reqResumeOffset = Math.Max(0L, BoBoProtocol.GetLong(msg, "resumeOffset", 0L));
                             string reqKnownSha = BoBoProtocol.GetStr(msg, "knownSha256", "").Trim();
                             bool supportsPreparing = BoBoProtocol.GetBool(msg, "supportsPreparing", false);
-                            await HandleFilePullRequestAsync(conn, tid, reqPath, reqResumeOffset, reqKnownSha, supportsPreparing, ct).ConfigureAwait(false);
+                            Tuple<bool, string> pullGate = await CheckFileAccessAsync(
+                                authorized, persistentPaired, ephemGrant, false, clientName,
+                                "读取本机文件「" + Path.GetFileName(reqPath) + "」", ct).ConfigureAwait(false);
+                            if (!pullGate.Item1)
+                            {
+                                var rejOffer = new Dictionary<string, object>
+                                {
+                                    { "type", "FILE_PULL_OFFER" },
+                                    { "transferId", tid },
+                                    { "ok", false },
+                                    { "error", pullGate.Item2 }
+                                };
+                                await conn.SendJsonSafeAsync(rejOffer, ct).ConfigureAwait(false);
+                                continue;
+                            }
+                            await HandleFilePullRequestAsync(conn, tid, reqPath, reqResumeOffset, reqKnownSha, supportsPreparing, ct, !persistentPaired).ConfigureAwait(false);
                             continue;
                         }
 
                         if (msgType == "DISCONNECT")
                         {
+                            clientSentDisconnect = true;
                             if (msg.ContainsKey("lockOnDisconnect"))
                                 clientRequestedDisconnectLock = BoBoProtocol.GetBool(msg, "lockOnDisconnect", clientRequestedDisconnectLock);
                             if (msg.ContainsKey("restoreHostAudio"))
@@ -2792,6 +3025,23 @@ namespace DualRemote
                             notifyStopped = true;
                         }
                         activeStreamConn = null;
+                    }
+                }
+                if (!persistentPaired && ephemGrant != null && streamNotifiedStarted)
+                {
+                    if (clientSentDisconnect || !allowIncomingControl)
+                    {
+                        EphemeralPeerGrant rmEphem;
+                        ephemeralGrants.TryRemove(ephemGrant.NodeId, out rmEphem);
+                    }
+                    else
+                    {
+                        // Allow brief reconnect grace during unexpected hotspot switch within the same temporary session
+                        lock (ephemGrant.Sync)
+                        {
+                            ephemGrant.StreamAttached = false;
+                            ephemGrant.ExpiresUtc = DateTime.UtcNow.AddSeconds(60);
+                        }
                     }
                 }
                 nativeHost.Dispose();
@@ -3012,11 +3262,11 @@ namespace DualRemote
             return false;
         }
 
-        private Dictionary<string, object> BuildFileListResponse(string rawPath)
+        private Dictionary<string, object> BuildFileListResponse(string rawPath, bool ephemeralFileApproved = false)
         {
             var resp = new Dictionary<string, object>();
             resp["type"] = "FILE_LIST_RESP";
-            if (!allowIncomingControl || !allowRemoteFileRead)
+            if (!allowIncomingControl || (!allowRemoteFileRead && !ephemeralFileApproved))
             {
                 resp["ok"] = false;
                 resp["error"] = !allowIncomingControl
@@ -3190,12 +3440,13 @@ namespace DualRemote
             long reqResumeOffset,
             string reqKnownSha,
             bool supportsPreparing,
-            CancellationToken ct)
+            CancellationToken ct,
+            bool ephemeralFileApproved = false)
         {
             var offer = new Dictionary<string, object>();
             offer["type"] = "FILE_PULL_OFFER";
             offer["transferId"] = tid;
-            if (!allowIncomingControl || !allowRemoteFileRead)
+            if (!allowIncomingControl || (!allowRemoteFileRead && !ephemeralFileApproved))
             {
                 offer["ok"] = false;
                 offer["error"] = !allowIncomingControl
@@ -3270,7 +3521,7 @@ namespace DualRemote
                         }
                         activeCanonical = openedCanonical;
                         activeFileReadOps[readOpCts] = openedCanonical;
-                        if (!allowIncomingControl || !allowRemoteFileRead || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                        if (!allowIncomingControl || (!allowRemoteFileRead && !ephemeralFileApproved) || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
                         {
                             throw new OperationCanceledException();
                         }
@@ -3293,7 +3544,7 @@ namespace DualRemote
                             int hn;
                             while ((hn = await fs.ReadAsync(hashBuf, 0, hashBuf.Length, readCt).ConfigureAwait(false)) > 0)
                             {
-                                if (!allowIncomingControl || !allowRemoteFileRead || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                                if (!allowIncomingControl || (!allowRemoteFileRead && !ephemeralFileApproved) || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
                                 {
                                     throw new OperationCanceledException();
                                 }
@@ -3313,7 +3564,7 @@ namespace DualRemote
                                     await conn.SendJsonSafeAsync(prepMsg, readCt).ConfigureAwait(false);
                                 }
                             }
-                            if (!allowIncomingControl || !allowRemoteFileRead || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                            if (!allowIncomingControl || (!allowRemoteFileRead && !ephemeralFileApproved) || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
                             {
                                 throw new OperationCanceledException();
                             }
@@ -3328,7 +3579,7 @@ namespace DualRemote
                             ? reqResumeOffset
                             : 0L;
 
-                        if (!allowIncomingControl || !allowRemoteFileRead || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                        if (!allowIncomingControl || (!allowRemoteFileRead && !ephemeralFileApproved) || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
                         {
                             throw new OperationCanceledException();
                         }
@@ -3349,7 +3600,7 @@ namespace DualRemote
                             int n;
                             while ((n = await fs.ReadAsync(buf, 0, buf.Length, readCt).ConfigureAwait(false)) > 0)
                             {
-                                if (!allowIncomingControl || !allowRemoteFileRead || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                                if (!allowIncomingControl || (!allowRemoteFileRead && !ephemeralFileApproved) || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
                                     throw new OperationCanceledException();
                                 byte[] chunkPayload = BoBoProtocol.BuildFileChunkPayload(tid, offset, buf, n);
                                 bool sent = await conn.SendFrameSafeAsync(BoBoPacketType.FileChunk, 0, chunkPayload, readCt).ConfigureAwait(false);
@@ -3358,7 +3609,7 @@ namespace DualRemote
                             }
                         }
 
-                        if (!allowIncomingControl || !allowRemoteFileRead || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                        if (!allowIncomingControl || (!allowRemoteFileRead && !ephemeralFileApproved) || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
                         {
                             throw new OperationCanceledException();
                         }
@@ -3377,7 +3628,7 @@ namespace DualRemote
                     {
                         if (!allowIncomingControl)
                             pullErr = "对方已关闭「允许本机被控」，文件传输已停止。";
-                        else if (!allowRemoteFileRead)
+                        else if (!allowRemoteFileRead && !ephemeralFileApproved)
                             pullErr = "对方已关闭「允许远程读取文件」，文件传输已停止。";
                         else if (!IsPathWithinAllowedScope(activeCanonical))
                             pullErr = "被控端已调整共享目录范围，文件读取已停止。";
@@ -4131,37 +4382,54 @@ namespace DualRemote
                 {
                     int incRank = 30;
                     bool forceSel = false;
+                    bool probeOnly = false;
+                    bool explicitSwitch = false;
                     if (plain != null && plain.Length >= 14 &&
                         plain[0] == 0x42 && plain[1] == 0x4F && plain[2] == 0x37 && plain[3] == 0x34)
                     {
                         incRank = plain[8];
                         forceSel = (plain[9] & 1) != 0;
+                        probeOnly = (plain[9] & 2) != 0;
+                        explicitSwitch = (plain[9] & 4) != 0;
+                    }
+
+                    if (probeOnly)
+                    {
+                        // Non-disruptive RTT/loss probe for quality-based path comparison; never hijacks active remoteEp.
+                        SendSealed(BoBoUdpPacketType.HelloAck, plain, 0, plain.Length, sender);
+                        return;
                     }
 
                     IPEndPoint curEp = remoteEp;
                     long prevRx = Interlocked.Read(ref lastActiveEpRxTicks);
                     double silentMs = prevRx == 0 ? 10000.0 : ((nowTicks - prevRx) * 1000.0 / Stopwatch.Frequency);
                     bool sameEp = curEp != null && sender.Equals(curEp);
-                    // Ignore stale lower-rank backup probes while higher-rank path is healthy so crypto sendSeq stays gap-free
-                    if (activated && incRank < activePathRank && silentMs <= 1800.0)
+                    // Ignore stale lower-rank backup probes while higher-rank path is healthy unless client explicitly switches path
+                    if (!explicitSwitch && activated && incRank < activePathRank && silentMs <= 1800.0)
                     {
                         return;
                     }
 
                     SendSealed(BoBoUdpPacketType.HelloAck, plain, 0, plain != null ? plain.Length : 0, sender);
 
-                    if (!activated || incRank > activePathRank || (incRank == activePathRank && (forceSel || sameEp)) || silentMs > 1800.0)
+                    if (!activated || explicitSwitch || incRank > activePathRank || (incRank == activePathRank && (forceSel || sameEp)) || silentMs > 1800.0)
                     {
                         int prevRank = activated ? activePathRank : 0;
+                        bool epChanged = curEp == null || !sameEp;
                         remoteEp = sender;
                         activePathRank = incRank;
                         Interlocked.Exchange(ref lastActiveEpRxTicks, nowTicks);
                         bool first = !activated;
                         activated = true;
-                        if (first && onRequestKeyframe != null)
+                        if ((first || (explicitSwitch && epChanged)) && onRequestKeyframe != null)
                         {
-                            Interlocked.Exchange(ref lastPliTicks, nowTicks);
-                            try { onRequestKeyframe(); } catch { }
+                            long prevPli = Interlocked.Read(ref lastPliTicks);
+                            double sincePliMs = prevPli == 0 ? 1000.0 : ((nowTicks - prevPli) * 1000.0 / Stopwatch.Frequency);
+                            if (first || sincePliMs >= 450.0)
+                            {
+                                Interlocked.Exchange(ref lastPliTicks, nowTicks);
+                                try { onRequestKeyframe(); } catch { }
+                            }
                         }
                         if (incRank >= 40 && (prevRank < 40 || (incRank >= 60 && prevRank < 60)) && onPathPromoted != null)
                         {

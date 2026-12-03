@@ -10,8 +10,8 @@ packages:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "7.6.25"
-    CURRENT_PROJECT_VERSION: "10481"
+    MARKETING_VERSION: "7.6.26"
+    CURRENT_PROJECT_VERSION: "10482"
     CODE_SIGNING_ALLOWED: "NO"
     CODE_SIGNING_REQUIRED: "NO"
     CODE_SIGN_IDENTITY: ""
@@ -32,8 +32,8 @@ targets:
       path: Sources/App/Info.plist
       properties:
         CFBundleDisplayName: BoBo远程
-        CFBundleShortVersionString: "7.6.25"
-        CFBundleVersion: "10481"
+        CFBundleShortVersionString: "7.6.26"
+        CFBundleVersion: "10482"
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
@@ -67,8 +67,8 @@ targets:
       path: Sources/BroadcastExtension/Info.plist
       properties:
         CFBundleDisplayName: BoBo投屏扩展
-        CFBundleShortVersionString: "7.6.25"
-        CFBundleVersion: "10481"
+        CFBundleShortVersionString: "7.6.26"
+        CFBundleVersion: "10482"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.broadcast-services-upload
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).BoBoBroadcastSampleHandler"

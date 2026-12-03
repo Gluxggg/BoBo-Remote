@@ -83,6 +83,7 @@ class BoBoIdentityStore(
         private set
 
     private val peers = LinkedHashMap<String, BoBoAuthorizedPeer>()
+    private val sessionPeers = LinkedHashMap<String, BoBoAuthorizedPeer>()
 
     val formattedDeviceCode: String get() = formatDeviceCode(deviceCode)
     val certificateDerBase64: String
@@ -199,6 +200,7 @@ class BoBoIdentityStore(
         if (nid.isEmpty()) return null
         synchronized(lock) {
             return peers.values.firstOrNull { it.nodeId.equals(nid, ignoreCase = true) }
+                ?: sessionPeers.values.firstOrNull { it.nodeId.equals(nid, ignoreCase = true) }
         }
     }
 
@@ -210,7 +212,44 @@ class BoBoIdentityStore(
         synchronized(lock) {
             return peers.values.any {
                 it.nodeId.equals(normNode, ignoreCase = true) && it.certThumbprint == normThumb
+            } || sessionPeers.values.any {
+                it.nodeId.equals(normNode, ignoreCase = true) && it.certThumbprint == normThumb
             }
+        }
+    }
+
+    fun isPersistentlyAuthorized(peerNodeId: String, peerThumbprint: String): Boolean {
+        ensureLoaded()
+        val normNode = peerNodeId.trim()
+        val normThumb = peerThumbprint.trim().lowercase(Locale.US)
+        if (normNode.isEmpty() || normThumb.isEmpty()) return false
+        synchronized(lock) {
+            return peers.values.any {
+                it.nodeId.equals(normNode, ignoreCase = true) && it.certThumbprint == normThumb
+            }
+        }
+    }
+
+    fun authorizeSessionPeer(peer: BoBoAuthorizedPeer): Boolean {
+        ensureLoaded()
+        val normThumb = peer.certThumbprint.trim().lowercase(Locale.US)
+        val nodeId = peer.nodeId.trim()
+        if (nodeId.isEmpty() || !BoBoProtocol.isValidHexSha256(normThumb)) return false
+        synchronized(lock) {
+            if (peers.values.any { it.nodeId.equals(nodeId, ignoreCase = true) != (it.certThumbprint == normThumb) }) {
+                return false
+            }
+            sessionPeers.values.removeAll { it.nodeId.equals(nodeId, ignoreCase = true) && it.certThumbprint != normThumb }
+            sessionPeers[normThumb] = peer.copy(nodeId = nodeId, certThumbprint = normThumb)
+            return true
+        }
+    }
+
+    fun revokeSessionPeer(peerNodeId: String) {
+        val nid = peerNodeId.trim()
+        if (nid.isEmpty()) return
+        synchronized(lock) {
+            sessionPeers.values.removeAll { it.nodeId.equals(nid, ignoreCase = true) }
         }
     }
 

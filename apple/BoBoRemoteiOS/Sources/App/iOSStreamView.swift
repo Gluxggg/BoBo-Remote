@@ -1,5 +1,6 @@
 import BoBoAppleCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 public struct iOSStreamView: View {
     @Environment(\.displayScale) private var displayScale
@@ -9,6 +10,7 @@ public struct iOSStreamView: View {
     @State private var showControlSheet = false
     @State private var showQuickKeys = false
     @State private var showTextAlert = false
+    @State private var showFileImporter = false
     @State private var textDraft = ""
     @State private var ballPos = CGPoint(x: 44, y: 120)
 
@@ -23,16 +25,25 @@ public struct iOSStreamView: View {
                 )
                 .ignoresSafeArea()
 
-                if model.videoSize == .zero {
+                if !model.connected || model.videoSize == .zero {
                     VStack(spacing: 12) {
-                        if model.closedReason == nil { ProgressView().tint(.white) }
-                        Text(model.closedReason ?? (model.connected ? "正在等待视频关键帧..." : "正在建立加密连接..."))
+                        if model.closedReason == nil && !model.canRetry { ProgressView().tint(.white) }
+                        Text(model.closedReason ?? model.statusMessage ?? (model.connected ? "正在等待视频关键帧..." : "正在建立加密连接..."))
                             .foregroundColor(.white).font(.headline)
-                        Button("返回", action: closeStream).buttonStyle(.borderedProminent)
+                            .multilineTextAlignment(.center)
+                        HStack(spacing: 12) {
+                            if model.canRetry {
+                                Button("立即重试") { model.retryReconnect() }.buttonStyle(.borderedProminent)
+                            }
+                            Button(model.canRetry ? "退出远控" : "返回", action: closeStream)
+                                .buttonStyle(.bordered)
+                                .tint(.white)
+                        }
                     }
                     .padding(24)
                     .background(Color.black.opacity(0.8))
                     .cornerRadius(16)
+                    .padding(.horizontal, 24)
                 }
 
                 if model.connected, showQuickKeys, !model.viewOnly {
@@ -123,6 +134,16 @@ public struct iOSStreamView: View {
                             }
                         }
                     }
+                    Section("文件传输") {
+                        Button(model.fileSending ? "正在发送文件…" : "发送文件到远端") {
+                            showControlSheet = false
+                            showFileImporter = true
+                        }
+                        .disabled(!model.connected || model.fileSending)
+                        if let notice = model.fileTransferNotice {
+                            Text(notice).font(.caption).foregroundColor(.secondary)
+                        }
+                    }
                     Section("画面与安全") {
                         if !model.viewOnly {
                             Toggle("超级屏自适应", isOn: Binding(get: { model.superDisplay }, set: { _ in model.toggleSuperDisplay() }))
@@ -192,6 +213,11 @@ public struct iOSStreamView: View {
                 textDraft = ""
             }
             Button("取消", role: .cancel) {}
+        }
+        .fileImporter(isPresented: $showFileImporter, allowedContentTypes: [.item]) { result in
+            if case .success(let url) = result {
+                model.sendFile(url: url)
+            }
         }
     }
 

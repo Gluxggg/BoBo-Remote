@@ -2944,4 +2944,382 @@ namespace DualRemote
             }
         }
     }
+
+    internal enum BoBoUdpPathDecisionKind
+    {
+        KeepCurrent = 0,
+        SwitchCandidate = 1,
+        FallbackToTcp = 2
+    }
+
+    internal struct BoBoUdpPathDecision
+    {
+        internal BoBoUdpPathDecisionKind Kind;
+        internal uint TargetProbeId;
+        internal string Reason;
+    }
+
+    /// <summary>
+    /// 基于实测延迟、抖动、丢包与真实视频收帧表现的 UDP 选路与劣化回退评估器：
+    /// - 杜绝高优先级线路单包盲目抢占更稳定的低延迟线路（如拥塞公网 IPv6 抢占流畅系统 Tailscale）；
+    /// - 支持双向质量切路（既可升优至更佳直连，也可在当前直连劣化时切回健康 Tailscale/中转）；
+    /// - 在“仍断续收包但持续高丢包/高抖动/残帧停滞”场景下主动切换备选路或优雅回退可靠 TCP+TLS。
+    /// </summary>
+    internal sealed class BoBoUdpPathQualitySelector
+    {
+        private const int ProbeWindowSize = 12;
+        private const int MinSwitchSamples = 3;
+        private const double MinDwellSec = 4.0;
+        private const double DemotionCooldownSec = 15.0;
+        private const double HealthySwitchMarginMs = 24.0;
+        private const double DegradedSwitchMarginMs = 10.0;
+        private const int DegradedFallbackTicksThreshold = 18; // ~3.6s at 200ms ticks
+
+        private struct ProbeSlot
+        {
+            internal uint SendStampMs;
+            internal long SentTicks;
+            internal bool Acked;
+            internal bool Used;
+        }
+
+        private sealed class CandidateMetrics
+        {
+            internal uint ProbeId;
+            internal string Kind = "";
+            internal int Rank;
+            internal readonly ProbeSlot[] Window = new ProbeSlot[ProbeWindowSize];
+            internal int WindowCursor;
+            internal double SmoothedRttMs;
+            internal double PrevRttMs;
+            internal double JitterMs;
+            internal int AckSamples;
+            internal long LastAckTicks;
+            internal long DemotedUntilTicks;
+            internal int ConsecutiveWinTicks;
+        }
+
+        private readonly object gate = new object();
+        private readonly Dictionary<uint, CandidateMetrics> candidates = new Dictionary<uint, CandidateMetrics>();
+        private uint activeProbeId;
+        private string activeKind = "";
+        private int activeRank;
+        private long switchedAtTicks;
+        private long lastVideoFramesSnapshot;
+        private int lastDroppedFramesSnapshot;
+        private int degradedStreakTicks;
+        private int stallStreakTicks;
+
+        internal void Reset()
+        {
+            lock (gate)
+            {
+                candidates.Clear();
+                activeProbeId = 0;
+                activeKind = "";
+                activeRank = 0;
+                switchedAtTicks = 0;
+                lastVideoFramesSnapshot = 0;
+                lastDroppedFramesSnapshot = 0;
+                degradedStreakTicks = 0;
+                stallStreakTicks = 0;
+            }
+        }
+
+        internal static double ComputePathScore(
+            string kind,
+            double rttMs,
+            double jitterMs,
+            double lossPct,
+            double frameDropRatioPct)
+        {
+            double tieBonus = 0.0;
+            if (string.Equals(kind, BoBoUdpCandidate.KindLan, StringComparison.OrdinalIgnoreCase))
+                tieBonus = -14.0;
+            else if (string.Equals(kind, BoBoUdpCandidate.KindDirectIPv6, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(kind, BoBoUdpCandidate.KindDirectIPv4, StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(kind, BoBoUdpCandidate.KindStunSrflx, StringComparison.OrdinalIgnoreCase))
+                tieBonus = -6.0;
+            else if (string.Equals(kind, BoBoUdpCandidate.KindTailscale, StringComparison.OrdinalIgnoreCase))
+                tieBonus = -4.0;
+
+            double safeRtt = Math.Max(0.5, rttMs);
+            double safeJit = Math.Max(0.0, jitterMs);
+            double safeLoss = Math.Max(0.0, Math.Min(100.0, lossPct));
+            double safeDrop = Math.Max(0.0, Math.Min(100.0, frameDropRatioPct));
+            return safeRtt + safeJit * 2.0 + safeLoss * 24.0 + safeDrop * 35.0 + tieBonus;
+        }
+
+        internal void RegisterCandidate(uint probeId, string kind, int rank)
+        {
+            if (probeId == 0) return;
+            lock (gate)
+            {
+                CandidateMetrics m;
+                if (!candidates.TryGetValue(probeId, out m))
+                {
+                    m = new CandidateMetrics { ProbeId = probeId, Kind = kind ?? "", Rank = rank };
+                    candidates[probeId] = m;
+                }
+                else
+                {
+                    m.Kind = kind ?? m.Kind;
+                    m.Rank = rank;
+                }
+            }
+        }
+
+        internal void RecordProbeSent(uint probeId, string kind, int rank, uint sendStampMs, long nowTicks)
+        {
+            if (probeId == 0) return;
+            lock (gate)
+            {
+                CandidateMetrics m;
+                if (!candidates.TryGetValue(probeId, out m))
+                {
+                    m = new CandidateMetrics { ProbeId = probeId, Kind = kind ?? "", Rank = rank };
+                    candidates[probeId] = m;
+                }
+                int idx = m.WindowCursor % ProbeWindowSize;
+                m.WindowCursor++;
+                m.Window[idx] = new ProbeSlot
+                {
+                    SendStampMs = sendStampMs,
+                    SentTicks = nowTicks,
+                    Acked = false,
+                    Used = true
+                };
+            }
+        }
+
+        internal void RecordProbeAck(uint probeId, string kind, int rank, uint echoStampMs, double measuredRttMs, long nowTicks)
+        {
+            if (probeId == 0) return;
+            double clampedRtt = (measuredRttMs > 0.1 && measuredRttMs < 8000.0) ? measuredRttMs : 0.0;
+            lock (gate)
+            {
+                CandidateMetrics m;
+                if (!candidates.TryGetValue(probeId, out m))
+                {
+                    m = new CandidateMetrics { ProbeId = probeId, Kind = kind ?? "", Rank = rank };
+                    candidates[probeId] = m;
+                }
+                for (int i = 0; i < ProbeWindowSize; i++)
+                {
+                    if (m.Window[i].Used && !m.Window[i].Acked && m.Window[i].SendStampMs == echoStampMs)
+                    {
+                        m.Window[i].Acked = true;
+                        break;
+                    }
+                }
+                if (clampedRtt > 0.0)
+                {
+                    if (m.AckSamples == 0 || m.SmoothedRttMs <= 0.1)
+                    {
+                        m.SmoothedRttMs = clampedRtt;
+                        m.PrevRttMs = clampedRtt;
+                    }
+                    else
+                    {
+                        double delta = Math.Abs(clampedRtt - m.PrevRttMs);
+                        m.JitterMs = m.JitterMs * 0.75 + Math.Min(120.0, delta) * 0.25;
+                        m.SmoothedRttMs = m.SmoothedRttMs * 0.70 + clampedRtt * 0.30;
+                        m.PrevRttMs = clampedRtt;
+                    }
+                }
+                m.AckSamples++;
+                m.LastAckTicks = nowTicks;
+            }
+        }
+
+        internal void SetActivePath(uint probeId, string kind, int rank, long nowTicks, long currentVideoFrames, int currentDroppedFrames)
+        {
+            lock (gate)
+            {
+                activeProbeId = probeId;
+                activeKind = kind ?? "";
+                activeRank = rank;
+                switchedAtTicks = nowTicks;
+                lastVideoFramesSnapshot = currentVideoFrames;
+                lastDroppedFramesSnapshot = currentDroppedFrames;
+                degradedStreakTicks = 0;
+                stallStreakTicks = 0;
+                foreach (CandidateMetrics c in candidates.Values) c.ConsecutiveWinTicks = 0;
+            }
+        }
+
+        internal void DemotePath(uint probeId, long nowTicks)
+        {
+            if (probeId == 0) return;
+            lock (gate)
+            {
+                CandidateMetrics m;
+                if (candidates.TryGetValue(probeId, out m))
+                {
+                    m.DemotedUntilTicks = nowTicks + (long)(Stopwatch.Frequency * DemotionCooldownSec);
+                    m.ConsecutiveWinTicks = 0;
+                }
+            }
+        }
+
+        internal bool IsCandidateDemoted(uint probeId, long nowTicks)
+        {
+            if (probeId == 0) return false;
+            lock (gate)
+            {
+                CandidateMetrics m;
+                return candidates.TryGetValue(probeId, out m) && nowTicks < m.DemotedUntilTicks;
+            }
+        }
+
+        internal BoBoUdpPathDecision EvaluateActivePath(
+            double activeRttMs,
+            double activeJitterMs,
+            double activeLossPct,
+            long totalVideoFramesDelivered,
+            int totalDroppedIncompleteFrames,
+            long nowTicks)
+        {
+            var decision = new BoBoUdpPathDecision { Kind = BoBoUdpPathDecisionKind.KeepCurrent };
+            lock (gate)
+            {
+                if (activeProbeId == 0) return decision;
+
+                long deltaFrames = Math.Max(0L, totalVideoFramesDelivered - lastVideoFramesSnapshot);
+                int deltaDropped = Math.Max(0, totalDroppedIncompleteFrames - lastDroppedFramesSnapshot);
+                lastVideoFramesSnapshot = totalVideoFramesDelivered;
+                lastDroppedFramesSnapshot = totalDroppedIncompleteFrames;
+
+                double dropRatioPct = (deltaFrames + deltaDropped) > 0
+                    ? (deltaDropped * 100.0 / (deltaFrames + deltaDropped))
+                    : 0.0;
+
+                // Severe active degradation: chronic high loss/jitter OR frame reassembly stall (shards arriving, 0 complete frames)
+                bool tickHighLossDegraded = activeLossPct >= 14.0 && (activeJitterMs >= 60.0 || deltaDropped > 0);
+                bool tickJitterRttDegraded = activeRttMs >= 320.0 && activeJitterMs >= 120.0 && activeLossPct >= 8.0;
+                bool tickFrameStall = deltaDropped > 0 && deltaFrames == 0;
+                bool tickModerateDegraded = activeLossPct >= 5.5 || activeJitterMs >= 55.0 || dropRatioPct >= 15.0;
+
+                if (tickHighLossDegraded || tickJitterRttDegraded)
+                    degradedStreakTicks = Math.Min(40, degradedStreakTicks + 1);
+                else if (degradedStreakTicks > 0)
+                    degradedStreakTicks = Math.Max(0, degradedStreakTicks - 2);
+
+                if (tickFrameStall)
+                    stallStreakTicks = Math.Min(40, stallStreakTicks + 2);
+                else if (deltaFrames > 0)
+                    stallStreakTicks = 0;
+                else if (stallStreakTicks > 0 && activeLossPct < 5.0)
+                    stallStreakTicks = Math.Max(0, stallStreakTicks - 1);
+
+                bool activeBadNow = tickModerateDegraded || degradedStreakTicks >= 4 || stallStreakTicks >= 4;
+                bool severeFallbackDue = degradedStreakTicks >= DegradedFallbackTicksThreshold || stallStreakTicks >= 16;
+
+                double effActiveRtt = activeRttMs > 0.1 ? activeRttMs : 60.0;
+                CandidateMetrics activeCand;
+                if (activeRttMs <= 0.1 && candidates.TryGetValue(activeProbeId, out activeCand) && activeCand.SmoothedRttMs > 0.1)
+                    effActiveRtt = activeCand.SmoothedRttMs;
+
+                double activeScore = ComputePathScore(activeKind, effActiveRtt, activeJitterMs, activeLossPct, dropRatioPct);
+                double dwellSec = switchedAtTicks == 0 ? 10.0 : ((nowTicks - switchedAtTicks) / (double)Stopwatch.Frequency);
+
+                uint bestId = 0;
+                double bestScore = double.MaxValue;
+                CandidateMetrics bestCand = null;
+
+                foreach (CandidateMetrics cand in candidates.Values)
+                {
+                    if (cand.ProbeId == activeProbeId) continue;
+                    if (nowTicks < cand.DemotedUntilTicks) { cand.ConsecutiveWinTicks = 0; continue; }
+                    if (cand.AckSamples < MinSwitchSamples || cand.LastAckTicks == 0) { cand.ConsecutiveWinTicks = 0; continue; }
+                    double ackAgeSec = (nowTicks - cand.LastAckTicks) / (double)Stopwatch.Frequency;
+                    if (ackAgeSec > 2.5) { cand.ConsecutiveWinTicks = 0; continue; }
+
+                    double probeLossPct = ComputeProbeLossLocked(cand, nowTicks);
+                    if (probeLossPct > 8.0) { cand.ConsecutiveWinTicks = 0; continue; }
+
+                    double candRtt = cand.SmoothedRttMs > 0.1 ? cand.SmoothedRttMs : 50.0;
+                    double candScore = ComputePathScore(cand.Kind, candRtt, cand.JitterMs, probeLossPct, 0.0);
+                    double reqMargin = activeBadNow ? DegradedSwitchMarginMs : HealthySwitchMarginMs;
+
+                    if (candScore + reqMargin <= activeScore)
+                    {
+                        cand.ConsecutiveWinTicks = Math.Min(10, cand.ConsecutiveWinTicks + 1);
+                        if (candScore < bestScore)
+                        {
+                            bestScore = candScore;
+                            bestId = cand.ProbeId;
+                            bestCand = cand;
+                        }
+                    }
+                    else
+                    {
+                        cand.ConsecutiveWinTicks = 0;
+                    }
+                }
+
+                if (bestCand != null && bestId != 0)
+                {
+                    int neededWins = activeBadNow ? 1 : 2;
+                    bool dwellReady = activeBadNow ? (dwellSec >= 1.5) : (dwellSec >= MinDwellSec);
+                    if (bestCand.ConsecutiveWinTicks >= neededWins && dwellReady)
+                    {
+                        if (activeBadNow)
+                        {
+                            CandidateMetrics oldActive;
+                            if (candidates.TryGetValue(activeProbeId, out oldActive))
+                                oldActive.DemotedUntilTicks = nowTicks + (long)(Stopwatch.Frequency * DemotionCooldownSec);
+                        }
+                        decision.Kind = BoBoUdpPathDecisionKind.SwitchCandidate;
+                        decision.TargetProbeId = bestId;
+                        decision.Reason = activeBadNow
+                            ? "active-path-degraded-switch"
+                            : "sustained-better-quality-switch";
+                        return decision;
+                    }
+                }
+
+                if (severeFallbackDue)
+                {
+                    bool wasStall = stallStreakTicks >= 16;
+                    CandidateMetrics oldActive;
+                    if (candidates.TryGetValue(activeProbeId, out oldActive))
+                        oldActive.DemotedUntilTicks = nowTicks + (long)(Stopwatch.Frequency * DemotionCooldownSec);
+                    degradedStreakTicks = 0;
+                    stallStreakTicks = 0;
+                    decision.Kind = BoBoUdpPathDecisionKind.FallbackToTcp;
+                    decision.Reason = wasStall
+                        ? "udp-frame-stall-fallback"
+                        : "udp-sustained-jitter-loss-fallback";
+                    return decision;
+                }
+            }
+            return decision;
+        }
+
+        private static double ComputeProbeLossLocked(CandidateMetrics m, long nowTicks)
+        {
+            double matureMs = Math.Max(450.0, m.SmoothedRttMs * 2.5);
+            int evaluated = 0;
+            int lost = 0;
+            for (int i = 0; i < ProbeWindowSize; i++)
+            {
+                if (!m.Window[i].Used) continue;
+                if (m.Window[i].Acked)
+                {
+                    evaluated++;
+                }
+                else
+                {
+                    double ageMs = (nowTicks - m.Window[i].SentTicks) * 1000.0 / Stopwatch.Frequency;
+                    if (ageMs >= matureMs)
+                    {
+                        evaluated++;
+                        lost++;
+                    }
+                }
+            }
+            return evaluated >= 3 ? (lost * 100.0 / evaluated) : 0.0;
+        }
+    }
 }

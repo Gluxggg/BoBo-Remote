@@ -269,7 +269,12 @@ struct MacMainView: View {
 
     private func connectTarget(_ raw: String, port: Int, name: String, expectedPeer: BoBoAuthorizedPeer? = nil) {
         guard !busy else { return }
-        let input = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var input = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var invitePin = ""
+        if expectedPeer == nil, let invite = BoBoProtocol.parseShareInvite(input) {
+            input = invite.endpoint
+            invitePin = invite.pin
+        }
         let code = BoBoIdentityStore.normalizeDeviceCode(input)
         let isDeviceCode = code.count == 9 && input.utf8.allSatisfy { (48...57).contains($0) || $0 == 32 || $0 == 45 }
         let savedPeer = expectedPeer ?? (isDeviceCode ? runtime.identity.findPeerByCodeOrHost(code) : nil)
@@ -300,7 +305,7 @@ struct MacMainView: View {
                 pairTargetPort = endpoint.port
                 pairTargetName = probe.hostName.isEmpty ? name : probe.hostName
                 pairTargetThumbprint = probe.hostThumbprint
-                pairPinInput = ""
+                pairPinInput = invitePin
                 pairError = ""
                 statusNotice = ""
                 showPairSheet = true

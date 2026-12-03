@@ -332,10 +332,10 @@ private fun BoBoHomeScreen(
         }
     }
 
-    fun startConnectFlow(target: RemoteTarget?) {
+    fun startConnectFlow(target: RemoteTarget?, prefillPin: String = "") {
         if (connecting || pairingBusy || pendingPairHost != null) return
         if (target == null) {
-            statusNotice = "请输入有效的主机地址、端口或在线设备码"
+            statusNotice = "请输入有效的主机地址、端口、邀请口令或同局域网设备码"
             return
         }
         connecting = true
@@ -361,9 +361,9 @@ private fun BoBoHomeScreen(
                 !probe.authorized -> {
                     pendingPairHost = resolved
                     pendingPairName = name
-                    pinInput = ""
+                    pinInput = prefillPin
                     pairError = ""
-                    statusNotice = "首次连接 $name，请输入对方 4 位临时配对码"
+                    statusNotice = if (prefillPin.length == 4) "已从邀请口令填入 4 位配对码，请点击配对并连接" else "首次连接 $name，请输入对方 4 位临时配对码"
                 }
                 else -> {
                     statusNotice = ""
@@ -375,6 +375,22 @@ private fun BoBoHomeScreen(
 
     fun connectManual() {
         val input = targetInput.trim()
+        val inviteAddrMatch = Regex("连接地址\\s*[:：]\\s*([^\\s,，;；]+)").find(input)
+        val invitePinMatch = Regex("(?:4位)?配对码\\s*[:：]\\s*(\\d{4})").find(input)
+        if (inviteAddrMatch != null) {
+            val addr = inviteAddrMatch.groupValues[1].trim()
+            val pin = invitePinMatch?.groupValues?.getOrNull(1).orEmpty()
+            startConnectFlow(parseAddress(addr), pin)
+            return
+        }
+        val compactParts = input.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (compactParts.size == 2 && compactParts[1].length == 4 && compactParts[1].all { it.isDigit() }) {
+            val parsed = parseAddress(compactParts[0])
+            if (parsed != null) {
+                startConnectFlow(parsed, compactParts[1])
+                return
+            }
+        }
         if (!deviceCodePattern.matches(input)) {
             startConnectFlow(parseAddress(input))
             return

@@ -118,7 +118,7 @@ Host → Client:
   "deviceCode": "987654321",
   "deviceName": "Workstation",
   "certThumbprint": "<64-hex>",
-  "version": "7.6.25",
+  "version": "7.6.26",
   "allowIncoming": true,
   "authorized": true,
   "tcpPort": 49810,
@@ -170,7 +170,7 @@ Host → Client:
 | `PING` / `PONG` | C ↔ H | `ts`（回传相同数值） |
 | `FILE_OFFER` → `FILE_ACCEPT` → `0x05 FileChunk*` → `FILE_DONE` → `FILE_ACK` | C ↔ H | `transferId` (16B ASCII), `fileName`, `totalBytes` (`<= 2 GiB`), `sha256` (必填 64-hex), `ok`, `savedPath`, `error`；`v7.6.11+` `FILE_ACCEPT` 新增 `resumeOffset` 与 `alreadyCompleted` 支持断线续传与 20 分钟幂等去重 |
 | `FILE_LIST_REQ` → `FILE_LIST_RESP` · `FILE_PULL_REQ` → `FILE_PULL_OFFER` → `0x05 FileChunk*` → `FILE_PULL_DONE` | C ↔ H | `v7.6.11+`：会话内双向浏览与从被控端拉取文件。`FILE_LIST_REQ{path}` / `FILE_LIST_RESP{ok, currentPath, parentPath, entries[]}`；`FILE_PULL_REQ{transferId, path, resumeOffset, knownSha256}` / `FILE_PULL_OFFER{ok, transferId, fileName, totalBytes, sha256, resumeOffset}` / `FILE_PULL_DONE{ok, transferId, totalBytes, sha256}`；拒绝重解析点及 `node.pfx`/`authorized-peers.dpapi` 等受保护状态目录；`v7.6.12+` 默认仅共享桌面/下载/文档及显式授权目录，并在打开句柄后校验 `GetFinalPathNameByHandleW` 真实路径；`v7.6.13+` 新增 `FILE_PULL_PREPARING{transferId, hashedBytes, totalBytes}` 异步分块哈希准备进度心跳，并在哈希、发包与收尾阶段全程复核共享目录范围与读写开关 |
-| `SESSION_ENDED` | H → C | `v7.6.12+`：`code`（如 `HOST_USER_DISCONNECT` / `HOST_DISABLED` / `AUTH_REVOKED` / `SESSION_SUPERSEDED` / `HOST_SHUTDOWN`）、`reason`、`allowAutoReconnect`。用于区分被控主动断开/撤权/会话抢占与普通网络中断，禁止主动结束会话触发自动重连 |
+| `SESSION_ENDED` | H → C | `v7.6.12+`（`v7.6.26+` 四端互通）：`code`（如 `HOST_USER_DISCONNECT` / `HOST_DISABLED` / `AUTH_REVOKED` / `SESSION_SUPERSEDED` / `HOST_SHUTDOWN`）、`reason`、`allowAutoReconnect`。用于区分被控主动断开/撤权/会话抢占与普通网络中断，禁止主动结束会话触发自动重连 |
 | `DISCONNECT` | 双向 | 优雅断开（`v7.6.8+` `C → H` 可选携带 `lockOnDisconnect`、`restoreHostAudio`；`v7.6.10+` 保证在取消连接令牌前通过 `BypassCancellation` 入队冲洗并 `Shutdown(Send)`） |
 | `ERROR` | H → C | `code`, `message`。Android 和 Apple 被控端在有活动串流时可返回 `HOST_BUSY`，采集未就绪时可返回 `CAPTURE_NOT_READY`。 |
 
@@ -191,7 +191,7 @@ Windows 端在 `START_STREAM` 与 `STREAM_STARTED` 协商 `udpNack: true` 后，
 3. **UDP 包类型（`pktType`）与反馈遥测**：
    - `1=Hello`, `2=HelloAck`, `3=VideoShard`, `4=Audio`（ADPCM）, `5=Input`, `6=Ping`, `7=Pong`, `8=CursorShape`, `9=Feedback`, `10=Nack`, `11=AudioAac`。
    - `Feedback`（11 字节）：`[0..1] lossX100`, `[2..3] rttX10`, `[4..5] jitterX10`, `[6..9] lastDeliveredFrameId`, `[10] flags (bit0=PLI)`。
-   - **v7.4–v7.6.1 路径竞速、BOP7 无状态反向打洞、按线路隔离统计与 Wire-Budget-First 流控**：`"BO74"` `14B` 扩展打洞载荷兼容 v6.3 `"BO63"`；`v7.6.1` 将双向穿洞探测升级为 `32 B` `"BOP7"` 无状态 HMAC 探测包（`[sessionId(4)][\"BOP7\"][ts(8)][hmac16]`）以消除未决状态包，TLS `PONG` 时延不再污染活跃 UDP RTT，`RecordReceivedUdpSeq` 严格限定为当前活跃端点媒体包且切路时重置丢包基线、健康活跃路径忽略低优先级 `Hello`；发送端采用总发送预算优先分配（先扣除 Tight-FEC `(G+1)/G`、包头与重传余量再反推编码码率），配合 `2300 B / 4600 B` 微突发、`Thread.SpinWait(64)` 步调与 `HelloAck` 回源锁定。
+   - **v7.4–v7.6.26 路径竞速、无扰探测与质量选路**：`"BO74"` `14B` 扩展打洞载荷（`[0..3]="BO74"`, `[4..7]=probeId`, `[8]=rank`, `[9]=flags`, `[10..13]=stampMs`）兼容 v6.3 `"BO63"`；`v7.6.26+` 当宿主在 `STREAM_STARTED` 声明 `"udpQualityRouting": true` 时，支持 `flags bit1 (0x02)=ProbeOnly`（仅原样回显 `HelloAck` 测算 RTT/丢包而不劫持活跃 `remoteEp`）与 `flags bit2 (0x04)=ExplicitSwitch`（按实测 RTT/抖动/丢包/出画表现双向切路，允许从拥塞直连切回健康 Tailscale/中转），并在持续高抖动/残帧停滞时主动切路或优雅回退可靠 TCP+TLS。`PAIR_RESULT` / `HELLO_ACK` 亦支持 `"sessionOnly": true` 指示「仅允许本次」内存级临时授权（不写入持久信任名单且临时文件权限独立确认）。
 
 ---
 

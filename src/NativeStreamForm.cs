@@ -1525,6 +1525,11 @@ namespace DualRemote
             closingIntentionally = true;
 
             bool shouldLockRemote = cancelRemoteHost && lockHostOnDisconnect && (remoteSessionConnected || hasEverPresentedFrame);
+            BoBoStreamClient closingSc = streamClient;
+            if (closingSc != null && closingSc.IsSessionOnly && !string.IsNullOrEmpty(closingSc.ConnectedHostNodeId))
+            {
+                BoBoIdentityStore.Default.RevokeSessionPeer(closingSc.ConnectedHostNodeId);
+            }
             CleanupSessionResources(cancelRemoteHost, shouldLockRemote, restoreHostAudioOnDisconnect);
             if (!IsDisposed)
             {

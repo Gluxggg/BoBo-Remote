@@ -365,7 +365,7 @@ namespace DualRemote
 
         internal enum PillTone { Neutral, Success, Warning, Alert, Info }
 
-        internal enum TileStatus { None, Online, Offline }
+        internal enum TileStatus { None, Online, Offline, Warning }
 
         [DllImport("user32.dll")]
         private static extern IntPtr GetDC(IntPtr hWnd);
@@ -3040,7 +3040,9 @@ namespace DualRemote
                     float dy = Math.Min(Height - ringD - 0.5f, box.Bottom - ringD * 0.65f);
                     using (var ringBrush = new SolidBrush(bg))
                         g.FillEllipse(ringBrush, dx, dy, ringD, ringD);
-                    Color dotColor = Status == TileStatus.Online ? SuccessDot : StrokeStrong;
+                    Color dotColor = Status == TileStatus.Online
+                        ? SuccessDot
+                        : (Status == TileStatus.Warning ? Warning : StrokeStrong);
                     float padDot = (ringD - innerD) * 0.5f;
                     using (var dotBrush = new SolidBrush(dotColor))
                         g.FillEllipse(dotBrush, dx + padDot, dy + padDot, innerD, innerD);

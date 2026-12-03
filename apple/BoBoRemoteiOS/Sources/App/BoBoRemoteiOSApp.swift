@@ -238,6 +238,11 @@ struct iOSMainTabView: View {
 
     private func connectManual() {
         let input = targetInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let invite = BoBoProtocol.parseShareInvite(input),
+           let target = parseAddress(invite.endpoint, defaultPort: BoBoProtocol.defaultTcpPort) {
+            connect([target], name: target.display, prefillPin: invite.pin)
+            return
+        }
         let code = BoBoIdentityStore.normalizeDeviceCode(input)
         if code.count == 9, input.allSatisfy({ "0123456789-".contains($0) || $0.isWhitespace }) {
             if let saved = runtime.identity.findPeerByCodeOrHost(code) {
@@ -245,12 +250,12 @@ struct iOSMainTabView: View {
             } else if let live = runtime.discovery.getPeers().first(where: { BoBoIdentityStore.normalizeDeviceCode($0.deviceCode) == code }) {
                 connectDiscovered(live)
             } else {
-                statusNotice = "未找到此设备码，请刷新局域网设备或输入对方地址"
+                statusNotice = "未找到此设备码，请刷新局域网设备或粘贴对方分享的完整邀请口令"
             }
             return
         }
         guard let target = parseAddress(input, defaultPort: BoBoProtocol.defaultTcpPort) else {
-            statusNotice = "请输入有效的地址，端口须为 1–65535"
+            statusNotice = "请输入有效的地址、端口或完整邀请口令"
             return
         }
         connect([target], name: target.display)
@@ -280,7 +285,7 @@ struct iOSMainTabView: View {
         connect(addresses, name: peer.deviceName, expectedPeer: peer)
     }
 
-    private func connect(_ addresses: [Address], name: String, expectedPeer: BoBoAuthorizedPeer? = nil) {
+    private func connect(_ addresses: [Address], name: String, expectedPeer: BoBoAuthorizedPeer? = nil, prefillPin: String = "") {
         guard !busy else { return }
         guard let first = addresses.first else {
             statusNotice = "未找到该设备的可用地址"
@@ -315,7 +320,7 @@ struct iOSMainTabView: View {
                     pairAddress = address
                     pairThumbprint = probe.hostThumbprint
                     pairName = displayName
-                    pairPin = ""
+                    pairPin = prefillPin
                     pairError = ""
                     showPairSheet = true
                 }

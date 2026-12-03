@@ -282,4 +282,41 @@ final class BoBoGoldenVectorsTests: XCTestCase {
         let receivedText = try String(contentsOfFile: fileRes.info, encoding: .utf8)
         XCTAssertEqual(receivedText, payloadText)
     }
+
+    func testV7626SessionOnlyTrustShareInviteAndReconnectPolicy() throws {
+        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("bobo-apple-v7626-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let id = BoBoIdentityStore(storageDir: tmpRoot, defaultDeviceName: "AppleClient")
+        defer { id.removeKeychainIdentity() }
+        id.ensureLoaded()
+        let peerThumb = String(repeating: "b", count: 64)
+        let peer = BoBoAuthorizedPeer(
+            nodeId: "temp-host-mac",
+            deviceCode: "112233445",
+            deviceName: "FamilyPC",
+            certThumbprint: peerThumb,
+            lastHost: "100.83.253.84"
+        )
+        XCTAssertTrue(id.authorizeSessionPeer(peer))
+        XCTAssertTrue(id.isPeerAuthorized(peerNodeId: "temp-host-mac", peerThumbprint: peerThumb))
+        XCTAssertTrue(id.listAuthorizedPeers().isEmpty)
+        id.revokeSessionPeer(nodeId: "temp-host-mac")
+        XCTAssertFalse(id.isPeerAuthorized(peerNodeId: "temp-host-mac", peerThumbprint: peerThumb))
+
+        XCTAssertFalse(BoBoStreamClient.isRetriableReconnectError(code: "AUTH_REVOKED", message: "授权已被撤销"))
+        XCTAssertFalse(BoBoStreamClient.isRetriableReconnectError(code: "HOST_USER_DISCONNECT", message: "对方主动断开"))
+        XCTAssertFalse(BoBoStreamClient.isRetriableReconnectError(code: "HOST_DISABLED", message: "关闭被控"))
+        XCTAssertFalse(BoBoStreamClient.isRetriableReconnectError(code: "SESSION_SUPERSEDED", message: "另一台主控"))
+        XCTAssertFalse(BoBoStreamClient.isRetriableReconnectError(code: "PAIR_REQUIRED", message: "配对"))
+        XCTAssertTrue(BoBoStreamClient.isRetriableReconnectError(code: "NETWORK_INTERRUPTED", message: "Connection reset"))
+
+        let inv = BoBoProtocol.parseShareInvite("BoBo设备码：123 456 789  连接地址：100.83.253.84  4位配对码：5829（仅本次）")
+        XCTAssertEqual(inv?.endpoint, "100.83.253.84")
+        XCTAssertEqual(inv?.pin, "5829")
+        let inv2 = BoBoProtocol.parseShareInvite("100.83.253.84:49815 9042")
+        XCTAssertEqual(inv2?.endpoint, "100.83.253.84:49815")
+        XCTAssertEqual(inv2?.pin, "9042")
+    }
 }

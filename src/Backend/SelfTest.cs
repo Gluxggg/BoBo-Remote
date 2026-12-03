@@ -658,6 +658,7 @@ namespace DualRemote
             RunV7623WeakNetFrameDropperBannerAndHostLifecycleSelfTests();
             RunV7624ProxyBypassAppLimitedAndJitterToleranceSelfTests();
             RunV7625AuditFixesSelfTests();
+            RunV7626AuditFixesSelfTests();
             RunDualUiDesignModeSelfTests();
 
             Log("");
@@ -4634,6 +4635,185 @@ namespace DualRemote
                 "replay=" + replayAbr.CurrentBitrateKbps + "@" + replayAbr.CurrentFps +
                 " sysTs=" + sysTsFilterOk + " rtx140=" + rtx140Ok +
                 " silent120=" + silentAt120Ok + " r150=" + sReason150);
+        }
+
+        private static void RunV7626AuditFixesSelfTests()
+        {
+            Log("—— v7.6.26 审核收口（临时配对不落盘与文件权限隔离 / 诚实设备就绪态 / 一键邀请解析 / 实测质量选路与持续劣化退避）自检 ——");
+
+            // 1. P0 Ephemeral "session-only" pairing: never persists to disk & blocks file access unless separately confirmed
+            string p0Dir = Path.Combine(Path.GetTempPath(), "bobo-v7626-p0-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(p0Dir);
+            string savedTempFile = "";
+            try
+            {
+                var hId = new BoBoIdentityStore(Path.Combine(p0Dir, "host"));
+                var cId = new BoBoIdentityStore(Path.Combine(p0Dir, "client"));
+                hId.EnsureLoaded();
+                cId.EnsureLoaded();
+                using (var srv = new BoBoHostServer(hId, 0, false))
+                {
+                    // Even if host has persistent file sharing ON, a session-only pairing with allowFileAccess=false must block file transfer!
+                    srv.AllowRemoteFileRead = true;
+                    srv.AllowRemoteFileWrite = true;
+                    string sErr;
+                    bool started = srv.Start(out sErr);
+                    int port = srv.ListeningPort;
+
+                    BoBoLocalPairSession tempSess = started ? srv.BeginPairing(120, false, false) : null;
+                    var pairRes = tempSess != null
+                        ? BoBoStreamClient.PairWithPinAsync("127.0.0.1", port, tempSess.Pin, cId, System.Threading.CancellationToken.None).GetAwaiter().GetResult()
+                        : Tuple.Create(false, "", "");
+                    bool pairedSessionOnly = pairRes.Item1 && string.Equals(pairRes.Item3, "SESSION_ONLY", StringComparison.Ordinal);
+                    bool hostNotPersisted = !hId.IsPersistentlyAuthorized(cId.NodeId, cId.CertThumbprint) && hId.ListAuthorizedPeers().Count == 0;
+                    bool clientNotPersisted = !cId.IsPersistentlyAuthorized(hId.NodeId, hId.CertThumbprint)
+                        && cId.ListAuthorizedPeers().Count == 0
+                        && cId.IsPeerAuthorized(hId.NodeId, hId.CertThumbprint);
+                    bool ephemActive = srv.HasActiveEphemeralGrant(cId.NodeId, cId.CertThumbprint);
+
+                    string samplePath = Path.Combine(p0Dir, "ephem-test.txt");
+                    File.WriteAllText(samplePath, "bobo-v7626-ephemeral-file-gate");
+                    BoBoFileTransferProgress blockedSend = BoBoStreamClient.SendFileAsync(
+                        "127.0.0.1", port, samplePath, cId, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                    BoBoRemoteDirListing blockedList = BoBoStreamClient.ListRemoteDirectoryAsync(
+                        "127.0.0.1", port, "", cId, System.Threading.CancellationToken.None, null, null).GetAwaiter().GetResult();
+                    bool tempFileBlockedByDefault = !blockedSend.Completed && !blockedList.Ok;
+
+                    // Explicit separate host confirmation allows file send for that temporary session even when global switches are OFF
+                    srv.AllowRemoteFileRead = false;
+                    srv.AllowRemoteFileWrite = false;
+                    bool confirmInvoked = false;
+                    srv.ConfirmTemporaryFileAccess = delegate(string peerName, string actionDesc)
+                    {
+                        confirmInvoked = true;
+                        return System.Threading.Tasks.Task.FromResult(true);
+                    };
+                    BoBoFileTransferProgress confirmedSend = BoBoStreamClient.SendFileAsync(
+                        "127.0.0.1", port, samplePath, cId, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                    savedTempFile = confirmedSend.SavedPath ?? "";
+                    bool tempFileConfirmedOk = confirmInvoked && confirmedSend.Completed && hId.ListAuthorizedPeers().Count == 0;
+
+                    srv.RevokeAllEphemeralGrants();
+                    BoBoHostProbeResult postRevoke = BoBoStreamClient.ProbeHostAsync(
+                        "127.0.0.1", port, cId, 3000, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                    bool revokedCleanly = !postRevoke.Authorized && !srv.HasActiveEphemeralGrant(cId.NodeId, cId.CertThumbprint);
+
+                    Check("V7.6.26 P0 临时配对不落盘持久化 + 临时会话默认禁传文件 + 独立确认放行与撤销",
+                        started && pairedSessionOnly && hostNotPersisted && clientNotPersisted && ephemActive
+                            && tempFileBlockedByDefault && tempFileConfirmedOk && revokedCleanly,
+                        "sessOnly=" + pairedSessionOnly + " hostNoDisk=" + hostNotPersisted
+                            + " cliNoDisk=" + clientNotPersisted + " blocked=" + tempFileBlockedByDefault
+                            + " confirmed=" + tempFileConfirmedOk + " revoked=" + revokedCleanly);
+                }
+            }
+            finally
+            {
+                try { if (!string.IsNullOrEmpty(savedTempFile) && File.Exists(savedTempFile)) File.Delete(savedTempFile); } catch { }
+                try { if (Directory.Exists(p0Dir)) Directory.Delete(p0Dir, true); } catch { }
+            }
+
+            // 2. P1 Honest device presence states (可远控 / 设备在线，远控未就绪 / 待验证) + actionable failure guidance + invite parser
+            var tsPeer = new TsPeer
+            {
+                HostName = "HOME-PC",
+                Ip = "100.83.253.84",
+                Port = 49810,
+                TailscaleOnline = true,
+                Online = false,
+                ExplicitPresence = DevicePresenceState.Unverified
+            };
+            bool unverifiedHonest = tsPeer.DisplayText().IndexOf("待验证", StringComparison.Ordinal) >= 0
+                && tsPeer.DisplayText().IndexOf("可远控", StringComparison.Ordinal) < 0;
+            var refusedProbe = new BoBoHostProbeResult { Reachable = false, IsBoBoHost = false, ConnectionRefused = true };
+            MainForm.ApplyProbeOutcomeToPeer(tsPeer, refusedProbe);
+            bool hostNotReadyOk = tsPeer.EffectivePresence == DevicePresenceState.HostNotReady
+                && tsPeer.DisplayText().IndexOf("设备在线，远控未就绪", StringComparison.Ordinal) >= 0
+                && MainForm.FormatActionableProbeFailure(refusedProbe, tsPeer.Ip, 49810, 1).IndexOf("【请在被控端操作】", StringComparison.Ordinal) >= 0;
+            var trayClosedProbe = new BoBoHostProbeResult { Reachable = true, IsBoBoHost = true, AllowIncoming = false, AllowIncomingReason = "HOST_CLIENT_CLOSED" };
+            bool trayActionableOk = MainForm.FormatActionableProbeFailure(trayClosedProbe, tsPeer.Ip, 49810, 1).IndexOf("托盘静默", StringComparison.Ordinal) >= 0;
+            var readyProbe = new BoBoHostProbeResult { Reachable = true, IsBoBoHost = true, AllowIncoming = true, HostNodeId = "n-home", HostDeviceCode = "123456789" };
+            MainForm.ApplyProbeOutcomeToPeer(tsPeer, readyProbe);
+            bool promotedReadyOk = tsPeer.EffectivePresence == DevicePresenceState.Online
+                && tsPeer.DisplayText().IndexOf("可远控", StringComparison.Ordinal) >= 0;
+
+            string invPrimary, invPin, invCode;
+            List<string> invAlts;
+            bool parsedShareOk = BoBoProtocol.TryParseShareInvite(
+                "BoBo设备码：123 456 789  连接地址：100.83.253.84  备用地址：[2409:8a00::1]:49810,192.168.1.20  4位配对码：5829（仅本次）",
+                out invPrimary, out invAlts, out invPin, out invCode)
+                && invPrimary == "100.83.253.84" && invPin == "5829" && invAlts.Count == 2;
+            string shortPrimary, shortPin, shortCode;
+            List<string> shortAlts;
+            bool parsedShortOk = BoBoProtocol.TryParseShareInvite("100.83.253.84:49815 9042",
+                out shortPrimary, out shortAlts, out shortPin, out shortCode)
+                && shortPrimary == "100.83.253.84:49815" && shortPin == "9042";
+
+            Check("V7.6.26 P1 诚实设备就绪态分级 + 分端排障指引 + 一键分享口令解析",
+                unverifiedHonest && hostNotReadyOk && trayActionableOk && promotedReadyOk && parsedShareOk && parsedShortOk,
+                "unver=" + unverifiedHonest + " notReady=" + hostNotReadyOk + " tray=" + trayActionableOk
+                    + " ready=" + promotedReadyOk + " share=" + parsedShareOk + " short=" + parsedShortOk);
+
+            // 3. P1 Quality-aware UDP path selection (congested IPv6 never hijacks smooth Tailscale; degraded IPv6 switches to Tailscale; sustained jitter/frame-stall falls back to TCP)
+            var selector = new BoBoUdpPathQualitySelector();
+            long t0 = Stopwatch.GetTimestamp();
+            selector.RegisterCandidate(1u, BoBoUdpCandidate.KindTailscale, BoBoUdpCandidate.GetRankForKind(BoBoUdpCandidate.KindTailscale));
+            selector.RegisterCandidate(2u, BoBoUdpCandidate.KindDirectIPv6, BoBoUdpCandidate.GetRankForKind(BoBoUdpCandidate.KindDirectIPv6));
+            selector.SetActivePath(1u, BoBoUdpCandidate.KindTailscale, 30, t0, 0, 0);
+
+            // Congested IPv6 (115ms RTT + probe loss) vs healthy Tailscale (28ms, 0% loss, 60fps)
+            for (int i = 0; i < 6; i++)
+            {
+                long ti = t0 + (long)((i + 1) * 0.6 * Stopwatch.Frequency);
+                uint stamp = (uint)(1000 + i);
+                selector.RecordProbeSent(2u, BoBoUdpCandidate.KindDirectIPv6, 50, stamp, ti);
+                if (i != 2 && i != 4)
+                    selector.RecordProbeAck(2u, BoBoUdpCandidate.KindDirectIPv6, 50, stamp, 115.0 + (i % 2) * 28.0, ti + (long)(0.12 * Stopwatch.Frequency));
+            }
+            BoBoUdpPathDecision noHijackDec = selector.EvaluateActivePath(28.0, 4.0, 0.0, 120, 0, t0 + Stopwatch.Frequency * 6L);
+            bool congestedV6NoHijack = noHijackDec.Kind == BoBoUdpPathDecisionKind.KeepCurrent;
+
+            // Now active IPv6 degrades mid-session while Tailscale probes clean -> proactively switch down to Tailscale!
+            selector.Reset();
+            selector.RegisterCandidate(1u, BoBoUdpCandidate.KindTailscale, 30);
+            selector.RegisterCandidate(2u, BoBoUdpCandidate.KindDirectIPv6, 50);
+            selector.SetActivePath(2u, BoBoUdpCandidate.KindDirectIPv6, 50, t0, 0, 0);
+            for (int i = 0; i < 4; i++)
+            {
+                long ti = t0 + (long)((i + 1) * 0.5 * Stopwatch.Frequency);
+                uint stamp = (uint)(2000 + i);
+                selector.RecordProbeSent(1u, BoBoUdpCandidate.KindTailscale, 30, stamp, ti);
+                selector.RecordProbeAck(1u, BoBoUdpCandidate.KindTailscale, 30, stamp, 28.0, ti + (long)(0.03 * Stopwatch.Frequency));
+            }
+            BoBoUdpPathDecision downgradeSwitch = selector.EvaluateActivePath(140.0, 52.0, 9.0, 10, 4, t0 + Stopwatch.Frequency * 3L);
+            bool degradedV6SwitchesToTs = downgradeSwitch.Kind == BoBoUdpPathDecisionKind.SwitchCandidate && downgradeSwitch.TargetProbeId == 1u;
+
+            // Quiet static desktop (0 frames, 0 drops) must NOT falsely fall back; sustained frame-reassembly stall MUST fall back to TCP!
+            selector.Reset();
+            selector.RegisterCandidate(2u, BoBoUdpCandidate.KindDirectIPv6, 50);
+            selector.SetActivePath(2u, BoBoUdpCandidate.KindDirectIPv6, 50, t0, 100, 0);
+            bool staticNoFallback = true;
+            for (int i = 0; i < 25; i++)
+            {
+                BoBoUdpPathDecision d = selector.EvaluateActivePath(38.0, 6.0, 0.4, 100, 0, t0 + (long)((i + 1) * 0.2 * Stopwatch.Frequency));
+                if (d.Kind != BoBoUdpPathDecisionKind.KeepCurrent) { staticNoFallback = false; break; }
+            }
+            bool stallTriggeredFallback = false;
+            int droppedAcc = 0;
+            for (int i = 0; i < 12; i++)
+            {
+                droppedAcc += 2;
+                BoBoUdpPathDecision d = selector.EvaluateActivePath(95.0, 35.0, 12.0, 100, droppedAcc, t0 + Stopwatch.Frequency * 10L + (long)((i + 1) * 0.2 * Stopwatch.Frequency));
+                if (d.Kind == BoBoUdpPathDecisionKind.FallbackToTcp && d.Reason == "udp-frame-stall-fallback")
+                {
+                    stallTriggeredFallback = true;
+                    break;
+                }
+            }
+
+            Check("V7.6.26 P1 实测质量选路：拥塞IPv6不抢占流畅Tailscale + 劣化直连自动切回Tailscale + 残帧停滞回退TCP且静帧不误触",
+                congestedV6NoHijack && degradedV6SwitchesToTs && staticNoFallback && stallTriggeredFallback,
+                "noHijack=" + congestedV6NoHijack + " swToTs=" + degradedV6SwitchesToTs
+                    + " staticOk=" + staticNoFallback + " stallFb=" + stallTriggeredFallback);
         }
 
         private static void RunDualUiDesignModeSelfTests()
