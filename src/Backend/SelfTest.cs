@@ -664,6 +664,7 @@ namespace DualRemote
             RunOpticalUiEffectsSelfTests();
             RunV7629PrivacyBandwidthSuperDisplaySelfTests();
             RunV7630ConnectedDeviceRefreshVisibilitySelfTests();
+            RunV771ContextMenuSysFaderPrivacySelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -5608,6 +5609,74 @@ namespace DualRemote
             {
                 try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
             }
+        }
+
+        private static void RunV771ContextMenuSysFaderPrivacySelfTests()
+        {
+            Log("");
+            Log("—— v7.7.1 桌面右键刷新防窥零穿透（SysFader 菜单淡出抑制、右键弹窗类名与菜单事件守卫）自检 ——");
+
+            bool menuClassesCovered = PrivacyCurtainManager.IsShellOrImeClassName("SysFader")
+                && PrivacyCurtainManager.IsShellOrImeClassName("SysShadow")
+                && PrivacyCurtainManager.IsShellOrImeClassName("#32768")
+                && PrivacyCurtainManager.IsShellOrImeClassName("ComboLBox")
+                && PrivacyCurtainManager.IsShellOrImeClassName("DropDown")
+                && PrivacyCurtainManager.IsShellOrImeClassName("MenuSite")
+                && PrivacyCurtainManager.IsShellOrImeClassName("Microsoft.UI.Content.PopupWindowSiteBridge")
+                && PrivacyCurtainManager.IsShellOrImeClassName("Windows.UI.Composition.DesktopWindowContentBridge")
+                && !PrivacyCurtainManager.IsShellOrImeClassName("Notepad")
+                && !PrivacyCurtainManager.IsShellOrImeClassName("Chrome_WidgetWin_1");
+
+            bool menuEventsCovered = PrivacyCurtainManager.IsMenuSystemEvent(0x0004)
+                && PrivacyCurtainManager.IsMenuSystemEvent(0x0005)
+                && PrivacyCurtainManager.IsMenuSystemEvent(0x0006)
+                && PrivacyCurtainManager.IsMenuSystemEvent(0x0007)
+                && !PrivacyCurtainManager.IsMenuSystemEvent(0x0003)
+                && !PrivacyCurtainManager.IsMenuSystemEvent(0x0015);
+
+            var fakeState = new Dictionary<uint, bool>();
+            fakeState[PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_GETSELECTIONFADE] = true;
+            fakeState[PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_GETMENUFADE] = false;
+            fakeState[PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_GETMENUANIMATION] = true;
+            var setOrder = new List<string>();
+            var guard = new PrivacyCurtainManager.MenuEffectSuppressionGuard(
+                delegate(uint action, out bool val)
+                {
+                    return fakeState.TryGetValue(action, out val);
+                },
+                delegate(uint action, bool val)
+                {
+                    setOrder.Add(action.ToString("X4") + "=" + (val ? "1" : "0"));
+                    if (action == PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_SETSELECTIONFADE)
+                        fakeState[PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_GETSELECTIONFADE] = val;
+                    else if (action == PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_SETMENUFADE)
+                        fakeState[PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_GETMENUFADE] = val;
+                    else if (action == PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_SETMENUANIMATION)
+                        fakeState[PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_GETMENUANIMATION] = val;
+                    return true;
+                },
+                false);
+
+            guard.Suppress();
+            bool suppressedCorrectly = guard.IsSuppressed
+                && !fakeState[PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_GETSELECTIONFADE]
+                && !fakeState[PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_GETMENUFADE]
+                && !fakeState[PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_GETMENUANIMATION];
+            int countAfterFirstSuppress = setOrder.Count;
+            guard.Suppress(); // Idempotent: must not overwrite original captured flags.
+            bool idempotentSuppress = setOrder.Count == countAfterFirstSuppress;
+            guard.Restore();
+            bool restoredCorrectly = !guard.IsSuppressed
+                && fakeState[PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_GETSELECTIONFADE]
+                && !fakeState[PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_GETMENUFADE]
+                && fakeState[PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_GETMENUANIMATION];
+            int animRestoreIdx = setOrder.IndexOf("1003=1");
+            int selRestoreIdx = setOrder.IndexOf("1015=1");
+            bool restoreOrderOk = animRestoreIdx >= 0 && selRestoreIdx > animRestoreIdx && setOrder.IndexOf("1013=1") < 0;
+
+            Check("V7.7.1 防窥桌面右键刷新修复（SysFader/PopupWindowSiteBridge 类名、菜单事件识别与淡出开关幂等抑制/还原）",
+                menuClassesCovered && menuEventsCovered && suppressedCorrectly && idempotentSuppress && restoredCorrectly && restoreOrderOk,
+                "cls=" + menuClassesCovered + " evt=" + menuEventsCovered + " sup=" + suppressedCorrectly + " idem=" + idempotentSuppress + " res=" + restoredCorrectly + " ord=" + restoreOrderOk + " ops=" + string.Join(",", setOrder.ToArray()));
         }
 
         private static bool IcmpUsable()

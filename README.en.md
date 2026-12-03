@@ -26,7 +26,11 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v7.6.30`)
+### At a Glance (`v7.7.1`)
+
+- **Zero-Flash Desktop Right-Click "Refresh" Under Privacy Curtain (`v7.7.1`)**:
+  - **Transient In-Memory Suppression of Win32 Selection-Fade (`SysFader`) with Guaranteed Restore**: On Windows, `SPI_GETSELECTIONFADE` / `SPI_GETMENUFADE` / `SPI_GETMENUANIMATION` spawns a standalone `WS_EX_TOPMOST` `SysFader` window displaying just the clicked "Refresh" menu row above the privacy curtain; [PrivacyCurtainForm.cs](src/PrivacyCurtainForm.cs) adds `MenuEffectSuppressionGuard` to transiently suppress these flags in memory (`fWinIni = 0`, never touching the registry) while a live curtain is active and idempotently restore original user settings on deactivate, dispose, emergency escape, and `ProcessExit`.
+  - **Expanded Context-Menu/Popup Class Guard, Non-Blocking Same-Band Demotion & Pre-Injection Burst Wakeup**: [PrivacyCurtainForm.cs](src/PrivacyCurtainForm.cs) covers `SysFader`, `SysShadow`, `ComboLBox`, `DropDown`, `MenuSite`, `PopupWindowSiteBridge`, and `DesktopWindowContentBridge`, force-raises on `EVENT_SYSTEM_MENUSTART..MENUPOPUPEND`, and asynchronously demotes stubborn same-band windows behind the curtain (`SWP_ASYNCWINDOWPOS | SWP_NOREDRAW`); [BoBoCoreInterop.cs](src/Backend/BoBoCoreInterop.cs) and [BoBoSystemService.cs](src/Backend/BoBoSystemService.cs) now fire `RemoteInputHook` / `RemoteTextInputHook` before native input injection so the `1 ms` guard thread is armed before Explorer receives clicks.
 
 - **All Devices Refresh Immediately Shows Just-Connected & Ephemeral Hosts (`v7.6.30`)**:
   - **Active Stream & Session-Only Host Visibility Without Weakening Ephemeral Isolation**: Adds `ListSessionPeers()` in [BoBoIdentity.cs](src/Backend/BoBoIdentity.cs) while keeping `ListAuthorizedPeers()` strictly persistent-only (temporary peers never write to `authorized-peers.dpapi`); [MainForm.Devices.cs](src/MainForm.Devices.cs) merges the active connected stream (`Online · 当前远控中`), in-memory session-only peers, and non-trusted in-process recent display entries (requiring a fresh PIN after disconnect) with `NodeId` deduplication.
@@ -158,7 +162,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.6.30`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.7.1`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -200,7 +204,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v7.6.30` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v7.7.1` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -213,11 +217,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v7.6.30`)
+### Shipped Architecture (`BoBo6.2` · `v7.7.1`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.6.30)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.7.1)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]
@@ -317,7 +321,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**Verified Test Coverage (`v7.6.30`)**
+**Verified Test Coverage (`v7.7.1`)**
 - **Local Windows & Pure-Go suite**:
   - **`26/26`** native `BoBoCore.dll` self-tests (`MSVC /W4 /WX` zero warnings, covering `v7.6.23` pre-encode backlog gating & 1440p 2.5M VBV floor through `v7.6.18` encoder/renderer suites)
   - **`12/12`** pure-Go `native/bobo-tsnet` unit tests (including `TestShouldUseSystemProxySplitHorizon` + `/udp-bridge` `128`-slot burst stall-drop regression) + `--self-test`, and **`7/7`** pure-Go `tools/bobo-relay` unit tests

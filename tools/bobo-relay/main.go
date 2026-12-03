@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	relayVersion    = "7.6.30"
+	relayVersion    = "7.7.1"
 	stunMagicCookie = uint32(0x2112A442)
 )
 

@@ -18,6 +18,10 @@ namespace DualRemote
     internal sealed class PrivacyCurtainManager : IDisposable
     {
         private const uint EVENT_SYSTEM_FOREGROUND = 0x0003;
+        private const uint EVENT_SYSTEM_MENUSTART = 0x0004;
+        private const uint EVENT_SYSTEM_MENUEND = 0x0005;
+        private const uint EVENT_SYSTEM_MENUPOPUPSTART = 0x0006;
+        private const uint EVENT_SYSTEM_MENUPOPUPEND = 0x0007;
         private const uint EVENT_SYSTEM_SWITCHEND = 0x0015;
         private const uint EVENT_OBJECT_CREATE = 0x8000;
         private const uint EVENT_OBJECT_SHOW = 0x8002;
@@ -34,11 +38,17 @@ namespace DualRemote
         private const uint WINEVENT_OUTOFCONTEXT = 0x0000;
         private const uint GA_ROOT = 2;
         private const uint GW_HWNDPREV = 3;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOREDRAW = 0x0008;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint SWP_NOSENDCHANGING = 0x0400;
+        private const uint SWP_ASYNCWINDOWPOS = 0x4000;
         private const int DWMWA_CLOAKED = 14;
         private const int PreviewRefreshMs = 1000;
         private const int CursorRestoreRetryMs = 250;
         private const int EdgeGuardMarginPx = 96;
-        private const int InputBurstDurationMs = 600;
+        private const int InputBurstDurationMs = 900;
         private const int VkF5 = 0x74;
 
         private delegate void WinEventDelegate(
@@ -53,6 +63,7 @@ namespace DualRemote
         private readonly Control owner;
         private readonly List<PrivacyCurtainWindow> windows = new List<PrivacyCurtainWindow>();
         private readonly Timer cursorRestoreTimer;
+        private readonly MenuEffectSuppressionGuard menuEffectGuard = new MenuEffectSuppressionGuard();
         private Timer previewTimer;
         private CurtainWindowThread windowThread;
         private PrivacyWallpaperConfig currentConfig;
@@ -113,6 +124,7 @@ namespace DualRemote
             {
                 // Keep Magnification cursor masking on the persistent UI thread while
                 // keeping the live curtain windows, high-res Z-order guard, and WinEvent hooks on their own STA thread.
+                if (!preview) menuEffectGuard.Suppress();
                 if (!preview) cursorMasked = BoBoCoreInterop.SetPrivacyCursorMask(true);
                 if (!preview) windowThread = new CurtainWindowThread();
                 InvokeOnWindowThread(delegate
@@ -233,6 +245,11 @@ namespace DualRemote
             return false;
         }
 
+        internal static bool IsMenuSystemEvent(uint eventType)
+        {
+            return eventType >= EVENT_SYSTEM_MENUSTART && eventType <= EVENT_SYSTEM_MENUPOPUPEND;
+        }
+
         internal static bool IsShellOrImeClassName(string className)
         {
             if (string.IsNullOrEmpty(className)) return false;
@@ -242,6 +259,11 @@ namespace DualRemote
                 || className.Equals("tooltips_class32", StringComparison.OrdinalIgnoreCase)
                 || className.Equals("NotifyIconOverflowWindow", StringComparison.OrdinalIgnoreCase)
                 || className.Equals("#32768", StringComparison.Ordinal)
+                || className.Equals("SysFader", StringComparison.OrdinalIgnoreCase)
+                || className.Equals("SysShadow", StringComparison.OrdinalIgnoreCase)
+                || className.Equals("ComboLBox", StringComparison.OrdinalIgnoreCase)
+                || className.Equals("DropDown", StringComparison.OrdinalIgnoreCase)
+                || className.Equals("MenuSite", StringComparison.OrdinalIgnoreCase)
                 || className.Equals("MSTaskListWClass", StringComparison.OrdinalIgnoreCase)
                 || className.Equals("DV2ControlHost", StringComparison.OrdinalIgnoreCase)
                 || className.Equals("TopLevelWindowForOverflowXamlIsland", StringComparison.OrdinalIgnoreCase)
@@ -256,6 +278,8 @@ namespace DualRemote
                 || className.Equals("WorkerW", StringComparison.OrdinalIgnoreCase)
                 || className.Equals("FolderView", StringComparison.OrdinalIgnoreCase)
                 || className.Equals("SysListView32", StringComparison.OrdinalIgnoreCase)
+                || className.IndexOf("PopupWindowSiteBridge", StringComparison.OrdinalIgnoreCase) >= 0
+                || className.IndexOf("DesktopWindowContentBridge", StringComparison.OrdinalIgnoreCase) >= 0
                 || className.IndexOf("TextInputHost", StringComparison.OrdinalIgnoreCase) >= 0
                 || className.IndexOf("DesktopChildSiteBridge", StringComparison.OrdinalIgnoreCase) >= 0
                 || className.IndexOf("IME", StringComparison.OrdinalIgnoreCase) >= 0
@@ -328,6 +352,7 @@ namespace DualRemote
                 CurtainWindowThread thread = windowThread;
                 windowThread = null;
                 try { if (thread != null) thread.Dispose(); } catch { }
+                try { menuEffectGuard.Restore(); } catch { }
                 try { RestoreCursorMask(); } catch { }
                 try { BoBoCoreInterop.SetPrivacyInputBlock(false, null); } catch { }
                 try { PrivacyDisplayDimmer.RestoreAllAsync(); } catch { }
@@ -412,6 +437,7 @@ namespace DualRemote
             if (TryPost(owner, run)) return;
             if (capturedEpoch != activationEpoch) return;
             // Emergency fallback for a host whose UI window has already closed.
+            try { menuEffectGuard.Restore(); } catch { }
             try { BoBoCoreInterop.SetPrivacyCursorMask(false); } catch { }
             try { BoBoCoreInterop.SetPrivacyInputBlock(false, null); } catch { }
             try { PrivacyDisplayDimmer.RestoreAllAsync(); } catch { }
@@ -489,11 +515,14 @@ namespace DualRemote
 
             bool rootTopMost = root != IntPtr.Zero && (GetWindowLong(root, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
             bool shellOrIme = root != IntPtr.Zero && IsShellOrImeWindow(root);
+            bool forceRaise = false;
             IntPtr pendingWindow = IntPtr.Zero;
 
             if (hWinEventHook == winEventHookSys)
             {
-                if (rootTopMost || shellOrIme) pendingWindow = root;
+                bool menuEvent = IsMenuSystemEvent(eventType);
+                if (menuEvent || rootTopMost || shellOrIme) pendingWindow = root;
+                forceRaise = menuEvent || (rootTopMost && shellOrIme);
                 CurtainWindowThread wt = windowThread;
                 if (wt != null) wt.SignalBurst(InputBurstDurationMs);
             }
@@ -515,6 +544,7 @@ namespace DualRemote
                 if (rootTopMost || shellOrIme)
                 {
                     pendingWindow = root;
+                    forceRaise = shellOrIme && (eventType == EVENT_OBJECT_CREATE || eventType == EVENT_OBJECT_SHOW || eventType == EVENT_OBJECT_REORDER);
                     CurtainWindowThread wt = windowThread;
                     if (wt != null) wt.SignalBurst(InputBurstDurationMs);
                 }
@@ -536,7 +566,7 @@ namespace DualRemote
                 return;
             }
 
-            EnsureAllWindowsTopMostNoActivate(pendingWindow);
+            EnsureAllWindowsTopMostNoActivate(pendingWindow, forceRaise);
         }
 
         private bool IsCurtainWindow(IntPtr hwnd)
@@ -548,7 +578,7 @@ namespace DualRemote
             return false;
         }
 
-        private void EnsureAllWindowsTopMostNoActivate(IntPtr pendingWindow = default(IntPtr))
+        private void EnsureAllWindowsTopMostNoActivate(IntPtr pendingWindow = default(IntPtr), bool forceRaise = false)
         {
             if (reassertingCurtain) return;
             reassertingCurtain = true;
@@ -558,15 +588,55 @@ namespace DualRemote
                 {
                     if (win.IsDisposed || !win.IsHandleCreated) continue;
                     bool hidden = !IsWindowVisible(win.Handle);
-                    if (hidden || HasWindowAboveCurtain(win, pendingWindow))
+                    if (hidden || forceRaise || HasWindowAboveCurtain(win, pendingWindow))
                     {
                         win.EnsureTopMostNoActivate(hidden, false);
                         if (HasWindowAboveCurtain(win, pendingWindow))
+                        {
                             win.EnsureTopMostNoActivate(hidden, true);
+                            DemoteSameBandWindowsAboveCurtain(win, pendingWindow);
+                        }
                     }
                 }
             }
             finally { reassertingCurtain = false; }
+        }
+
+        private void DemoteSameBandWindowsAboveCurtain(PrivacyCurtainWindow curtain, IntPtr pendingWindow)
+        {
+            uint curtainBand;
+            if (!TryGetWindowBand(curtain.Handle, out curtainBand)) curtainBand = 1;
+            const uint demoteFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOREDRAW | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS;
+            int demoted = 0;
+
+            if (pendingWindow != IntPtr.Zero && pendingWindow != curtain.Handle && !IsCurtainWindow(pendingWindow))
+            {
+                uint pendingBand;
+                if (!TryGetWindowBand(pendingWindow, out pendingBand) || pendingBand <= curtainBand)
+                {
+                    SetWindowPos(pendingWindow, curtain.Handle, 0, 0, 0, 0, demoteFlags);
+                    demoted++;
+                }
+            }
+
+            IntPtr hwnd = GetWindow(curtain.Handle, GW_HWNDPREV);
+            for (int visited = 0; hwnd != IntPtr.Zero && visited < 64 && demoted < 16; visited++)
+            {
+                IntPtr prev = GetWindow(hwnd, GW_HWNDPREV);
+                if (!IsCurtainWindow(hwnd) && hwnd != pendingWindow)
+                {
+                    uint otherBand;
+                    if (!TryGetWindowBand(hwnd, out otherBand) || otherBand <= curtainBand)
+                    {
+                        if (IsWindowVisible(hwnd) || IsShellOrImeWindow(hwnd))
+                        {
+                            SetWindowPos(hwnd, curtain.Handle, 0, 0, 0, 0, demoteFlags);
+                            demoted++;
+                        }
+                    }
+                }
+                hwnd = prev;
+            }
         }
 
         private bool HasWindowAboveCurtain(PrivacyCurtainWindow curtain, IntPtr pendingWindow)
@@ -595,7 +665,7 @@ namespace DualRemote
                         {
                             int cloaked;
                             bool uncloaked = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) != 0 || cloaked == 0;
-                            if (uncloaked || ((GetWindowLong(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0 && IsShellOrImeWindow(hwnd)))
+                            if (uncloaked || IsShellOrImeWindow(hwnd))
                                 return true;
                         }
                     }
@@ -790,12 +860,140 @@ namespace DualRemote
         [DllImport("dwmapi.dll")]
         private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW", SetLastError = true)]
+        private static extern bool SystemParametersInfoGetBool(uint uiAction, uint uiParam, out int pvParam, uint fWinIni);
+
+        [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW", SetLastError = true)]
+        private static extern bool SystemParametersInfoSetBool(uint uiAction, uint uiParam, IntPtr pvParam, uint fWinIni);
+
         public void Dispose()
         {
             if (disposed) return;
             disposed = true;
             Deactivate(false);
+            menuEffectGuard.DetachProcessExit();
             cursorRestoreTimer.Dispose();
+        }
+
+        // Transiently disables Win32 menu/selection fade animations (SysFader) in memory (fWinIni=0) while live curtain is active.
+        internal sealed class MenuEffectSuppressionGuard
+        {
+            internal const uint SPI_GETMENUANIMATION = 0x1002;
+            internal const uint SPI_SETMENUANIMATION = 0x1003;
+            internal const uint SPI_GETMENUFADE = 0x1012;
+            internal const uint SPI_SETMENUFADE = 0x1013;
+            internal const uint SPI_GETSELECTIONFADE = 0x1014;
+            internal const uint SPI_SETSELECTIONFADE = 0x1015;
+
+            internal delegate bool TryGetBoolParam(uint action, out bool value);
+            internal delegate bool TrySetBoolParam(uint action, bool value);
+
+            private readonly object syncRoot = new object();
+            private readonly TryGetBoolParam getter;
+            private readonly TrySetBoolParam setter;
+            private bool suppressed;
+            private bool restoreMenuAnimation;
+            private bool restoreMenuFade;
+            private bool restoreSelectionFade;
+            private bool processExitHooked;
+
+            internal MenuEffectSuppressionGuard()
+                : this(TryGetSystemBoolParam, TrySetSystemBoolParam, true)
+            {
+            }
+
+            internal MenuEffectSuppressionGuard(TryGetBoolParam getter, TrySetBoolParam setter, bool hookProcessExit)
+            {
+                this.getter = getter ?? TryGetSystemBoolParam;
+                this.setter = setter ?? TrySetSystemBoolParam;
+                if (hookProcessExit)
+                {
+                    AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
+                    processExitHooked = true;
+                }
+            }
+
+            internal bool IsSuppressed
+            {
+                get { lock (syncRoot) return suppressed; }
+            }
+
+            internal void Suppress()
+            {
+                lock (syncRoot)
+                {
+                    if (suppressed) return;
+                    bool val;
+                    restoreSelectionFade = getter(SPI_GETSELECTIONFADE, out val) && val;
+                    restoreMenuFade = getter(SPI_GETMENUFADE, out val) && val;
+                    restoreMenuAnimation = getter(SPI_GETMENUANIMATION, out val) && val;
+                    suppressed = true;
+                    if (restoreSelectionFade) setter(SPI_SETSELECTIONFADE, false);
+                    if (restoreMenuFade) setter(SPI_SETMENUFADE, false);
+                    if (restoreMenuAnimation) setter(SPI_SETMENUANIMATION, false);
+                }
+            }
+
+            internal void Restore()
+            {
+                lock (syncRoot)
+                {
+                    if (!suppressed) return;
+                    suppressed = false;
+                    bool anim = restoreMenuAnimation;
+                    bool fade = restoreMenuFade;
+                    bool selFade = restoreSelectionFade;
+                    restoreMenuAnimation = false;
+                    restoreMenuFade = false;
+                    restoreSelectionFade = false;
+                    if (anim) setter(SPI_SETMENUANIMATION, true);
+                    if (fade) setter(SPI_SETMENUFADE, true);
+                    if (selFade) setter(SPI_SETSELECTIONFADE, true);
+                }
+            }
+
+            internal void DetachProcessExit()
+            {
+                Restore();
+                lock (syncRoot)
+                {
+                    if (processExitHooked)
+                    {
+                        AppDomain.CurrentDomain.ProcessExit -= OnProcessExit;
+                        processExitHooked = false;
+                    }
+                }
+            }
+
+            private void OnProcessExit(object sender, EventArgs e)
+            {
+                try { Restore(); } catch { }
+            }
+
+            private static bool TryGetSystemBoolParam(uint action, out bool value)
+            {
+                value = false;
+                try
+                {
+                    int raw;
+                    if (!SystemParametersInfoGetBool(action, 0, out raw, 0)) return false;
+                    value = raw != 0;
+                    return true;
+                }
+                catch { return false; }
+            }
+
+            private static bool TrySetSystemBoolParam(uint action, bool value)
+            {
+                try
+                {
+                    return SystemParametersInfoSetBool(action, 0, value ? new IntPtr(1) : IntPtr.Zero, 0);
+                }
+                catch { return false; }
+            }
         }
 
         private sealed class CurtainWindowThread : IDisposable

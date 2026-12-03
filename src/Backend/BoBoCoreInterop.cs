@@ -928,9 +928,9 @@ namespace DualRemote
         {
             string err;
             if (!EnsureLoaded(out err)) return;
-            fnHostInjectInput(monitorIndex, ref pkt);
             Action<BoBoInputPacket> hook = RemoteInputHook;
             if (hook != null) hook(pkt);
+            fnHostInjectInput(monitorIndex, ref pkt);
         }
 
         internal static void InjectUnicodeText(string text)
@@ -938,9 +938,9 @@ namespace DualRemote
             if (string.IsNullOrEmpty(text)) return;
             string err;
             if (!EnsureLoaded(out err)) return;
-            fnHostInjectUnicodeText(text, text.Length);
             Action textHook = RemoteTextInputHook;
             if (textHook != null) textHook();
+            fnHostInjectUnicodeText(text, text.Length);
         }
 
         internal static bool IsInputDesktopAccessible()

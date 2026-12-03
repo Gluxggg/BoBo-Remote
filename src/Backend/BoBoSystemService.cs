@@ -3089,9 +3089,9 @@ namespace DualRemote
                 DesktopHelperClient hc = helperClient;
                 if (hc != null && hc.IsConnected)
                 {
-                    hc.InjectInput(monitorIndex, pkt);
                     Action<BoBoInputPacket> hook = BoBoCoreInterop.RemoteInputHook;
                     if (hook != null) hook(pkt);
+                    hc.InjectInput(monitorIndex, pkt);
                     return;
                 }
                 BoBoCoreInterop.InjectInput(monitorIndex, pkt);
@@ -3103,9 +3103,9 @@ namespace DualRemote
                 DesktopHelperClient hc = helperClient;
                 if (hc != null && hc.IsConnected)
                 {
-                    hc.InjectUnicodeText(text);
                     Action textHook = BoBoCoreInterop.RemoteTextInputHook;
                     if (textHook != null) textHook();
+                    hc.InjectUnicodeText(text);
                     return;
                 }
                 BoBoCoreInterop.InjectUnicodeText(text);
