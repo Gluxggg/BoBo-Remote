@@ -26,7 +26,14 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v7.6.28`）
+### 核心速览（`v7.6.29`）
+
+- **防窥零闪帧与自启可靠闭环、带宽 2–3M 锁死与静止省流区分、超级屏「跟随主控 / 跟随被控」重构与黑白极简连接动效（`v7.6.29`）**：
+  - **彻底根除防窥屏在桌面刷新 (F5) 与打输入法 (IME) 时的 1 帧闪屏**：[PrivacyCurtainForm.cs](src/PrivacyCurtainForm.cs) 为防窥幕布引入 `32bppPArgb` 离屏缓存位图并按分钟刷新（消除每秒 4K 全屏重绘与擦底闪烁），`WndProc` 吞掉 `WM_ERASEBKGND` 并拦截 `SWP_HIDEWINDOW`，所有 Z 序重申带 `SWP_NOREDRAW`，换屏重绘先 `Update()` 再替换旧窗；补全 Win10/11 现代 IME（`Windows.UI.Core.CoreWindow` / `Xaml_WindowedPopupClass` / `MSCTFIME UI` / `CiceroUIWndFrame` / `TextInputHost`）及桌面刷新（`Progman` / `WorkerW` / `SysListView32` / `F5`）监控类并启用 `1 ms` 高频突发守卫。
+  - **修复双端开启自动防窥仍偶发漏进防窥模式**：[BoBoHostServer.cs](src/Backend/BoBoHostServer.cs) 在 `START_STREAM` 首帧前统一检查主控 `requestPrivacy` 与本机 `AutoOnRemote` 并同步拉起防窥；[MainForm.cs](src/MainForm.cs) 与 [PrivacyWallpaper.cs](src/Backend/PrivacyWallpaper.cs) 新增系统真实锁屏态自愈 `ReconcileLiveSessionLockState()`，修复瞬态激活失败误调 `OnManualExit` 永久抑制重试的缺陷，并在 [NativeStreamForm.cs](src/NativeStreamForm.cs) 补加连接后 450ms 自动兜底重试。
+  - **修复非局域网码率被误锁 2–3M 及 `(带宽受限)` 误报**：[BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs) 改取轻量 `AUTH_RESULT` 最小 RTT 避免首次枚举显示器拖高 `initialRttMs` 触发 3.2M 慢启动；[BoBoUdpTransport.cs](src/Backend/BoBoUdpTransport.cs) 修复热身期误标 `IsBandwidthLimited`、放宽单包 10ms 正常抖动对 `bottleneckCeilingKbps` 爬坡的冻结及低码区静态桌面 `appLimited` 判定；HUD 在高设定低实时码流且无受限时清晰标注 `(静止省流)`。
+  - **重构超级屏逻辑并开放「跟随被控端 / 跟随主控端」独立选择**：参考 UU 远程 / Parsec / Apollo 最佳实践，[bobo_core.cpp](native/bobo-core/src/bobo_core.cpp) 升级 `BoBoHost_ApplySuperDisplayEx` 支持近比例（`<=2.5%`，涵盖 `1366×768` / Mac 刘海屏）与跨比例容差（`<=14%`）匹配；[BoBoHostServer.cs](src/Backend/BoBoHostServer.cs) 解除 `PreserveTierResolution` 对超级屏的误拦截；在 [MainForm.Pages.cs](src/MainForm.Pages.cs) 串流设置、[StreamControlCenter.cs](src/StreamControlCenter.cs) 单层聚光灯「画面适配」与经典菜单全量开放 **跟随被控 / 跟随主控 / 超级屏** 一键热切（窗口与全屏统一按主控物理显示器分辨率点对点匹配，断开或切回跟随被控立即还原主机原屏）。
+  - **连接卡片与悬浮球回归黑白简约视觉**：将 [NativeStreamForm.cs](src/NativeStreamForm.cs) 的 `ConnectingOverlayCard` 链路画布与 [StreamToolbarOverlay.cs](src/StreamToolbarOverlay.cs) 菲涅尔高光统一调整为纯白/暖灰/炭黑单色极简风格与沉稳静态节点平滑单色光流，与 Codex 极简画布完全统一。
 
 - **光学链路过渡卡片、防窥壁纸「长虹棱镜 / 磁力点阵」新预设与悬浮球菲涅尔亮边质感（`v7.6.28`）**：
   - **串流连接/重连卡片升级为弹性贝塞尔节点光流 + 磁力微点向量场**：重构 [NativeStreamForm.cs](src/NativeStreamForm.cs) 的 `ConnectingOverlayCard`，以深邃黑曜石光学画布呈现 `LOCAL → REMOTE` 极简节点卡与水平切线锁定的 3 次贝塞尔光流曲线，底层 `17×5` 磁力微点随信号光点或悬停指针按高斯衰减柔和外推并泛起天蓝微光（重连/回退转琥珀色、错误转红虚线）；首帧上屏隐藏后立即停表，串流期间零占用。
@@ -150,7 +157,7 @@
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.6.28`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.6.29`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转（含时间窗丢包监测）** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端、高速传文件常设会员付费墙 | 缺少防窥、双向文件浏览器或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2.8K/4K @ 240 Hz（最高 200 Mbps + GPU CAS 锐化）**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、**会内双向文件浏览/多选拖拽/跨重启断点续传 (2 GiB)** 全部开放 |
@@ -198,7 +205,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v7.6.28` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v7.6.29` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航、iOS 观看与双向文件浏览器 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（240 Hz / 200M + `GPU CAS` + `CABAC`/静止精修 + 原子防抖双击 + `Per-Monitor v2`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + 会内双向/批量断点续传 + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、统一 `RECONFIGURED` 回滚、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -211,11 +218,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v7.6.28`）
+### 当前已落地架构（`BoBo6.2` · `v7.6.29`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.6.28)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.6.29)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]
@@ -315,7 +322,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**`v7.6.28` 已验证测试矩阵**：
+**`v7.6.29` 已验证测试矩阵**：
 - **本地 Windows 与纯 Go 全量回归**：
   - 原生 `BoBoCore.dll` 自检 **`26/26`** 通过（涵盖 `v7.6.23` 编码前积压门控 + 1440p 2.5M VBV 下限兼 `v7.6.22`–`v7.6.18` 全量媒体与渲染用例，MSVC `/W4 /WX` 零警告）
   - 纯 Go `native/bobo-tsnet` **`12/12`** 单测（含 `TestShouldUseSystemProxySplitHorizon` 分流代理绕过校验 + `/udp-bridge` `128` 槽突发回归）+ `--self-test` 通过；纯 Go `tools/bobo-relay` **`7/7`** 单测通过

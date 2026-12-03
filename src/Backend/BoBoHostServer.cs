@@ -235,6 +235,7 @@ namespace DualRemote
         internal event Action LockWorkstationRequested;
         internal Func<bool, Task<bool>> PrivacyStateController;
         internal Func<bool> QueryPrivacyState;
+        internal Func<bool> QueryAutoPrivacyEnabled;
         internal event Action<BoBoAuthorizedPeer> PeerPaired;
         internal event Action<string> ClipboardTextReceived;
         internal event Action<string, string> FileReceived;
@@ -1766,8 +1767,14 @@ namespace DualRemote
                             {
                                 supersededConn.SendSessionEndedAndClose("SESSION_SUPERSEDED", "会话已被另一台主控端接管", false);
                             }
+                            bool hostAutoPrivacy = false;
+                            if (QueryAutoPrivacyEnabled != null)
+                            {
+                                try { hostAutoPrivacy = QueryAutoPrivacyEnabled(); } catch { hostAutoPrivacy = false; }
+                            }
+                            bool wantPrivacyOnStart = requestPrivacy || hostAutoPrivacy;
                             bool actualPrivacyActive = false;
-                            if (requestPrivacy && PrivacyStateController != null && !ct.IsCancellationRequested)
+                            if (wantPrivacyOnStart && PrivacyStateController != null && !ct.IsCancellationRequested)
                             {
                                 try
                                 {
@@ -1791,7 +1798,11 @@ namespace DualRemote
                             Action<bool, string, bool> sessEv = SessionStateChanged;
                             if (!ct.IsCancellationRequested && sessEv != null)
                             {
-                                try { sessEv(true, clientName, requestPrivacy); } catch { }
+                                try { sessEv(true, clientName, wantPrivacyOnStart); } catch { }
+                            }
+                            if (!actualPrivacyActive && QueryPrivacyState != null)
+                            {
+                                try { actualPrivacyActive = QueryPrivacyState(); } catch { }
                             }
 
                             lock (streamOwnerGate)
@@ -3885,7 +3896,8 @@ namespace DualRemote
 
             internal void UpdateDesktop(int index, List<BoBoMonitorDescriptor> monitors, BoBoSystemService.BoBoSecureDesktopBridge bridge, int targetFps = 0)
             {
-                bool allowDesktopShrink = Active && fullscreen && !PreserveNativeResolution && !PreserveTierResolution
+                // 超级屏开启且目标为跟随主控/自定义匹配时，允许切换被控物理显示模式（不再被 PreserveTierResolution 静默拦截）
+                bool allowDesktopShrink = Active && fullscreen && !PreserveNativeResolution
                     && viewportWidth >= 640 && viewportHeight >= 480;
                 DesktopWidth = 0;
                 DesktopHeight = 0;
@@ -3990,7 +4002,9 @@ namespace DualRemote
                         : (Active ? viewportHeight : RequestedHeight);
                     long pixelBudget = PreserveTierResolution
                         ? Math.Min(wanBudget, profilePixels)
-                        : ((Active && !keepWindowHighRes) ? Math.Min(wanBudget, profilePixels) : wanBudget);
+                        : ((Active && fullscreen)
+                            ? Math.Min(wanBudget, Math.Max(profilePixels, (long)viewportWidth * viewportHeight))
+                            : ((Active && !keepWindowHighRes) ? Math.Min(wanBudget, profilePixels) : wanBudget));
                     FitDesktopStream(DesktopWidth, DesktopHeight, boundsW, boundsH, pixelBudget, out width, out height);
                 }
                 else CapVideoPixels(ref width, ref height, wanBudget);

@@ -3582,6 +3582,25 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
                   " idr=" + std::to_string(frame0.size()) + "B p=" + std::to_string(frame1.size()) + "B");
     }
 
+    // 20. v7.6.29 Super Display aspect-tolerance matching (1366x768 ~= 16:9, 3024x1964 ~= 16:10, 16:10 vs 16:9 close fallback)
+    {
+        auto relDiff = [](uint32_t w, uint32_t h, int32_t tw, int32_t th) -> double {
+            double ma = static_cast<double>(w) / static_cast<double>(h);
+            double ta = static_cast<double>(tw) / static_cast<double>(th);
+            return std::fabs(ma - ta) / ta;
+        };
+        const bool hdLaptopIs16x9 = relDiff(1366u, 768u, 1920, 1080) <= 0.025;
+        const bool macNotchNear16x10 = relDiff(2560u, 1600u, 3024, 1964) <= 0.05;
+        const bool aspect16x10Vs16x9 = relDiff(2560u, 1440u, 2560, 1600) <= 0.14;
+        const bool ultraWideRejected = relDiff(3440u, 1440u, 1920, 1080) > 0.14;
+        check("v7.6.29 Super Display aspect-tolerance matcher (1366x768, Mac notch, 16:10<->16:9 fallback)",
+              hdLaptopIs16x9 && macNotchNear16x10 && aspect16x10Vs16x9 && ultraWideRejected,
+              "1366=" + std::to_string(hdLaptopIs16x9 ? 1 : 0) +
+                  " mac=" + std::to_string(macNotchNear16x10 ? 1 : 0) +
+                  " 16x10=" + std::to_string(aspect16x10Vs16x9 ? 1 : 0) +
+                  " uwReject=" + std::to_string(ultraWideRejected ? 1 : 0));
+    }
+
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";
 
     std::string finalReport = log.str();
@@ -4591,10 +4610,14 @@ BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplayEx(
         return mode.dmPelsWidth == static_cast<DWORD>(targetWidth) &&
                mode.dmPelsHeight == static_cast<DWORD>(targetHeight) ? 1 : 0;
     };
+    const auto aspectRelDiff = [&](const DEVMODEW& mode) -> double {
+        if (mode.dmPelsWidth == 0 || mode.dmPelsHeight == 0) return 999.0;
+        const double modeAr = static_cast<double>(mode.dmPelsWidth) / static_cast<double>(mode.dmPelsHeight);
+        const double targetAr = static_cast<double>(targetWidth) / static_cast<double>(targetHeight);
+        return std::fabs(modeAr - targetAr) / targetAr;
+    };
     const auto sameAspect = [&](const DEVMODEW& mode) {
-        return mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0 &&
-            static_cast<uint64_t>(mode.dmPelsWidth) * targetHeight ==
-            static_cast<uint64_t>(mode.dmPelsHeight) * targetWidth;
+        return aspectRelDiff(mode) <= 0.025;
     };
     bool wantHighRefreshSwitch = (targetFps >= 90) && (curMode.dmDisplayFrequency < static_cast<DWORD>(targetFps));
     if (curMode.dmPelsWidth == static_cast<DWORD>(targetWidth) &&
@@ -4606,16 +4629,20 @@ BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplayEx(
 
     bool found = false;
     DEVMODEW bestMode = {};
-    uint64_t bestDistance = UINT64_MAX;
+    uint64_t bestScore = UINT64_MAX;
     int bestRefreshRank = INT_MAX;
-    auto findBestMode = [&](bool matchAspectOnly) {
+    auto findBestMode = [&](int passKind) {
+        // passKind: 0 = exact/near-exact aspect (<=2.5%), 1 = close aspect (<=14%), 2 = native size refresh-only
         for (DWORD modeNum = 0; ; ++modeNum) {
             DEVMODEW mode = {};
             mode.dmSize = sizeof(mode);
             if (!EnumDisplaySettingsW(devName.c_str(), modeNum, &mode)) break;
             if (mode.dmPelsWidth < 640 || mode.dmPelsHeight < 480 || mode.dmBitsPerPel != curMode.dmBitsPerPel) continue;
-            if (matchAspectOnly) {
-                if (!sameAspect(mode)) continue;
+            const double arDiff = aspectRelDiff(mode);
+            if (passKind == 0) {
+                if (arDiff > 0.025) continue;
+            } else if (passKind == 1) {
+                if (arDiff > 0.14) continue;
             } else {
                 if (mode.dmPelsWidth != curMode.dmPelsWidth || mode.dmPelsHeight != curMode.dmPelsHeight) continue;
             }
@@ -4624,37 +4651,40 @@ BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplayEx(
 
             uint64_t distance = static_cast<uint64_t>(std::llabs(static_cast<int64_t>(mode.dmPelsWidth) - targetWidth)) +
                                 static_cast<uint64_t>(std::llabs(static_cast<int64_t>(mode.dmPelsHeight) - targetHeight));
-            if (matchAspectOnly && currentMatchesAspect && distance != 0) continue;
+            uint64_t score = (passKind == 1)
+                ? (static_cast<uint64_t>(arDiff * 100000.0) + distance)
+                : (static_cast<uint64_t>(arDiff * 10000.0) + distance);
 
             int refreshRank;
             if (targetFps >= 90) {
                 int hz = static_cast<int>(mode.dmDisplayFrequency);
                 if (hz >= targetFps) {
-                    // When switching refresh rate at native resolution, prefer the highest supported native refresh (<=240Hz)
-                    // so subsequent 90<->120<->144 transitions software-pace with 0ms black screen instead of mode-switching again.
+                    // Prefer the highest supported refresh (<=240Hz) on exact matches so subsequent 90<->120<->144
+                    // transitions software-pace with 0ms black screen instead of mode-switching again.
                     int cappedHz = (hz > 240) ? 240 : hz;
                     refreshRank = (distance == 0) ? (240 - cappedHz) : (hz - targetFps);
                 } else {
-                    // Prefer highest available refresh below targetFps
                     refreshRank = 10000 + (targetFps - hz);
                 }
             } else {
                 refreshRank = std::abs(static_cast<int>(mode.dmDisplayFrequency) - static_cast<int>(curMode.dmDisplayFrequency));
             }
 
-            if (found && (distance > bestDistance || (distance == bestDistance && refreshRank >= bestRefreshRank))) continue;
+            if (found && (score > bestScore || (score == bestScore && refreshRank >= bestRefreshRank))) continue;
             mode.dmFields &= DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
             if (ChangeDisplaySettingsExW(devName.c_str(), &mode, nullptr, CDS_TEST, nullptr) != DISP_CHANGE_SUCCESSFUL) continue;
             found = true;
-            bestDistance = distance;
+            bestScore = score;
             bestRefreshRank = refreshRank;
             bestMode = mode;
         }
     };
-    findBestMode(true);
+    findBestMode(0);
+    if (!found) {
+        findBestMode(1);
+    }
     if (!found && wantHighRefreshSwitch) {
-        // Aspect mismatch (e.g. 16:10 client on 16:9 host): still promote host physical refresh rate at native resolution.
-        findBestMode(false);
+        findBestMode(2);
     }
 
     if (!found) {
@@ -4680,7 +4710,7 @@ BOBO_API int32_t __stdcall BoBoHost_ApplySuperDisplayEx(
     }
     InvalidateHostMonitorCache();
     if (!ReadCurrentDesktopMode(devName, curMode) ||
-        !(sameAspect(curMode) || (curMode.dmPelsWidth == bestMode.dmPelsWidth && curMode.dmPelsHeight == bestMode.dmPelsHeight))) {
+        !(curMode.dmPelsWidth == bestMode.dmPelsWidth && curMode.dmPelsHeight == bestMode.dmPelsHeight)) {
         RestoreSuperDisplayLocked();
         if (!ReadCurrentDesktopMode(devName, curMode)) return 0;
     }

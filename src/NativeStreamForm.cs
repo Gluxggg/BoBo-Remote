@@ -184,6 +184,7 @@ namespace DualRemote
         internal event Action ToggleLocalPrivacyRequested;
         internal event Action<bool> HostAudioPreferenceChanged;
         internal event Action<bool> AutoRemotePrivacyPreferenceChanged;
+        internal event Action<ControlResolutionMode> ResolutionModePreferenceChanged;
         internal event Action<bool> LockHostOnDisconnectPreferenceChanged;
         internal event Action<bool> HideFloatBallPreferenceChanged;
         internal event Action<bool> ShowFloatBallWindowedPreferenceChanged;
@@ -248,7 +249,8 @@ namespace DualRemote
             bool preferCompressedAudio = true,
             int customBitrateKbps = 50000,
             bool forceAutoBitrate = false,
-            bool forcePreserveNative = false)
+            bool forcePreserveNative = false,
+            ControlResolutionMode initialResolutionMode = ControlResolutionMode.FollowHost)
         {
             this.host = host ?? "";
             this.targetPort = port > 0 && port <= 65535 ? port : BoBoProtocol.DefaultTcpPort;
@@ -269,11 +271,14 @@ namespace DualRemote
             this.hostAudio = hostAudio;
             this.preferHevc = preferHevc;
             this.trueColor = preferHevc && BoBoCoreInterop.IsHevcDecodeSupported();
-            this.preserveNativeResolution = forcePreserveNative || (this.qualityTier == ControlQualityTier.Original);
-            this.preserveTierResolution = !this.autoBitrate &&
+            this.preserveNativeResolution = (initialResolutionMode != ControlResolutionMode.FollowLocal)
+                && (forcePreserveNative || (this.qualityTier == ControlQualityTier.Original));
+            this.preserveTierResolution = (initialResolutionMode != ControlResolutionMode.FollowLocal)
+                && !this.autoBitrate &&
                 (this.qualityTier == ControlQualityTier.StandardHd ||
                  this.qualityTier == ControlQualityTier.UltraHd ||
                  this.qualityTier == ControlQualityTier.Original);
+            this.resolutionMode = initialResolutionMode;
             this.preferCompressedAudio = preferCompressedAudio;
             this.autoRemotePrivacyOnConnect = autoRemotePrivacy;
             this.lockHostOnDisconnect = lockHostOnDisconnect;
@@ -292,7 +297,7 @@ namespace DualRemote
                 ShowToastHint("远端未确认画质或屏幕切换，已恢复原档位");
             };
             SaveConfirmedReconfigureSnapshot();
-            superDisplayMode = superDisplay;
+            superDisplayMode = superDisplay && (initialResolutionMode == ControlResolutionMode.FollowLocal);
             superDisplayResizeTimer = new System.Windows.Forms.Timer { Interval = 350 };
             superDisplayResizeTimer.Tick += delegate
             {
@@ -652,8 +657,8 @@ namespace DualRemote
                 RemoteMonitors = remoteMonitors,
                 SelectedMonitorIndex = activeMonitorIndex,
                 OnSelectMonitor = SwitchRemoteDisplay,
-                LocalDisplayWidth = viewport.Width > 0 ? viewport.Width : currentWidth,
-                LocalDisplayHeight = viewport.Height > 0 ? viewport.Height : currentHeight,
+                LocalDisplayWidth = GetLocalMonitorResolution().Width,
+                LocalDisplayHeight = GetLocalMonitorResolution().Height,
                 HostNativeWidth = hostNativeWidth > 0 ? hostNativeWidth : currentWidth,
                 HostNativeHeight = hostNativeHeight > 0 ? hostNativeHeight : currentHeight,
                 HostDisplayHz = hostDisplayHz,
@@ -703,18 +708,56 @@ namespace DualRemote
                         SaveConfirmedReconfigureSnapshot();
                     }
                     resolutionMode = mode;
-                    superDisplayMode = false;
-                    lastSuperDisplayRequestEnabled = false;
-                    preserveTierResolution = true;
-                    preserveNativeResolution = (mode == ControlResolutionMode.FollowHost && qualityTier == ControlQualityTier.Original);
-                    lastRequestedPreserveNative = preserveNativeResolution;
-                    lastRequestedPreserveTier = preserveTierResolution;
-                    int nextBps = qualityTier == ControlQualityTier.Custom
-                        ? currentBitrateKbps
-                        : StreamControlCenterModel.ComputeTierBitrateKbps(qualityTier, w, h, currentFps);
-                    string tag = h + "p" + currentFps + " · " + (nextBps / 1000) + "M";
-                    ShowToastHint("正在切换分辨率至 " + w + " × " + h + "（" + (nextBps / 1000) + " Mbps）…");
-                    await SwitchQualityAsync(w, h, currentFps, nextBps, tag, false);
+                    if (mode == ControlResolutionMode.FollowLocal)
+                    {
+                        Size monSz = GetLocalMonitorResolution();
+                        w = monSz.Width;
+                        h = monSz.Height;
+                        superDisplayMode = true;
+                        preserveNativeResolution = false;
+                        preserveTierResolution = false;
+                        scaleMode = 1;
+                        if (nativeClient != null) nativeClient.SetScaleMode(scaleMode);
+                        showDisplayResult = true;
+                        if (ResolutionModePreferenceChanged != null)
+                            try { ResolutionModePreferenceChanged(ControlResolutionMode.FollowLocal); } catch { }
+                        SendViewportIfChanged(true);
+                        int nextBps = qualityTier == ControlQualityTier.Custom
+                            ? currentBitrateKbps
+                            : StreamControlCenterModel.ComputeTierBitrateKbps(qualityTier, w, h, currentFps);
+                        string tag = h + "p" + currentFps + " · 跟随主控";
+                        ShowToastHint("已切换为「跟随主控端」· 超级屏匹配 " + w + " × " + h + "（断开自动还原被控原屏）");
+                        await SwitchQualityAsync(w, h, currentFps, nextBps, tag, true);
+                    }
+                    else if (mode == ControlResolutionMode.FollowHost)
+                    {
+                        int hw = hostNativeWidth > 0 ? hostNativeWidth : (w > 0 ? w : currentWidth);
+                        int hh = hostNativeHeight > 0 ? hostNativeHeight : (h > 0 ? h : currentHeight);
+                        superDisplayMode = false;
+                        preserveNativeResolution = (qualityTier == ControlQualityTier.Original);
+                        preserveTierResolution = !autoBitrate;
+                        if (ResolutionModePreferenceChanged != null)
+                            try { ResolutionModePreferenceChanged(ControlResolutionMode.FollowHost); } catch { }
+                        SendViewportIfChanged(true);
+                        int nextBps = qualityTier == ControlQualityTier.Custom
+                            ? currentBitrateKbps
+                            : StreamControlCenterModel.ComputeTierBitrateKbps(qualityTier, hw, hh, currentFps);
+                        string tag = hh + "p" + currentFps + " · " + (nextBps / 1000) + "M";
+                        ShowToastHint("已切换为「跟随被控端」· 保留主机原分辨率 " + hw + " × " + hh);
+                        await SwitchQualityAsync(hw, hh, currentFps, nextBps, tag, false);
+                    }
+                    else
+                    {
+                        preserveNativeResolution = false;
+                        preserveTierResolution = true;
+                        SendViewportIfChanged(true);
+                        int nextBps = qualityTier == ControlQualityTier.Custom
+                            ? currentBitrateKbps
+                            : StreamControlCenterModel.ComputeTierBitrateKbps(qualityTier, w, h, currentFps);
+                        string tag = h + "p" + currentFps + " · " + (nextBps / 1000) + "M";
+                        ShowToastHint("正在切换分辨率至 " + w + " × " + h + "（" + (nextBps / 1000) + " Mbps）…");
+                        await SwitchQualityAsync(w, h, currentFps, nextBps, tag, superDisplayMode);
+                    }
                 },
                 OnSelectDisplayScale = delegate(int pct)
                 {
@@ -752,8 +795,14 @@ namespace DualRemote
                     }
                     qualityTier = tier;
                     autoBitrate = (tier == ControlQualityTier.Auto);
-                    int baseW = hostNativeWidth > 0 ? hostNativeWidth : (actualStreamSize.Width > 0 ? actualStreamSize.Width : currentWidth);
-                    int baseH = hostNativeHeight > 0 ? hostNativeHeight : (actualStreamSize.Height > 0 ? actualStreamSize.Height : currentHeight);
+                    bool keepFollowLocal = (resolutionMode == ControlResolutionMode.FollowLocal && superDisplayMode);
+                    Size followLocalSz = keepFollowLocal ? GetLocalMonitorResolution() : Size.Empty;
+                    int baseW = keepFollowLocal
+                        ? followLocalSz.Width
+                        : (hostNativeWidth > 0 ? hostNativeWidth : (actualStreamSize.Width > 0 ? actualStreamSize.Width : currentWidth));
+                    int baseH = keepFollowLocal
+                        ? followLocalSz.Height
+                        : (hostNativeHeight > 0 ? hostNativeHeight : (actualStreamSize.Height > 0 ? actualStreamSize.Height : currentHeight));
                     int targetW = currentWidth;
                     int targetH = currentHeight;
                     if (tier == ControlQualityTier.Original)
@@ -761,8 +810,8 @@ namespace DualRemote
                         Size origSize = StreamControlCenterModel.ResolveQualityTierSize(ControlQualityTier.Original, baseW, baseH);
                         targetW = origSize.Width;
                         targetH = origSize.Height;
-                        preserveNativeResolution = true;
-                        preserveTierResolution = true;
+                        preserveNativeResolution = !keepFollowLocal;
+                        preserveTierResolution = !keepFollowLocal;
                         if (BoBoCoreInterop.IsHevcDecodeSupported())
                         {
                             preferHevc = true;
@@ -785,7 +834,7 @@ namespace DualRemote
                         targetW = ultraSize.Width;
                         targetH = ultraSize.Height;
                         preserveNativeResolution = false;
-                        preserveTierResolution = (tier == ControlQualityTier.UltraHd);
+                        preserveTierResolution = !keepFollowLocal && (tier == ControlQualityTier.UltraHd);
                         if (BoBoCoreInterop.IsHevcDecodeSupported())
                         {
                             preferHevc = true;
@@ -795,7 +844,7 @@ namespace DualRemote
                     else
                     {
                         preserveNativeResolution = false;
-                        preserveTierResolution = true;
+                        preserveTierResolution = !keepFollowLocal;
                     }
                     lastRequestedPreserveNative = preserveNativeResolution;
                     lastRequestedPreserveTier = preserveTierResolution;
@@ -1068,42 +1117,71 @@ namespace DualRemote
             SetSuperDisplayMode(!superDisplayMode, true);
         }
 
+        private Size GetLocalMonitorResolution()
+        {
+            Rectangle monBounds, workArea;
+            GetPhysicalMonitorBounds(out monBounds, out workArea);
+            if (monBounds.Width >= 640 && monBounds.Height >= 480)
+                return new Size(monBounds.Width, monBounds.Height);
+            Size vp = GetPhysicalVideoViewport();
+            if (vp.Width >= 640 && vp.Height >= 480) return vp;
+            return new Size(1920, 1080);
+        }
+
         private void SetSuperDisplayMode(bool enabled, bool showHint)
         {
             if (superDisplayMode == enabled) return;
             superDisplayMode = enabled;
             if (enabled)
             {
+                if (resolutionMode == ControlResolutionMode.FollowHost)
+                    resolutionMode = ControlResolutionMode.FollowLocal;
+                preserveNativeResolution = false;
+                preserveTierResolution = (resolutionMode == ControlResolutionMode.Custom);
                 scaleMode = 1;
                 if (nativeClient != null) nativeClient.SetScaleMode(scaleMode);
+                if (ResolutionModePreferenceChanged != null && resolutionMode == ControlResolutionMode.FollowLocal)
+                    try { ResolutionModePreferenceChanged(ControlResolutionMode.FollowLocal); } catch { }
+            }
+            else
+            {
+                resolutionMode = ControlResolutionMode.FollowHost;
+                preserveNativeResolution = (qualityTier == ControlQualityTier.Original);
+                preserveTierResolution = !autoBitrate;
+                if (ResolutionModePreferenceChanged != null)
+                    try { ResolutionModePreferenceChanged(ControlResolutionMode.FollowHost); } catch { }
             }
             showDisplayResult = showHint && enabled;
-            SendViewportIfChanged();
+            SendViewportIfChanged(true);
             if (showHint)
-                ShowToastHint(enabled ? GetSuperDisplayStatus() : "已关闭超级屏，恢复原串流分辨率设置");
+            {
+                Size monSz = GetLocalMonitorResolution();
+                ShowToastHint(enabled
+                    ? ("已开启超级屏 · 跟随主控端 " + monSz.Width + " × " + monSz.Height + "（断开自动还原被控原屏）")
+                    : "已关闭超级屏，恢复被控端原分辨率");
+            }
         }
 
         private string GetSuperDisplayStatus()
         {
-            if (!superDisplayMode) return "按画面区域自适应，全屏时可临时调整被控端分辨率";
+            if (!superDisplayMode) return "当前跟随被控端原分辨率 · 开启后自动匹配主控屏（断开还原）";
             BoBoStreamClient client = streamClient;
-            if (!remoteSessionConnected || client == null) return "连接后自动适配画面";
+            if (!remoteSessionConnected || client == null) return "连接后自动匹配主控端分辨率";
             if (!client.SupportsSuperDisplayViewport) return "对方暂不支持超级屏分辨率协商，当前使用等比显示";
             if (displayState == null || displayState.RequestId != displayRequestId || !displayState.Active)
-                return "正在适配当前画面区域…";
+                return "正在匹配主控端屏幕分辨率…";
 
             string desktop = displayState.DesktopWidth > 0 && displayState.DesktopHeight > 0
                 ? displayState.DesktopWidth + " × " + displayState.DesktopHeight : "原分辨率";
             string stream = actualStreamSize.IsEmpty ? "" : " · 串流 " + actualStreamSize.Width + " × " + actualStreamSize.Height;
-            if (displayState.NativeMatch) return "被控端分辨率已匹配 " + desktop + stream;
-            if (displayState.DesktopModeChanged) return "被控端调整为 " + desktop + "，按比例显示" + stream;
-            return "保留被控端 " + desktop + "，按比例显示" + stream;
+            if (displayState.NativeMatch) return "已跟随主控端点对点匹配 " + desktop + stream;
+            if (displayState.DesktopModeChanged) return "已切换被控端至 " + desktop + "，等比适配" + stream;
+            return "被控端保留 " + desktop + "，按比例适配" + stream;
         }
 
         private void ApplyScaleModeSelection(int mode)
         {
             if (mode < 0 || mode > 2) mode = 1;
-            SetSuperDisplayMode(false, false);
             scaleMode = mode;
             BoBoCoreInterop.BoBoClientNativeHandle nc = nativeClient;
             if (nc != null) nc.SetScaleMode(mode);
@@ -1748,7 +1826,26 @@ namespace DualRemote
                     remotePrivacyActive = client.RemotePrivacyActive;
                     if (autoRemotePrivacyOnConnect && !remotePrivacyActive)
                     {
-                        ShowToastHint("被控端未能开启防窥黑屏（可能处于锁屏、UAC 或受限状态），当前未防窥");
+                        BoBoStreamClient retryClient = client;
+                        int retryGen = gen;
+                        Task.Run(async delegate
+                        {
+                            try
+                            {
+                                await Task.Delay(450).ConfigureAwait(false);
+                                if (retryGen != sessionGeneration || IsDisposed || closingIntentionally || remotePrivacyActive) return;
+                                if (retryClient != null && retryClient.IsConnected)
+                                    retryClient.SendSetPrivacy(true);
+                                await Task.Delay(900).ConfigureAwait(false);
+                                if (retryGen != sessionGeneration || IsDisposed || closingIntentionally || remotePrivacyActive) return;
+                                SafeUiInvoke(delegate
+                                {
+                                    if (retryGen == sessionGeneration && !IsDisposed && !remotePrivacyActive)
+                                        ShowToastHint("被控端未能开启防窥黑屏（可能处于锁屏、UAC 或受限状态），当前未防窥");
+                                });
+                            }
+                            catch { }
+                        });
                     }
                     ShowStatusOverlay("通道已就绪，正在等待首帧画面",
                         "控制与安全通道已连通，正在等待首个有效桌面画面渲染上屏（" + currentModeTag + "）…", false);
@@ -1960,8 +2057,13 @@ namespace DualRemote
                 });
             };
 
-            lastRequestedViewport = GetPhysicalVideoViewport();
-            lastRequestedFullscreen = !windowedMode && !miniWindowMode;
+            Size initSuperTarget = superDisplayMode
+                ? (resolutionMode == ControlResolutionMode.Custom
+                    ? new Size(currentWidth, currentHeight)
+                    : GetLocalMonitorResolution())
+                : GetPhysicalVideoViewport();
+            lastRequestedViewport = initSuperTarget;
+            lastRequestedFullscreen = superDisplayMode || (!windowedMode && !miniWindowMode);
             lastRequestedPreserveNative = preserveNativeResolution;
             lastRequestedPreserveTier = preserveTierResolution;
             lastSuperDisplayRequestEnabled = superDisplayMode && CanAdaptViewport(lastRequestedViewport);
@@ -2780,16 +2882,21 @@ namespace DualRemote
             superDisplayResizeTimer.Start();
         }
 
-        private void SendViewportIfChanged()
+        private void SendViewportIfChanged(bool force = false)
         {
             BoBoStreamClient client = streamClient;
             if (!remoteSessionConnected || client == null || !client.IsConnected || !client.SupportsSuperDisplayViewport)
                 return;
-            Size viewport = GetPhysicalVideoViewport();
-            bool fullscreen = !windowedMode && !miniWindowMode;
+            // 跟随主控端开启超级屏时统一以主控物理显示器分辨率为目标（窗口化与全屏一致、拖拽窗口不抖动）
+            Size viewport = superDisplayMode
+                ? (resolutionMode == ControlResolutionMode.Custom
+                    ? new Size(currentWidth, currentHeight)
+                    : GetLocalMonitorResolution())
+                : GetPhysicalVideoViewport();
+            bool fullscreen = superDisplayMode || (!windowedMode && !miniWindowMode);
             bool enable = superDisplayMode && CanAdaptViewport(viewport);
             if (superDisplayMode && !enable && (fullscreen || !lastRequestedFullscreen)) return;
-            if (lastSuperDisplayRequestEnabled == enable &&
+            if (!force && lastSuperDisplayRequestEnabled == enable &&
                 (!enable || (viewport == lastRequestedViewport && fullscreen == lastRequestedFullscreen &&
                              lastRequestedPreserveNative == preserveNativeResolution &&
                              lastRequestedPreserveTier == preserveTierResolution))) return;
@@ -3701,7 +3808,6 @@ namespace DualRemote
             private bool errorState;
             private bool canRetry;
             private float pulsePhase;
-            private float orbitPhase;
             private bool pointerInStage;
             private PointF pointerPos;
             private PointF attractorPos;
@@ -3738,10 +3844,8 @@ namespace DualRemote
                 animTimer = new System.Windows.Forms.Timer { Interval = 28 };
                 animTimer.Tick += delegate
                 {
-                    pulsePhase += 0.018f;
+                    pulsePhase += 0.015f;
                     if (pulsePhase >= 1f) pulsePhase -= 1f;
-                    orbitPhase += 0.055f;
-                    if (orbitPhase >= (float)(Math.PI * 200.0)) orbitPhase = 0f;
                     Invalidate();
                 };
                 animTimer.Start();
@@ -3848,41 +3952,42 @@ namespace DualRemote
             {
                 lastStageRect = stageRect;
                 bool warnTone = !errorState && IsFallbackOrReconnectTone();
-                Color signalColor = errorState
-                    ? Color.FromArgb(248, 113, 113)
-                    : (warnTone ? Color.FromArgb(251, 191, 36) : Color.FromArgb(56, 189, 248));
-                Color signalCore = errorState
-                    ? Color.FromArgb(254, 226, 226)
-                    : (warnTone ? Color.FromArgb(254, 243, 199) : Color.FromArgb(224, 242, 254));
+                Color inkColor = Theme.Ink;
+                Color statusDotColor = errorState
+                    ? Theme.AlertDot
+                    : (warnTone ? Theme.WarningDot : Theme.Ink);
+                Color stageFill = Theme.SurfaceSubtle;
+                Color stageBorder = Theme.Stroke;
 
-                float stageR = 12f * scale;
+                float stageR = 11f * scale;
                 using (var stagePath = Theme.Round(stageRect, stageR))
                 {
-                    using (var bgGrad = new LinearGradientBrush(stageRect, Color.FromArgb(11, 16, 27), Color.FromArgb(6, 8, 13), LinearGradientMode.Vertical))
-                        g.FillPath(bgGrad, stagePath);
+                    using (var bgBrush = new SolidBrush(stageFill))
+                        g.FillPath(bgBrush, stagePath);
 
                     var clipSave = g.Save();
                     g.SetClip(stagePath);
 
-                    // Compute node cards & horizontal-tangent locked cubic Bezier endpoints first
+                    // Grounded, rock-steady minimalist white node cards (no wobbling/bobbing)
                     float padIn = 14f * scale;
-                    float nodeW = Math.Max(96f * scale, Math.Min(138f * scale, stageRect.Width * 0.27f));
-                    float nodeH = 44f * scale;
-                    float midY = stageRect.Y + stageRect.Height * 0.46f;
-                    float leftDy = errorState ? 0f : (float)Math.Sin(orbitPhase) * 4.5f * scale;
-                    float rightDy = errorState ? 0f : (float)Math.Sin(orbitPhase * 0.85f + 2.35f) * 4.5f * scale;
+                    float nodeW = Math.Max(98f * scale, Math.Min(142f * scale, stageRect.Width * 0.28f));
+                    float nodeH = 42f * scale;
+                    float midY = stageRect.Y + stageRect.Height * 0.45f;
 
-                    var leftNode = new RectangleF(stageRect.X + padIn, midY - nodeH * 0.5f + leftDy, nodeW, nodeH);
-                    var rightNode = new RectangleF(stageRect.Right - padIn - nodeW, midY - nodeH * 0.5f + rightDy, nodeW, nodeH);
+                    var leftNode = new RectangleF(stageRect.X + padIn, midY - nodeH * 0.5f, nodeW, nodeH);
+                    var rightNode = new RectangleF(stageRect.Right - padIn - nodeW, midY - nodeH * 0.5f, nodeW, nodeH);
 
                     PointF p0 = new PointF(leftNode.Right, leftNode.Y + leftNode.Height * 0.5f);
                     PointF p1 = new PointF(rightNode.Left, rightNode.Y + rightNode.Height * 0.5f);
-                    float span = Math.Max(28f * scale, (p1.X - p0.X) * 0.46f);
+                    float span = Math.Max(26f * scale, (p1.X - p0.X) * 0.46f);
                     PointF c1 = new PointF(p0.X + span, p0.Y);
                     PointF c2 = new PointF(p1.X - span, p1.Y);
-                    PointF pulsePt = EvaluateElasticBezierPoint(p0, p1, pulsePhase);
+                    // Smooth ease-in-out progress so signal glides calmly from LOCAL -> HOST
+                    float easedT = pulsePhase < 0.5f
+                        ? (2f * pulsePhase * pulsePhase)
+                        : (1f - 2f * (1f - pulsePhase) * (1f - pulsePhase));
+                    PointF pulsePt = EvaluateElasticBezierPoint(p0, p1, easedT);
 
-                    // Smoothly steer magnetic dot attractor toward hovered pointer or flowing signal pulse
                     PointF targetAttractor = pointerInStage
                         ? pointerPos
                         : (errorState ? new PointF(stageRect.X + stageRect.Width * 0.5f, midY) : pulsePt);
@@ -3893,22 +3998,22 @@ namespace DualRemote
                     }
                     else
                     {
-                        float lerp = pointerInStage ? 0.34f : 0.28f;
+                        float lerp = pointerInStage ? 0.30f : 0.24f;
                         attractorPos = new PointF(
                             attractorPos.X + (targetAttractor.X - attractorPos.X) * lerp,
                             attractorPos.Y + (targetAttractor.Y - attractorPos.Y) * lerp);
                     }
 
-                    // 1. Magnetic Micro-Dot Vector Field (Gaussian radial repulsion + sky-blue highlight)
+                    // 1. Minimalist Monochrome Micro-Dot Field (subtle warm-gray dots gently darkening to charcoal)
                     const int cols = 17;
                     const int rows = 5;
                     float gridPadX = 12f * scale;
                     float gridPadY = 10f * scale;
                     float stepX = (stageRect.Width - gridPadX * 2f) / (cols - 1);
                     float stepY = (stageRect.Height - gridPadY * 2f) / (rows - 1);
-                    float sigma = Math.Max(34f * scale, stageRect.Width * 0.13f);
-                    float pushMax = 6.2f * scale;
-                    float baseDotR = 1.05f * scale;
+                    float sigma = Math.Max(32f * scale, stageRect.Width * 0.12f);
+                    float pushMax = 3.8f * scale;
+                    float baseDotR = 0.95f * scale;
 
                     using (var dotBrush = new SolidBrush(Color.White))
                     {
@@ -3922,57 +4027,49 @@ namespace DualRemote
                                 PrivacyWallpaper.ComputeMagneticDotDisplacement(
                                     gx, gy, attractorPos.X, attractorPos.Y, sigma, pushMax,
                                     out ox, out oy, out weight);
-                                if (errorState && !pointerInStage) weight *= 0.32f;
+                                if (errorState && !pointerInStage) weight *= 0.25f;
 
-                                float radius = baseDotR * (1f + 1.45f * weight);
-                                int alpha = (int)Math.Round(38f + 185f * weight);
-                                int cr = (int)Math.Round(148f + (signalColor.R - 148f) * weight);
-                                int cg = (int)Math.Round(163f + (signalColor.G - 163f) * weight);
-                                int cb = (int)Math.Round(184f + (signalColor.B - 184f) * weight);
-                                dotBrush.Color = Color.FromArgb(Math.Max(0, Math.Min(255, alpha)), cr, cg, cb);
+                                float radius = baseDotR * (1f + 0.85f * weight);
+                                int shade = (int)Math.Round(206f - 168f * weight);
+                                int alpha = (int)Math.Round(105f + 95f * weight);
+                                dotBrush.Color = Color.FromArgb(Math.Max(0, Math.Min(255, alpha)), shade, shade, Math.Max(0, shade - 2));
                                 g.FillEllipse(dotBrush, ox - radius, oy - radius, radius * 2f, radius * 2f);
                             }
                         }
                     }
 
-                    // 2. Elastic Cubic Bezier Spline (locked horizontal tangents at both node ports)
+                    // 2. Crisp Monochrome Link Track
                     using (var bezPath = new GraphicsPath())
                     {
                         bezPath.AddBezier(p0, c1, c2, p1);
-                        using (var glowPen = new Pen(Color.FromArgb(errorState ? 28 : 44, signalColor), 4.5f * scale))
-                            g.DrawPath(glowPen, bezPath);
-
-                        using (var wirePen = new Pen(Color.FromArgb(errorState ? 120 : 165, signalColor), 1.45f * scale))
+                        using (var wirePen = new Pen(errorState ? Color.FromArgb(145, Theme.AlertDot) : Theme.StrokeStrong, 1.35f * scale))
                         {
                             if (errorState) wirePen.DashStyle = DashStyle.Dash;
                             g.DrawPath(wirePen, bezPath);
                         }
                     }
 
-                    // 3. Flowing Signal Light Pulses along Bezier parametric curve (endpoint sine fade)
+                    // 3. Smooth Monochrome Charcoal Signal Comet (no neon colors)
                     if (!errorState)
                     {
-                        DrawBezierPulse(g, p0, p1, pulsePhase, 1.0f, signalColor, signalCore);
-                        float echoT = pulsePhase + 0.52f;
-                        if (echoT >= 1f) echoT -= 1f;
-                        DrawBezierPulse(g, p0, p1, echoT, 0.55f, signalColor, signalCore);
+                        DrawBezierPulse(g, p0, p1, easedT, 1.0f, inkColor, Theme.Paper);
                     }
 
-                    // 4. Minimalist Dark-Glass Node Cards (LOCAL -> REMOTE) with Fresnel top sheen & ports
-                    DrawLinkNodeCard(g, leftNode, "LOCAL", "本机主控", true, signalColor);
-                    DrawLinkNodeCard(g, rightNode, warnTone ? "REROUTE" : "REMOTE", hostNodeLabel, false, signalColor);
+                    // 4. Clean Pure-White Minimalist Node Cards (LOCAL -> HOST)
+                    DrawLinkNodeCard(g, leftNode, "LOCAL", "本机主控", true, inkColor);
+                    DrawLinkNodeCard(g, rightNode, warnTone ? "RECONNECT" : "HOST", hostNodeLabel, false, statusDotColor);
 
-                    float portGlow0 = errorState ? 0.25f : Math.Max(0.25f, 1f - Math.Abs(pulsePhase) * 4.5f);
-                    float portGlow1 = errorState ? 0.25f : Math.Max(0.25f, 1f - Math.Abs(1f - pulsePhase) * 4.5f);
-                    DrawLinkPort(g, p0, signalColor, portGlow0);
-                    DrawLinkPort(g, p1, signalColor, portGlow1);
+                    float portGlow0 = errorState ? 0.15f : Math.Max(0.2f, 1f - Math.Abs(easedT) * 4.5f);
+                    float portGlow1 = errorState ? 0.15f : Math.Max(0.2f, 1f - Math.Abs(1f - easedT) * 4.5f);
+                    DrawLinkPort(g, p0, inkColor, portGlow0);
+                    DrawLinkPort(g, p1, statusDotColor, portGlow1);
 
-                    // 5. Subtle encrypted link micro-caption at stage bottom
+                    // 5. Minimalist monochrome encrypted link caption
                     string footLabel = errorState
                         ? "LINK INTERRUPTED  ·  点击重试或返回设备列表"
-                        : (warnTone ? "ADAPTIVE ROUTE  ·  多路探测与加密重连" : "BOBO 6.2  ·  AES-128-GCM ENCRYPTED LINK");
+                        : (warnTone ? "ADAPTIVE ROUTE  ·  多路探测与加密重连" : "BOBO 6.2  ·  AES-128-GCM ENCRYPTED");
                     using (var footFont = new Font("Consolas", 7.2f, FontStyle.Regular))
-                    using (var footBr = new SolidBrush(Color.FromArgb(118, 148, 163, 184)))
+                    using (var footBr = new SolidBrush(Theme.Muted))
                     using (var footFmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
                     {
                         g.DrawString(footLabel, footFont, footBr,
@@ -3981,93 +4078,96 @@ namespace DualRemote
 
                     g.Restore(clipSave);
 
-                    // Stage outer crisp border + subtle top Fresnel highlight
-                    using (var borderPen = new Pen(Color.FromArgb(205, 30, 41, 59), 1f))
+                    using (var borderPen = new Pen(stageBorder, 1f))
                         g.DrawPath(borderPen, stagePath);
-                    using (var rimPen = new Pen(Color.FromArgb(46, 255, 255, 255), 1f))
-                        g.DrawLine(rimPen, stageRect.X + stageR, stageRect.Y + 0.8f, stageRect.Right - stageR, stageRect.Y + 0.8f);
                 }
             }
 
-            private void DrawBezierPulse(Graphics g, PointF p0, PointF p1, float t, float intensity, Color glowColor, Color coreColor)
+            private void DrawBezierPulse(Graphics g, PointF p0, PointF p1, float t, float intensity, Color inkColor, Color coreColor)
             {
                 float fade = (float)Math.Sin(Math.PI * Math.Max(0f, Math.Min(1f, t))) * intensity;
                 if (fade <= 0.03f) return;
 
-                using (var br = new SolidBrush(Color.White))
+                // Sleek monochrome charcoal trail + crisp dark bead
+                using (var br = new SolidBrush(Color.Black))
                 {
-                    // Trailing wake beads
-                    for (int i = 5; i >= 1; i--)
+                    for (int i = 6; i >= 1; i--)
                     {
                         float st = t - i * 0.022f;
                         if (st <= 0.01f) continue;
-                        float sf = (float)Math.Sin(Math.PI * st) * intensity * (1f - i * 0.16f);
+                        float sf = (float)Math.Sin(Math.PI * st) * intensity * (1f - i * 0.14f);
                         if (sf <= 0.02f) continue;
                         PointF sp = EvaluateElasticBezierPoint(p0, p1, st);
-                        float sr = (2.2f - i * 0.25f) * scale;
-                        br.Color = Color.FromArgb((int)Math.Round(150f * sf), glowColor);
+                        float sr = (2.1f - i * 0.22f) * scale;
+                        br.Color = Color.FromArgb((int)Math.Round(135f * sf), inkColor);
                         g.FillEllipse(br, sp.X - sr, sp.Y - sr, sr * 2f, sr * 2f);
                     }
 
                     PointF head = EvaluateElasticBezierPoint(p0, p1, t);
-                    float haloR = 8.5f * scale;
-                    br.Color = Color.FromArgb((int)Math.Round(55f * fade), glowColor);
-                    g.FillEllipse(br, head.X - haloR, head.Y - haloR, haloR * 2f, haloR * 2f);
+                    float ringR = 5.6f * scale;
+                    br.Color = Color.FromArgb((int)Math.Round(28f * fade), inkColor);
+                    g.FillEllipse(br, head.X - ringR, head.Y - ringR, ringR * 2f, ringR * 2f);
 
-                    float midR = 4.2f * scale;
-                    br.Color = Color.FromArgb((int)Math.Round(175f * fade), glowColor);
+                    float midR = 3.1f * scale;
+                    br.Color = Color.FromArgb((int)Math.Round(235f * fade), inkColor);
                     g.FillEllipse(br, head.X - midR, head.Y - midR, midR * 2f, midR * 2f);
 
-                    float coreR = 2.0f * scale;
-                    br.Color = Color.FromArgb((int)Math.Round(245f * fade), coreColor);
+                    float coreR = 1.15f * scale;
+                    br.Color = Color.FromArgb((int)Math.Round(220f * fade), coreColor);
                     g.FillEllipse(br, head.X - coreR, head.Y - coreR, coreR * 2f, coreR * 2f);
                 }
             }
 
-            private void DrawLinkNodeCard(Graphics g, RectangleF rect, string microLabel, string nameLabel, bool isLeft, Color accent)
+            private void DrawLinkNodeCard(Graphics g, RectangleF rect, string microLabel, string nameLabel, bool isLeft, Color dotColor)
             {
                 float r = 9f * scale;
+                // Subtle soft drop line under white minimalist card
+                var shadowRect = new RectangleF(rect.X, rect.Y + 1.5f * scale, rect.Width, rect.Height);
+                using (var sp = Theme.Round(shadowRect, r))
+                using (var sbr = new SolidBrush(Color.FromArgb(14, 20, 20, 19)))
+                    g.FillPath(sbr, sp);
+
                 using (var p = Theme.Round(rect, r))
-                using (var fill = new LinearGradientBrush(rect, Color.FromArgb(236, 20, 27, 42), Color.FromArgb(238, 12, 16, 26), LinearGradientMode.Vertical))
-                using (var bd = new Pen(Color.FromArgb(190, 51, 65, 85), 1f))
+                using (var fill = new SolidBrush(Theme.Paper))
+                using (var bd = new Pen(Theme.StrokeStrong, 1f))
                 {
                     g.FillPath(fill, p);
                     g.DrawPath(bd, p);
-                    using (var sheen = new Pen(Color.FromArgb(52, 255, 255, 255), 1f))
-                        g.DrawLine(sheen, rect.X + r * 0.7f, rect.Y + 0.8f, rect.Right - r * 0.7f, rect.Y + 0.8f);
                 }
 
                 float pad = 10f * scale;
                 using (var microFont = new Font("Consolas", 7.0f, FontStyle.Bold))
                 using (var nameFont = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold))
-                using (var microBr = new SolidBrush(Color.FromArgb(180, 148, 163, 184)))
-                using (var nameBr = new SolidBrush(Color.FromArgb(245, 248, 250, 252)))
+                using (var microBr = new SolidBrush(Theme.Muted))
+                using (var nameBr = new SolidBrush(Theme.Ink))
                 using (var fmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Near, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
                 {
-                    float dotR = 2.4f * scale;
+                    float dotR = 2.3f * scale;
                     float dotX = rect.X + pad;
                     float dotY = rect.Y + 10.5f * scale;
-                    using (var dotBr = new SolidBrush(isLeft ? Color.FromArgb(220, 56, 189, 248) : Color.FromArgb(220, accent)))
+                    using (var dotBr = new SolidBrush(isLeft ? Theme.Ink : dotColor))
                         g.FillEllipse(dotBr, dotX, dotY - dotR, dotR * 2f, dotR * 2f);
 
                     g.DrawString(microLabel, microFont, microBr,
                         new RectangleF(dotX + dotR * 2f + 5f * scale, rect.Y + 5.5f * scale, rect.Width - pad * 2f - 10f * scale, 13f * scale), fmt);
                     g.DrawString(nameLabel, nameFont, nameBr,
-                        new RectangleF(rect.X + pad, rect.Y + 20f * scale, rect.Width - pad * 2f, 20f * scale), fmt);
+                        new RectangleF(rect.X + pad, rect.Y + 19.5f * scale, rect.Width - pad * 2f, 20f * scale), fmt);
                 }
             }
 
             private void DrawLinkPort(Graphics g, PointF pt, Color accent, float glow)
             {
-                float outerR = 4.0f * scale;
-                float innerR = 2.1f * scale;
-                using (var halo = new SolidBrush(Color.FromArgb((int)Math.Round(70f * glow), accent)))
-                using (var ring = new SolidBrush(Color.FromArgb(245, 15, 23, 42)))
-                using (var core = new SolidBrush(Color.FromArgb((int)Math.Round(170f + 85f * glow), accent)))
+                float outerR = 3.8f * scale;
+                float innerR = 1.9f * scale;
+                using (var halo = new SolidBrush(Color.FromArgb((int)Math.Round(34f * glow), accent)))
+                using (var ring = new SolidBrush(Theme.Paper))
+                using (var ringBd = new Pen(Theme.StrokeStrong, 1f))
+                using (var core = new SolidBrush(Color.FromArgb((int)Math.Round(165f + 90f * glow), accent)))
                 {
-                    float hr = outerR + 3.0f * scale * glow;
+                    float hr = outerR + 2.5f * scale * glow;
                     g.FillEllipse(halo, pt.X - hr, pt.Y - hr, hr * 2f, hr * 2f);
                     g.FillEllipse(ring, pt.X - outerR, pt.Y - outerR, outerR * 2f, outerR * 2f);
+                    g.DrawEllipse(ringBd, pt.X - outerR, pt.Y - outerR, outerR * 2f, outerR * 2f);
                     g.FillEllipse(core, pt.X - innerR, pt.Y - innerR, innerR * 2f, innerR * 2f);
                 }
             }
@@ -4368,12 +4468,13 @@ namespace DualRemote
                 int tgtKbps = s.TargetBitrateKbps > 0 ? s.TargetBitrateKbps : s.BitrateKbps;
                 int encKbps = s.EncoderBitrateKbps > 0 ? s.EncoderBitrateKbps : tgtKbps;
                 int measKbps = s.MeasuredRecvKbps > 0 ? s.MeasuredRecvKbps : s.MeasuredSendKbps;
+                bool staticLowFlow = !s.BandwidthLimited && tgtKbps >= 10000 && encKbps >= (int)(tgtKbps * 0.75) && measKbps > 0 && measKbps <= 4500;
+                string rateNote = s.BandwidthLimited ? " (带宽受限)" : (staticLowFlow ? " (静止省流)" : "");
                 string ratePart = (s.EncoderBitrateKbps > 0 || measKbps > 0)
                     ? string.Format(CultureInfo.InvariantCulture,
                         "设定 {0:F1}M · 生效 {1:F1}M · 实测 {2:F1}M{3}",
-                        tgtKbps / 1000.0, encKbps / 1000.0, measKbps / 1000.0,
-                        s.BandwidthLimited ? " (带宽受限)" : "")
-                    : string.Format(CultureInfo.InvariantCulture, "{0:F1} Mbps{1}", tgtKbps / 1000.0, s.BandwidthLimited ? " (带宽受限)" : "");
+                        tgtKbps / 1000.0, encKbps / 1000.0, measKbps / 1000.0, rateNote)
+                    : string.Format(CultureInfo.InvariantCulture, "{0:F1} Mbps{1}", tgtKbps / 1000.0, rateNote);
                 string tr = s.Transport ?? "";
                 bool isUdp = tr.IndexOf("UDP", StringComparison.OrdinalIgnoreCase) >= 0;
                 return isUdp

@@ -38,7 +38,8 @@ namespace DualRemote
         private const int PreviewRefreshMs = 1000;
         private const int CursorRestoreRetryMs = 250;
         private const int EdgeGuardMarginPx = 96;
-        private const int InputBurstDurationMs = 360;
+        private const int InputBurstDurationMs = 600;
+        private const int VkF5 = 0x74;
 
         private delegate void WinEventDelegate(
             IntPtr hWinEventHook,
@@ -65,7 +66,7 @@ namespace DualRemote
         private bool displayEventsHooked;
         private bool reassertingCurtain;
         private volatile int activationEpoch;
-        private int lastClockTick;
+        private int lastBadgeMinute = -1;
         private IntPtr winEventHookSys;
         private IntPtr winEventHookObj;
         private WinEventDelegate winEventCallback;
@@ -120,7 +121,7 @@ namespace DualRemote
                     windows.AddRange(CreateCurtainWindows(screens, true));
                     callbackAnchor = windows[0];
                     active = true;
-                    lastClockTick = Environment.TickCount;
+                    lastBadgeMinute = DateTime.Now.Minute;
                     SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
                     displayEventsHooked = true;
                     if (!preview)
@@ -205,8 +206,9 @@ namespace DualRemote
 
         internal static bool IsEdgeOrPopupTriggerInput(BoBoInputPacket pkt)
         {
-            // Mouse clicks, keys/IME typing, or touch can raise shell/IME topmost overlays.
+            // Mouse clicks, keys/IME typing (including F5 desktop refresh), or touch can raise shell/IME topmost overlays.
             if (pkt.Kind == 3 || pkt.Kind == 5 || pkt.Kind == 7) return true;
+            if (pkt.Kind == 4 && (pkt.A == VkF5 || pkt.B == VkF5)) return true;
             // Absolute normalized mouse move (0..65535): guard top/bottom/left/right edge trigger zones.
             if (pkt.Kind == 1)
             {
@@ -243,7 +245,22 @@ namespace DualRemote
                 || className.Equals("MSTaskListWClass", StringComparison.OrdinalIgnoreCase)
                 || className.Equals("DV2ControlHost", StringComparison.OrdinalIgnoreCase)
                 || className.Equals("TopLevelWindowForOverflowXamlIsland", StringComparison.OrdinalIgnoreCase)
+                || className.Equals("Windows.UI.Core.CoreWindow", StringComparison.OrdinalIgnoreCase)
+                || className.Equals("ApplicationFrameWindow", StringComparison.OrdinalIgnoreCase)
+                || className.Equals("Xaml_WindowedPopupClass", StringComparison.OrdinalIgnoreCase)
+                || className.Equals("PopupHost", StringComparison.OrdinalIgnoreCase)
+                || className.Equals("MSCTFIME UI", StringComparison.OrdinalIgnoreCase)
+                || className.Equals("CiceroUIWndFrame", StringComparison.OrdinalIgnoreCase)
+                || className.Equals("Default IME", StringComparison.OrdinalIgnoreCase)
+                || className.Equals("Progman", StringComparison.OrdinalIgnoreCase)
+                || className.Equals("WorkerW", StringComparison.OrdinalIgnoreCase)
+                || className.Equals("FolderView", StringComparison.OrdinalIgnoreCase)
+                || className.Equals("SysListView32", StringComparison.OrdinalIgnoreCase)
+                || className.IndexOf("TextInputHost", StringComparison.OrdinalIgnoreCase) >= 0
+                || className.IndexOf("DesktopChildSiteBridge", StringComparison.OrdinalIgnoreCase) >= 0
                 || className.IndexOf("IME", StringComparison.OrdinalIgnoreCase) >= 0
+                || className.IndexOf("SoPy", StringComparison.OrdinalIgnoreCase) >= 0
+                || className.IndexOf("TSF", StringComparison.OrdinalIgnoreCase) >= 0
                 || className.IndexOf("Sogou", StringComparison.OrdinalIgnoreCase) >= 0
                 || className.IndexOf("WeType", StringComparison.OrdinalIgnoreCase) >= 0
                 || className.IndexOf("Candidate", StringComparison.OrdinalIgnoreCase) >= 0
@@ -471,13 +488,14 @@ namespace DualRemote
             if (root != IntPtr.Zero && IsCurtainWindow(root)) return;
 
             bool rootTopMost = root != IntPtr.Zero && (GetWindowLong(root, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+            bool shellOrIme = root != IntPtr.Zero && IsShellOrImeWindow(root);
             IntPtr pendingWindow = IntPtr.Zero;
 
             if (hWinEventHook == winEventHookSys)
             {
-                if (rootTopMost) pendingWindow = root;
+                if (rootTopMost || shellOrIme) pendingWindow = root;
                 CurtainWindowThread wt = windowThread;
-                if (wt != null) wt.SignalBurst(300);
+                if (wt != null) wt.SignalBurst(InputBurstDurationMs);
             }
             else if (hWinEventHook == winEventHookObj)
             {
@@ -494,22 +512,19 @@ namespace DualRemote
                     return;
                 }
 
-                if (rootTopMost)
+                if (rootTopMost || shellOrIme)
                 {
                     pendingWindow = root;
                     CurtainWindowThread wt = windowThread;
-                    if (wt != null) wt.SignalBurst(320);
+                    if (wt != null) wt.SignalBurst(InputBurstDurationMs);
                 }
                 else if (eventType == EVENT_OBJECT_SHOW ||
                     eventType == EVENT_OBJECT_REORDER ||
                     eventType == EVENT_OBJECT_FOCUS ||
                     idObject == OBJID_CARET)
                 {
-                    if (idObject == OBJID_CARET)
-                    {
-                        CurtainWindowThread wt = windowThread;
-                        if (wt != null) wt.SignalBurst(240);
-                    }
+                    CurtainWindowThread wt = windowThread;
+                    if (wt != null) wt.SignalBurst(360);
                 }
                 else
                 {
@@ -646,12 +661,12 @@ namespace DualRemote
         {
             if (!active) return;
             if (!previewMode) EnsureAllWindowsTopMostNoActivate();
-            int now = Environment.TickCount;
-            if (unchecked(now - lastClockTick) < 1000) return;
-            lastClockTick = now;
+            int curMinute = DateTime.Now.Minute;
+            if (curMinute == lastBadgeMinute) return;
+            lastBadgeMinute = curMinute;
             foreach (PrivacyCurtainWindow win in windows)
             {
-                if (!win.IsDisposed) win.Invalidate();
+                if (!win.IsDisposed) win.InvalidateClockBadge();
             }
         }
 
@@ -664,6 +679,15 @@ namespace DualRemote
             List<PrivacyCurtainWindow> replacement;
             try { replacement = CreateCurtainWindows(screens, false); }
             catch { return; }
+            foreach (PrivacyCurtainWindow win in replacement)
+            {
+                try
+                {
+                    win.EnsureTopMostNoActivate(true, false);
+                    win.Update();
+                }
+                catch { }
+            }
             var previous = new List<PrivacyCurtainWindow>(windows);
             windows.Clear();
             windows.AddRange(replacement);
@@ -875,7 +899,7 @@ namespace DualRemote
 
                     long now = Stopwatch.GetTimestamp();
                     bool inBurst = now < Interlocked.Read(ref burstUntilTicks);
-                    int cadenceMs = inBurst ? 2 : 8;
+                    int cadenceMs = inBurst ? 1 : 8;
                     long minGapTicks = (Stopwatch.Frequency * cadenceMs) / 1000;
 
                     Action handler = pulseHandler;
@@ -886,7 +910,7 @@ namespace DualRemote
                         try { handler(); } catch { }
                         now = Stopwatch.GetTimestamp();
                         inBurst = now < Interlocked.Read(ref burstUntilTicks);
-                        cadenceMs = inBurst ? 2 : 8;
+                        cadenceMs = inBurst ? 1 : 8;
                         minGapTicks = (Stopwatch.Frequency * cadenceMs) / 1000;
                     }
                     else
@@ -994,14 +1018,19 @@ namespace DualRemote
         private const int WS_EX_TOPMOST = 0x00000008;
         private const int WS_EX_TOOLWINDOW = 0x00000080;
         private const int WS_EX_NOACTIVATE = 0x08000000;
+        private const int WM_ERASEBKGND = 0x0014;
         private const int WM_WINDOWPOSCHANGING = 0x0046;
+        private const int WM_DWMCOMPOSITIONCHANGED = 0x031E;
         private const uint LWA_ALPHA = 0x00000002;
         private const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
         private const uint SWP_NOSIZE = 0x0001;
         private const uint SWP_NOMOVE = 0x0002;
         private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOREDRAW = 0x0008;
         private const uint SWP_NOACTIVATE = 0x0010;
         private const uint SWP_SHOWWINDOW = 0x0040;
+        private const uint SWP_HIDEWINDOW = 0x0080;
+        private const uint SWP_NOCOPYBITS = 0x0100;
         private const uint SWP_NOSENDCHANGING = 0x0400;
         private const double EntryToastHoldMs = 3600.0;
         private const double EntryToastTotalMs = 4400.0;
@@ -1027,6 +1056,9 @@ namespace DualRemote
         private readonly DateTime shownAtUtc;
         private Timer entryToastTimer;
         private float entryToastOpacity;
+        private Bitmap cachedBaseFrame;
+        private int cachedFrameMinute = -1;
+        private Size cachedFrameSize;
         private volatile bool allowCloseOrDispose;
         internal bool CaptureExcluded { get; private set; }
         internal event Action ExitRequested;
@@ -1106,10 +1138,31 @@ namespace DualRemote
             }
         }
 
+        internal void InvalidateClockBadge()
+        {
+            cachedFrameMinute = -1;
+            Invalidate();
+        }
+
+        private void DisposeCachedFrame()
+        {
+            if (cachedBaseFrame != null)
+            {
+                try { cachedBaseFrame.Dispose(); } catch { }
+                cachedBaseFrame = null;
+            }
+            cachedFrameMinute = -1;
+            cachedFrameSize = Size.Empty;
+        }
+
         protected override void Dispose(bool disposing)
         {
             allowCloseOrDispose = true;
-            if (disposing) StopEntryToastTimer();
+            if (disposing)
+            {
+                StopEntryToastTimer();
+                DisposeCachedFrame();
+            }
             base.Dispose(disposing);
         }
 
@@ -1134,13 +1187,38 @@ namespace DualRemote
 
         protected override void WndProc(ref Message m)
         {
-            if (!previewMode && !allowCloseOrDispose && m.Msg == WM_WINDOWPOSCHANGING && m.LParam != IntPtr.Zero)
+            if (m.Msg == WM_ERASEBKGND)
             {
-                var wp = (WINDOWPOS)Marshal.PtrToStructure(m.LParam, typeof(WINDOWPOS));
-                if ((wp.flags & SWP_NOZORDER) == 0 && wp.hwndInsertAfter != HWND_TOPMOST)
+                m.Result = (IntPtr)1;
+                return;
+            }
+            if (!previewMode && !allowCloseOrDispose)
+            {
+                if (m.Msg == WM_WINDOWPOSCHANGING && m.LParam != IntPtr.Zero)
                 {
-                    wp.hwndInsertAfter = HWND_TOPMOST;
-                    Marshal.StructureToPtr(wp, m.LParam, false);
+                    var wp = (WINDOWPOS)Marshal.PtrToStructure(m.LParam, typeof(WINDOWPOS));
+                    bool modified = false;
+                    if ((wp.flags & SWP_HIDEWINDOW) != 0)
+                    {
+                        wp.flags &= ~SWP_HIDEWINDOW;
+                        modified = true;
+                    }
+                    if ((wp.flags & SWP_NOZORDER) == 0 && wp.hwndInsertAfter != HWND_TOPMOST)
+                    {
+                        wp.hwndInsertAfter = HWND_TOPMOST;
+                        modified = true;
+                    }
+                    if (modified)
+                    {
+                        Marshal.StructureToPtr(wp, m.LParam, false);
+                    }
+                }
+                else if (m.Msg == WM_DWMCOMPOSITIONCHANGED)
+                {
+                    base.WndProc(ref m);
+                    ApplyCaptureExclusion();
+                    EnsureTopMostNoActivate(false, false);
+                    return;
                 }
             }
             base.WndProc(ref m);
@@ -1182,15 +1260,18 @@ namespace DualRemote
         internal void EnsureTopMostNoActivate(bool show = false, bool forceNoSendChangingBypass = false)
         {
             if (IsDisposed || !IsHandleCreated) return;
-            if (!forceNoSendChangingBypass)
+            bool boundsDrifted = Bounds != monitorBounds;
+            uint flags = SWP_NOACTIVATE | SWP_NOREDRAW;
+            if (show) flags |= SWP_SHOWWINDOW;
+            if (!forceNoSendChangingBypass) flags |= SWP_NOSENDCHANGING;
+            if (!boundsDrifted)
             {
-                uint flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING;
-                if (show) flags |= SWP_SHOWWINDOW;
+                flags |= SWP_NOMOVE | SWP_NOSIZE;
                 SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0, flags);
             }
             else
             {
-                uint flags = SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : 0u);
+                flags |= SWP_NOCOPYBITS;
                 SetWindowPos(Handle, HWND_TOPMOST,
                     monitorBounds.X, monitorBounds.Y, monitorBounds.Width, monitorBounds.Height, flags);
             }
@@ -1198,12 +1279,31 @@ namespace DualRemote
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
-            // 全部在 OnPaint 中双缓冲绘制，避免闪烁
+            // 全部在 OnPaint 中由离屏缓存直接覆盖绘制，杜绝 F5 刷新擦底闪烁
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            PrivacyWallpaper.Render(e.Graphics, ClientRectangle, config, customImage, previewMode);
+            Size sz = ClientSize;
+            if (sz.Width < 2 || sz.Height < 2) return;
+            int nowMin = DateTime.Now.Minute;
+            if (cachedBaseFrame == null || cachedFrameSize != sz || cachedFrameMinute != nowMin)
+            {
+                DisposeCachedFrame();
+                var bmp = new Bitmap(sz.Width, sz.Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+                using (var bg = Graphics.FromImage(bmp))
+                {
+                    PrivacyWallpaper.Render(bg, new Rectangle(0, 0, sz.Width, sz.Height), config, customImage, previewMode);
+                }
+                cachedBaseFrame = bmp;
+                cachedFrameSize = sz;
+                cachedFrameMinute = nowMin;
+            }
+            var prevComp = e.Graphics.CompositingMode;
+            e.Graphics.CompositingMode = System.Drawing.Drawing2D.CompositingMode.SourceCopy;
+            e.Graphics.DrawImageUnscaled(cachedBaseFrame, 0, 0);
+            e.Graphics.CompositingMode = prevComp;
+
             if (!previewMode && entryToastOpacity > 0.01f)
             {
                 PrivacyWallpaper.RenderEntryToast(e.Graphics, ClientRectangle, entryToastOpacity,

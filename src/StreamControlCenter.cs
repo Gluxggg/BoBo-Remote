@@ -670,7 +670,8 @@ namespace DualRemote
 
             items.Add(new CcMenuItem
             {
-                Text = "跟随画面区域 (" + lw + " × " + lh + ")",
+                Text = "跟随主控端 (" + lw + " × " + lh + ")",
+                Subtitle = "自动匹配本机屏幕分辨率（开启超级屏）",
                 RadioSelected = m.ResolutionMode == ControlResolutionMode.FollowLocal,
                 OnClick = delegate
                 {
@@ -680,6 +681,7 @@ namespace DualRemote
             items.Add(new CcMenuItem
             {
                 Text = "跟随被控端 (" + hw + " × " + hh + ")",
+                Subtitle = "保留被控端原生分辨率与桌面布局",
                 RadioSelected = m.ResolutionMode == ControlResolutionMode.FollowHost,
                 OnClick = delegate
                 {
@@ -2339,6 +2341,7 @@ namespace DualRemote
         private int bitrateRowY;
         private int fpsRowY;
         private int scaleRowY;
+        private int displayModeRowY;
         private Rectangle[] yDividers;
 
         private int hoveredHotspotIndex = -1;
@@ -2380,7 +2383,7 @@ namespace DualRemote
             int trackMaxW = SystemInformation.MaxWindowTrackSize.Width;
             if (trackMaxW > 200 && trackMaxW - 16 < availW)
                 availW = trackMaxW - 16;
-            float fitScale = Math.Min(Math.Max(320, availW - 16) / 400f, Math.Max(360, availH - 24) / 424f);
+            float fitScale = Math.Min(Math.Max(320, availW - 16) / 400f, Math.Max(360, availH - 24) / 464f);
             float clampedReq = Math.Max(1f, Math.Min(2.5f, explicitScale));
             float minAllowed = fitScale < 1f ? 0.82f : 1f;
             this.dpiScale = Math.Max(minAllowed, Math.Min(clampedReq, fitScale));
@@ -2652,6 +2655,62 @@ namespace DualRemote
                     Invalidate();
                 }
             });
+            y += S(33);
+
+            // Row 4b: Display Adaptation (跟随被控 / 跟随主控 / 超级屏)
+            displayModeRowY = y;
+            int dispPillW = (segW - segGap * 2) / 3;
+            int dispPillLastW = Math.Max(dispPillW, segW - 2 * (dispPillW + segGap));
+            hotspots.Add(new CommandHotspot
+            {
+                Id = "disp_follow_host",
+                Rect = new Rectangle(segLeft + 0 * (dispPillW + segGap), y, dispPillW, S(25)),
+                Label = "跟随被控",
+                Active = model.ResolutionMode == ControlResolutionMode.FollowHost && !model.SuperDisplayActive,
+                OnClick = delegate
+                {
+                    int hw = model.HostNativeWidth > 0 ? model.HostNativeWidth : 1920;
+                    int hh = model.HostNativeHeight > 0 ? model.HostNativeHeight : 1080;
+                    model.ResolutionMode = ControlResolutionMode.FollowHost;
+                    model.SuperDisplayActive = false;
+                    if (model.OnSelectResolution != null) model.OnSelectResolution(hw, hh, ControlResolutionMode.FollowHost);
+                    BuildLayout();
+                    Invalidate();
+                }
+            });
+            hotspots.Add(new CommandHotspot
+            {
+                Id = "disp_follow_local",
+                Rect = new Rectangle(segLeft + 1 * (dispPillW + segGap), y, dispPillW, S(25)),
+                Label = "跟随主控",
+                Active = model.ResolutionMode == ControlResolutionMode.FollowLocal,
+                OnClick = delegate
+                {
+                    int lw = model.LocalDisplayWidth > 0 ? model.LocalDisplayWidth : 1920;
+                    int lh = model.LocalDisplayHeight > 0 ? model.LocalDisplayHeight : 1080;
+                    model.ResolutionMode = ControlResolutionMode.FollowLocal;
+                    model.SuperDisplayActive = true;
+                    if (model.OnSelectResolution != null) model.OnSelectResolution(lw, lh, ControlResolutionMode.FollowLocal);
+                    BuildLayout();
+                    Invalidate();
+                }
+            });
+            hotspots.Add(new CommandHotspot
+            {
+                Id = "disp_super_toggle",
+                Rect = new Rectangle(segLeft + 2 * (dispPillW + segGap), y, dispPillLastW, S(25)),
+                Label = model.SuperDisplayActive ? "超级屏开" : "超级屏关",
+                Active = model.SuperDisplayActive,
+                OnClick = delegate
+                {
+                    bool nextSuper = !model.SuperDisplayActive;
+                    model.SuperDisplayActive = nextSuper;
+                    model.ResolutionMode = nextSuper ? ControlResolutionMode.FollowLocal : ControlResolutionMode.FollowHost;
+                    if (model.OnToggleSuperDisplay != null) model.OnToggleSuperDisplay();
+                    BuildLayout();
+                    Invalidate();
+                }
+            });
             y += S(35);
             divList.Add(new Rectangle(padX, y, innerW, 1));
             y += S(10);
@@ -2681,12 +2740,14 @@ namespace DualRemote
                     Invalidate();
                 });
 
-            AddActionSpot(padX + 1 * (actW + actGap), y, actW, actH, "act_super",
-                model.SuperDisplayActive ? "超级屏开" : "超级屏", Theme.Glyph.Desktop, model.SuperDisplayActive, false, false,
+            string scaleModeText = model.ScaleMode == 2 ? "铺满画面" : (model.ScaleMode == 0 ? "1:1 像素" : "等比居中");
+            AddActionSpot(padX + 1 * (actW + actGap), y, actW, actH, "act_scale_mode",
+                scaleModeText, Theme.Glyph.Desktop, model.ScaleMode != 1, false, false,
                 delegate
                 {
-                    if (model.OnToggleSuperDisplay != null) model.OnToggleSuperDisplay();
-                    model.SuperDisplayActive = !model.SuperDisplayActive;
+                    int nextScale = model.ScaleMode == 1 ? 2 : (model.ScaleMode == 2 ? 0 : 1);
+                    model.ScaleMode = nextScale;
+                    if (model.OnSelectScaleMode != null) model.OnSelectScaleMode(nextScale);
                     BuildLayout();
                     Invalidate();
                 });
@@ -2704,22 +2765,17 @@ namespace DualRemote
 
             bool multiMon = model.RemoteMonitors != null && model.RemoteMonitors.Count > 1;
             AddActionSpot(padX + 3 * (actW + actGap), y, actW, actH, "act_disp",
-                multiMon ? ("切屏 " + (model.SelectedMonitorIndex + 1) + "/" + model.RemoteMonitors.Count) : (model.ResolutionMode == ControlResolutionMode.FollowHost ? "原分辨率" : "匹配窗口"),
-                Theme.Glyph.SwitchDisplay, model.ResolutionMode == ControlResolutionMode.FollowHost, false, false,
+                multiMon ? ("切屏 " + (model.SelectedMonitorIndex + 1) + "/" + model.RemoteMonitors.Count) : "同步剪贴板",
+                multiMon ? Theme.Glyph.SwitchDisplay : Theme.Glyph.Copy, multiMon, false, !multiMon,
                 delegate
                 {
                     if (multiMon && model.OnSwitchNextDisplay != null)
                     {
                         model.OnSwitchNextDisplay();
                     }
-                    else if (model.OnSelectResolution != null)
+                    else if (model.OnSendClipboardText != null)
                     {
-                        if (model.ResolutionMode == ControlResolutionMode.FollowHost)
-                            model.OnSelectResolution(model.LocalDisplayWidth > 0 ? model.LocalDisplayWidth : 1920,
-                                model.LocalDisplayHeight > 0 ? model.LocalDisplayHeight : 1080, ControlResolutionMode.FollowLocal);
-                        else
-                            model.OnSelectResolution(model.HostNativeWidth > 0 ? model.HostNativeWidth : 1920,
-                                model.HostNativeHeight > 0 ? model.HostNativeHeight : 1080, ControlResolutionMode.FollowHost);
+                        model.OnSendClipboardText();
                     }
                     BuildLayout();
                     Invalidate();
@@ -3015,6 +3071,7 @@ namespace DualRemote
             TextRenderer.DrawText(g, "码率", labelFont, new Rectangle(padX, bitrateRowY, capW, S(20)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
             TextRenderer.DrawText(g, "帧率", labelFont, new Rectangle(padX, fpsRowY, capW, S(25)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
             TextRenderer.DrawText(g, "系统缩放", labelFont, new Rectangle(padX, scaleRowY, capW, S(25)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "画面适配", labelFont, new Rectangle(padX, displayModeRowY, capW, S(25)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
 
             // Bitrate Slider & Readout
             PaintSlider(g, bitrateTrackRect, bitratePos.Value, bitrateEmphasis.Value, draggingWhich == 1);

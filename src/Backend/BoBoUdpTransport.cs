@@ -2049,7 +2049,19 @@ namespace DualRemote
         internal int CurrentFps { get { lock (gate) { return currentFps; } } }
         internal bool AutoEnabled { get { lock (gate) { return enabled; } } }
         internal bool IsCongestionThrottled { get { lock (gate) { return !enabled && currentBitrateKbps < targetBitrateKbps; } } }
-        internal bool IsBandwidthLimited { get { lock (gate) { return bottleneckCeilingKbps > 0 || (!enabled && currentBitrateKbps < targetBitrateKbps) || (enabled && currentBitrateKbps < targetBitrateKbps); } } }
+        internal bool IsBandwidthLimited
+        {
+            get
+            {
+                lock (gate)
+                {
+                    // 仅在实测检测到拥塞天花板或发生过拥塞降档时标记带宽受限，避免初始热身爬坡期误报
+                    return bottleneckCeilingKbps > 0
+                        || congestionSignal == BoBoCongestionSignal.Overuse
+                        || (lastDecreaseTicks != 0 && currentBitrateKbps < targetBitrateKbps);
+                }
+            }
+        }
         internal double LatestJitterMs { get { lock (gate) { return Math.Max(rttJitterMs, clientJitterMs); } } }
         internal double CurrentBaselineRttMs { get { lock (gate) { return minRttMs; } } }
         internal BoBoCongestionSignal CurrentSignal { get { lock (gate) { return congestionSignal; } } }
@@ -2374,7 +2386,8 @@ namespace DualRemote
                     (rttMs >= 800.0 && lossPct >= 8.0) ||
                     lossPct >= 15.0 ||
                     smoothedLossPct >= 12.0;
-                bool appLimited = hasSendSample && (smoothedSendKbps < currentBitrateKbps * 0.62);
+                double appLimitedRatio = currentBitrateKbps <= 8000 ? 0.78 : 0.62;
+                bool appLimited = hasSendSample && (smoothedSendKbps < currentBitrateKbps * appLimitedRatio);
                 double effectiveWireKbps = (!enabled && bottleneckCeilingKbps == 0 && congestionSignal == BoBoCongestionSignal.Normal)
                     ? (currentBitrateKbps * 1.18)
                     : currentBitrateKbps;
@@ -2527,7 +2540,7 @@ namespace DualRemote
                          rttJitterMs < (enabled ? 65.0 : 85.0))
                 {
                     int probeCeiling = targetBitrateKbps;
-                    if (hasSendSample && appLimited && congestionSignal == BoBoCongestionSignal.Normal && queueDelayMs < 20.0 && now >= bottleneckHoldUntilTicks)
+                    if (hasSendSample && appLimited && !deliveryGap && congestionSignal == BoBoCongestionSignal.Normal && queueDelayMs < 24.0 && now >= bottleneckHoldUntilTicks)
                     {
                         bottleneckCeilingKbps = 0;
                         probeCeiling = targetBitrateKbps;
@@ -2539,7 +2552,8 @@ namespace DualRemote
                             bottleneckCeilingKbps = Math.Min(targetBitrateKbps, ClampBitrate((int)Math.Round(smoothedRecvKbps * 1.08)));
                             probeCeiling = bottleneckCeilingKbps;
                         }
-                        else if (now < bottleneckHoldUntilTicks || (!appLimited && (queueDelayMs >= 8.0 || instantQueueDelayMs >= 10.0)))
+                        else if (now < bottleneckHoldUntilTicks ||
+                                 (!appLimited && ((hasSendSample && !deliveryGap) ? (queueDelayMs >= 18.0) : (queueDelayMs >= 8.0 || instantQueueDelayMs >= 10.0))))
                         {
                             probeCeiling = bottleneckCeilingKbps;
                         }

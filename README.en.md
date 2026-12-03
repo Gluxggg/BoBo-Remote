@@ -26,7 +26,14 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v7.6.28`)
+### At a Glance (`v7.6.29`)
+
+- **Zero-Flash Privacy Curtain & Reliable Auto-Privacy, ABR 2–3 Mbps Lockup Fix, Super Display Follow-Host/Follow-Client Refactor & Monochrome Connect UI (`v7.6.29`)**:
+  - **Eliminated 1-Frame Privacy Curtain Flashes on Desktop Refresh (F5) & IME Typing**: Adds offscreen `32bppPArgb` frame caching with minute-level badge updates, `WM_ERASEBKGND` suppression, `SWP_HIDEWINDOW` stripping, `SWP_NOREDRAW` Z-order re-assertion, synchronous `Update()` before display-change window swap, `1 ms` burst cadence, and full Win10/11 modern IME (`Windows.UI.Core.CoreWindow`, `Xaml_WindowedPopupClass`, `MSCTFIME UI`, `CiceroUIWndFrame`, `TextInputHost`) + Explorer refresh (`Progman`, `WorkerW`, `SysListView32`, `F5`) coverage in [PrivacyCurtainForm.cs](src/PrivacyCurtainForm.cs).
+  - **Reliable Dual-Side Auto-Privacy Entry**: [BoBoHostServer.cs](src/Backend/BoBoHostServer.cs) now evaluates both client `requestPrivacy` and host `AutoOnRemote` synchronously before `STREAM_STARTED`; [MainForm.cs](src/MainForm.cs) and [PrivacyWallpaper.cs](src/Backend/PrivacyWallpaper.cs) add live OS lock-state reconciliation (`ReconcileLiveSessionLockState`), stop treating transient activation failures as manual user dismissal, and add a 450 ms idempotent client fallback retry in [NativeStreamForm.cs](src/NativeStreamForm.cs).
+  - **Fixed 2–3 Mbps Bitrate Lockup & False Bandwidth-Limited Warning**: [BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs) samples lightweight `AUTH_RESULT` RTT so cold monitor enumeration on `HELLO` no longer triggers 3.2 Mbps slow-start; [BoBoUdpTransport.cs](src/Backend/BoBoUdpTransport.cs) stops flagging healthy warm-up as `IsBandwidthLimited`, prevents 10 ms normal Wi-Fi jitter from freezing `bottleneckCeilingKbps` recovery, and eases low-bitrate static-screen `appLimited` clearing; HUD clarifies healthy idle streams with `(静止省流)`.
+  - **Refactored Super Display with Explicit Follow-Host vs Follow-Client Controls**: Upgrades `BoBoHost_ApplySuperDisplayEx` in [bobo_core.cpp](native/bobo-core/src/bobo_core.cpp) with near-aspect (`<=2.5%`) and close-aspect (`<=14%`) tolerance matching; removes `PreserveTierResolution` blocking in [BoBoHostServer.cs](src/Backend/BoBoHostServer.cs); exposes persistent **Follow Host / Follow Client (Super Display)** controls across Settings ([MainForm.Pages.cs](src/MainForm.Pages.cs)), spotlight controls, and classic menus ([StreamControlCenter.cs](src/StreamControlCenter.cs)) with stable physical-monitor targeting and automatic host restore on disconnect.
+  - **Monochrome Black-and-White Minimalist Connect Overlay & Orb**: Redesigned `ConnectingOverlayCard` and floating orb rim highlights in [NativeStreamForm.cs](src/NativeStreamForm.cs) and [StreamToolbarOverlay.cs](src/StreamToolbarOverlay.cs) to match BoBo Remote's pure white / warm-gray / charcoal minimalist aesthetic.
 
 - **Optical Bezier Link Overlay, Reeded-Glass & Magnetic-Dot Privacy Wallpapers, and Dual-Fresnel Floating Orb (`v7.6.28`)**:
   - **Elastic Cubic Bezier Node Flow + Magnetic Micro-Dot Stage in Stream Connect/Reconnect Overlay**: Upgrades `ConnectingOverlayCard` in [NativeStreamForm.cs](src/NativeStreamForm.cs) with an obsidian optical stage connecting minimalist `LOCAL` → `REMOTE` glass nodes via a horizontal-tangent-locked cubic Bezier spline and streaming sky-blue signal pulses (amber on reconnect/fallback, dashed red on error) over a responsive `17×5` Gaussian-repelled micro-dot field; animation timers stop immediately on first presented frame for zero streaming overhead.
@@ -147,7 +154,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.6.28`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.6.29`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -189,7 +196,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v7.6.28` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v7.6.29` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -202,11 +209,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v7.6.28`)
+### Shipped Architecture (`BoBo6.2` · `v7.6.29`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.6.28)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.6.29)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]
@@ -306,7 +313,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**Verified Test Coverage (`v7.6.28`)**
+**Verified Test Coverage (`v7.6.29`)**
 - **Local Windows & Pure-Go suite**:
   - **`26/26`** native `BoBoCore.dll` self-tests (`MSVC /W4 /WX` zero warnings, covering `v7.6.23` pre-encode backlog gating & 1440p 2.5M VBV floor through `v7.6.18` encoder/renderer suites)
   - **`12/12`** pure-Go `native/bobo-tsnet` unit tests (including `TestShouldUseSystemProxySplitHorizon` + `/udp-bridge` `128`-slot burst stall-drop regression) + `--self-test`, and **`7/7`** pure-Go `tools/bobo-relay` unit tests

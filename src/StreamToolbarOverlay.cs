@@ -1045,8 +1045,8 @@ namespace DualRemote
             float cardRadius = 11f * s;
             using (var cardPath = Theme.Round(cardRect, cardRadius))
             {
-                Color topTone = BlendOverlayColor(Color.FromArgb(255, 255, 255), cardFill, 0.25f);
-                Color bottomTone = BlendOverlayColor(cardFill, Color.FromArgb(238, 244, 252), 0.32f + 0.28f * activeOptics);
+                Color topTone = BlendOverlayColor(Color.FromArgb(255, 255, 255), cardFill, 0.20f);
+                Color bottomTone = BlendOverlayColor(cardFill, Color.FromArgb(240, 240, 236), 0.35f + 0.25f * activeOptics);
                 using (var bodyGrad = new LinearGradientBrush(cardRect, topTone, bottomTone, LinearGradientMode.Vertical))
                     g.FillPath(bodyGrad, cardPath);
 
@@ -1118,7 +1118,7 @@ namespace DualRemote
                 {
                     Color.FromArgb((int)Math.Round(215f * clamped), 255, 255, 255),
                     Color.FromArgb(14, 255, 255, 255),
-                    Color.FromArgb((int)Math.Round(135f * clamped), 56, 189, 248)
+                    Color.FromArgb((int)Math.Round(110f * clamped), 162, 162, 156)
                 };
                 rimBrush.InterpolationColors = blend;
                 using (var rimPen = new Pen(rimBrush, 1.15f))

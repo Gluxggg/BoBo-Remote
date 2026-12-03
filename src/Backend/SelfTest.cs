@@ -662,6 +662,7 @@ namespace DualRemote
             RunV7627ReAuditFixesSelfTests();
             RunDualUiDesignModeSelfTests();
             RunOpticalUiEffectsSelfTests();
+            RunV7629PrivacyBandwidthSuperDisplaySelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -5460,6 +5461,85 @@ namespace DualRemote
             {
                 try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
             }
+        }
+
+        private static void RunV7629PrivacyBandwidthSuperDisplaySelfTests()
+        {
+            Log("");
+            Log("—— v7.6.29 防窥零闪帧/自启自愈、带宽 2-3M 锁死修复与超级屏跟随主被控自检 ——");
+
+            // 1. Win10/11 modern IME & Explorer desktop refresh class coverage + F5 trigger
+            bool modernImeCovered = PrivacyCurtainManager.IsShellOrImeClassName("Windows.UI.Core.CoreWindow")
+                && PrivacyCurtainManager.IsShellOrImeClassName("ApplicationFrameWindow")
+                && PrivacyCurtainManager.IsShellOrImeClassName("Xaml_WindowedPopupClass")
+                && PrivacyCurtainManager.IsShellOrImeClassName("MSCTFIME UI")
+                && PrivacyCurtainManager.IsShellOrImeClassName("CiceroUIWndFrame")
+                && PrivacyCurtainManager.IsShellOrImeClassName("Default IME")
+                && PrivacyCurtainManager.IsShellOrImeClassName("Progman")
+                && PrivacyCurtainManager.IsShellOrImeClassName("WorkerW")
+                && PrivacyCurtainManager.IsShellOrImeClassName("SysListView32")
+                && PrivacyCurtainManager.IsShellOrImeClassName("SoPy_Comp")
+                && !PrivacyCurtainManager.IsShellOrImeClassName("Chrome_WidgetWin_1");
+            bool f5TriggersBurst = PrivacyCurtainManager.IsEdgeOrPopupTriggerInput(new BoBoInputPacket { Kind = 4, A = 0x74, B = 0 });
+            Check("V7.6.29 防窥现代输入法/刷新窗口类名覆盖与 F5 强突发守卫",
+                modernImeCovered && f5TriggersBurst,
+                "imeCovered=" + modernImeCovered + " f5Burst=" + f5TriggersBurst);
+
+            // 2. Auto-privacy stale SessionLocked self-heal & transient activation failure retry
+            var healGuard = new PrivacyGuardState();
+            DateTime nowUtc = new DateTime(2026, 12, 3, 13, 0, 0, DateTimeKind.Utc);
+            healGuard.OnSessionLock(false);
+            bool blockedWhileLocked = healGuard.EvaluateAutoGuardPoll(healGuard.Generation, true, false, false, true, nowUtc) == PrivacyGuardAction.NoOp;
+            healGuard.ReconcileUnlockedFromOs();
+            bool activatesAfterHeal = healGuard.EvaluateAutoGuardPoll(healGuard.Generation, true, false, false, true, nowUtc) == PrivacyGuardAction.ActivateAuto;
+            healGuard.ResetAutoRetryAfterTransientFailure();
+            bool retriesAfterTransientFail = healGuard.EvaluateAutoGuardPoll(healGuard.Generation, true, false, false, true, nowUtc) == PrivacyGuardAction.ActivateAuto;
+            healGuard.OnAutoSessionActivated();
+            bool deactivatesOnEnd = healGuard.EvaluateAutoGuardPoll(healGuard.Generation, false, true, false, true, nowUtc) == PrivacyGuardAction.DeactivateAuto;
+            Check("V7.6.29 自动防窥过期锁屏态自愈 + 瞬态激活失败不永久抑制重试 + 自动会话退场闭环",
+                blockedWhileLocked && activatesAfterHeal && retriesAfterTransientFail && deactivatesOnEnd,
+                "locked=" + blockedWhileLocked + " heal=" + activatesAfterHeal + " retry=" + retriesAfterTransientFail + " end=" + deactivatesOnEnd);
+
+            // 3. ABR warm-up no false IsBandwidthLimited + 2-3M static-screen ceiling recovery under 12ms Wi-Fi jitter
+            var warmAbr = new BoBoAdaptiveBitrateController(true, 32000, 120, 45.0, false);
+            bool noFalseWarmLimited = !warmAbr.IsBandwidthLimited;
+
+            var stuckAbr = new BoBoAdaptiveBitrateController(true, 32000, 120, 35.0, false);
+            long tTick = Stopwatch.GetTimestamp();
+            long stepMs = (Stopwatch.Frequency * 400L) / 1000L;
+            int outBps, outFps;
+            // First induce a brief congestion drop to ~2.5-3.5M
+            for (int i = 0; i < 6; i++)
+            {
+                tTick += stepMs;
+                stuckAbr.OnTelemetry(140.0, 6.5, 25.0, 2600, 6000, tTick, out outBps, out outFps);
+            }
+            int droppedBps = stuckAbr.CurrentBitrateKbps;
+            // Then link recovers to clean 35-47ms (normal 12ms Wi-Fi jitter) while static desktop sends ~2200 kbps
+            for (int i = 0; i < 24; i++)
+            {
+                tTick += (Stopwatch.Frequency * 1200L) / 1000L;
+                double rttSample = (i % 2 == 0) ? 35.0 : 47.0;
+                stuckAbr.OnTelemetry(rttSample, 0.0, 6.0, 2200, 2200, tTick, out outBps, out outFps);
+            }
+            int recoveredBps = stuckAbr.CurrentBitrateKbps;
+            bool recoveredFrom2M = droppedBps < 5500 && recoveredBps >= 12000;
+
+            string staticHud = NativeStreamForm.FormatHudMetricsLine(new NativeStreamStats
+            {
+                Transport = "UDP 直连",
+                RttMs = 18.0,
+                JitterMs = 2.0,
+                PacketLossPct = 0.0,
+                TargetBitrateKbps = 32000,
+                EncoderBitrateKbps = 32000,
+                MeasuredRecvKbps = 2400,
+                BandwidthLimited = false
+            });
+            bool staticTagOk = staticHud.IndexOf("设定 32.0M · 生效 32.0M · 实测 2.4M (静止省流)", StringComparison.Ordinal) >= 0;
+            Check("V7.6.29 带宽 2-3M 修复：热身不误报带宽受限、12ms 正常抖动下静态桌面解除天花板回升、HUD 标明静止省流",
+                noFalseWarmLimited && recoveredFrom2M && staticTagOk,
+                "warmNoLim=" + noFalseWarmLimited + " drop=" + droppedBps + " rec=" + recoveredBps + " hud=" + staticHud);
         }
 
         private static bool IcmpUsable()

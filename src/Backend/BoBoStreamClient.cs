@@ -2107,8 +2107,16 @@ namespace DualRemote
                             }
                             activeTimeoutTok = authCts.Token;
                             authCts.CancelAfter(authBudgetMs);
+                            long authStartTicks = Stopwatch.GetTimestamp();
                             await BoBoProtocol.WriteJsonAsync(ssl, proofMsg, authCts.Token).ConfigureAwait(false);
                             authResFrame = await BoBoProtocol.ReadOneFrameAsync(ssl, authCts.Token, BoBoProtocol.MaxPreAuthPayloadBytes).ConfigureAwait(false);
+                            double authRttMs = (Stopwatch.GetTimestamp() - authStartTicks) * 1000.0 / Stopwatch.Frequency;
+                            // AUTH_RESULT avoids cold monitor enumeration on HELLO, giving a truer baseline RTT.
+                            if (authRttMs > 0.1 && authRttMs < 5000.0 && (handshakeRttMs <= 0.1 || authRttMs < handshakeRttMs))
+                            {
+                                handshakeRttMs = authRttMs;
+                                latestRttMs = authRttMs;
+                            }
                         }
                         activeTimeoutTok = CancellationToken.None;
                         var authRes = authResFrame.HasValue && authResFrame.Value.Type == BoBoPacketType.ControlJson

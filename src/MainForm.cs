@@ -1574,6 +1574,10 @@ namespace DualRemote
                     {
                         return !IsDisposed && privacyCurtain != null && privacyCurtain.IsActive && !privacyCurtain.IsPreview;
                     };
+                    boboHostServer.QueryAutoPrivacyEnabled = delegate
+                    {
+                        return !IsDisposed && privacyConfig != null && privacyConfig.AutoOnRemote;
+                    };
                     boboHostServer.SessionStateChanged += OnBoBoHostSessionStateChanged;
                     boboHostServer.LockWorkstationRequested += delegate
                     {
@@ -1746,6 +1750,7 @@ namespace DualRemote
                 SyncActiveControlIndicators();
                 if (active)
                 {
+                    ReconcileLiveSessionLockState();
                     if ((privacyConfig.AutoOnRemote || sessionFlag) && !privacyGuard.SessionLocked)
                     {
                         if (!privacyCurtain.IsActive || privacyCurtain.IsPreview)
@@ -1754,11 +1759,13 @@ namespace DualRemote
                             string msg;
                             if (privacyCurtain.Activate(privacyConfig, false, out msg))
                             {
-                                privacyGuard.OnManualActivate();
+                                if (privacyConfig.AutoOnRemote) privacyGuard.OnAutoSessionActivated();
+                                else privacyGuard.OnManualActivate();
                                 ShowDisplayBanner(msg, Theme.PillTone.Info);
                             }
                             else
                             {
+                                privacyGuard.ResetAutoRetryAfterTransientFailure();
                                 ShowDisplayBanner(string.IsNullOrEmpty(msg) ? "防窥黑屏开启失败，桌面尚未遮挡。" : msg, Theme.PillTone.Warning);
                             }
                         }
@@ -2389,8 +2396,9 @@ namespace DualRemote
             }
 
             bool autoModeSelected = (quality.SelectedIndex == AutoQualityProfile);
+            bool followLocalSuper = (defaultResolutionMode == ControlResolutionMode.FollowLocal);
             bool autoIsLanDirect = route != null && route.Kind == BoBoRouteKind.Lan && !route.PreferWeakNetworkProfile;
-            bool autoPreserveNative = autoModeSelected && autoIsLanDirect;
+            bool autoPreserveNative = !followLocalSuper && autoModeSelected && autoIsLanDirect;
             var nativeForm = new NativeStreamForm(
                 host,
                 displayName,
@@ -2411,12 +2419,13 @@ namespace DualRemote
                 showFloatBallInWindowed,
                 sendSystemShortcuts,
                 miniWindowOpacity,
-                true,
+                followLocalSuper,
                 targetPort,
                 preferCompressedAudio,
                 customBitrateKbps,
                 autoModeSelected,
-                autoPreserveNative);
+                autoPreserveNative,
+                defaultResolutionMode);
 
             if (route != null) nativeForm.SetRouteTransportHints(route);
             nativeForm.SetPinnedPeerIdentity(clientPairNodeId, clientPairThumbprint, clientPairAlternateEndpoints);
@@ -2535,6 +2544,21 @@ namespace DualRemote
             {
                 autoRemotePrivacyOnConnect = on;
                 SavePreferences();
+            };
+
+            nativeForm.ResolutionModePreferenceChanged += delegate(ControlResolutionMode mode)
+            {
+                if (mode == ControlResolutionMode.FollowLocal || mode == ControlResolutionMode.FollowHost)
+                {
+                    defaultResolutionMode = mode;
+                    if (defaultResolutionModeCombo != null && !defaultResolutionModeCombo.IsDisposed)
+                    {
+                        syncingResolutionModePref = true;
+                        try { defaultResolutionModeCombo.SelectedIndex = mode == ControlResolutionMode.FollowLocal ? 1 : 0; }
+                        finally { syncingResolutionModePref = false; }
+                    }
+                    SavePreferences();
+                }
             };
 
             nativeForm.LockHostOnDisconnectPreferenceChanged += delegate(bool on)
@@ -3353,18 +3377,34 @@ namespace DualRemote
             SyncActiveControlIndicators();
         }
 
+        /// <summary>核对系统真实锁屏态，若此前因休眠/UAC 漏收解锁事件导致 SessionLocked 过期滞留则自动自愈。</summary>
+        private void ReconcileLiveSessionLockState()
+        {
+            if (!privacyGuard.SessionLocked) return;
+            try
+            {
+                if (BoBoCoreInterop.IsInputDesktopAccessible() && !BoBoCoreInterop.IsCurrentSessionConfirmedLocked())
+                {
+                    privacyGuard.ReconcileUnlockedFromOs();
+                }
+            }
+            catch { }
+        }
+
         /// <summary>主控端发起的幂等「立即开启被控端防窥」指令：返回遮罩与硬件键鼠锁定实际生效状态。</summary>
         private bool ActivatePrivacyFromRemoteCommand()
         {
             if (IsDisposed) return false;
+            ReconcileLiveSessionLockState();
             if (privacyGuard.SessionLocked)
                 return privacyCurtain != null && privacyCurtain.IsActive && !privacyCurtain.IsPreview;
             if (privacyCurtain.IsActive && !privacyCurtain.IsPreview) return true;
-            privacyGuard.OnManualActivate();
+            if (privacyConfig.AutoOnRemote) privacyGuard.OnAutoSessionActivated();
+            else privacyGuard.OnManualActivate();
             ClearPrivacyButtonFocus();
             string msg;
             bool ok = privacyCurtain.Activate(privacyConfig, false, out msg);
-            if (!ok) privacyGuard.OnManualExit(DateTime.UtcNow);
+            if (!ok) privacyGuard.ResetAutoRetryAfterTransientFailure();
             bool actuallyActive = ok && privacyCurtain.IsActive && !privacyCurtain.IsPreview;
             ShowDisplayBanner(actuallyActive ? "主控端已触发防窥模式，本机物理屏已瞬间遮挡。" : (msg ?? "开启防窥壁纸失败。"),
                 actuallyActive ? Theme.PillTone.Success : Theme.PillTone.Alert);
@@ -3417,6 +3457,7 @@ namespace DualRemote
                 }
                 SyncActiveControlIndicators();
 
+                ReconcileLiveSessionLockState();
                 if (!privacyConfig.AutoOnRemote || privacyGuard.SessionLocked) return Task.FromResult(0);
 
                 PrivacyGuardAction action = privacyGuard.EvaluateAutoGuardPoll(
@@ -3434,7 +3475,7 @@ namespace DualRemote
                     }
                     else
                     {
-                        privacyGuard.OnManualExit(DateTime.UtcNow);
+                        privacyGuard.ResetAutoRetryAfterTransientFailure();
                         if (boboHostServer != null) boboHostServer.NotifyPrivacyStateChanged(false);
                     }
                 }

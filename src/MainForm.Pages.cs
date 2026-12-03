@@ -103,6 +103,9 @@ namespace DualRemote
         private bool keepThisComputerAwake = false;
         private bool autoCheckUpdates = true;
         private bool autoRemotePrivacyOnConnect = false;
+        private ControlResolutionMode defaultResolutionMode = ControlResolutionMode.FollowHost;
+        private ComboBox defaultResolutionModeCombo;
+        private bool syncingResolutionModePref;
         private bool lockHostOnDisconnect = false;
         private bool hideFloatBallInFullscreen = false;
         private bool showFloatBallInWindowed = false;
@@ -825,6 +828,25 @@ namespace DualRemote
             AddGroupedSettingRow(mediaList, true, Theme.Glyph.Activity, "实时性能浮层 (OSD)",
                 "Ctrl+Alt+Shift+S 切换显示",
                 PreferenceToggle("串流统计", showStreamStats, value => showStreamStats = value));
+
+            defaultResolutionModeCombo = Theme.Choice("默认画面分辨率适配", false);
+            defaultResolutionModeCombo.Items.AddRange(new object[]
+            {
+                "跟随被控端（原分辨率）",
+                "跟随主控端（超级屏匹配）"
+            });
+            defaultResolutionModeCombo.SelectedIndex = defaultResolutionMode == ControlResolutionMode.FollowLocal ? 1 : 0;
+            defaultResolutionModeCombo.SelectedIndexChanged += delegate
+            {
+                if (syncingResolutionModePref) return;
+                defaultResolutionMode = defaultResolutionModeCombo.SelectedIndex == 1
+                    ? ControlResolutionMode.FollowLocal
+                    : ControlResolutionMode.FollowHost;
+                SavePreferences();
+            };
+            AddGroupedSettingRow(mediaList, true, Theme.Glyph.Desktop, "画面分辨率适配（超级屏）",
+                "跟随主控端自动匹配本机分辨率点对点无黑边，断开自动还原",
+                Theme.WrapInput(defaultResolutionModeCombo), 204);
 
             mediaCard.Controls.Add(mediaList);
             Theme.Row(page, SumRows(mediaList) + mediaCard.Padding.Vertical, mediaCard);
@@ -2063,6 +2085,11 @@ namespace DualRemote
                     else
                         uiDesignMode = Theme.UiDesignMode.CodexInset;
                     allowBackgroundIncoming = ReadFlag(lines, 29, false);
+                    int savedResMode;
+                    if (lines.Length > 30 && int.TryParse(lines[30], out savedResMode) && savedResMode == (int)ControlResolutionMode.FollowLocal)
+                        defaultResolutionMode = ControlResolutionMode.FollowLocal;
+                    else
+                        defaultResolutionMode = ControlResolutionMode.FollowHost;
                 }
                 else
                 {
@@ -2120,7 +2147,8 @@ namespace DualRemote
                     WriteFlag(allowRemoteFileWrite),
                     WriteFlag(allowFullDriveBrowse),
                     ((int)uiDesignMode).ToString(),
-                    WriteFlag(allowBackgroundIncoming)
+                    WriteFlag(allowBackgroundIncoming),
+                    ((int)defaultResolutionMode).ToString()
                 });
                 ShowSettingsBanner("设置已自动保存到本机。", Theme.PillTone.Success);
             }

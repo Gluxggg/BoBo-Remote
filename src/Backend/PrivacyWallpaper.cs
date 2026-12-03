@@ -43,6 +43,31 @@ namespace DualRemote
             ConsecutiveInactivePolls = 0;
         }
 
+        internal void OnAutoSessionActivated()
+        {
+            Generation++;
+            ManualDismissSuppressed = false;
+            AutoActivated = true;
+            ConsecutiveInactivePolls = 0;
+        }
+
+        internal void ReconcileUnlockedFromOs()
+        {
+            if (!SessionLocked) return;
+            Generation++;
+            SessionLocked = false;
+            ConsecutiveInactivePolls = 0;
+        }
+
+        internal void ResetAutoRetryAfterTransientFailure()
+        {
+            Generation++;
+            AutoActivated = false;
+            // 瞬态激活失败绝不能记作用户手动退出，允许自动防窥守卫立即重试
+            ManualDismissSuppressed = false;
+            ConsecutiveInactivePolls = 0;
+        }
+
         internal void OnManualExit(DateTime nowUtc)
         {
             Generation++;
