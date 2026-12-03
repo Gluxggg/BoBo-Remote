@@ -3209,6 +3209,23 @@ namespace DualRemote
             return NativeHudOverlay.FormatHudPipelineLine(s);
         }
 
+        /// <summary>计算水平切线锁定的 3 次贝塞尔连接曲线在参数 t ∈ [0, 1] 处的坐标（用于弹性节点光流与自检）。</summary>
+        internal static PointF EvaluateElasticBezierPoint(PointF p0, PointF p1, float t)
+        {
+            float clamped = Math.Max(0f, Math.Min(1f, t));
+            float span = Math.Max(1f, Math.Abs(p1.X - p0.X) * 0.46f);
+            PointF c1 = new PointF(p0.X + span, p0.Y);
+            PointF c2 = new PointF(p1.X - span, p1.Y);
+            float u = 1f - clamped;
+            float u2 = u * u;
+            float u3 = u2 * u;
+            float tt = clamped * clamped;
+            float t3 = tt * clamped;
+            float x = u3 * p0.X + 3f * u2 * clamped * c1.X + 3f * u * tt * c2.X + t3 * p1.X;
+            float y = u3 * p0.Y + 3f * u2 * clamped * c1.Y + 3f * u * tt * c2.Y + t3 * p1.Y;
+            return new PointF(x, y);
+        }
+
         private void UpdateHudPosition()
         {
             if (IsDisposed || videoHost == null || videoHost.IsDisposed || !videoHost.IsHandleCreated) return;
@@ -3668,25 +3685,34 @@ namespace DualRemote
         }
 
         /// <summary>
-        /// 全新设计的宽敞 DPI 自适应「进入远控/连接中」提醒卡片：
-        /// 清晰的三段式视觉分区（品牌与标题区 / 动态进度与状态区 / 快捷键提示条 / 底部取消按钮），彻底告别文字挤压。
+        /// 宽敞 DPI 自适应「进入远控/连接中」光学链路提醒卡片：
+        /// 融合弹性 3 次贝塞尔节点光流与底层磁力微点向量场，直观呈现本机到远端的握手与重连状态；
+        /// 首帧上屏隐藏后立即停止动画计时器，确保串流期间零开销。
         /// </summary>
         private sealed class ConnectingOverlayCard : Control
         {
             private readonly Button retryBtn;
             private readonly Button cancelBtn;
             private readonly System.Windows.Forms.Timer animTimer;
+            private readonly string hostNodeLabel;
             private string titleText;
             private string detailText;
             private string modeTag;
             private bool errorState;
             private bool canRetry;
-            private float progressPhase;
+            private float pulsePhase;
+            private float orbitPhase;
+            private bool pointerInStage;
+            private PointF pointerPos;
+            private PointF attractorPos;
+            private bool attractorReady;
+            private RectangleF lastStageRect;
             private float scale = 1f;
 
             internal ConnectingOverlayCard(string hostName, string modeTag, Action onCancel, Action onRetry = null)
             {
-                this.titleText = "正在连接 " + hostName;
+                this.hostNodeLabel = string.IsNullOrWhiteSpace(hostName) ? "远端设备" : hostName.Trim();
+                this.titleText = "正在连接 " + this.hostNodeLabel;
                 this.detailText = "正在通过内置加密通道握手…";
                 this.modeTag = modeTag ?? "";
 
@@ -3709,14 +3735,38 @@ namespace DualRemote
                 cancelBtn.Click += delegate { if (onCancel != null) onCancel(); };
                 Controls.Add(cancelBtn);
 
-                animTimer = new System.Windows.Forms.Timer { Interval = 30 };
+                animTimer = new System.Windows.Forms.Timer { Interval = 28 };
                 animTimer.Tick += delegate
                 {
-                    progressPhase += 0.025f;
-                    if (progressPhase > 1.4f) progressPhase = -0.4f;
+                    pulsePhase += 0.018f;
+                    if (pulsePhase >= 1f) pulsePhase -= 1f;
+                    orbitPhase += 0.055f;
+                    if (orbitPhase >= (float)(Math.PI * 200.0)) orbitPhase = 0f;
                     Invalidate();
                 };
                 animTimer.Start();
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                pointerPos = new PointF(e.X, e.Y);
+                bool inside = lastStageRect.Width > 8f && lastStageRect.Contains(pointerPos);
+                if (inside != pointerInStage || inside)
+                {
+                    pointerInStage = inside;
+                    if (errorState) Invalidate();
+                }
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                base.OnMouseLeave(e);
+                if (pointerInStage)
+                {
+                    pointerInStage = false;
+                    if (errorState) Invalidate();
+                }
             }
 
             internal void SetState(string title, string detail, string tag, bool isError, bool allowRetry = false)
@@ -3750,13 +3800,16 @@ namespace DualRemote
             internal void UpdateDpiLayout(float dpiScale, Size parentClient)
             {
                 scale = Math.Max(1f, Math.Min(2.4f, dpiScale));
-                int w = Math.Min(Math.Max(340, parentClient.Width - 40), (int)Math.Round(520 * scale));
-                int h = (int)Math.Round(276 * scale);
+                int w = Math.Min(Math.Max(360, parentClient.Width - 40), (int)Math.Round(544 * scale));
+                int targetH = (int)Math.Round(348 * scale);
+                int h = (parentClient.Height >= 320)
+                    ? Math.Min(targetH, Math.Max((int)Math.Round(304 * scale), parentClient.Height - 24))
+                    : targetH;
                 Size = new Size(w, h);
 
                 int btnW = (int)Math.Round(132 * scale);
                 int btnH = (int)Math.Round(36 * scale);
-                int btnY = h - (int)Math.Round(22 * scale) - btnH;
+                int btnY = h - (int)Math.Round(20 * scale) - btnH;
                 int cancelX = w - (int)Math.Round(28 * scale) - btnW;
                 cancelBtn.SetBounds(cancelX, btnY, btnW, btnH);
                 retryBtn.SetBounds(cancelX - (int)Math.Round(12 * scale) - btnW, btnY, btnW, btnH);
@@ -3782,6 +3835,243 @@ namespace DualRemote
                 base.Dispose(disposing);
             }
 
+            private bool IsFallbackOrReconnectTone()
+            {
+                string combined = (titleText ?? "") + " " + (detailText ?? "") + " " + (modeTag ?? "");
+                return combined.IndexOf("重连", StringComparison.Ordinal) >= 0
+                    || combined.IndexOf("中继", StringComparison.Ordinal) >= 0
+                    || combined.IndexOf("回退", StringComparison.Ordinal) >= 0
+                    || combined.IndexOf("弱网", StringComparison.Ordinal) >= 0;
+            }
+
+            private void DrawOpticalLinkStage(Graphics g, RectangleF stageRect)
+            {
+                lastStageRect = stageRect;
+                bool warnTone = !errorState && IsFallbackOrReconnectTone();
+                Color signalColor = errorState
+                    ? Color.FromArgb(248, 113, 113)
+                    : (warnTone ? Color.FromArgb(251, 191, 36) : Color.FromArgb(56, 189, 248));
+                Color signalCore = errorState
+                    ? Color.FromArgb(254, 226, 226)
+                    : (warnTone ? Color.FromArgb(254, 243, 199) : Color.FromArgb(224, 242, 254));
+
+                float stageR = 12f * scale;
+                using (var stagePath = Theme.Round(stageRect, stageR))
+                {
+                    using (var bgGrad = new LinearGradientBrush(stageRect, Color.FromArgb(11, 16, 27), Color.FromArgb(6, 8, 13), LinearGradientMode.Vertical))
+                        g.FillPath(bgGrad, stagePath);
+
+                    var clipSave = g.Save();
+                    g.SetClip(stagePath);
+
+                    // Compute node cards & horizontal-tangent locked cubic Bezier endpoints first
+                    float padIn = 14f * scale;
+                    float nodeW = Math.Max(96f * scale, Math.Min(138f * scale, stageRect.Width * 0.27f));
+                    float nodeH = 44f * scale;
+                    float midY = stageRect.Y + stageRect.Height * 0.46f;
+                    float leftDy = errorState ? 0f : (float)Math.Sin(orbitPhase) * 4.5f * scale;
+                    float rightDy = errorState ? 0f : (float)Math.Sin(orbitPhase * 0.85f + 2.35f) * 4.5f * scale;
+
+                    var leftNode = new RectangleF(stageRect.X + padIn, midY - nodeH * 0.5f + leftDy, nodeW, nodeH);
+                    var rightNode = new RectangleF(stageRect.Right - padIn - nodeW, midY - nodeH * 0.5f + rightDy, nodeW, nodeH);
+
+                    PointF p0 = new PointF(leftNode.Right, leftNode.Y + leftNode.Height * 0.5f);
+                    PointF p1 = new PointF(rightNode.Left, rightNode.Y + rightNode.Height * 0.5f);
+                    float span = Math.Max(28f * scale, (p1.X - p0.X) * 0.46f);
+                    PointF c1 = new PointF(p0.X + span, p0.Y);
+                    PointF c2 = new PointF(p1.X - span, p1.Y);
+                    PointF pulsePt = EvaluateElasticBezierPoint(p0, p1, pulsePhase);
+
+                    // Smoothly steer magnetic dot attractor toward hovered pointer or flowing signal pulse
+                    PointF targetAttractor = pointerInStage
+                        ? pointerPos
+                        : (errorState ? new PointF(stageRect.X + stageRect.Width * 0.5f, midY) : pulsePt);
+                    if (!attractorReady)
+                    {
+                        attractorPos = targetAttractor;
+                        attractorReady = true;
+                    }
+                    else
+                    {
+                        float lerp = pointerInStage ? 0.34f : 0.28f;
+                        attractorPos = new PointF(
+                            attractorPos.X + (targetAttractor.X - attractorPos.X) * lerp,
+                            attractorPos.Y + (targetAttractor.Y - attractorPos.Y) * lerp);
+                    }
+
+                    // 1. Magnetic Micro-Dot Vector Field (Gaussian radial repulsion + sky-blue highlight)
+                    const int cols = 17;
+                    const int rows = 5;
+                    float gridPadX = 12f * scale;
+                    float gridPadY = 10f * scale;
+                    float stepX = (stageRect.Width - gridPadX * 2f) / (cols - 1);
+                    float stepY = (stageRect.Height - gridPadY * 2f) / (rows - 1);
+                    float sigma = Math.Max(34f * scale, stageRect.Width * 0.13f);
+                    float pushMax = 6.2f * scale;
+                    float baseDotR = 1.05f * scale;
+
+                    using (var dotBrush = new SolidBrush(Color.White))
+                    {
+                        for (int r = 0; r < rows; r++)
+                        {
+                            float gy = stageRect.Y + gridPadY + r * stepY;
+                            for (int c = 0; c < cols; c++)
+                            {
+                                float gx = stageRect.X + gridPadX + c * stepX;
+                                float ox, oy, weight;
+                                PrivacyWallpaper.ComputeMagneticDotDisplacement(
+                                    gx, gy, attractorPos.X, attractorPos.Y, sigma, pushMax,
+                                    out ox, out oy, out weight);
+                                if (errorState && !pointerInStage) weight *= 0.32f;
+
+                                float radius = baseDotR * (1f + 1.45f * weight);
+                                int alpha = (int)Math.Round(38f + 185f * weight);
+                                int cr = (int)Math.Round(148f + (signalColor.R - 148f) * weight);
+                                int cg = (int)Math.Round(163f + (signalColor.G - 163f) * weight);
+                                int cb = (int)Math.Round(184f + (signalColor.B - 184f) * weight);
+                                dotBrush.Color = Color.FromArgb(Math.Max(0, Math.Min(255, alpha)), cr, cg, cb);
+                                g.FillEllipse(dotBrush, ox - radius, oy - radius, radius * 2f, radius * 2f);
+                            }
+                        }
+                    }
+
+                    // 2. Elastic Cubic Bezier Spline (locked horizontal tangents at both node ports)
+                    using (var bezPath = new GraphicsPath())
+                    {
+                        bezPath.AddBezier(p0, c1, c2, p1);
+                        using (var glowPen = new Pen(Color.FromArgb(errorState ? 28 : 44, signalColor), 4.5f * scale))
+                            g.DrawPath(glowPen, bezPath);
+
+                        using (var wirePen = new Pen(Color.FromArgb(errorState ? 120 : 165, signalColor), 1.45f * scale))
+                        {
+                            if (errorState) wirePen.DashStyle = DashStyle.Dash;
+                            g.DrawPath(wirePen, bezPath);
+                        }
+                    }
+
+                    // 3. Flowing Signal Light Pulses along Bezier parametric curve (endpoint sine fade)
+                    if (!errorState)
+                    {
+                        DrawBezierPulse(g, p0, p1, pulsePhase, 1.0f, signalColor, signalCore);
+                        float echoT = pulsePhase + 0.52f;
+                        if (echoT >= 1f) echoT -= 1f;
+                        DrawBezierPulse(g, p0, p1, echoT, 0.55f, signalColor, signalCore);
+                    }
+
+                    // 4. Minimalist Dark-Glass Node Cards (LOCAL -> REMOTE) with Fresnel top sheen & ports
+                    DrawLinkNodeCard(g, leftNode, "LOCAL", "本机主控", true, signalColor);
+                    DrawLinkNodeCard(g, rightNode, warnTone ? "REROUTE" : "REMOTE", hostNodeLabel, false, signalColor);
+
+                    float portGlow0 = errorState ? 0.25f : Math.Max(0.25f, 1f - Math.Abs(pulsePhase) * 4.5f);
+                    float portGlow1 = errorState ? 0.25f : Math.Max(0.25f, 1f - Math.Abs(1f - pulsePhase) * 4.5f);
+                    DrawLinkPort(g, p0, signalColor, portGlow0);
+                    DrawLinkPort(g, p1, signalColor, portGlow1);
+
+                    // 5. Subtle encrypted link micro-caption at stage bottom
+                    string footLabel = errorState
+                        ? "LINK INTERRUPTED  ·  点击重试或返回设备列表"
+                        : (warnTone ? "ADAPTIVE ROUTE  ·  多路探测与加密重连" : "BOBO 6.2  ·  AES-128-GCM ENCRYPTED LINK");
+                    using (var footFont = new Font("Consolas", 7.2f, FontStyle.Regular))
+                    using (var footBr = new SolidBrush(Color.FromArgb(118, 148, 163, 184)))
+                    using (var footFmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+                    {
+                        g.DrawString(footLabel, footFont, footBr,
+                            new RectangleF(stageRect.X + 8f * scale, stageRect.Bottom - 16f * scale, stageRect.Width - 16f * scale, 13f * scale), footFmt);
+                    }
+
+                    g.Restore(clipSave);
+
+                    // Stage outer crisp border + subtle top Fresnel highlight
+                    using (var borderPen = new Pen(Color.FromArgb(205, 30, 41, 59), 1f))
+                        g.DrawPath(borderPen, stagePath);
+                    using (var rimPen = new Pen(Color.FromArgb(46, 255, 255, 255), 1f))
+                        g.DrawLine(rimPen, stageRect.X + stageR, stageRect.Y + 0.8f, stageRect.Right - stageR, stageRect.Y + 0.8f);
+                }
+            }
+
+            private void DrawBezierPulse(Graphics g, PointF p0, PointF p1, float t, float intensity, Color glowColor, Color coreColor)
+            {
+                float fade = (float)Math.Sin(Math.PI * Math.Max(0f, Math.Min(1f, t))) * intensity;
+                if (fade <= 0.03f) return;
+
+                using (var br = new SolidBrush(Color.White))
+                {
+                    // Trailing wake beads
+                    for (int i = 5; i >= 1; i--)
+                    {
+                        float st = t - i * 0.022f;
+                        if (st <= 0.01f) continue;
+                        float sf = (float)Math.Sin(Math.PI * st) * intensity * (1f - i * 0.16f);
+                        if (sf <= 0.02f) continue;
+                        PointF sp = EvaluateElasticBezierPoint(p0, p1, st);
+                        float sr = (2.2f - i * 0.25f) * scale;
+                        br.Color = Color.FromArgb((int)Math.Round(150f * sf), glowColor);
+                        g.FillEllipse(br, sp.X - sr, sp.Y - sr, sr * 2f, sr * 2f);
+                    }
+
+                    PointF head = EvaluateElasticBezierPoint(p0, p1, t);
+                    float haloR = 8.5f * scale;
+                    br.Color = Color.FromArgb((int)Math.Round(55f * fade), glowColor);
+                    g.FillEllipse(br, head.X - haloR, head.Y - haloR, haloR * 2f, haloR * 2f);
+
+                    float midR = 4.2f * scale;
+                    br.Color = Color.FromArgb((int)Math.Round(175f * fade), glowColor);
+                    g.FillEllipse(br, head.X - midR, head.Y - midR, midR * 2f, midR * 2f);
+
+                    float coreR = 2.0f * scale;
+                    br.Color = Color.FromArgb((int)Math.Round(245f * fade), coreColor);
+                    g.FillEllipse(br, head.X - coreR, head.Y - coreR, coreR * 2f, coreR * 2f);
+                }
+            }
+
+            private void DrawLinkNodeCard(Graphics g, RectangleF rect, string microLabel, string nameLabel, bool isLeft, Color accent)
+            {
+                float r = 9f * scale;
+                using (var p = Theme.Round(rect, r))
+                using (var fill = new LinearGradientBrush(rect, Color.FromArgb(236, 20, 27, 42), Color.FromArgb(238, 12, 16, 26), LinearGradientMode.Vertical))
+                using (var bd = new Pen(Color.FromArgb(190, 51, 65, 85), 1f))
+                {
+                    g.FillPath(fill, p);
+                    g.DrawPath(bd, p);
+                    using (var sheen = new Pen(Color.FromArgb(52, 255, 255, 255), 1f))
+                        g.DrawLine(sheen, rect.X + r * 0.7f, rect.Y + 0.8f, rect.Right - r * 0.7f, rect.Y + 0.8f);
+                }
+
+                float pad = 10f * scale;
+                using (var microFont = new Font("Consolas", 7.0f, FontStyle.Bold))
+                using (var nameFont = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold))
+                using (var microBr = new SolidBrush(Color.FromArgb(180, 148, 163, 184)))
+                using (var nameBr = new SolidBrush(Color.FromArgb(245, 248, 250, 252)))
+                using (var fmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Near, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                {
+                    float dotR = 2.4f * scale;
+                    float dotX = rect.X + pad;
+                    float dotY = rect.Y + 10.5f * scale;
+                    using (var dotBr = new SolidBrush(isLeft ? Color.FromArgb(220, 56, 189, 248) : Color.FromArgb(220, accent)))
+                        g.FillEllipse(dotBr, dotX, dotY - dotR, dotR * 2f, dotR * 2f);
+
+                    g.DrawString(microLabel, microFont, microBr,
+                        new RectangleF(dotX + dotR * 2f + 5f * scale, rect.Y + 5.5f * scale, rect.Width - pad * 2f - 10f * scale, 13f * scale), fmt);
+                    g.DrawString(nameLabel, nameFont, nameBr,
+                        new RectangleF(rect.X + pad, rect.Y + 20f * scale, rect.Width - pad * 2f, 20f * scale), fmt);
+                }
+            }
+
+            private void DrawLinkPort(Graphics g, PointF pt, Color accent, float glow)
+            {
+                float outerR = 4.0f * scale;
+                float innerR = 2.1f * scale;
+                using (var halo = new SolidBrush(Color.FromArgb((int)Math.Round(70f * glow), accent)))
+                using (var ring = new SolidBrush(Color.FromArgb(245, 15, 23, 42)))
+                using (var core = new SolidBrush(Color.FromArgb((int)Math.Round(170f + 85f * glow), accent)))
+                {
+                    float hr = outerR + 3.0f * scale * glow;
+                    g.FillEllipse(halo, pt.X - hr, pt.Y - hr, hr * 2f, hr * 2f);
+                    g.FillEllipse(ring, pt.X - outerR, pt.Y - outerR, outerR * 2f, outerR * 2f);
+                    g.FillEllipse(core, pt.X - innerR, pt.Y - innerR, innerR * 2f, innerR * 2f);
+                }
+            }
+
             protected override void OnPaint(PaintEventArgs e)
             {
                 Graphics g = e.Graphics;
@@ -3794,19 +4084,18 @@ namespace DualRemote
                     16f * scale, Theme.Paper, Theme.StrokeStrong);
 
                 int padX = (int)Math.Round(28 * scale);
-                int topY = (int)Math.Round(26 * scale);
-                int logoSize = (int)Math.Round(44 * scale);
+                int topY = (int)Math.Round(22 * scale);
+                int logoSize = (int)Math.Round(40 * scale);
 
                 // 1. Header Row: BoBo circular logo + Title + Mode Pill
                 Bitmap logo = Theme.GetBrandLogoBitmap();
                 if (logo != null)
                 {
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    using (var clip = Theme.Round(new Rectangle(padX, topY, logoSize, logoSize), 11f * scale))
+                    using (var clip = Theme.Round(new Rectangle(padX, topY, logoSize, logoSize), 10f * scale))
                     {
                         var st = g.Save();
                         g.SetClip(clip);
-                        g.DrawImage(logo, new Rectangle(padX, topY, logoSize, logoSize));
+                        Theme.DrawBrandMark(g, new RectangleF(padX, topY, logoSize, logoSize));
                         g.Restore(st);
                     }
                 }
@@ -3815,53 +4104,36 @@ namespace DualRemote
                     Theme.DrawBrandMark(g, new RectangleF(padX, topY, logoSize, logoSize));
                 }
 
-                int textX = padX + logoSize + (int)Math.Round(16 * scale);
+                int textX = padX + logoSize + (int)Math.Round(14 * scale);
                 int textW = Width - textX - padX;
-                using (var titleFont = new Font("Microsoft YaHei UI", 13.5f, FontStyle.Bold))
-                using (var tagFont = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Regular))
-                using (var detailFont = new Font("Microsoft YaHei UI", 9.6f, FontStyle.Regular))
-                using (var tipTitleFont = new Font("Microsoft YaHei UI", 8.4f, FontStyle.Bold))
-                using (var tipKeyFont = new Font("Consolas", 8.5f, FontStyle.Bold))
-                using (var tipDescFont = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular))
+                using (var titleFont = new Font("Microsoft YaHei UI", 13.0f, FontStyle.Bold))
+                using (var tagFont = new Font("Microsoft YaHei UI", 8.6f, FontStyle.Regular))
+                using (var detailFont = new Font("Microsoft YaHei UI", 9.4f, FontStyle.Regular))
+                using (var tipTitleFont = new Font("Microsoft YaHei UI", 8.3f, FontStyle.Bold))
+                using (var tipKeyFont = new Font("Consolas", 8.4f, FontStyle.Bold))
+                using (var tipDescFont = new Font("Microsoft YaHei UI", 8.4f, FontStyle.Regular))
                 using (var leftFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Near, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
                 {
                     using (var tb = new SolidBrush(Theme.Ink))
-                        g.DrawString(titleText, titleFont, tb, new RectangleF(textX, topY + 1f * scale, textW, 28f * scale), leftFmt);
+                        g.DrawString(titleText, titleFont, tb, new RectangleF(textX, topY, textW, 25f * scale), leftFmt);
 
-                    string subtitlePill = string.IsNullOrEmpty(modeTag) ? "BoBo V5 原生 D3D11VA 硬解" : ("原生 D3D11VA 硬解  ·  " + modeTag);
+                    string subtitlePill = string.IsNullOrEmpty(modeTag) ? "BoBo 6.2 原生 D3D11VA 硬解" : ("原生 D3D11VA 硬解  ·  " + modeTag);
                     using (var mb = new SolidBrush(Theme.Muted))
-                        g.DrawString(subtitlePill, tagFont, mb, new RectangleF(textX, topY + 27f * scale, textW, 20f * scale), leftFmt);
+                        g.DrawString(subtitlePill, tagFont, mb, new RectangleF(textX, topY + 24f * scale, textW, 18f * scale), leftFmt);
 
-                    // 2. Progress Bar + Stage Detail (spacious middle section)
-                    int progY = topY + logoSize + (int)Math.Round(20 * scale);
+                    // 2. Optical Elastic Bezier Node Flow + Magnetic Micro-Dot Vector Stage
                     int progW = Width - padX * 2;
-                    int progH = Math.Max(4, (int)Math.Round(5 * scale));
-                    var trackRect = new RectangleF(padX, progY, progW, progH);
-                    using (var tp = Theme.Round(trackRect, progH / 2f))
-                    using (var trackBg = new SolidBrush(errorState ? Theme.AlertLight : Theme.Stroke))
-                        g.FillPath(trackBg, tp);
+                    int stageY = topY + logoSize + (int)Math.Round(12 * scale);
+                    int stageH = (int)Math.Round(94 * scale);
+                    var stageRect = new RectangleF(padX, stageY, progW, stageH);
+                    DrawOpticalLinkStage(g, stageRect);
 
-                    if (!errorState)
-                    {
-                        float barW = progW * 0.34f;
-                        float barX = padX + (progW - barW) * Math.Max(0f, Math.Min(1f, progressPhase));
-                        float clippedLeft = Math.Max(padX, barX);
-                        float clippedRight = Math.Min(padX + progW, barX + barW);
-                        if (clippedRight > clippedLeft + 2f)
-                        {
-                            var activeRect = new RectangleF(clippedLeft, progY, clippedRight - clippedLeft, progH);
-                            using (var ap = Theme.Round(activeRect, progH / 2f))
-                            using (var ab = new SolidBrush(Theme.Accent))
-                                g.FillPath(ab, ap);
-                        }
-                    }
-
-                    int detailY = progY + progH + (int)Math.Round(12 * scale);
+                    int detailY = stageY + stageH + (int)Math.Round(10 * scale);
                     using (var db = new SolidBrush(errorState ? Theme.Alert : Theme.BodyInk))
-                        g.DrawString(detailText, detailFont, db, new RectangleF(padX, detailY, progW, 40f * scale));
+                        g.DrawString(detailText, detailFont, db, new RectangleF(padX, detailY, progW, 36f * scale));
 
                     // 3. Clean Shortcuts Quick-Tips Box
-                    int tipY = detailY + (int)Math.Round(42 * scale);
+                    int tipY = detailY + (int)Math.Round(38 * scale);
                     int tipH = (int)Math.Round(46 * scale);
                     var tipBox = new RectangleF(padX, tipY, progW, tipH);
                     using (var boxP = Theme.Round(tipBox, 10f * scale))
@@ -3903,7 +4175,7 @@ namespace DualRemote
                     // Bottom left hint
                     using (var hb = new SolidBrush(Theme.Muted))
                         g.DrawString("全屏模式支持拖动四边贴边悬浮球打开控制中心", tipTitleFont, hb,
-                            new RectangleF(padX, Height - 44f * scale, progW - 150f * scale, 22f * scale), leftFmt);
+                            new RectangleF(padX, Height - 42f * scale, progW - 150f * scale, 22f * scale), leftFmt);
                 }
             }
         }

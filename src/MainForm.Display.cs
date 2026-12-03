@@ -11,7 +11,7 @@ namespace DualRemote
     {
         private readonly Theme.StatusBanner displayBanner = new Theme.StatusBanner("全局紧急解除防窥快捷键：Ctrl + Alt + Shift + P");
         private readonly Theme.Badge curtainStateBadge = new Theme.Badge("防窥壁纸未开启", Theme.PillTone.Neutral);
-        private readonly Button[] presetButtons = new Button[4];
+        private readonly Button[] presetButtons = new Button[6];
         private WallpaperPreviewPanel wallpaperPreview;
         private Control wallpaperControlsPanel;
         private TableLayoutPanel wallpaperRootLayout;
@@ -67,7 +67,7 @@ namespace DualRemote
 
             var wallpaperCard = BuildPrivacyWallpaperCard();
             wallpaperCardRow = page.RowCount;
-            Theme.Row(page, 330, wallpaperCard);
+            Theme.Row(page, 364, wallpaperCard);
             Theme.Row(page, 16);
 
             Theme.Row(page, 24, Theme.Text("安全策略", Theme.TextSize.Caption, Theme.CaptionInk));
@@ -216,20 +216,30 @@ namespace DualRemote
             Theme.Row(controls, 24, Theme.Text("防窥壁纸主题", Theme.TextSize.LabelBold, Theme.Ink));
             Theme.Row(controls, 8);
 
-            var presetRow = Theme.Grid(7);
-            Theme.FillColumn(presetRow);
-            Theme.FixedColumn(presetRow, 6);
-            Theme.FillColumn(presetRow);
-            Theme.FixedColumn(presetRow, 6);
-            Theme.FillColumn(presetRow);
-            Theme.FixedColumn(presetRow, 6);
-            Theme.FillColumn(presetRow);
-            presetButtons[0] = MakePresetChip(0, "深空星盾");
-            presetButtons[1] = MakePresetChip(1, "极简磨砂");
-            presetButtons[2] = MakePresetChip(2, "纯黑零光");
-            presetButtons[3] = MakePresetChip(3, "自定义图片");
-            Theme.Row(presetRow, 36, presetButtons[0], null, presetButtons[1], null, presetButtons[2], null, presetButtons[3]);
-            Theme.Row(controls, 36, presetRow);
+            var presetRow1 = Theme.Grid(5);
+            Theme.FillColumn(presetRow1);
+            Theme.FixedColumn(presetRow1, 6);
+            Theme.FillColumn(presetRow1);
+            Theme.FixedColumn(presetRow1, 6);
+            Theme.FillColumn(presetRow1);
+            presetButtons[0] = MakePresetChip(PrivacyWallpaperConfig.PresetDeepSpace, "深空星盾");
+            presetButtons[1] = MakePresetChip(PrivacyWallpaperConfig.PresetMinimalFrost, "极简磨砂");
+            presetButtons[2] = MakePresetChip(PrivacyWallpaperConfig.PresetPureBlack, "纯黑零光");
+            Theme.Row(presetRow1, 32, presetButtons[0], null, presetButtons[1], null, presetButtons[2]);
+            Theme.Row(controls, 32, presetRow1);
+            Theme.Row(controls, 6);
+
+            var presetRow2 = Theme.Grid(5);
+            Theme.FillColumn(presetRow2);
+            Theme.FixedColumn(presetRow2, 6);
+            Theme.FillColumn(presetRow2);
+            Theme.FixedColumn(presetRow2, 6);
+            Theme.FillColumn(presetRow2);
+            presetButtons[4] = MakePresetChip(PrivacyWallpaperConfig.PresetReededGlass, "长虹棱镜");
+            presetButtons[5] = MakePresetChip(PrivacyWallpaperConfig.PresetMagneticField, "磁力点阵");
+            presetButtons[3] = MakePresetChip(PrivacyWallpaperConfig.PresetCustomImage, "自定义图片");
+            Theme.Row(presetRow2, 32, presetButtons[4], null, presetButtons[5], null, presetButtons[3]);
+            Theme.Row(controls, 32, presetRow2);
             Theme.Row(controls, 12);
 
             // Custom file + Fit mode
@@ -295,7 +305,7 @@ namespace DualRemote
             wallpaperSplitHost = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Theme.Paper };
             BuildWallpaperSplitContainer(false, 1f);
             wallpaperSplitRow = root.RowCount;
-            Theme.Row(root, 236, wallpaperSplitHost);
+            Theme.Row(root, 270, wallpaperSplitHost);
             Theme.Row(root, 14);
             Theme.Row(root, 1, Theme.Rule());
             Theme.Row(root, 10);
@@ -326,7 +336,7 @@ namespace DualRemote
                     Theme.FillColumn(stack);
                     Theme.Row(stack, 180f * scale, wallpaperPreview);
                     Theme.Row(stack, 14f * scale);
-                    Theme.Row(stack, 226f * scale, wallpaperControlsPanel);
+                    Theme.Row(stack, 260f * scale, wallpaperControlsPanel);
                     wallpaperSplitHost.Controls.Add(stack);
                 }
                 else
@@ -335,7 +345,7 @@ namespace DualRemote
                     Theme.FixedColumn(split, (int)Math.Round(272f * scale));
                     Theme.FixedColumn(split, (int)Math.Round(22f * scale));
                     Theme.FillColumn(split);
-                    Theme.Row(split, 236f * scale, wallpaperPreview, null, wallpaperControlsPanel);
+                    Theme.Row(split, 270f * scale, wallpaperPreview, null, wallpaperControlsPanel);
                     wallpaperSplitHost.Controls.Add(split);
                 }
             }
@@ -354,7 +364,7 @@ namespace DualRemote
             {
                 wallpaperCompactMode = compact;
                 BuildWallpaperSplitContainer(compact, scale);
-                wallpaperRootLayout.RowStyles[wallpaperSplitRow].Height = (compact ? 420f : 236f) * scale;
+                wallpaperRootLayout.RowStyles[wallpaperSplitRow].Height = (compact ? 454f : 270f) * scale;
                 privacyDesk.RowStyles[wallpaperCardRow].Height = SumRows(wallpaperRootLayout)
                     + (wallpaperCardControl == null ? 0 : wallpaperCardControl.Padding.Vertical);
                 privacyDesk.Height = SumRows(privacyDesk);
@@ -380,7 +390,11 @@ namespace DualRemote
                 SavePrivacyConfig();
                 SyncPresetButtonHighlights();
                 if (customImageHint != null) customImageHint.Text = DescribeWallpaperSource();
-                if (wallpaperPreview != null) wallpaperPreview.Invalidate();
+                if (wallpaperPreview != null)
+                {
+                    if (presetIndex == PrivacyWallpaperConfig.PresetReededGlass) wallpaperPreview.TriggerReededSweep();
+                    else wallpaperPreview.Invalidate();
+                }
                 ShowDisplayBanner("已切换防窥壁纸主题：" + caption, Theme.PillTone.Success);
             };
             return chip;
@@ -398,8 +412,8 @@ namespace DualRemote
         {
             if (privacyConfig.Preset == PrivacyWallpaperConfig.PresetCustomImage && !string.IsNullOrEmpty(privacyConfig.CustomImagePath))
                 return "当前自定义壁纸：" + Path.GetFileName(privacyConfig.CustomImagePath) + "  ·  全局快捷键 Ctrl+Alt+Shift+P";
-            string[] names = { "深空星盾（内置）", "极简磨砂（内置）", "纯黑零光（内置）", "自定义图片" };
-            int idx = Math.Max(0, Math.Min(3, privacyConfig.Preset));
+            string[] names = { "深空星盾（内置）", "极简磨砂（内置）", "纯黑零光（内置）", "自定义图片", "长虹棱镜（内置）", "磁力点阵（内置）" };
+            int idx = Math.Max(0, Math.Min(names.Length - 1, privacyConfig.Preset));
             return "当前壁纸：" + names[idx] + "  ·  全局快捷键 Ctrl+Alt+Shift+P 随时开关";
         }
 
@@ -477,11 +491,15 @@ namespace DualRemote
             displayBanner.Set(text, tone);
         }
 
-        /// <summary>严格锁定 16:9 比例的防窥壁纸实时预览控件（任意拉伸窗口均不变形）。</summary>
+        /// <summary>严格锁定 16:9 比例的防窥壁纸实时预览控件（支持长虹扫光一次性动画与磁力点阵悬停交互，空闲零计时器）。</summary>
         private sealed class WallpaperPreviewPanel : Control
         {
             private readonly PrivacyWallpaperConfig cfg;
             private readonly Func<Image> imageProvider;
+            private readonly System.Windows.Forms.Timer sweepTimer;
+            private float sweepProgress = 1f;
+            private Rectangle lastScreenRect;
+            private PointF? hoverNormalized;
 
             internal WallpaperPreviewPanel(PrivacyWallpaperConfig cfg, Func<Image> imageProvider)
             {
@@ -491,6 +509,62 @@ namespace DualRemote
                 Margin = Padding.Empty;
                 BackColor = Theme.Paper;
                 SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+
+                sweepTimer = new System.Windows.Forms.Timer { Interval = 24 };
+                sweepTimer.Tick += delegate
+                {
+                    sweepProgress += 0.065f;
+                    if (sweepProgress >= 1f)
+                    {
+                        sweepProgress = 1f;
+                        sweepTimer.Stop();
+                    }
+                    Invalidate();
+                };
+            }
+
+            internal void TriggerReededSweep()
+            {
+                sweepProgress = 0.04f;
+                sweepTimer.Stop();
+                sweepTimer.Start();
+                Invalidate();
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                if (cfg.Preset == PrivacyWallpaperConfig.PresetMagneticField && lastScreenRect.Width > 8 && lastScreenRect.Height > 8 && lastScreenRect.Contains(e.Location))
+                {
+                    float nx = (e.X - lastScreenRect.X) / (float)lastScreenRect.Width;
+                    float ny = (e.Y - lastScreenRect.Y) / (float)lastScreenRect.Height;
+                    hoverNormalized = new PointF(nx, ny);
+                    Invalidate();
+                }
+                else if (hoverNormalized.HasValue)
+                {
+                    hoverNormalized = null;
+                    Invalidate();
+                }
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                base.OnMouseLeave(e);
+                if (hoverNormalized.HasValue)
+                {
+                    hoverNormalized = null;
+                    Invalidate();
+                }
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    try { sweepTimer.Stop(); sweepTimer.Dispose(); } catch { }
+                }
+                base.Dispose(disposing);
             }
 
             protected override void OnPaint(PaintEventArgs e)
@@ -525,11 +599,13 @@ namespace DualRemote
                     (int)Math.Round(outer.Y) + pad,
                     Math.Max(10, (int)Math.Round(outer.Width) - pad * 2),
                     Math.Max(10, (int)Math.Round(outer.Height) - pad * 2));
+                lastScreenRect = screenRect;
                 using (var clipPath = Theme.Round(screenRect, 4f * scale))
                 {
                     var save = g.Save();
                     g.SetClip(clipPath);
-                    PrivacyWallpaper.Render(g, screenRect, cfg, imageProvider(), false);
+                    float easedSweep = 1f - (1f - sweepProgress) * (1f - sweepProgress) * (1f - sweepProgress);
+                    PrivacyWallpaper.Render(g, screenRect, cfg, imageProvider(), false, easedSweep, hoverNormalized);
                     g.Restore(save);
                 }
 

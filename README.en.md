@@ -26,7 +26,12 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v7.6.27`)
+### At a Glance (`v7.6.28`)
+
+- **Optical Bezier Link Overlay, Reeded-Glass & Magnetic-Dot Privacy Wallpapers, and Dual-Fresnel Floating Orb (`v7.6.28`)**:
+  - **Elastic Cubic Bezier Node Flow + Magnetic Micro-Dot Stage in Stream Connect/Reconnect Overlay**: Upgrades `ConnectingOverlayCard` in [NativeStreamForm.cs](src/NativeStreamForm.cs) with an obsidian optical stage connecting minimalist `LOCAL` → `REMOTE` glass nodes via a horizontal-tangent-locked cubic Bezier spline and streaming sky-blue signal pulses (amber on reconnect/fallback, dashed red on error) over a responsive `17×5` Gaussian-repelled micro-dot field; animation timers stop immediately on first presented frame for zero streaming overhead.
+  - **New Built-In "Reeded Glass" & "Magnetic Field" Privacy Wallpaper Presets**: Adds `PresetReededGlass (4)` (cobalt radial core sliced through periodic `cos(phase*2π)` vertical glass ribs with ridge specular highlights) and `PresetMagneticField (5)` (`17×9 = 153` minimalist luminous micro-dots) in [PrivacyWallpaper.cs](src/Backend/PrivacyWallpaper.cs) while preserving `0..3` config compatibility; updates [MainForm.Display.cs](src/MainForm.Display.cs) to a `2×3` preset grid with a one-shot 520ms reeded-glass sweep preview and pointer-reactive magnetic preview (static zero-timer full-screen curtain).
+  - **Dual-Direction Fresnel Floating Orb Optics & Self-Test Coverage**: Enhances [StreamToolbarOverlay.cs](src/StreamToolbarOverlay.cs) with vertical glass lighting and `135°` dual-direction Fresnel inner rim highlights while keeping zero-lag dragging intact; adds 5 optical math, persistence, and offscreen GDI+ render checks in [SelfTest.cs](src/Backend/SelfTest.cs).
 
 - **Full-Platform Ephemeral Host Isolation, In-Flight File Revocation, Active-Path UDP Silence Separation & Multi-Endpoint Mobile Invites (`v7.6.27` · [Architecture Investigation Record](docs/STREAMING-QOS-AND-CLARITY-ARCHITECTURE.md))**:
   - **[P0] Immediate Abort of In-Flight Cross-Connection File Transfers on Temporary Session End**: Binds a per-grant `Revoked` flag and `CancellationTokenSource` (`GrantCts`) to every `EphemeralPeerGrant` and links it into `FILE_OFFER` writes and `FILE_PULL_REQ` reads; ending a temporary desktop session (client `DISCONNECT`, host disconnect/takeover, or revoke) immediately terminates ongoing file transfers on separate TLS connections and deletes partial `.part` files.
@@ -142,7 +147,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.6.27`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.6.28`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -184,7 +189,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v7.6.27` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v7.6.28` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -197,11 +202,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v7.6.27`)
+### Shipped Architecture (`BoBo6.2` · `v7.6.28`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.6.27)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.6.28)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]
@@ -301,7 +306,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**Verified Test Coverage (`v7.6.27`)**
+**Verified Test Coverage (`v7.6.28`)**
 - **Local Windows & Pure-Go suite**:
   - **`26/26`** native `BoBoCore.dll` self-tests (`MSVC /W4 /WX` zero warnings, covering `v7.6.23` pre-encode backlog gating & 1440p 2.5M VBV floor through `v7.6.18` encoder/renderer suites)
   - **`12/12`** pure-Go `native/bobo-tsnet` unit tests (including `TestShouldUseSystemProxySplitHorizon` + `/udp-bridge` `128`-slot burst stall-drop regression) + `--self-test`, and **`7/7`** pure-Go `tools/bobo-relay` unit tests

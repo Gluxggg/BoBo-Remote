@@ -26,7 +26,12 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v7.6.27`）
+### 核心速览（`v7.6.28`）
+
+- **光学链路过渡卡片、防窥壁纸「长虹棱镜 / 磁力点阵」新预设与悬浮球菲涅尔亮边质感（`v7.6.28`）**：
+  - **串流连接/重连卡片升级为弹性贝塞尔节点光流 + 磁力微点向量场**：重构 [NativeStreamForm.cs](src/NativeStreamForm.cs) 的 `ConnectingOverlayCard`，以深邃黑曜石光学画布呈现 `LOCAL → REMOTE` 极简节点卡与水平切线锁定的 3 次贝塞尔光流曲线，底层 `17×5` 磁力微点随信号光点或悬停指针按高斯衰减柔和外推并泛起天蓝微光（重连/回退转琥珀色、错误转红虚线）；首帧上屏隐藏后立即停表，串流期间零占用。
+  - **新增「长虹棱镜」与「磁力点阵」两款内置防窥壁纸预设及交互式预览**：[PrivacyWallpaper.cs](src/Backend/PrivacyWallpaper.cs) 扩展 `PresetReededGlass (4)`（纯黑钴蓝光核 + `cos(phase*2π)` 竖向棱纹折射光柱与脊线高光）与 `PresetMagneticField (5)`（`17×9 = 153` 颗极简微粒向量场），完整保持 `0..3` 旧配置向后兼容；[MainForm.Display.cs](src/MainForm.Display.cs) 防窥主题升级为 `2×3` 布局，预览显示器支持切换长虹棱镜一次性 520ms 扫光及磁力点阵悬停轻推，全屏防窥静态渲染零后台开销。
+  - **串流悬浮球双方向菲涅尔亮边质感升级与光学交互自检**：[StreamToolbarOverlay.cs](src/StreamToolbarOverlay.cs) 为悬浮球与贴边把手叠加柔和顶光渐变、`135°` 双方向菲涅尔内高光与状态点柔光晕，完整保留零粘滞跟手拖动；[SelfTest.cs](src/Backend/SelfTest.cs) 新增 5 项光学曲线/向量场/折射公式、预设持久化及离屏 GDI+ 渲染自检。
 
 - **临时协助全端权责收口、在途文件即时中止、选路断流计时解耦与移动多地址邀请（`v7.6.27` · [深度调研与架构记录](docs/STREAMING-QOS-AND-CLARITY-ARCHITECTURE.md)）**：
   - **[P0] 结束临时协助时即时中止已开始的跨连接文件读写**：`EphemeralPeerGrant` 现绑定独立 `Revoked` 状态与 `GrantCts` 取消令牌并串联至所有 `FILE_OFFER` 写入与 `FILE_PULL_REQ` 读取通道；桌面临时会话正常断开、主机主动断开/接管或撤销授权后，另一条连接上正在进行的文件传输会被立即中止并清理半成品 `.part` 文件，不再继续完成落盘。
@@ -145,7 +150,7 @@
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.6.27`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.6.28`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转（含时间窗丢包监测）** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端、高速传文件常设会员付费墙 | 缺少防窥、双向文件浏览器或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2.8K/4K @ 240 Hz（最高 200 Mbps + GPU CAS 锐化）**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、**会内双向文件浏览/多选拖拽/跨重启断点续传 (2 GiB)** 全部开放 |
@@ -193,7 +198,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v7.6.27` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v7.6.28` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航、iOS 观看与双向文件浏览器 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（240 Hz / 200M + `GPU CAS` + `CABAC`/静止精修 + 原子防抖双击 + `Per-Monitor v2`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + 会内双向/批量断点续传 + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、统一 `RECONFIGURED` 回滚、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -206,11 +211,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v7.6.27`）
+### 当前已落地架构（`BoBo6.2` · `v7.6.28`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.6.27)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.6.28)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]
@@ -310,7 +315,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**`v7.6.27` 已验证测试矩阵**：
+**`v7.6.28` 已验证测试矩阵**：
 - **本地 Windows 与纯 Go 全量回归**：
   - 原生 `BoBoCore.dll` 自检 **`26/26`** 通过（涵盖 `v7.6.23` 编码前积压门控 + 1440p 2.5M VBV 下限兼 `v7.6.22`–`v7.6.18` 全量媒体与渲染用例，MSVC `/W4 /WX` 零警告）
   - 纯 Go `native/bobo-tsnet` **`12/12`** 单测（含 `TestShouldUseSystemProxySplitHorizon` 分流代理绕过校验 + `/udp-bridge` `128` 槽突发回归）+ `--self-test` 通过；纯 Go `tools/bobo-relay` **`7/7`** 单测通过

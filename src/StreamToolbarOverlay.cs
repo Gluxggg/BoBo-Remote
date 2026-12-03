@@ -1011,8 +1011,9 @@ namespace DualRemote
             if (hiddenAtEdge && !menuOpen && !dragging && !dockAnim.IsRunning)
             {
                 g.Clear(Theme.SurfaceSubtle);
-                Theme.Surface(g, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f),
-                    5f * s, Theme.SurfaceSubtle, Theme.StrokeStrong);
+                var edgeRect = new RectangleF(0.5f, 0.5f, Math.Max(3f, Width - 1.5f), Math.Max(3f, Height - 1.5f));
+                Theme.Surface(g, edgeRect, 5f * s, Theme.SurfaceSubtle, Theme.StrokeStrong);
+                DrawDualFresnelRim(g, edgeRect, 5f * s, 0.45f);
                 using (var grip = new Pen(Theme.Muted, Math.Max(1.6f, 1.6f * s)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                 using (var dot = new SolidBrush(statusDot))
                 {
@@ -1034,13 +1035,37 @@ namespace DualRemote
                 return;
             }
 
+            float activeOptics = Math.Max(hover, menuT);
             Color cardFill = BlendOverlayColor(BlendOverlayColor(Theme.Paper, Theme.SurfaceSubtle, Math.Max(hover, press * 0.65f)), Theme.AccentLight, menuT);
             Color cardBorder = BlendOverlayColor(BlendOverlayColor(Theme.StrokeStrong, Theme.AccentBorder, press * 0.5f), Theme.AccentBorder, menuT);
 
             g.Clear(cardFill);
             float inset = press * 1.1f * s;
-            Theme.Surface(g, new RectangleF(0.6f + inset, 0.6f + inset, Math.Max(4f, Width - 1.6f - inset * 2f), Math.Max(4f, Height - 1.6f - inset * 2f)),
-                11f * s, cardFill, cardBorder);
+            var cardRect = new RectangleF(0.6f + inset, 0.6f + inset, Math.Max(4f, Width - 1.6f - inset * 2f), Math.Max(4f, Height - 1.6f - inset * 2f));
+            float cardRadius = 11f * s;
+            using (var cardPath = Theme.Round(cardRect, cardRadius))
+            {
+                Color topTone = BlendOverlayColor(Color.FromArgb(255, 255, 255), cardFill, 0.25f);
+                Color bottomTone = BlendOverlayColor(cardFill, Color.FromArgb(238, 244, 252), 0.32f + 0.28f * activeOptics);
+                using (var bodyGrad = new LinearGradientBrush(cardRect, topTone, bottomTone, LinearGradientMode.Vertical))
+                    g.FillPath(bodyGrad, cardPath);
+
+                // Subtle top liquid-glass specular sheen band
+                var sheenRect = new RectangleF(cardRect.X + 1.2f, cardRect.Y + 1.0f, Math.Max(2f, cardRect.Width - 2.4f), Math.Max(2f, cardRect.Height * 0.40f));
+                using (var sheenGrad = new LinearGradientBrush(sheenRect, Color.FromArgb(145, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), LinearGradientMode.Vertical))
+                {
+                    var st = g.Save();
+                    g.SetClip(cardPath);
+                    g.FillRectangle(sheenGrad, sheenRect);
+                    g.Restore(st);
+                }
+
+                using (var bd = new Pen(cardBorder, 1f))
+                    g.DrawPath(bd, cardPath);
+            }
+
+            // Dual-direction Fresnel rim highlight (top-left bright specular + bottom-right sky-blue counter-reflection)
+            DrawDualFresnelRim(g, cardRect, cardRadius, 0.6f + 0.4f * activeOptics);
 
             // Centered BoBo cow-cat mascot badge with TileFlipXY anti-aliased edge smoothing
             Bitmap logo = Theme.GetBrandLogoBitmap();
@@ -1064,15 +1089,40 @@ namespace DualRemote
                     new RectangleF((Width - glyphSize) / 2f, (Height - glyphSize) / 2f, glyphSize, glyphSize), Theme.BodyInk);
             }
 
-            // Tiny live connection/mouse-mode indicator dot at top-right corner
+            // Tiny live connection/mouse-mode indicator dot at top-right corner with soft optical aura
             float dotSize = 8f * s;
             float dx = Width - dotSize - 4.5f * s;
             float dy = 4.5f * s;
+            using (var aura = new SolidBrush(Color.FromArgb(54, statusDot)))
             using (var ring = new SolidBrush(cardFill))
             using (var dot = new SolidBrush(statusDot))
             {
+                g.FillEllipse(aura, dx - 2.4f, dy - 2.4f, dotSize + 4.8f, dotSize + 4.8f);
                 g.FillEllipse(ring, dx - 1.2f, dy - 1.2f, dotSize + 2.4f, dotSize + 2.4f);
                 g.FillEllipse(dot, dx, dy, dotSize, dotSize);
+            }
+        }
+
+        private static void DrawDualFresnelRim(Graphics g, RectangleF outerRect, float radius, float intensity)
+        {
+            if (outerRect.Width < 8f || outerRect.Height < 8f) return;
+            var inner = RectangleF.Inflate(outerRect, -1.0f, -1.0f);
+            float innerR = Math.Max(2f, radius - 1.0f);
+            float clamped = Math.Max(0.15f, Math.Min(1f, intensity));
+            using (var path = Theme.Round(inner, innerR))
+            using (var rimBrush = new LinearGradientBrush(inner, Color.White, Color.White, 135f))
+            {
+                var blend = new ColorBlend(3);
+                blend.Positions = new[] { 0f, 0.48f, 1f };
+                blend.Colors = new[]
+                {
+                    Color.FromArgb((int)Math.Round(215f * clamped), 255, 255, 255),
+                    Color.FromArgb(14, 255, 255, 255),
+                    Color.FromArgb((int)Math.Round(135f * clamped), 56, 189, 248)
+                };
+                rimBrush.InterpolationColors = blend;
+                using (var rimPen = new Pen(rimBrush, 1.15f))
+                    g.DrawPath(rimPen, path);
             }
         }
 

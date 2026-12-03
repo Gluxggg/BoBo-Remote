@@ -661,6 +661,7 @@ namespace DualRemote
             RunV7626AuditFixesSelfTests();
             RunV7627ReAuditFixesSelfTests();
             RunDualUiDesignModeSelfTests();
+            RunOpticalUiEffectsSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -5359,6 +5360,106 @@ namespace DualRemote
             if (_report == null) _report = new StringBuilder();
             _report.AppendLine("[跳过] " + name);
             try { Console.WriteLine("[跳过] " + name); } catch { }
+        }
+
+        private static void RunOpticalUiEffectsSelfTests()
+        {
+            Log("");
+            Log("—— 光学与空间交互自检（弹性贝塞尔节点光流 / 长虹棱镜 / 磁力点阵 / 预设持久化） ——");
+
+            // 1. Elastic Bezier horizontal-tangent & endpoint invariants
+            var p0 = new System.Drawing.PointF(100f, 30f);
+            var p1 = new System.Drawing.PointF(300f, 70f);
+            var b0 = NativeStreamForm.EvaluateElasticBezierPoint(p0, p1, 0f);
+            var bMid = NativeStreamForm.EvaluateElasticBezierPoint(p0, p1, 0.5f);
+            var b1 = NativeStreamForm.EvaluateElasticBezierPoint(p0, p1, 1f);
+            var bNear = NativeStreamForm.EvaluateElasticBezierPoint(p0, p1, 0.02f);
+            bool bezierOk = Math.Abs(b0.X - p0.X) < 0.01f && Math.Abs(b0.Y - p0.Y) < 0.01f
+                && Math.Abs(b1.X - p1.X) < 0.01f && Math.Abs(b1.Y - p1.Y) < 0.01f
+                && Math.Abs(bMid.X - 200f) < 0.1f && Math.Abs(bMid.Y - 50f) < 0.1f
+                && Math.Abs(bNear.Y - p0.Y) < Math.Abs(bNear.X - p0.X) * 0.08f;
+            Check("弹性贝塞尔节点曲线：首尾端点精确贴合、中点对称且端口水平切线不折角",
+                bezierOk,
+                "mid=" + bMid + " near=" + bNear);
+
+            // 2. Magnetic micro-dot Gaussian radial push & zero-distance safety
+            float ox0, oy0, w0;
+            PrivacyWallpaper.ComputeMagneticDotDisplacement(50f, 50f, 50f, 50f, 30f, 8f, out ox0, out oy0, out w0);
+            float oxNear, oyNear, wNear;
+            PrivacyWallpaper.ComputeMagneticDotDisplacement(65f, 50f, 50f, 50f, 30f, 8f, out oxNear, out oyNear, out wNear);
+            float oxFar, oyFar, wFar;
+            PrivacyWallpaper.ComputeMagneticDotDisplacement(170f, 50f, 50f, 50f, 30f, 8f, out oxFar, out oyFar, out wFar);
+            bool magOk = !float.IsNaN(ox0) && !float.IsNaN(oy0) && Math.Abs(w0 - 1f) < 0.001f
+                && oxNear > 65f && Math.Abs(oyNear - 50f) < 0.001f
+                && wNear > wFar && (oxNear - 65f) > (oxFar - 170f);
+            Check("磁力微点向量场：零距离无 NaN，沿单位向量柔和外推且随高斯距离单调衰减",
+                magOk,
+                "nearDx=" + (oxNear - 65f).ToString("F2") + " wNear=" + wNear.ToString("F3") + " wFar=" + wFar.ToString("F3"));
+
+            // 3. Reeded glass periodic cos(phase * 2π) offset
+            float rPeak = PrivacyWallpaper.ComputeReededRefractionOffset(0f, 10f);
+            float rTrough = PrivacyWallpaper.ComputeReededRefractionOffset(0.5f, 10f);
+            float rZero = PrivacyWallpaper.ComputeReededRefractionOffset(0.25f, 10f);
+            Check("长虹压纹折射偏移：cos(phase*2π) 周期波峰/波谷与零点准确",
+                Math.Abs(rPeak - 10f) < 0.01f && Math.Abs(rTrough + 10f) < 0.01f && Math.Abs(rZero) < 0.01f,
+                "peak=" + rPeak + " trough=" + rTrough + " zero=" + rZero);
+
+            // 4. New built-in privacy wallpaper presets persistence & offscreen rendering smoke check
+            string dir = Path.Combine(Path.GetTempPath(), "bobo-optical-ui-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(dir);
+                string cfgPath = Path.Combine(dir, "privacy-wallpaper.txt");
+                string err;
+                var cfgReeded = new PrivacyWallpaperConfig { Preset = PrivacyWallpaperConfig.PresetReededGlass, ShowOverlayBadge = false };
+                bool savedReeded = cfgReeded.Save(out err, cfgPath);
+                var loadedReeded = PrivacyWallpaperConfig.Load(cfgPath);
+
+                var cfgMag = new PrivacyWallpaperConfig { Preset = PrivacyWallpaperConfig.PresetMagneticField, ShowOverlayBadge = false };
+                bool savedMag = cfgMag.Save(out err, cfgPath);
+                var loadedMag = PrivacyWallpaperConfig.Load(cfgPath);
+
+                File.WriteAllText(cfgPath, "preset=99" + Environment.NewLine, Encoding.UTF8);
+                var loadedInvalid = PrivacyWallpaperConfig.Load(cfgPath);
+
+                bool persistOk = savedReeded && loadedReeded.Preset == PrivacyWallpaperConfig.PresetReededGlass
+                    && savedMag && loadedMag.Preset == PrivacyWallpaperConfig.PresetMagneticField
+                    && loadedInvalid.Preset == PrivacyWallpaperConfig.PresetDeepSpace;
+                Check("防窥壁纸新预设持久化：长虹棱镜(4)与磁力点阵(5)可读写恢复，越界值安全回落默认",
+                    persistOk,
+                    "reeded=" + loadedReeded.Preset + " mag=" + loadedMag.Preset + " invalid=" + loadedInvalid.Preset);
+
+                bool renderOk = false;
+                using (var bmp1 = new System.Drawing.Bitmap(320, 180))
+                using (var bmp2 = new System.Drawing.Bitmap(320, 180))
+                {
+                    using (var g1 = System.Drawing.Graphics.FromImage(bmp1))
+                        PrivacyWallpaper.Render(g1, new System.Drawing.Rectangle(0, 0, 320, 180), cfgReeded, null, false, 0.65f, null);
+                    using (var g2 = System.Drawing.Graphics.FromImage(bmp2))
+                        PrivacyWallpaper.Render(g2, new System.Drawing.Rectangle(0, 0, 320, 180), cfgMag, null, false, 1f, new System.Drawing.PointF(0.5f, 0.5f));
+
+                    int bluePixelsReeded = 0;
+                    int bluePixelsMag = 0;
+                    for (int y = 0; y < 180; y += 3)
+                    {
+                        for (int x = 0; x < 320; x += 3)
+                        {
+                            var c1 = bmp1.GetPixel(x, y);
+                            if (c1.B > c1.R + 20 && c1.B > 50) bluePixelsReeded++;
+                            var c2 = bmp2.GetPixel(x, y);
+                            if (c2.B > 80 && c2.G > 60) bluePixelsMag++;
+                        }
+                    }
+                    renderOk = bluePixelsReeded >= 40 && bluePixelsMag >= 10;
+                    Check("防窥壁纸新预设离屏 GDI+ 渲染：长虹棱镜与磁力点阵正常绘制光学蓝调像素",
+                        renderOk,
+                        "reededBlue=" + bluePixelsReeded + " magBlue=" + bluePixelsMag);
+                }
+            }
+            finally
+            {
+                try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
+            }
         }
 
         private static bool IcmpUsable()

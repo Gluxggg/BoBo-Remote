@@ -178,6 +178,9 @@ namespace DualRemote
         internal const int PresetMinimalFrost = 1;
         internal const int PresetPureBlack = 2;
         internal const int PresetCustomImage = 3;
+        internal const int PresetReededGlass = 4;
+        internal const int PresetMagneticField = 5;
+        internal const int PresetMax = 5;
 
         internal const int FitCover = 0;
         internal const int FitContain = 1;
@@ -219,7 +222,7 @@ namespace DualRemote
                     string k = raw.Substring(0, sep).Trim();
                     string v = raw.Substring(sep + 1).Trim();
                     int n;
-                    if (k == "preset" && int.TryParse(v, out n) && n >= 0 && n <= 3) cfg.Preset = n;
+                    if (k == "preset" && int.TryParse(v, out n) && n >= 0 && n <= PresetMax) cfg.Preset = n;
                     else if (k == "image") cfg.CustomImagePath = v;
                     else if (k == "fit" && int.TryParse(v, out n) && n >= 0 && n <= 2) cfg.FitMode = n;
                     else if (k == "auto") cfg.AutoOnRemote = v == "1";
@@ -390,7 +393,43 @@ namespace DualRemote
             return new RectangleF(x, y, drawW, drawH);
         }
 
+        /// <summary>计算磁力微点向量场的高斯衰减径向外推位移与高亮权重（供防窥壁纸、连接光流画布与自检共用）。</summary>
+        internal static void ComputeMagneticDotDisplacement(
+            float x, float y, float attractorX, float attractorY, float sigma, float maxPush,
+            out float outX, out float outY, out float weight)
+        {
+            float safeSigma = Math.Max(1f, sigma);
+            float dx = x - attractorX;
+            float dy = y - attractorY;
+            float distSq = dx * dx + dy * dy;
+            float w = (float)Math.Exp(-distSq / (2.0 * safeSigma * safeSigma));
+            weight = Math.Max(0f, Math.Min(1f, w));
+            float dist = (float)Math.Sqrt(distSq);
+            if (dist > 0.001f && maxPush > 0f && weight > 0.0005f)
+            {
+                float push = maxPush * weight;
+                outX = x + (dx / dist) * push;
+                outY = y + (dy / dist) * push;
+            }
+            else
+            {
+                outX = x;
+                outY = y;
+            }
+        }
+
+        /// <summary>按竖向长虹压纹周期相位计算 cos(phase * 2π) 横向折射偏移量。</summary>
+        internal static float ComputeReededRefractionOffset(float phase, float amplitude)
+        {
+            return (float)Math.Cos(phase * Math.PI * 2.0) * amplitude;
+        }
+
         internal static void Render(Graphics g, Rectangle bounds, PrivacyWallpaperConfig cfg, Image customImage, bool previewMode)
+        {
+            Render(g, bounds, cfg, customImage, previewMode, 1f, null);
+        }
+
+        internal static void Render(Graphics g, Rectangle bounds, PrivacyWallpaperConfig cfg, Image customImage, bool previewMode, float reededSweepProgress, PointF? magneticPointerNormalized)
         {
             if (bounds.Width < 2 || bounds.Height < 2) return;
             var save = g.Save();
@@ -410,7 +449,7 @@ namespace DualRemote
 
             if (!drewCustom)
             {
-                RenderBuiltInTheme(g, bounds, cfg.Preset);
+                RenderBuiltInTheme(g, bounds, cfg.Preset, reededSweepProgress, magneticPointerNormalized);
             }
 
             if (cfg.ShowOverlayBadge || previewMode)
@@ -420,7 +459,7 @@ namespace DualRemote
             g.Restore(save);
         }
 
-        private static void RenderBuiltInTheme(Graphics g, Rectangle bounds, int preset)
+        private static void RenderBuiltInTheme(Graphics g, Rectangle bounds, int preset, float reededSweepProgress, PointF? magneticPointerNormalized)
         {
             if (preset == PrivacyWallpaperConfig.PresetPureBlack)
             {
@@ -442,6 +481,18 @@ namespace DualRemote
                     g.DrawEllipse(ring, cx - r * 1.45f, cy - r * 1.45f, r * 2.9f, r * 2.9f);
                 }
                 DrawShieldMark(g, cx, cy, r * 0.46f, Color.FromArgb(180, 226, 232, 240));
+                return;
+            }
+
+            if (preset == PrivacyWallpaperConfig.PresetReededGlass)
+            {
+                RenderReededGlassTheme(g, bounds, reededSweepProgress);
+                return;
+            }
+
+            if (preset == PrivacyWallpaperConfig.PresetMagneticField)
+            {
+                RenderMagneticFieldTheme(g, bounds, magneticPointerNormalized);
                 return;
             }
 
@@ -471,6 +522,194 @@ namespace DualRemote
                 }
                 DrawShieldMark(g, glowX, glowY, glowR * 0.24f, Color.FromArgb(215, 224, 238, 255));
             }
+        }
+
+        /// <summary>长虹棱镜预设：纯黑底发光钴蓝光核 + 竖向周期 cos(phase*2π) 棱纹折射切片与脊线微高光。</summary>
+        private static void RenderReededGlassTheme(Graphics g, Rectangle bounds, float sweepProgress)
+        {
+            using (var bg = new SolidBrush(Color.FromArgb(4, 6, 10)))
+                g.FillRectangle(bg, bounds);
+
+            float cx = bounds.X + bounds.Width * 0.5f;
+            float cy = bounds.Y + bounds.Height * 0.44f;
+            float minDim = Math.Min(bounds.Width, bounds.Height);
+            float orbR = Math.Max(12f, minDim * 0.34f);
+
+            // Sharp radiant cobalt-to-sky orb behind the glass
+            using (var gp = new GraphicsPath())
+            {
+                gp.AddEllipse(cx - orbR, cy - orbR, orbR * 2f, orbR * 2f);
+                using (var pgb = new PathGradientBrush(gp))
+                {
+                    pgb.CenterColor = Color.FromArgb(235, 125, 211, 252);
+                    pgb.SurroundColors = new[] { Color.FromArgb(0, 14, 165, 233) };
+                    pgb.FocusScales = new PointF(0.24f, 0.24f);
+                    g.FillPath(pgb, gp);
+                }
+            }
+            float outerR = orbR * 1.45f;
+            using (var outerGp = new GraphicsPath())
+            {
+                outerGp.AddEllipse(cx - outerR, cy - outerR, outerR * 2f, outerR * 2f);
+                using (var outerBr = new PathGradientBrush(outerGp))
+                {
+                    outerBr.CenterColor = Color.FromArgb(92, 37, 99, 235);
+                    outerBr.SurroundColors = new[] { Color.FromArgb(0, 4, 6, 10) };
+                    g.FillPath(outerBr, outerGp);
+                }
+            }
+            DrawShieldMark(g, cx, cy, Math.Max(8f, minDim * 0.088f), Color.FromArgb(235, 240, 249, 255));
+
+            float sweep = Math.Max(0f, Math.Min(1f, sweepProgress));
+            if (sweep <= 0.01f) return;
+
+            float coverLeft = bounds.Right - bounds.Width * sweep;
+            var glassClip = new RectangleF(coverLeft, bounds.Y, bounds.Right - coverLeft, bounds.Height);
+            var save = g.Save();
+            g.SetClip(glassClip);
+
+            // Darken underlying sharp core inside the reeded glass zone so optical slices dominate
+            using (var frostMask = new SolidBrush(Color.FromArgb(196, 4, 7, 13)))
+                g.FillRectangle(frostMask, glassClip);
+
+            int ribCount = Math.Max(18, Math.Min(48, (int)Math.Round(bounds.Width / 22.0)));
+            float ribW = bounds.Width / (float)ribCount;
+            float orbSigma = Math.Max(14f, orbR * 0.54f);
+            float colHalfH = Math.Max(18f, orbR * 1.28f);
+
+            using (var groovePen = new Pen(Color.FromArgb(148, 0, 0, 0), Math.Max(1f, ribW * 0.09f)))
+            using (var ridgePen = new Pen(Color.FromArgb(52, 224, 242, 254), Math.Max(1f, ribW * 0.06f)))
+            using (var subtleFill = new SolidBrush(Color.FromArgb(14, 203, 213, 225)))
+            {
+                for (int i = 0; i < ribCount; i++)
+                {
+                    float rx = bounds.X + i * ribW;
+                    if (rx + ribW < coverLeft) continue;
+
+                    // Optical periodic lateral refraction across each flute using cos(phase * 2π)
+                    float ribCenter = rx + ribW * 0.5f;
+                    float flutePhase = ((i % 4) + 0.35f) / 4f;
+                    float refractedDx = ComputeReededRefractionOffset(flutePhase, ribW * 0.92f);
+                    float sampleX = ribCenter + refractedDx;
+                    float distX = sampleX - cx;
+                    float orbWeight = (float)Math.Exp(-(distX * distX) / (2.0 * orbSigma * orbSigma));
+
+                    // Frosted vertical rib glass body
+                    var ribRect = new RectangleF(rx, bounds.Y, ribW, bounds.Height);
+                    g.FillRectangle(subtleFill, ribRect);
+
+                    if (orbWeight > 0.025f)
+                    {
+                        float sliceH = colHalfH * (0.68f + 0.52f * orbWeight);
+                        var colRect = new RectangleF(rx + ribW * 0.06f, cy - sliceH, Math.Max(1f, ribW * 0.88f), sliceH * 2f);
+                        int coreAlpha = (int)Math.Round(218f * orbWeight);
+                        int midR = (int)Math.Round(37f + (186f - 37f) * orbWeight);
+                        int midG = (int)Math.Round(99f + (230f - 99f) * orbWeight);
+                        int midB = (int)Math.Round(235f + (253f - 235f) * orbWeight);
+                        using (var colGrad = new LinearGradientBrush(colRect, Color.FromArgb(0, 14, 165, 233), Color.FromArgb(0, 14, 165, 233), LinearGradientMode.Vertical))
+                        {
+                            var cb = new ColorBlend(3);
+                            cb.Positions = new[] { 0f, 0.5f, 1f };
+                            cb.Colors = new[]
+                            {
+                                Color.FromArgb(0, 37, 99, 235),
+                                Color.FromArgb(Math.Max(0, Math.Min(255, coreAlpha)), midR, midG, midB),
+                                Color.FromArgb(0, 37, 99, 235)
+                            };
+                            colGrad.InterpolationColors = cb;
+                            g.FillRectangle(colGrad, colRect);
+                        }
+                    }
+
+                    // Left shadow groove + right specular prism ridge highlight
+                    g.DrawLine(groovePen, rx + 0.5f, bounds.Y, rx + 0.5f, bounds.Bottom);
+                    float ridgeX = rx + ribW * 0.82f;
+                    ridgePen.Color = Color.FromArgb((int)Math.Round(30f + 56f * orbWeight), 224, 242, 254);
+                    g.DrawLine(ridgePen, ridgeX, bounds.Y, ridgeX, bounds.Bottom);
+                }
+            }
+
+            g.Restore(save);
+
+            // Razor-crisp optical leading glass edge while sweeping across the preview monitor
+            if (sweep > 0.02f && sweep < 0.98f)
+            {
+                using (var edgeGlow = new Pen(Color.FromArgb(72, 56, 189, 248), Math.Max(3f, bounds.Width * 0.012f)))
+                    g.DrawLine(edgeGlow, coverLeft, bounds.Y, coverLeft, bounds.Bottom);
+                using (var edgeCore = new Pen(Color.FromArgb(205, 224, 242, 254), 1.4f))
+                    g.DrawLine(edgeCore, coverLeft, bounds.Y, coverLeft, bounds.Bottom);
+            }
+        }
+
+        /// <summary>磁力点阵预设：纯黑极简画布上的 17×9（153 颗）微粒向量场，沿高斯衰减径向外推并泛起天蓝微光。</summary>
+        private static void RenderMagneticFieldTheme(Graphics g, Rectangle bounds, PointF? pointerNormalized)
+        {
+            using (var bg = new SolidBrush(Color.FromArgb(5, 7, 11)))
+                g.FillRectangle(bg, bounds);
+
+            float ax = pointerNormalized.HasValue
+                ? bounds.X + bounds.Width * Math.Max(0.05f, Math.Min(0.95f, pointerNormalized.Value.X))
+                : bounds.X + bounds.Width * 0.56f;
+            float ay = pointerNormalized.HasValue
+                ? bounds.Y + bounds.Height * Math.Max(0.05f, Math.Min(0.95f, pointerNormalized.Value.Y))
+                : bounds.Y + bounds.Height * 0.54f;
+
+            float minDim = Math.Min(bounds.Width, bounds.Height);
+            float haloR = Math.Max(18f, minDim * 0.42f);
+            using (var gp = new GraphicsPath())
+            {
+                gp.AddEllipse(ax - haloR, ay - haloR, haloR * 2f, haloR * 2f);
+                using (var pgb = new PathGradientBrush(gp))
+                {
+                    pgb.CenterColor = Color.FromArgb(38, 14, 165, 233);
+                    pgb.SurroundColors = new[] { Color.FromArgb(0, 5, 7, 11) };
+                    g.FillPath(pgb, gp);
+                }
+            }
+
+            // 17 x 9 = 153 minimalist micro-dots
+            const int cols = 17;
+            const int rows = 9;
+            float padX = Math.Max(8f, bounds.Width * 0.08f);
+            float padY = Math.Max(8f, bounds.Height * 0.11f);
+            float stepX = (bounds.Width - padX * 2f) / (cols - 1);
+            float stepY = (bounds.Height - padY * 2f) / (rows - 1);
+            float sigma = Math.Max(18f, minDim * 0.25f);
+            float pushMax = Math.Max(3.5f, minDim * 0.036f);
+            float baseR = Math.Max(1.05f, minDim * 0.0048f);
+
+            using (var dotBrush = new SolidBrush(Color.White))
+            {
+                for (int r = 0; r < rows; r++)
+                {
+                    float gy = bounds.Y + padY + r * stepY;
+                    for (int c = 0; c < cols; c++)
+                    {
+                        float gx = bounds.X + padX + c * stepX;
+                        float ox, oy, weight;
+                        ComputeMagneticDotDisplacement(gx, gy, ax, ay, sigma, pushMax, out ox, out oy, out weight);
+
+                        float radius = baseR * (1f + 1.65f * weight);
+                        if (weight > 0.35f)
+                        {
+                            float glowR = radius * 2.5f;
+                            dotBrush.Color = Color.FromArgb((int)Math.Round(52f * weight), 56, 189, 248);
+                            g.FillEllipse(dotBrush, ox - glowR, oy - glowR, glowR * 2f, glowR * 2f);
+                        }
+
+                        int alpha = (int)Math.Round(56f + 194f * weight);
+                        int cr = (int)Math.Round(100f + (186f - 100f) * weight);
+                        int cg = (int)Math.Round(116f + (230f - 116f) * weight);
+                        int cb = (int)Math.Round(139f + (253f - 139f) * weight);
+                        dotBrush.Color = Color.FromArgb(Math.Max(0, Math.Min(255, alpha)), cr, cg, cb);
+                        g.FillEllipse(dotBrush, ox - radius, oy - radius, radius * 2f, radius * 2f);
+                    }
+                }
+            }
+
+            // Subtle upper-center privacy shield watermark
+            DrawShieldMark(g, bounds.X + bounds.Width * 0.5f, bounds.Y + bounds.Height * 0.32f,
+                Math.Max(7f, minDim * 0.055f), Color.FromArgb(72, 186, 230, 253));
         }
 
         private static void DrawShieldMark(Graphics g, float cx, float cy, float radius, Color color)
