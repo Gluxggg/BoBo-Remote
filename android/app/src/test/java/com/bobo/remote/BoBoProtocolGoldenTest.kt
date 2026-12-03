@@ -249,8 +249,8 @@ class BoBoProtocolGoldenTest {
                 assertFalse(BoBoStreamClient.pairWithPin("127.0.0.1", port, lockSess.pin, clientId).first)
                 assertTrue(server.getActivePairing() == null)
 
-                // 2b. Pair with fresh 4-digit PIN + RSA signature proof
-                val pairSess = server.beginPairing(120)
+                // 2b. Pair with fresh 4-digit PIN + RSA signature proof (explicit persistent trust + file transfer)
+                val pairSess = server.beginPairing(120, persistTrust = true, allowFileAccess = true)
                 val wrongPair = BoBoStreamClient.pairWithPin("127.0.0.1", port, if (pairSess.pin == "0000") "1111" else "0000", clientId)
                 assertFalse(wrongPair.first)
 
@@ -368,6 +368,69 @@ class BoBoProtocolGoldenTest {
             assertFalse(BoBoStreamClient.isRetriableReconnectError("CERT_MISMATCH", "证书指纹不匹配"))
             assertTrue(BoBoStreamClient.isRetriableReconnectError("NETWORK_INTERRUPTED", "Socket closed"))
             assertTrue(BoBoStreamClient.isRetriableReconnectError("CONNECT_FAILED", "timeout"))
+        } finally {
+            rootDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyV7627AndroidHostSessionOnlyAndMultiEndpointInvite() {
+        val rootDir = Files.createTempDirectory("bobo-android-v7627-test").toFile()
+        try {
+            val hostId = BoBoIdentityStore(File(rootDir, "host"), "AndroidHostV7627")
+            val clientId = BoBoIdentityStore(File(rootDir, "client"), "AndroidClientV7627")
+            val dlDir = File(rootDir, "downloads")
+            val server = BoBoHostServer(hostId, dlDir, requestedPort = 0)
+            val startRes = server.start()
+            assertTrue("Android host must start: ${startRes.exceptionOrNull()}", startRes.isSuccess)
+            val port = server.boundPort
+            try {
+                // Default beginPairing(120) MUST be session-only (never persisted) & block file transfer
+                val tempSess = server.beginPairing(120)
+                assertFalse(tempSess.persistTrust)
+                assertFalse(tempSess.allowFileAccess)
+
+                val pairRes = BoBoStreamClient.pairWithPin("127.0.0.1", port, tempSess.pin, clientId)
+                assertTrue("Temp pair should succeed: ${pairRes.third}", pairRes.first)
+                assertEquals("SESSION_ONLY", pairRes.third)
+                assertTrue("Host must not persist session-only peer", hostId.listAuthorizedPeers().isEmpty())
+                assertTrue("Client must not persist session-only peer", clientId.listAuthorizedPeers().isEmpty())
+                assertTrue(server.hasActiveEphemeralGrant(clientId.nodeId, clientId.certThumbprint))
+
+                val sample = File(rootDir, "blocked.txt").apply { writeText("no-file-by-default", Charsets.UTF_8) }
+                val (blockedOk, _) = BoBoStreamClient.sendFile("127.0.0.1", port, sample, clientId)
+                assertFalse("Temporary session must block file transfer by default", blockedOk)
+
+                // Explicit allowFileAccess=true on session-only pair permits sendFile until revoked
+                val fileSess = server.beginPairing(120, persistTrust = false, allowFileAccess = true)
+                val pairRes2 = BoBoStreamClient.pairWithPin("127.0.0.1", port, fileSess.pin, clientId)
+                assertTrue(pairRes2.first && pairRes2.third == "SESSION_ONLY")
+                assertTrue(hostId.listAuthorizedPeers().isEmpty())
+                val (allowedOk, _) = BoBoStreamClient.sendFile("127.0.0.1", port, sample, clientId)
+                assertTrue("Explicit temporary file permission should allow transfer", allowedOk)
+
+                server.revokeAllEphemeralGrants()
+                assertFalse(server.hasActiveEphemeralGrant(clientId.nodeId, clientId.certThumbprint))
+                val postRevoke = BoBoStreamClient.probeHost("127.0.0.1", port, clientId)
+                assertFalse("Revoked ephemeral peer must no longer be authorized", postRevoke.authorized)
+            } finally {
+                server.stop()
+            }
+
+            // Multi-endpoint share invite parsing (primary + multiple backup endpoints + bobo:// URI)
+            val inv1 = BoBoProtocol.parseShareInvite(
+                "BoBo设备码：123 456 789  连接地址：100.83.253.84:49810  备用地址：[2409:8900::1]:49810, 192.168.1.5:49810  4位配对码：5829（仅本次）"
+            )
+            assertTrue(inv1 != null)
+            assertEquals(listOf("100.83.253.84:49810", "[2409:8900::1]:49810", "192.168.1.5:49810"), inv1!!.endpoints)
+            assertEquals("5829", inv1.pin)
+
+            val inv2 = BoBoProtocol.parseShareInvite(
+                "bobo://100.83.253.84:49810?pin=9042&alt=%5B2409%3A8900%3A%3A1%5D%3A49810,192.168.1.5:49810"
+            )
+            assertTrue(inv2 != null)
+            assertEquals(listOf("100.83.253.84:49810", "[2409:8900::1]:49810", "192.168.1.5:49810"), inv2!!.endpoints)
+            assertEquals("9042", inv2.pin)
         } finally {
             rootDir.deleteRecursively()
         }

@@ -36,15 +36,26 @@ public struct BoBoLocalPairSession: Equatable, Sendable {
     public var createdAt: Date
     public var expiresAt: Date
     public var failedAttempts: Int
+    public var persistTrust: Bool
+    public var allowFileAccess: Bool
 
     public var isExpired: Bool { Date() >= expiresAt || failedAttempts >= Self.maxFailedAttempts }
     public var remainingSeconds: Int { max(0, Int(ceil(expiresAt.timeIntervalSinceNow))) }
 
-    public init(pin: String, createdAt: Date, expiresAt: Date, failedAttempts: Int = 0) {
+    public init(
+        pin: String,
+        createdAt: Date,
+        expiresAt: Date,
+        failedAttempts: Int = 0,
+        persistTrust: Bool = false,
+        allowFileAccess: Bool = false
+    ) {
         self.pin = pin
         self.createdAt = createdAt
         self.expiresAt = expiresAt
         self.failedAttempts = failedAttempts
+        self.persistTrust = persistTrust
+        self.allowFileAccess = allowFileAccess
     }
 }
 
@@ -230,6 +241,21 @@ public final class BoBoIdentityStore: @unchecked Sendable {
         return nil
     }
     #endif
+
+    public func isPersistentlyAuthorized(peerNodeId: String, peerThumbprint: String) -> Bool {
+        ensureLoaded()
+        let normThumb = peerThumbprint.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normNode = peerNodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normThumb.isEmpty, !normNode.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        if let p = peers[normThumb], p.nodeId.caseInsensitiveCompare(normNode) == .orderedSame {
+            return true
+        }
+        return peers.values.contains {
+            $0.nodeId.caseInsensitiveCompare(normNode) == .orderedSame && $0.certThumbprint == normThumb
+        }
+    }
 
     public func isPeerAuthorized(peerNodeId: String, peerThumbprint: String) -> Bool {
         ensureLoaded()

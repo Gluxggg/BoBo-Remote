@@ -14,6 +14,7 @@ import java.io.OutputStream
 import java.io.RandomAccessFile
 import java.nio.file.Files
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -54,6 +55,47 @@ class BoBoHostServer(
     private val pairLock = Any()
     private val streamLock = Any()
     private val fileSaveLock = Any()
+    private class EphemeralPeerGrant(
+        val nodeId: String,
+        val certThumbprint: String,
+        val deviceName: String,
+        @Volatile var allowFileAccess: Boolean,
+        @Volatile var streamAttached: Boolean = false,
+        @Volatile var expiresMs: Long,
+        @Volatile var revoked: Boolean = false
+    ) {
+        private val sync = Any()
+
+        fun isActive(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(sync) {
+            !revoked && (streamAttached || nowMs < expiresMs)
+        }
+
+        fun isFileAccessActive(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(sync) {
+            !revoked && allowFileAccess && (streamAttached || nowMs < expiresMs)
+        }
+
+        fun attachStream(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(sync) {
+            if (revoked || (!streamAttached && nowMs >= expiresMs)) return false
+            streamAttached = true
+            true
+        }
+
+        fun detachWithGrace(graceMs: Long) = synchronized(sync) {
+            if (!revoked) {
+                streamAttached = false
+                expiresMs = System.currentTimeMillis() + graceMs
+            }
+        }
+
+        fun revoke() = synchronized(sync) {
+            revoked = true
+            allowFileAccess = false
+            streamAttached = false
+        }
+    }
+
+    private val ephemeralGrants = ConcurrentHashMap<String, EphemeralPeerGrant>()
+
     @Volatile private var activeStream: ClientConn? = null
     private val connections = CopyOnWriteArrayList<ClientConn>()
     private val lastRecoveryKeyMs = AtomicLong(0L)
@@ -97,16 +139,58 @@ class BoBoHostServer(
         disconnectAllStreams("被控端已退出 BoBo远程")
     }
 
-    fun beginPairing(ttlSeconds: Int = 120): BoBoLocalPairSession {
+    fun beginPairing(
+        ttlSeconds: Int = 120,
+        persistTrust: Boolean = false,
+        allowFileAccess: Boolean = false
+    ): BoBoLocalPairSession {
         identity.ensureLoaded()
         val now = System.currentTimeMillis()
         val session = BoBoLocalPairSession(
             pin = BoBoIdentityStore.generateFourDigitPin(),
             createdMs = now,
-            expiresMs = now + ttlSeconds.coerceIn(30, 600) * 1000L
+            expiresMs = now + ttlSeconds.coerceIn(30, 600) * 1000L,
+            persistTrust = persistTrust,
+            allowFileAccess = allowFileAccess
         )
         synchronized(pairLock) { activePairSession = session }
         return session
+    }
+
+    fun hasActiveEphemeralGrant(nodeId: String, certThumbprint: String): Boolean {
+        return getValidEphemeralGrant(nodeId, certThumbprint) != null
+    }
+
+    fun revokeAllEphemeralGrants() {
+        val grants = ephemeralGrants.values.toList()
+        ephemeralGrants.clear()
+        for (g in grants) {
+            revokeEphemeralGrant(g)
+        }
+    }
+
+    private fun revokeEphemeralGrant(grant: EphemeralPeerGrant?) {
+        if (grant == null) return
+        grant.revoke()
+        ephemeralGrants.remove(grant.nodeId.lowercase(), grant)
+        for (c in connections) {
+            if (!c.streaming.get() && c.peerNodeId.equals(grant.nodeId, ignoreCase = true)) {
+                c.forceClose("ephemeral grant revoked")
+            }
+        }
+    }
+
+    private fun getValidEphemeralGrant(nodeId: String, certThumbprint: String): EphemeralPeerGrant? {
+        val normNode = nodeId.trim().lowercase()
+        val normThumb = certThumbprint.trim().lowercase()
+        if (normNode.isEmpty() || normThumb.isEmpty()) return null
+        val candidate = ephemeralGrants[normNode] ?: return null
+        if (!BoBoIdentityStore.fixedTimeEqualsHex(candidate.certThumbprint, normThumb)) return null
+        if (!candidate.isActive()) {
+            revokeEphemeralGrant(candidate)
+            return null
+        }
+        return candidate
     }
 
     fun getActivePairing(): BoBoLocalPairSession? = synchronized(pairLock) {
@@ -122,6 +206,7 @@ class BoBoHostServer(
     fun cancelPairing() = synchronized(pairLock) { activePairSession = null }
 
     fun disconnectAllStreams(reason: String, code: String = "HOST_USER_DISCONNECT") {
+        revokeAllEphemeralGrants()
         for (c in connections) {
             c.sendSessionEndedAndClose(code, reason)
         }
@@ -130,10 +215,16 @@ class BoBoHostServer(
     }
 
     fun disconnectActiveStream(reason: String, code: String = "HOST_USER_DISCONNECT") {
+        val revokedNodeId: String?
         synchronized(streamLock) {
             val conn = activeStream ?: return
+            revokedNodeId = conn.peerNodeId.takeIf { it.isNotBlank() }
             conn.sendSessionEndedAndClose(code, reason)
             releaseStreamLocked(conn)
+        }
+        if (revokedNodeId != null) {
+            val g = ephemeralGrants[revokedNodeId.lowercase()]
+            if (g != null) revokeEphemeralGrant(g)
         }
     }
 
@@ -217,6 +308,10 @@ class BoBoHostServer(
         var activeFileTotalBytes = 0L
         var activeFileTmp: File? = null
         var clientName = remoteIp
+        var persistentPaired = false
+        var ephemGrant: EphemeralPeerGrant? = null
+        var clientSentDisconnect = false
+        var streamStartedOnConn = false
 
         fun cleanupActiveFile() {
             try { activeFileRaf?.close() } catch (_: Exception) {}
@@ -245,8 +340,11 @@ class BoBoHostServer(
             clientName = hello.optString("deviceName", remoteIp)
             val clientThumb = hello.optString("certThumbprint", "")
             val helloCertDer = hello.optString("clientCertDer", "")
+            conn.peerNodeId = clientNodeId
 
-            var peerPaired = identity.isPeerAuthorized(clientNodeId, clientThumb)
+            persistentPaired = identity.isPersistentlyAuthorized(clientNodeId, clientThumb)
+            ephemGrant = if (!persistentPaired) getValidEphemeralGrant(clientNodeId, clientThumb) else null
+            var peerPaired = persistentPaired || ephemGrant != null
             // Require RSA proof-of-possession (AUTH_PROOF or signed PAIR_REQUEST) before any privileged command!
             var authorized = false
             val (scrW, scrH, scrRot) = screenMetricsProvider()
@@ -266,6 +364,7 @@ class BoBoHostServer(
                 put("version", BoBoProtocol.APP_VERSION)
                 put("allowIncoming", allowIncomingControl && isCaptureReadyProvider())
                 put("authorized", peerPaired)
+                put("sessionOnly", !persistentPaired && ephemGrant != null)
                 put("authChallenge", true)
                 put("nonce", sessionNonce)
                 put("monitors", BoBoProtocol.serializeMonitors(monitors))
@@ -288,6 +387,13 @@ class BoBoHostServer(
                     }
                     BoBoPacketType.FILE_CHUNK -> {
                         if (authorized && activeFileRaf != null) {
+                            val writeAllowed = allowIncomingControl &&
+                                (persistentPaired || ephemGrant?.isFileAccessActive() == true)
+                            if (!writeAllowed) {
+                                cleanupActiveFile()
+                                sendError(conn, "FILE_WRITE_DISABLED", "临时协助会话已结束或文件权限已撤销，传输已中止")
+                                continue
+                            }
                             val chunk = BoBoProtocol.parseFileChunkPayload(frame.payload)
                             if (chunk != null &&
                                 chunk.transferId == activeFileId &&
@@ -314,7 +420,13 @@ class BoBoHostServer(
                             "AUTH_PROOF" -> {
                                 val sigB64 = msg.optString("signature", "")
                                 val certDer = msg.optString("clientCertDer", helloCertDer)
-                                val ok = peerPaired && identity.isPeerAuthorized(clientNodeId, clientThumb) && BoBoIdentityStore.verifyAuthChallenge(
+                                val stillAuthorized = if (persistentPaired) {
+                                    identity.isPersistentlyAuthorized(clientNodeId, clientThumb)
+                                } else {
+                                    ephemGrant = getValidEphemeralGrant(clientNodeId, clientThumb)
+                                    ephemGrant != null
+                                }
+                                val ok = peerPaired && stillAuthorized && BoBoIdentityStore.verifyAuthChallenge(
                                     certDer, clientThumb, sessionNonce, identity.certThumbprint, sigB64
                                 )
                                 val resp = JSONObject().put("type", "AUTH_RESULT").put("ok", ok)
@@ -341,6 +453,8 @@ class BoBoHostServer(
                                 )
                                 var matched = false
                                 var pinInvalidated = false
+                                var pairPersistTrust = false
+                                var pairAllowFiles = false
                                 synchronized(pairLock) {
                                     val cur = activePairSession
                                     if (cur != null && !cur.isExpired) {
@@ -349,6 +463,8 @@ class BoBoHostServer(
                                         )
                                         if (sigOk && BoBoIdentityStore.fixedTimeEqualsHex(proof, expected)) {
                                             matched = true
+                                            pairPersistTrust = cur.persistTrust
+                                            pairAllowFiles = cur.allowFileAccess
                                             activePairSession = null
                                         } else {
                                             cur.failedAttempts++
@@ -373,15 +489,42 @@ class BoBoHostServer(
                                     break
                                 }
                                 val peer = BoBoAuthorizedPeer(clientNodeId, clientCode, clientName, clientThumb, remoteIp)
-                                if (!identity.authorizeOrUpdatePeer(peer)) {
-                                    conn.sendJsonSync(resp.put("ok", false).put("error", "客户端证书与已配对记录不一致"))
-                                    break
+                                if (pairPersistTrust) {
+                                    if (!identity.authorizeOrUpdatePeer(peer)) {
+                                        conn.sendJsonSync(resp.put("ok", false).put("error", "客户端证书与已配对记录不一致"))
+                                        break
+                                    }
+                                    persistentPaired = true
+                                    ephemGrant = null
+                                } else {
+                                    val existingPersistent = identity.findPeerByNodeId(clientNodeId)
+                                    if (existingPersistent != null &&
+                                        !BoBoIdentityStore.fixedTimeEqualsHex(existingPersistent.certThumbprint, clientThumb)
+                                    ) {
+                                        conn.sendJsonSync(resp.put("ok", false).put("error", "客户端证书与已配对记录不一致"))
+                                        break
+                                    }
+                                    val key = clientNodeId.trim().lowercase()
+                                    ephemeralGrants[key]?.let { revokeEphemeralGrant(it) }
+                                    val grant = EphemeralPeerGrant(
+                                        nodeId = clientNodeId.trim(),
+                                        certThumbprint = clientThumb.trim().lowercase(),
+                                        deviceName = clientName,
+                                        allowFileAccess = pairAllowFiles,
+                                        streamAttached = false,
+                                        expiresMs = System.currentTimeMillis() + 180_000L
+                                    )
+                                    ephemeralGrants[key] = grant
+                                    persistentPaired = false
+                                    ephemGrant = grant
                                 }
                                 peerPaired = true
                                 authorized = true
                                 resp.put("ok", true)
                                     .put("hostName", identity.deviceName)
                                     .put("hostDeviceCode", identity.deviceCode)
+                                    .put("sessionOnly", !pairPersistTrust)
+                                    .put("fileAccessAllowed", if (pairPersistTrust) true else pairAllowFiles)
                                 conn.sendJsonSync(resp)
                                 onPeerPaired(peer)
                             }
@@ -393,6 +536,13 @@ class BoBoHostServer(
                                 if (!authorized) {
                                     sendError(conn, "PAIR_REQUIRED", "尚未完成 BoBo 双端配对与身份验证")
                                     continue
+                                }
+                                if (!persistentPaired) {
+                                    val g = ephemGrant
+                                    if (g == null || !g.attachStream()) {
+                                        sendError(conn, "AUTH_REVOKED", "临时协助授权已失效，请在手机端重新生成 4 位配对码")
+                                        break
+                                    }
                                 }
                                 if (!isCaptureReadyProvider()) {
                                     sendError(conn, "CAPTURE_NOT_READY", "手机端尚未授予录屏权限，请先在手机 BoBo远程 中点击「开启被控」并允许录屏。")
@@ -433,6 +583,7 @@ class BoBoHostServer(
                                                 })
                                                 activeStream = conn
                                                 conn.streaming.set(true)
+                                                streamStartedOnConn = true
                                                 onSessionChanged(true, clientName)
                                                 onRequestKeyframe()
                                                 null
@@ -501,6 +652,14 @@ class BoBoHostServer(
                                     sendError(conn, "PAIR_REQUIRED", "未授权设备禁止传文件")
                                     continue
                                 }
+                                if (!allowIncomingControl) {
+                                    sendError(conn, "FILE_REJECTED", "手机端已关闭「允许本机被控」")
+                                    continue
+                                }
+                                if (!persistentPaired && ephemGrant?.isFileAccessActive() != true) {
+                                    sendError(conn, "FILE_REJECTED", "当前为「仅允许本次」临时协助会话，默认已关闭文件传输权限；如需传文件，请在手机端勾选「允许本次传文件」后重新生成配对码。")
+                                    continue
+                                }
                                 cleanupActiveFile()
                                 val tid = msg.optString("transferId", "").trim()
                                 val totalBytes = msg.optLong("totalBytes", -1L)
@@ -535,12 +694,13 @@ class BoBoHostServer(
                             }
                             "FILE_DONE" -> {
                                 val tid = msg.optString("transferId", "")
-                                if (!authorized) {
+                                if (!authorized || !allowIncomingControl || (!persistentPaired && ephemGrant?.isFileAccessActive() != true)) {
+                                    cleanupActiveFile()
                                     conn.sendJsonSync(JSONObject().apply {
                                         put("type", "FILE_ACK")
                                         put("transferId", tid)
                                         put("ok", false)
-                                        put("error", "未授权会话")
+                                        put("error", if (!persistentPaired) "临时协助会话已结束或文件权限已撤销，文件写入已中止" else "未授权会话")
                                     })
                                     continue
                                 }
@@ -564,7 +724,7 @@ class BoBoHostServer(
                                     val valid = actualLen == expectedLen &&
                                         BoBoProtocol.isValidHexSha256(expectedSha) &&
                                         BoBoIdentityStore.fixedTimeEqualsHex(sha, expectedSha)
-                                    if (valid) {
+                                    if (valid && allowIncomingControl && (persistentPaired || ephemGrant?.isFileAccessActive() == true)) {
                                         val dest = try {
                                             synchronized(fileSaveLock) {
                                                 val target = allocateUniqueFile(downloadDir, savedName)
@@ -612,7 +772,10 @@ class BoBoHostServer(
                                     })
                                 }
                             }
-                            "DISCONNECT" -> break
+                            "DISCONNECT" -> {
+                                clientSentDisconnect = true
+                                break
+                            }
                         }
                     }
                     else -> Unit
@@ -624,6 +787,13 @@ class BoBoHostServer(
             conn.forceClose("session ended")
             connections.remove(conn)
             synchronized(streamLock) { releaseStreamLocked(conn) }
+            if (!persistentPaired && ephemGrant != null && streamStartedOnConn) {
+                if (clientSentDisconnect || !allowIncomingControl || conn.endedByHost.get()) {
+                    revokeEphemeralGrant(ephemGrant)
+                } else {
+                    ephemGrant?.detachWithGrace(60_000L)
+                }
+            }
         }
     }
 
@@ -662,6 +832,8 @@ class BoBoHostServer(
     private class ClientConn(val socket: SSLSocket) {
         val closed = AtomicBoolean(false)
         val streaming = AtomicBoolean(false)
+        val endedByHost = AtomicBoolean(false)
+        @Volatile var peerNodeId: String = ""
         private val writeLock = Any()
         private val videoQueueDepth = AtomicInteger(0)
         private val audioQueueDepth = AtomicInteger(0)
@@ -755,6 +927,7 @@ class BoBoHostServer(
         }
 
         fun sendSessionEndedAndClose(code: String, reason: String) {
+            endedByHost.set(true)
             if (closed.get()) return
             val payload = JSONObject().apply {
                 put("type", "SESSION_ENDED")

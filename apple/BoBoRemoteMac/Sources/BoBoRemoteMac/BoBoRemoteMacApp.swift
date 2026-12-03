@@ -79,10 +79,20 @@ struct MacMainView: View {
                         }
                         .buttonStyle(.borderless)
                     }
+                    Picker("授权范围", selection: $runtime.pairPersistTrust) {
+                        Text("仅允许本次").tag(false)
+                        Text("记住此设备").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    if !runtime.pairPersistTrust {
+                        Toggle("允许本次传文件", isOn: $runtime.pairAllowFiles)
+                            .font(.caption)
+                    }
                     if let sess = runtime.localPairSession, runtime.pairCountdown > 0 {
                         HStack {
                             VStack(alignment: .leading) {
-                                Text("4 位临时配对码（\(runtime.pairCountdown)s）").font(.caption2).foregroundColor(.secondary)
+                                Text("4 位临时配对码（\(runtime.pairCountdown)s · \(sess.persistTrust ? "记住设备" : (sess.allowFileAccess ? "仅本次·可传文件" : "仅本次·禁传文件"))）").font(.caption2).foregroundColor(.secondary)
                                 Text(sess.pin).font(.system(size: 22, weight: .bold, design: .monospaced)).foregroundColor(.blue)
                             }
                             Spacer()
@@ -271,49 +281,79 @@ struct MacMainView: View {
         guard !busy else { return }
         var input = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         var invitePin = ""
+        var inviteEndpoints: [(host: String, port: Int)] = []
         if expectedPeer == nil, let invite = BoBoProtocol.parseShareInvite(input) {
-            input = invite.endpoint
             invitePin = invite.pin
+            inviteEndpoints = invite.endpoints.compactMap { BoBoProtocol.parseAddress($0, defaultPort: port) }
+            if let first = invite.endpoints.first {
+                input = first
+            } else if !invite.deviceCode.isEmpty {
+                input = invite.deviceCode
+            }
         }
         let code = BoBoIdentityStore.normalizeDeviceCode(input)
-        let isDeviceCode = code.count == 9 && input.utf8.allSatisfy { (48...57).contains($0) || $0 == 32 || $0 == 45 }
+        let isDeviceCode = inviteEndpoints.isEmpty && code.count == 9 && input.utf8.allSatisfy { (48...57).contains($0) || $0 == 32 || $0 == 45 }
         let savedPeer = expectedPeer ?? (isDeviceCode ? runtime.identity.findPeerByCodeOrHost(code) : nil)
         let livePeer = runtime.discovery.getPeers().first { peer in
             if let savedPeer { return peer.nodeId == savedPeer.nodeId }
             return isDeviceCode && BoBoIdentityStore.normalizeDeviceCode(peer.deviceCode) == code
         }
-        let endpoint = livePeer.map { (host: $0.host, port: $0.port) }
-            ?? BoBoProtocol.parseAddress(savedPeer?.lastHost ?? input, defaultPort: port)
-        guard let endpoint, !isDeviceCode || livePeer != nil || savedPeer != nil else {
+        var endpoints: [(host: String, port: Int)] = []
+        if !inviteEndpoints.isEmpty {
+            endpoints = inviteEndpoints
+        } else {
+            let resolved = livePeer.map { (host: $0.host, port: $0.port) }
+                ?? BoBoProtocol.parseAddress(savedPeer?.lastHost ?? input, defaultPort: port)
+            if let resolved, !isDeviceCode || livePeer != nil || savedPeer != nil {
+                endpoints = [resolved]
+            }
+        }
+        guard let firstEndpoint = endpoints.first else {
             statusNotice = isDeviceCode ? "未找到该设备码对应的在线设备或已保存地址" : "请输入有效的地址或地址:端口"
             return
         }
 
         busy = true
-        statusNotice = "正在探测 \(endpoint.host)…"
+        statusNotice = endpoints.count > 1
+            ? "正在按顺序探测 \(firstEndpoint.host)（含 \(endpoints.count - 1) 个备用地址）…"
+            : "正在探测 \(firstEndpoint.host)…"
         Task {
-            let probe = await BoBoStreamClient.probeHost(host: endpoint.host, port: endpoint.port, identity: runtime.identity)
-            busy = false
-            if !probe.reachable || !probe.isBoBoHost {
-                statusNotice = probe.error.isEmpty ? "未检测到对方开启 BoBo远程" : probe.error
-            } else if let savedPeer, probe.hostThumbprint.caseInsensitiveCompare(savedPeer.certThumbprint) != .orderedSame {
-                statusNotice = "远端证书与保存的设备不匹配"
-            } else if !probe.allowIncoming {
-                statusNotice = "对方已关闭「允许本机被控」"
-            } else if !probe.authorized {
-                pairTargetHost = endpoint.host
-                pairTargetPort = endpoint.port
-                pairTargetName = probe.hostName.isEmpty ? name : probe.hostName
-                pairTargetThumbprint = probe.hostThumbprint
-                pairPinInput = invitePin
-                pairError = ""
-                statusNotice = ""
-                showPairSheet = true
-            } else {
-                statusNotice = ""
-                onLaunchStream(endpoint.host, endpoint.port, probe.hostName.isEmpty ? name : probe.hostName,
-                               autoPrivacy, probe.hostThumbprint)
+            defer { busy = false }
+            var lastError = "未检测到对方开启 BoBo远程"
+            for (idx, endpoint) in endpoints.enumerated() {
+                if idx > 0 {
+                    statusNotice = "主地址不可达，正在尝试备用地址 \(endpoint.host)…"
+                }
+                let probe = await BoBoStreamClient.probeHost(host: endpoint.host, port: endpoint.port, identity: runtime.identity)
+                if !probe.reachable || !probe.isBoBoHost {
+                    if !probe.error.isEmpty { lastError = probe.error }
+                    continue
+                }
+                if let savedPeer, probe.hostThumbprint.caseInsensitiveCompare(savedPeer.certThumbprint) != .orderedSame {
+                    lastError = "远端证书与保存的设备不匹配"
+                    continue
+                }
+                if !probe.allowIncoming {
+                    statusNotice = "对方已关闭「允许本机被控」"
+                    return
+                }
+                if !probe.authorized {
+                    pairTargetHost = endpoint.host
+                    pairTargetPort = endpoint.port
+                    pairTargetName = probe.hostName.isEmpty ? (name.isEmpty ? endpoint.host : name) : probe.hostName
+                    pairTargetThumbprint = probe.hostThumbprint
+                    pairPinInput = invitePin
+                    pairError = ""
+                    statusNotice = ""
+                    showPairSheet = true
+                } else {
+                    statusNotice = ""
+                    onLaunchStream(endpoint.host, endpoint.port, probe.hostName.isEmpty ? name : probe.hostName,
+                                   autoPrivacy, probe.hostThumbprint)
+                }
+                return
             }
+            statusNotice = lastError
         }
     }
 

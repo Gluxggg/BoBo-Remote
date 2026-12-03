@@ -26,7 +26,13 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v7.6.26`）
+### 核心速览（`v7.6.27`）
+
+- **临时协助全端权责收口、在途文件即时中止、选路断流计时解耦与移动多地址邀请（`v7.6.27` · [深度调研与架构记录](docs/STREAMING-QOS-AND-CLARITY-ARCHITECTURE.md)）**：
+  - **[P0] 结束临时协助时即时中止已开始的跨连接文件读写**：`EphemeralPeerGrant` 现绑定独立 `Revoked` 状态与 `GrantCts` 取消令牌并串联至所有 `FILE_OFFER` 写入与 `FILE_PULL_REQ` 读取通道；桌面临时会话正常断开、主机主动断开/接管或撤销授权后，另一条连接上正在进行的文件传输会被立即中止并清理半成品 `.part` 文件，不再继续完成落盘。
+  - **[P1] 「仅允许本次」与文件权限隔离覆盖全部四端被控宿主**：Android (`BoBoHostServer.kt`) 与 Apple (`BoBoHostServer.swift` / macOS / iOS) 被控端同步支持默认「仅允许本次（不落盘）」与「记住此设备」切换及临时会话文件开关，消除帮人操作手机或 Mac 时的授权行为差异。
+  - **[P1] 备用线路回包不再掩盖当前视频线路断流 & iOS/macOS 重连计时防串轮**：Windows 客户端按候选路径分别记录收包时间，备用线路 `ProbeOnly` 应答绝不刷新当前主路的 4.8 秒断流退避计时器；Apple 端新增 `@MainActor BoBoReconnectAttemptGate` 为每轮重连绑定独立超时任务与代际 ID，杜绝旧轮 10 秒计时器误杀新一轮切网重连。
+  - **[P1/P2] 移动端/macOS 完整邀请多地址顺序回退 & 发送端 40s 文件确认等待**：Android、iOS、macOS 完整解析邀请口令中的主地址与全部备用地址（含 `备用地址：` 逗号/空格与 `bobo://` URI）并按顺序探测回退；Windows/Android/Apple 发文件等待 `FILE_ACCEPT` 超时统一拉长至 `40s`，覆盖被控端 `30s` 临时文件确认弹窗。
 
 - **临时协助权限最小化、设备真实就绪态分级、实测质量选路、移动端/macOS 自动重连与发文件入口（`v7.6.26` · [深度调研与架构记录](docs/STREAMING-QOS-AND-CLARITY-ARCHITECTURE.md)）**：
   - **[P0] 区分「仅允许本次」与「记住此设备」兼临时会话文件权限隔离**：Windows 本机配对卡片新增显式授权范围选择（默认「仅允许本次（临时协助，不记住）」，不写入持久化 `authorized-peers.dpapi`，断开即自动撤销、异常掉网仅保留 60 秒重连宽限），默认关闭新安装远程文件读写权限；临时协助会话默认拒绝文件读写，须勾选「临时会话允许传文件」或经被控端独立确认弹窗放行；同步补齐 `FILE_LIST_REQ` / `FILE_PULL_REQ` 认证前拦截，并在 Android/Apple 客户端同步支持内存级临时信任。
@@ -139,7 +145,7 @@
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.6.26`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.6.27`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转（含时间窗丢包监测）** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端、高速传文件常设会员付费墙 | 缺少防窥、双向文件浏览器或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2.8K/4K @ 240 Hz（最高 200 Mbps + GPU CAS 锐化）**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、**会内双向文件浏览/多选拖拽/跨重启断点续传 (2 GiB)** 全部开放 |
@@ -187,7 +193,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v7.6.26` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v7.6.27` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航、iOS 观看与双向文件浏览器 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（240 Hz / 200M + `GPU CAS` + `CABAC`/静止精修 + 原子防抖双击 + `Per-Monitor v2`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + 会内双向/批量断点续传 + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、统一 `RECONFIGURED` 回滚、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -200,11 +206,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v7.6.26`）
+### 当前已落地架构（`BoBo6.2` · `v7.6.27`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.6.26)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.6.27)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]
@@ -304,7 +310,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**`v7.6.26` 已验证测试矩阵**：
+**`v7.6.27` 已验证测试矩阵**：
 - **本地 Windows 与纯 Go 全量回归**：
   - 原生 `BoBoCore.dll` 自检 **`26/26`** 通过（涵盖 `v7.6.23` 编码前积压门控 + 1440p 2.5M VBV 下限兼 `v7.6.22`–`v7.6.18` 全量媒体与渲染用例，MSVC `/W4 /WX` 零警告）
   - 纯 Go `native/bobo-tsnet` **`12/12`** 单测（含 `TestShouldUseSystemProxySplitHorizon` 分流代理绕过校验 + `/udp-bridge` `128` 槽突发回归）+ `--self-test` 通过；纯 Go `tools/bobo-relay` **`7/7`** 单测通过

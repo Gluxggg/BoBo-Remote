@@ -139,10 +139,19 @@ struct iOSMainTabView: View {
                             Spacer()
                             Button("复制") { UIPasteboard.general.string = runtime.identity.deviceCode }
                         }
+                        Picker("授权范围", selection: $runtime.pairPersistTrust) {
+                            Text("仅允许本次").tag(false)
+                            Text("记住此设备").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        if !runtime.pairPersistTrust {
+                            Toggle("允许本次传文件", isOn: $runtime.pairAllowFiles)
+                                .font(.caption)
+                        }
                         if let session = runtime.localPairSession, runtime.pairCountdown > 0 {
                             HStack {
                                 VStack(alignment: .leading) {
-                                    Text("4 位临时配对码（剩余 \(runtime.pairCountdown)s）").font(.caption).foregroundColor(.secondary)
+                                    Text("4 位临时配对码（剩余 \(runtime.pairCountdown)s · \(session.persistTrust ? "记住此设备" : (session.allowFileAccess ? "仅本次·可传文件" : "仅本次·禁传文件"))）").font(.caption).foregroundColor(.secondary)
                                     Text(session.pin).font(.largeTitle.monospaced().bold()).foregroundColor(.blue)
                                 }
                                 Spacer()
@@ -238,10 +247,23 @@ struct iOSMainTabView: View {
 
     private func connectManual() {
         let input = targetInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let invite = BoBoProtocol.parseShareInvite(input),
-           let target = parseAddress(invite.endpoint, defaultPort: BoBoProtocol.defaultTcpPort) {
-            connect([target], name: target.display, prefillPin: invite.pin)
-            return
+        if let invite = BoBoProtocol.parseShareInvite(input) {
+            let targets = invite.endpoints.compactMap { parseAddress($0, defaultPort: BoBoProtocol.defaultTcpPort) }
+            if let first = targets.first {
+                connect(targets, name: first.display, prefillPin: invite.pin)
+                return
+            }
+            if !invite.deviceCode.isEmpty {
+                let code = BoBoIdentityStore.normalizeDeviceCode(invite.deviceCode)
+                if let saved = runtime.identity.findPeerByCodeOrHost(code) {
+                    connectSaved(saved)
+                    return
+                } else if let live = runtime.discovery.getPeers().first(where: { BoBoIdentityStore.normalizeDeviceCode($0.deviceCode) == code }),
+                          let addr = parseAddress(live.host, defaultPort: live.port) {
+                    connect([addr], name: live.deviceName, prefillPin: invite.pin)
+                    return
+                }
+            }
         }
         let code = BoBoIdentityStore.normalizeDeviceCode(input)
         if code.count == 9, input.allSatisfy({ "0123456789-".contains($0) || $0.isWhitespace }) {
@@ -292,11 +314,16 @@ struct iOSMainTabView: View {
             return
         }
         busy = true
-        statusNotice = "正在探测 \(first.display)..."
+        statusNotice = addresses.count > 1
+            ? "正在按顺序探测 \(first.display)（含 \(addresses.count - 1) 个备用地址）..."
+            : "正在探测 \(first.display)..."
         Task {
             defer { busy = false }
             var error = "未检测到对方开启 BoBo远程"
-            for address in addresses {
+            for (idx, address) in addresses.enumerated() {
+                if idx > 0 {
+                    statusNotice = "主地址不可达，正在尝试备用地址 \(address.display)..."
+                }
                 let probe = await BoBoStreamClient.probeHost(host: address.host, port: address.port, identity: runtime.identity)
                 guard probe.reachable, probe.isBoBoHost else {
                     if !probe.error.isEmpty { error = probe.error }

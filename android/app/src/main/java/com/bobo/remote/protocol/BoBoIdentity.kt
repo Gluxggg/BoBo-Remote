@@ -48,7 +48,9 @@ data class BoBoLocalPairSession(
     val pin: String,
     val createdMs: Long,
     val expiresMs: Long,
-    var failedAttempts: Int = 0
+    var failedAttempts: Int = 0,
+    val persistTrust: Boolean = false,
+    val allowFileAccess: Boolean = false
 ) {
     val isExpired: Boolean get() = System.currentTimeMillis() >= expiresMs || failedAttempts >= MAX_FAILED_ATTEMPTS
     val remainingSeconds: Int get() = ((expiresMs - System.currentTimeMillis() + 999L) / 1000L).toInt().coerceAtLeast(0)

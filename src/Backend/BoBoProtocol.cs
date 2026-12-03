@@ -761,7 +761,7 @@ namespace DualRemote
                 var addrMatch = System.Text.RegularExpressions.Regex.Match(text, @"连接地址\s*[:：]\s*([^\s,，;；]+)");
                 if (addrMatch.Success) primaryEndpoint = addrMatch.Groups[1].Value.Trim();
 
-                var altMatches = System.Text.RegularExpressions.Regex.Matches(text, @"备用地址\s*[:：]\s*([^\s;；]+)");
+                var altMatches = System.Text.RegularExpressions.Regex.Matches(text, @"备用地址\s*[:：]\s*([^\s,，;；]+(?:\s*[,，]\s*[^\s,，;；]+)*)");
                 for (int i = 0; i < altMatches.Count; i++)
                 {
                     string[] parts = altMatches[i].Groups[1].Value.Split(new[] { ',', '，' }, StringSplitOptions.RemoveEmptyEntries);

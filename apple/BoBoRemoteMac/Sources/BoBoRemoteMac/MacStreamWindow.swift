@@ -27,7 +27,7 @@ public final class MacStreamSessionModel: ObservableObject, BoBoStreamClientDele
     private var requestedQuality: MacStreamQuality?
     private var reconfigureTimeout: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
-    private var reconnectAttemptContinuation: CheckedContinuation<(started: Bool, code: String, message: String, allowAutoReconnect: Bool), Never>?
+    private let reconnectGate = BoBoReconnectAttemptGate()
     private var lastKeyframeRequest: TimeInterval = -.infinity
     private var hasEverConnected = false
     private var finished = false
@@ -186,14 +186,13 @@ public final class MacStreamSessionModel: ObservableObject, BoBoStreamClientDele
     func disconnect() { endSession(reason: nil, sendRelease: true) }
 
     private func resolveReconnectAttempt(started: Bool, code: String, message: String, allowAutoReconnect: Bool) -> Bool {
-        guard let cont = reconnectAttemptContinuation else { return false }
-        reconnectAttemptContinuation = nil
-        cont.resume(returning: (started, code, message, allowAutoReconnect))
-        return true
+        reconnectGate.resolve(
+            BoBoReconnectAttemptOutcome(started: started, code: code, message: message, allowAutoReconnect: allowAutoReconnect)
+        )
     }
 
     private func cancelReconnectLoop() {
-        _ = resolveReconnectAttempt(started: false, code: "CANCELED", message: "", allowAutoReconnect: false)
+        reconnectGate.cancel(code: "CANCELED", message: "")
         reconnectTask?.cancel()
         reconnectTask = nil
         reconnecting = false
@@ -240,15 +239,8 @@ public final class MacStreamSessionModel: ObservableObject, BoBoStreamClientDele
                 self.statusMessage = "正在自动重连 \(self.hostName)（第 \(round + 1)/\(backoffsSec.count) 轮 · 已锁定设备身份）…"
                 self.client.disconnect()
 
-                let outcome = await withCheckedContinuation { (cont: CheckedContinuation<(started: Bool, code: String, message: String, allowAutoReconnect: Bool), Never>) in
-                    self.reconnectAttemptContinuation = cont
+                let outcome = await self.reconnectGate.runAttempt(timeoutNanoseconds: 10_000_000_000) {
                     self.startStreamAttempt(isReconnect: true)
-                    Task { [weak self] in
-                        do { try await Task.sleep(nanoseconds: 10_000_000_000) } catch { return }
-                        await MainActor.run {
-                            _ = self?.resolveReconnectAttempt(started: false, code: "TIMEOUT", message: "连接超时", allowAutoReconnect: true)
-                        }
-                    }
                 }
                 if Task.isCancelled || self.finished { return }
 

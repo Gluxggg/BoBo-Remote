@@ -195,3 +195,18 @@ ISP OLT / 路由器浅队列瞬间打满 ──▶ Bufferbloat: RTT 飙升至 42
 | **[P1] 高优先级线路单包抢占更稳线路 + 持续抖动不退避** | `BoBoHostServer` 收到高 `Rank` `Hello` 立即切走 `remoteEp` 且拒绝切回低 `Rank`；客户端仅在 4.8s 完全断包后回退 TCP | 新增 `BoBoUdpPathQualitySelector` 与 `BO74` `ProbeOnly (0x02)` / `ExplicitSwitch (0x04)` 标志：多拍对比 RTT、抖动、探针丢包与真实视频成帧/残帧丢弃率，支持双向质量切路；在持续高丢包/高抖动或残帧停滞时自动切换健康备选路或优雅回退可靠 TCP+TLS（静态桌面 0 残帧不误触发） |
 | **[P1] 切换网络打断 Android / iOS / macOS 会话** | 非 Windows 端未处理 `SESSION_ENDED` 且断线直接关闭会话 | 三端均接入 `SESSION_ENDED` 与 `isRetriableReconnectError`，实现与 Windows 一致的多轮退避自动重连（保留画质/屏幕/输入设置、重置解码器并等待真实首帧上屏、对方主动断开或撤权立即止损） |
 | **[P2] 移动端/macOS 缺发文件入口 & README Go 版本偏差** | Android/Apple 已有 `sendFile` 协议但无界面入口；README 写 Go `1.26+` 与 `go.mod` 的 `1.27.4` 不符 | 在 Android/iOS/macOS 串流控制中心正式开放「发送文件」入口；修正中英文 README 为 `Go 1.27.4+`。（注：真彩 `4:4:4` 涉及跨厂商硬编/移动端硬解兼容性，需独立真机编解码验证后再单独立项，不盲改现有稳定的 NV12 + GPU CAS 管线。） |
+
+---
+
+## 十、v7.6.27 复审六项收口（在途文件即时撤权、全端临时被控、选路断流计时隔离、Apple 防串轮重连与多地址邀请）
+
+针对 `v7.6.26` 复审暴露的 6 项边缘缺口（1×P0 + 4×P1 + 1×P2），在 `v7.6.27` 一次性收口：
+
+| 复审项 | 实证根因 | `v7.6.27` 精准修复 |
+| :--- | :--- | :--- |
+| **[P0] 结束临时协助后，已在另一条连接开始的文件传输可能继续完成** | `BoBoHostServer.cs` 撤权时仅从 `ephemeralGrants` 移除键，正在进行的写/读连接仍持有旧 `ephemGrant` 对象且 `AllowFileAccess` 保持 `true` | `EphemeralPeerGrant` 新增 `Revoked` 标志与 `GrantCts` 取消令牌；`FILE_OFFER` 写入与 `FILE_PULL_REQ` 读取全部关联 `GrantCts.Token` 并在每个分片/校验/落盘前检查 `IsFileAccessActive()`；会话断开、主机主动断开/接管或撤权时立即取消在途传输并删除半成品 `.part` 文件 |
+| **[P1] 「仅允许本次」未覆盖 Android / macOS / iOS 被控端** | Android `BoBoHostServer.kt` 与 Apple `BoBoHostServer.swift` 配对成功后仍无条件落盘 `authorizeOrUpdatePeer` | 三端宿主同步默认 `persistTrust = false, allowFileAccess = false`（进程内 `EphemeralPeerGrant` 不落盘），在 Android/macOS/iOS 被控卡片提供「仅允许本次 / 记住此设备」与「允许本次传文件」开关，并在会话结束时连同在途文件连接一并撤权关闭 |
+| **[P1] 备用线路 `ProbeOnly` 回包刷新当前视频线路 4.8s 断流计时** | `BoBoStreamClient.cs` 收到任意 `HelloAck` 即无条件更新共享 `lastUdpRxTicks`，导致主路断流被备用探针掩盖 | `UdpProbeCandidate` 独立记录各自 `LastRxTicks`，`lastUdpRxTicks` 仅由当前活跃路径数据包/激活切换刷新（`ShouldRefreshActiveUdpSilenceTimer`），确保主路断流准时触发 4.8s 退避 |
+| **[P1] iOS / macOS 重连轮次 10s 计时器串轮** | 提前失败的轮次未取消其 10s 超时 `Task`，旧计时器到点后误判新一轮超时 | 在 `BoBoAppleCore` 新增 `@MainActor BoBoReconnectAttemptGate`，统一管理每轮 `attemptId` 与可取消 `timeoutTask`，单测验证第 1 轮早退的计时器绝不会干扰第 2 轮 |
+| **[P1] 移动端/macOS 粘贴完整邀请只尝试主地址** | Android/Apple 仅提取 `连接地址：` 忽略 `备用地址：` 与 `bobo://` `alt` 参数 | Android (`BoBoProtocol.kt` / `MainActivity.kt`) 与 Apple (`BoBoProtocol.swift` / `BoBoRemoteiOSApp.swift` / `BoBoRemoteMacApp.swift`) 均解析主地址 + 全部备用地址（兼容逗号/空格与 `bobo://` URI）并按顺序自动探测回退 |
+| **[P2] 发送端 15s 超时短于被控端 30s 临时文件确认弹窗** | Windows/Android/Apple 发文件在等待 `FILE_ACCEPT` 时超时为 12–15s，短于主机 30s 弹窗预算 | 三端发送侧在 `FILE_OFFER` / `FILE_LIST_REQ` 等待响应阶段统一延长至 `40s`（握手建连仍保持 12–15s 紧超时） |

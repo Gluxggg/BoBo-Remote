@@ -98,6 +98,73 @@ public extension BoBoStreamClientDelegate {
     }
 }
 
+public struct BoBoReconnectAttemptOutcome: Equatable, Sendable {
+    public let started: Bool
+    public let code: String
+    public let message: String
+    public let allowAutoReconnect: Bool
+
+    public init(started: Bool, code: String, message: String, allowAutoReconnect: Bool) {
+        self.started = started
+        self.code = code
+        self.message = message
+        self.allowAutoReconnect = allowAutoReconnect
+    }
+}
+
+/// Manages single-flight reconnect attempt continuations and per-round timeout tasks
+/// so a stale timer from an earlier round can never time out a subsequent round.
+@MainActor
+public final class BoBoReconnectAttemptGate {
+    private var attemptId: UInt64 = 0
+    private var continuation: CheckedContinuation<BoBoReconnectAttemptOutcome, Never>?
+    private var timeoutTask: Task<Void, Never>?
+
+    public init() {}
+
+    public func runAttempt(
+        timeoutNanoseconds: UInt64 = 10_000_000_000,
+        start: () -> Void
+    ) async -> BoBoReconnectAttemptOutcome {
+        cancel(code: "SUPERSEDED", message: "")
+        attemptId &+= 1
+        let myId = attemptId
+        return await withCheckedContinuation { cont in
+            continuation = cont
+            timeoutTask = Task { [weak self] in
+                do { try await Task.sleep(nanoseconds: timeoutNanoseconds) } catch { return }
+                guard !Task.isCancelled else { return }
+                self?.resolve(
+                    BoBoReconnectAttemptOutcome(started: false, code: "TIMEOUT", message: "连接超时", allowAutoReconnect: true),
+                    expectedAttemptId: myId
+                )
+            }
+            start()
+        }
+    }
+
+    @discardableResult
+    public func resolve(_ outcome: BoBoReconnectAttemptOutcome, expectedAttemptId: UInt64? = nil) -> Bool {
+        if let expectedAttemptId, expectedAttemptId != attemptId { return false }
+        guard let cont = continuation else { return false }
+        continuation = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        cont.resume(returning: outcome)
+        return true
+    }
+
+    public func cancel(code: String = "CANCELED", message: String = "") {
+        attemptId &+= 1
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        if let cont = continuation {
+            continuation = nil
+            cont.resume(returning: BoBoReconnectAttemptOutcome(started: false, code: code, message: message, allowAutoReconnect: false))
+        }
+    }
+}
+
 /// BoBo V6.2 Apple 全原生主控客户端（macOS / iOS 共享）。
 public final class BoBoStreamClient: @unchecked Sendable {
     private let identity: BoBoIdentityStore
@@ -967,7 +1034,8 @@ public final class BoBoStreamClient: @unchecked Sendable {
                 "totalBytes": total,
                 "sha256": shaHex
             ])
-            guard let accFrame = try await conn.readFrame(maxPayloadOverride: BoBoProtocol.maxPreAuthPayloadBytes, timeoutSeconds: 15.0),
+            // Host may prompt up to 30s for temporary-session file confirmation; wait 40s for FILE_ACCEPT
+            guard let accFrame = try await conn.readFrame(maxPayloadOverride: BoBoProtocol.maxPreAuthPayloadBytes, timeoutSeconds: 40.0),
                   accFrame.type == .controlJson, let acc = BoBoProtocol.parseJson(accFrame.payload) else {
                 return (false, "对方未响应文件传输请求")
             }

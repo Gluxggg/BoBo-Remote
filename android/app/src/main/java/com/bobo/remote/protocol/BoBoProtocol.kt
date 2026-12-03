@@ -7,7 +7,14 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
+
+data class BoBoShareInvite(
+    val endpoints: List<String>,
+    val pin: String = "",
+    val deviceCode: String = ""
+)
 
 enum class BoBoPacketType(val code: Byte) {
     CONTROL_JSON(0x01),
@@ -463,6 +470,72 @@ object BoBoProtocol {
             out[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
         }
         return out
+    }
+
+    fun parseShareInvite(rawInput: String): BoBoShareInvite? {
+        val text = rawInput.trim()
+        if (text.isEmpty()) return null
+
+        val endpoints = ArrayList<String>()
+        fun addEndpoint(ep: String) {
+            val cleaned = ep.trim()
+            if (cleaned.isNotEmpty() && endpoints.none { it.equals(cleaned, ignoreCase = true) }) {
+                endpoints.add(cleaned)
+            }
+        }
+
+        if (text.startsWith("bobo://", ignoreCase = true)) {
+            val body = text.substring(7).trim()
+            val qIdx = body.indexOf('?')
+            val hostPart = (if (qIdx >= 0) body.substring(0, qIdx) else body).trim('/')
+            addEndpoint(hostPart)
+            var pin = ""
+            var code = ""
+            if (qIdx >= 0 && qIdx + 1 < body.length) {
+                for (pair in body.substring(qIdx + 1).split('&')) {
+                    val eq = pair.indexOf('=')
+                    if (eq <= 0) continue
+                    val k = pair.substring(0, eq).trim().lowercase()
+                    val v = runCatching {
+                        URLDecoder.decode(pair.substring(eq + 1).trim(), StandardCharsets.UTF_8.name())
+                    }.getOrElse { pair.substring(eq + 1).trim() }
+                    when (k) {
+                        "pin" -> if (v.length == 4 && v.all { it.isDigit() }) pin = v
+                        "code" -> code = v
+                        "alt" -> v.split(',', ';', ' ').forEach { addEndpoint(it) }
+                    }
+                }
+            }
+            return if (endpoints.isNotEmpty()) BoBoShareInvite(endpoints, pin, code) else null
+        }
+
+        val hasLabels = text.contains("连接地址") || text.contains("备用地址") ||
+            text.contains("配对码") || text.contains("设备码")
+        if (hasLabels) {
+            Regex("连接地址\\s*[:：]\\s*([^\\s,，;；]+)").find(text)?.let {
+                addEndpoint(it.groupValues[1])
+            }
+            Regex("备用地址\\s*[:：]\\s*([^\\s,，;；]+(?:\\s*[,，]\\s*[^\\s,，;；]+)*)").findAll(text).forEach { m ->
+                m.groupValues[1].split(',', '，').forEach { addEndpoint(it) }
+            }
+            val pin = Regex("(?:4位)?配对码\\s*[:：]\\s*(\\d{4})").find(text)?.groupValues?.getOrNull(1).orEmpty()
+            val code = Regex("设备码\\s*[:：]\\s*(\\d{3}[\\s\\-]?\\d{3}[\\s\\-]?\\d{3})").find(text)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            if (endpoints.isNotEmpty()) {
+                return BoBoShareInvite(endpoints, pin, code)
+            }
+            if (code.isNotEmpty()) {
+                return BoBoShareInvite(emptyList(), pin, code)
+            }
+            return null
+        }
+
+        val parts = text.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (parts.size == 2 && parts[1].length == 4 && parts[1].all { it.isDigit() } &&
+            (parts[0].contains('.') || parts[0].contains(':'))) {
+            addEndpoint(parts[0])
+            return BoBoShareInvite(endpoints, parts[1])
+        }
+        return null
     }
 
     private const val HEX_CHARS = "0123456789abcdef"

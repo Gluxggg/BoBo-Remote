@@ -103,13 +103,43 @@ namespace DualRemote
         private sealed class EphemeralPeerGrant
         {
             internal readonly object Sync = new object();
+            internal readonly CancellationTokenSource GrantCts = new CancellationTokenSource();
             internal string NodeId = "";
             internal string CertThumbprint = "";
             internal string DeviceName = "";
             internal bool AllowFileAccess;
             internal bool FilePromptDenied;
             internal bool StreamAttached;
+            internal volatile bool Revoked;
             internal DateTime ExpiresUtc;
+
+            internal bool IsActive()
+            {
+                lock (Sync)
+                {
+                    return !Revoked && (StreamAttached || DateTime.UtcNow < ExpiresUtc);
+                }
+            }
+
+            internal bool IsFileAccessActive()
+            {
+                lock (Sync)
+                {
+                    return !Revoked && AllowFileAccess && (StreamAttached || DateTime.UtcNow < ExpiresUtc);
+                }
+            }
+
+            internal void Revoke()
+            {
+                lock (Sync)
+                {
+                    if (Revoked) return;
+                    Revoked = true;
+                    AllowFileAccess = false;
+                    StreamAttached = false;
+                }
+                try { GrantCts.Cancel(); } catch { }
+            }
         }
 
         private readonly ConcurrentDictionary<string, EphemeralPeerGrant> ephemeralGrants =
@@ -593,7 +623,26 @@ namespace DualRemote
 
         internal void RevokeAllEphemeralGrants()
         {
+            var grants = new List<EphemeralPeerGrant>(ephemeralGrants.Values);
             ephemeralGrants.Clear();
+            for (int i = 0; i < grants.Count; i++)
+            {
+                if (grants[i] != null) grants[i].Revoke();
+            }
+        }
+
+        private void RevokeEphemeralGrantInstance(EphemeralPeerGrant grant)
+        {
+            if (grant == null) return;
+            grant.Revoke();
+            EphemeralPeerGrant current;
+            if (!string.IsNullOrEmpty(grant.NodeId) &&
+                ephemeralGrants.TryGetValue(grant.NodeId, out current) &&
+                object.ReferenceEquals(current, grant))
+            {
+                EphemeralPeerGrant removed;
+                ephemeralGrants.TryRemove(grant.NodeId, out removed);
+            }
         }
 
         internal bool HasActiveEphemeralGrant(string nodeId, string certThumbprint)
@@ -608,19 +657,29 @@ namespace DualRemote
             if (string.IsNullOrWhiteSpace(nodeId) || string.IsNullOrWhiteSpace(certThumbprint)) return false;
             EphemeralPeerGrant candidate;
             if (!ephemeralGrants.TryGetValue(nodeId, out candidate) || candidate == null) return false;
+            bool expired = false;
             lock (candidate.Sync)
             {
-                if (!BoBoIdentityStore.FixedTimeEqualsHex(candidate.CertThumbprint, certThumbprint))
-                    return false;
-                if (!candidate.StreamAttached && DateTime.UtcNow >= candidate.ExpiresUtc)
+                if (candidate.Revoked)
                 {
-                    EphemeralPeerGrant removed;
-                    ephemeralGrants.TryRemove(nodeId, out removed);
+                    expired = true;
+                }
+                else if (!BoBoIdentityStore.FixedTimeEqualsHex(candidate.CertThumbprint, certThumbprint))
+                {
                     return false;
                 }
-                grant = candidate;
-                return true;
+                else if (!candidate.StreamAttached && DateTime.UtcNow >= candidate.ExpiresUtc)
+                {
+                    expired = true;
+                }
+                else
+                {
+                    grant = candidate;
+                    return true;
+                }
             }
+            if (expired) RevokeEphemeralGrantInstance(candidate);
+            return false;
         }
 
         private async Task<Tuple<bool, string>> CheckFileAccessAsync(
@@ -646,13 +705,15 @@ namespace DualRemote
                 return Tuple.Create(true, "");
             }
 
-            if (ephemGrant == null)
+            if (ephemGrant == null || !ephemGrant.IsActive())
                 return Tuple.Create(false, "当前临时协助会话授权已失效，无法操作文件。");
 
             bool allowed;
             bool alreadyDenied;
             lock (ephemGrant.Sync)
             {
+                if (ephemGrant.Revoked || (!ephemGrant.StreamAttached && DateTime.UtcNow >= ephemGrant.ExpiresUtc))
+                    return Tuple.Create(false, "当前临时协助会话授权已失效，无法操作文件。");
                 allowed = ephemGrant.AllowFileAccess;
                 alreadyDenied = ephemGrant.FilePromptDenied;
             }
@@ -666,17 +727,22 @@ namespace DualRemote
                     bool approved = false;
                     try
                     {
-                        Task<bool> askTask = confirmCb(peerDisplayName, actionDesc);
-                        if (askTask != null)
+                        using (var promptCts = CancellationTokenSource.CreateLinkedTokenSource(ct, ephemGrant.GrantCts.Token))
                         {
-                            Task done = await Task.WhenAny(askTask, Task.Delay(30000, ct)).ConfigureAwait(false);
-                            if (done == askTask) approved = await askTask.ConfigureAwait(false);
+                            Task<bool> askTask = confirmCb(peerDisplayName, actionDesc);
+                            if (askTask != null)
+                            {
+                                Task done = await Task.WhenAny(askTask, Task.Delay(30000, promptCts.Token)).ConfigureAwait(false);
+                                if (done == askTask) approved = await askTask.ConfigureAwait(false);
+                            }
                         }
                     }
                     catch { approved = false; }
 
                     lock (ephemGrant.Sync)
                     {
+                        if (ephemGrant.Revoked || (!ephemGrant.StreamAttached && DateTime.UtcNow >= ephemGrant.ExpiresUtc))
+                            return Tuple.Create(false, "当前临时协助会话授权已失效，文件权限请求已取消。");
                         if (approved) ephemGrant.AllowFileAccess = true;
                         else ephemGrant.FilePromptDenied = true;
                     }
@@ -1339,12 +1405,23 @@ namespace DualRemote
                                 bool writeStillAllowed = allowIncomingControl &&
                                     (persistentPaired
                                         ? allowRemoteFileWrite
-                                        : (ephemGrant != null && ephemGrant.AllowFileAccess));
+                                        : (ephemGrant != null && ephemGrant.IsFileAccessActive()));
                                 if (!writeStillAllowed ||
                                     (activeWriteOpCts != null && activeWriteOpCts.IsCancellationRequested))
                                 {
                                     try { activeFileStream.Flush(); activeFileStream.Dispose(); } catch { }
                                     activeFileStream = null;
+                                    if (!persistentPaired && !string.IsNullOrEmpty(activeFileTmpPath))
+                                    {
+                                        try { File.Delete(activeFileTmpPath); } catch { }
+                                        activeFileTmpPath = "";
+                                        if (activeFileRecord != null)
+                                        {
+                                            FileTransferRecord rmRec;
+                                            fileTransferRecords.TryRemove(activeFileRecord.Key, out rmRec);
+                                            activeFileRecord = null;
+                                        }
+                                    }
                                     if (activeWriteOpCts != null)
                                     {
                                         byte rmWrite;
@@ -1354,7 +1431,9 @@ namespace DualRemote
                                         try { activeWriteOpCts.Dispose(); } catch { }
                                         activeWriteOpCts = null;
                                     }
-                                    await SendErrorAsync(conn, "FILE_WRITE_DISABLED", "被控端已关闭接收远程文件权限，传输已中止。", ct).ConfigureAwait(false);
+                                    await SendErrorAsync(conn, "FILE_WRITE_DISABLED",
+                                        !persistentPaired ? "临时协助会话已结束或文件权限已撤销，传输已中止。" : "被控端已关闭接收远程文件权限，传输已中止。",
+                                        ct).ConfigureAwait(false);
                                     continue;
                                 }
                                 string tid;
@@ -1517,6 +1596,11 @@ namespace DualRemote
                                     await conn.SendJsonSafeAsync(pairResp, ct).ConfigureAwait(false);
                                     break;
                                 }
+                                EphemeralPeerGrant prevGrant;
+                                if (ephemeralGrants.TryGetValue(clientNodeId, out prevGrant) && prevGrant != null)
+                                {
+                                    prevGrant.Revoke();
+                                }
                                 var grant = new EphemeralPeerGrant
                                 {
                                     NodeId = clientNodeId,
@@ -1579,9 +1663,19 @@ namespace DualRemote
                             }
                             else if (!persistentPaired && ephemGrant != null)
                             {
+                                bool attached = false;
                                 lock (ephemGrant.Sync)
                                 {
-                                    ephemGrant.StreamAttached = true;
+                                    if (!ephemGrant.Revoked && (ephemGrant.StreamAttached || DateTime.UtcNow < ephemGrant.ExpiresUtc))
+                                    {
+                                        ephemGrant.StreamAttached = true;
+                                        attached = true;
+                                    }
+                                }
+                                if (!attached)
+                                {
+                                    await SendErrorAsync(conn, "AUTH_REVOKED", "临时协助授权已失效，请在被控端重新生成 4 位配对码。", ct).ConfigureAwait(false);
+                                    break;
                                 }
                             }
 
@@ -2709,13 +2803,22 @@ namespace DualRemote
                                             activeFileRecord = existingRec;
                                             activeFileStream = new FileStream(activeFileTmpPath, FileMode.Open, FileAccess.Write, FileShare.None);
                                             activeFileStream.Seek(existingLen, SeekOrigin.Begin);
-                                            activeWriteOpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                                            activeWriteOpCts = (!persistentPaired && ephemGrant != null)
+                                                ? CancellationTokenSource.CreateLinkedTokenSource(ct, ephemGrant.GrantCts.Token)
+                                                : CancellationTokenSource.CreateLinkedTokenSource(ct);
                                             activeFileWriteOps[activeWriteOpCts] = 0;
                                             CancellationTokenSource capturedResWriteCts = activeWriteOpCts;
                                             activeWriteOpReg = capturedResWriteCts.Token.Register(delegate
                                             {
                                                 if (!hostStarted) conn.ForceClose("file write revoked");
                                             });
+                                            if (!persistentPaired && (ephemGrant == null || !ephemGrant.IsFileAccessActive()))
+                                            {
+                                                try { activeFileStream.Dispose(); } catch { }
+                                                activeFileStream = null;
+                                                await SendErrorAsync(conn, "FILE_REJECTED", "临时协助会话已结束，文件传输已中止。", ct).ConfigureAwait(false);
+                                                continue;
+                                            }
 
                                             var resAccept = new Dictionary<string, object>();
                                             resAccept["type"] = "FILE_ACCEPT";
@@ -2749,13 +2852,24 @@ namespace DualRemote
                             }
                             activeFileTmpPath = Path.Combine(recvDir, ".bobo-" + Guid.NewGuid().ToString("N") + ".part");
                             activeFileStream = new FileStream(activeFileTmpPath, FileMode.Create, FileAccess.Write, FileShare.None);
-                            activeWriteOpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            activeWriteOpCts = (!persistentPaired && ephemGrant != null)
+                                ? CancellationTokenSource.CreateLinkedTokenSource(ct, ephemGrant.GrantCts.Token)
+                                : CancellationTokenSource.CreateLinkedTokenSource(ct);
                             activeFileWriteOps[activeWriteOpCts] = 0;
                             CancellationTokenSource capturedNewWriteCts = activeWriteOpCts;
                             activeWriteOpReg = capturedNewWriteCts.Token.Register(delegate
                             {
                                 if (!hostStarted) conn.ForceClose("file write revoked");
                             });
+                            if (!persistentPaired && (ephemGrant == null || !ephemGrant.IsFileAccessActive()))
+                            {
+                                try { activeFileStream.Dispose(); } catch { }
+                                activeFileStream = null;
+                                try { File.Delete(activeFileTmpPath); } catch { }
+                                activeFileTmpPath = "";
+                                await SendErrorAsync(conn, "FILE_REJECTED", "临时协助会话已结束，文件传输已中止。", ct).ConfigureAwait(false);
+                                continue;
+                            }
                             var newRec = new FileTransferRecord
                             {
                                 Key = recordKey,
@@ -2786,7 +2900,7 @@ namespace DualRemote
                             Func<bool> isWritePermitted = delegate
                             {
                                 return authorized && allowIncomingControl &&
-                                    (persistentPaired ? allowRemoteFileWrite : (ephemGrant != null && ephemGrant.AllowFileAccess));
+                                    (persistentPaired ? allowRemoteFileWrite : (ephemGrant != null && ephemGrant.IsFileAccessActive()));
                             };
                             try
                             {
@@ -2798,8 +2912,21 @@ namespace DualRemote
                                         try { activeFileStream.Flush(); activeFileStream.Dispose(); } catch { }
                                         activeFileStream = null;
                                     }
+                                    if (!persistentPaired && !string.IsNullOrEmpty(activeFileTmpPath))
+                                    {
+                                        try { File.Delete(activeFileTmpPath); } catch { }
+                                        activeFileTmpPath = "";
+                                        if (activeFileRecord != null)
+                                        {
+                                            FileTransferRecord rmRec;
+                                            fileTransferRecords.TryRemove(activeFileRecord.Key, out rmRec);
+                                            activeFileRecord = null;
+                                        }
+                                    }
                                     fAck["ok"] = false;
-                                    fAck["error"] = "被控端已关闭接收远程文件权限，文件写入已中止。";
+                                    fAck["error"] = !persistentPaired
+                                        ? "临时协助会话已结束或文件权限已撤销，文件写入已中止。"
+                                        : "被控端已关闭接收远程文件权限，文件写入已中止。";
                                 }
                                 else if (activeFileStream != null && string.Equals(tid, activeFileId, StringComparison.Ordinal))
                                 {
@@ -2830,8 +2957,21 @@ namespace DualRemote
                                     if (revokedDuringVerify || !isWritePermitted() ||
                                         writeToken.IsCancellationRequested)
                                     {
+                                        if (!persistentPaired && !string.IsNullOrEmpty(activeFileTmpPath))
+                                        {
+                                            try { File.Delete(activeFileTmpPath); } catch { }
+                                            activeFileTmpPath = "";
+                                            if (activeFileRecord != null)
+                                            {
+                                                FileTransferRecord rmRec;
+                                                fileTransferRecords.TryRemove(activeFileRecord.Key, out rmRec);
+                                                activeFileRecord = null;
+                                            }
+                                        }
                                         fAck["ok"] = false;
-                                        fAck["error"] = "被控端已关闭接收远程文件权限，文件写入已中止。";
+                                        fAck["error"] = !persistentPaired
+                                            ? "临时协助会话已结束或文件权限已撤销，文件写入已中止。"
+                                            : "被控端已关闭接收远程文件权限，文件写入已中止。";
                                     }
                                     else
                                     {
@@ -2917,7 +3057,7 @@ namespace DualRemote
                             }
                             else
                             {
-                                listResp = BuildFileListResponse(reqPath, !persistentPaired);
+                                listResp = BuildFileListResponse(reqPath, !persistentPaired ? ephemGrant : null);
                             }
                             await conn.SendJsonSafeAsync(listResp, ct).ConfigureAwait(false);
                             continue;
@@ -2945,7 +3085,7 @@ namespace DualRemote
                                 await conn.SendJsonSafeAsync(rejOffer, ct).ConfigureAwait(false);
                                 continue;
                             }
-                            await HandleFilePullRequestAsync(conn, tid, reqPath, reqResumeOffset, reqKnownSha, supportsPreparing, ct, !persistentPaired).ConfigureAwait(false);
+                            await HandleFilePullRequestAsync(conn, tid, reqPath, reqResumeOffset, reqKnownSha, supportsPreparing, ct, !persistentPaired ? ephemGrant : null).ConfigureAwait(false);
                             continue;
                         }
 
@@ -2990,7 +3130,8 @@ namespace DualRemote
                 if (!string.IsNullOrEmpty(activeFileTmpPath) && File.Exists(activeFileTmpPath))
                 {
                     bool keepForResume = false;
-                    if (activeFileRecord != null)
+                    bool ephemeralRevoked = !persistentPaired && (ephemGrant == null || !ephemGrant.IsFileAccessActive());
+                    if (activeFileRecord != null && !ephemeralRevoked)
                     {
                         lock (activeFileRecord.Sync)
                         {
@@ -3007,6 +3148,11 @@ namespace DualRemote
                     if (!keepForResume)
                     {
                         try { File.Delete(activeFileTmpPath); } catch { }
+                        if (ephemeralRevoked && activeFileRecord != null)
+                        {
+                            FileTransferRecord rmRec;
+                            fileTransferRecords.TryRemove(activeFileRecord.Key, out rmRec);
+                        }
                     }
                 }
                 bool notifyStopped = false;
@@ -3029,18 +3175,20 @@ namespace DualRemote
                 }
                 if (!persistentPaired && ephemGrant != null && streamNotifiedStarted)
                 {
-                    if (clientSentDisconnect || !allowIncomingControl)
+                    if (clientSentDisconnect || !allowIncomingControl || conn.WasEndedByHost)
                     {
-                        EphemeralPeerGrant rmEphem;
-                        ephemeralGrants.TryRemove(ephemGrant.NodeId, out rmEphem);
+                        RevokeEphemeralGrantInstance(ephemGrant);
                     }
                     else
                     {
                         // Allow brief reconnect grace during unexpected hotspot switch within the same temporary session
                         lock (ephemGrant.Sync)
                         {
-                            ephemGrant.StreamAttached = false;
-                            ephemGrant.ExpiresUtc = DateTime.UtcNow.AddSeconds(60);
+                            if (!ephemGrant.Revoked)
+                            {
+                                ephemGrant.StreamAttached = false;
+                                ephemGrant.ExpiresUtc = DateTime.UtcNow.AddSeconds(60);
+                            }
                         }
                     }
                 }
@@ -3262,16 +3410,19 @@ namespace DualRemote
             return false;
         }
 
-        private Dictionary<string, object> BuildFileListResponse(string rawPath, bool ephemeralFileApproved = false)
+        private Dictionary<string, object> BuildFileListResponse(string rawPath, EphemeralPeerGrant ephemGrant = null)
         {
             var resp = new Dictionary<string, object>();
             resp["type"] = "FILE_LIST_RESP";
-            if (!allowIncomingControl || (!allowRemoteFileRead && !ephemeralFileApproved))
+            bool readAllowed = ephemGrant != null ? ephemGrant.IsFileAccessActive() : allowRemoteFileRead;
+            if (!allowIncomingControl || !readAllowed)
             {
                 resp["ok"] = false;
                 resp["error"] = !allowIncomingControl
                     ? "对方当前已关闭「允许本机被控」，无法浏览文件。"
-                    : "对方当前已关闭「允许远程读取文件」，无法浏览文件。";
+                    : (ephemGrant != null
+                        ? "临时协助会话已结束或文件权限已撤销，无法浏览文件。"
+                        : "对方当前已关闭「允许远程读取文件」，无法浏览文件。");
                 return resp;
             }
 
@@ -3441,17 +3592,23 @@ namespace DualRemote
             string reqKnownSha,
             bool supportsPreparing,
             CancellationToken ct,
-            bool ephemeralFileApproved = false)
+            EphemeralPeerGrant ephemGrant = null)
         {
             var offer = new Dictionary<string, object>();
             offer["type"] = "FILE_PULL_OFFER";
             offer["transferId"] = tid;
-            if (!allowIncomingControl || (!allowRemoteFileRead && !ephemeralFileApproved))
+            Func<bool> isReadAllowed = delegate
+            {
+                return allowIncomingControl && (ephemGrant != null ? ephemGrant.IsFileAccessActive() : allowRemoteFileRead);
+            };
+            if (!isReadAllowed())
             {
                 offer["ok"] = false;
                 offer["error"] = !allowIncomingControl
                     ? "对方当前已关闭「允许本机被控」，拒绝传出文件。"
-                    : "对方当前已关闭「允许远程读取文件」，拒绝传出文件。";
+                    : (ephemGrant != null
+                        ? "临时协助会话已结束或文件权限已撤销，拒绝传出文件。"
+                        : "对方当前已关闭「允许远程读取文件」，拒绝传出文件。");
                 await conn.SendJsonSafeAsync(offer, ct).ConfigureAwait(false);
                 return;
             }
@@ -3502,7 +3659,9 @@ namespace DualRemote
             bool offerSent = false;
             string pullErr = null;
             string activeCanonical = preCanonical;
-            using (var readOpCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            using (var readOpCts = ephemGrant != null
+                ? CancellationTokenSource.CreateLinkedTokenSource(ct, ephemGrant.GrantCts.Token)
+                : CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
                 activeFileReadOps[readOpCts] = preCanonical;
                 CancellationToken readCt = readOpCts.Token;
@@ -3521,7 +3680,7 @@ namespace DualRemote
                         }
                         activeCanonical = openedCanonical;
                         activeFileReadOps[readOpCts] = openedCanonical;
-                        if (!allowIncomingControl || (!allowRemoteFileRead && !ephemeralFileApproved) || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                        if (!isReadAllowed() || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
                         {
                             throw new OperationCanceledException();
                         }
@@ -3544,7 +3703,7 @@ namespace DualRemote
                             int hn;
                             while ((hn = await fs.ReadAsync(hashBuf, 0, hashBuf.Length, readCt).ConfigureAwait(false)) > 0)
                             {
-                                if (!allowIncomingControl || (!allowRemoteFileRead && !ephemeralFileApproved) || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                                if (!isReadAllowed() || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
                                 {
                                     throw new OperationCanceledException();
                                 }
@@ -3564,7 +3723,7 @@ namespace DualRemote
                                     await conn.SendJsonSafeAsync(prepMsg, readCt).ConfigureAwait(false);
                                 }
                             }
-                            if (!allowIncomingControl || (!allowRemoteFileRead && !ephemeralFileApproved) || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                            if (!isReadAllowed() || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
                             {
                                 throw new OperationCanceledException();
                             }
@@ -3579,7 +3738,7 @@ namespace DualRemote
                             ? reqResumeOffset
                             : 0L;
 
-                        if (!allowIncomingControl || (!allowRemoteFileRead && !ephemeralFileApproved) || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                        if (!isReadAllowed() || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
                         {
                             throw new OperationCanceledException();
                         }
@@ -3600,7 +3759,7 @@ namespace DualRemote
                             int n;
                             while ((n = await fs.ReadAsync(buf, 0, buf.Length, readCt).ConfigureAwait(false)) > 0)
                             {
-                                if (!allowIncomingControl || (!allowRemoteFileRead && !ephemeralFileApproved) || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                                if (!isReadAllowed() || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
                                     throw new OperationCanceledException();
                                 byte[] chunkPayload = BoBoProtocol.BuildFileChunkPayload(tid, offset, buf, n);
                                 bool sent = await conn.SendFrameSafeAsync(BoBoPacketType.FileChunk, 0, chunkPayload, readCt).ConfigureAwait(false);
@@ -3609,7 +3768,7 @@ namespace DualRemote
                             }
                         }
 
-                        if (!allowIncomingControl || (!allowRemoteFileRead && !ephemeralFileApproved) || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
+                        if (!isReadAllowed() || !IsPathWithinAllowedScope(openedCanonical) || readCt.IsCancellationRequested)
                         {
                             throw new OperationCanceledException();
                         }
@@ -3628,7 +3787,9 @@ namespace DualRemote
                     {
                         if (!allowIncomingControl)
                             pullErr = "对方已关闭「允许本机被控」，文件传输已停止。";
-                        else if (!allowRemoteFileRead && !ephemeralFileApproved)
+                        else if (ephemGrant != null && !ephemGrant.IsFileAccessActive())
+                            pullErr = "临时协助会话已结束或文件权限已撤销，文件传输已立即中止。";
+                        else if (ephemGrant == null && !allowRemoteFileRead)
                             pullErr = "对方已关闭「允许远程读取文件」，文件传输已停止。";
                         else if (!IsPathWithinAllowedScope(activeCanonical))
                             pullErr = "被控端已调整共享目录范围，文件读取已停止。";
@@ -4832,6 +4993,7 @@ namespace DualRemote
             }
 
             internal CancellationToken Token { get { return connCts.Token; } }
+            internal bool WasEndedByHost { get { return Volatile.Read(ref sessionEndedSent) != 0; } }
 
             internal void AttachSsl(SslStream stream)
             {
@@ -5009,6 +5171,7 @@ namespace DualRemote
             {
                 if (disposed || connCts.IsCancellationRequested)
                 {
+                    Interlocked.Exchange(ref sessionEndedSent, 1);
                     ForceClose(reason);
                     return;
                 }

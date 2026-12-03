@@ -18,6 +18,8 @@ public final class MacAppRuntime: NSObject, ObservableObject {
     @Published public var authorizedPeers: [BoBoAuthorizedPeer] = []
     @Published public var localPairSession: BoBoLocalPairSession?
     @Published public var pairCountdown: Int = 0
+    @Published public var pairPersistTrust = false
+    @Published public var pairAllowFiles = false
     @Published public var allowIncoming = true
     @Published public var hostRunning = false
     @Published public var activeIncomingPeer: String?
@@ -118,7 +120,11 @@ public final class MacAppRuntime: NSObject, ObservableObject {
     }
 
     public func generatePairingPin() {
-        localPairSession = hostServer.beginPairing(ttlSeconds: 120)
+        localPairSession = hostServer.beginPairing(
+            ttlSeconds: 120,
+            persistTrust: pairPersistTrust,
+            allowFileAccess: pairAllowFiles
+        )
         pairCountdown = localPairSession?.remainingSeconds ?? 120
     }
 

@@ -266,8 +266,8 @@ final class BoBoGoldenVectorsTests: XCTestCase {
         let postLockRes = await BoBoStreamClient.pairWithPin(host: "127.0.0.1", port: boundPort, pin: lockSess.pin, identity: clientId)
         XCTAssertFalse(postLockRes.ok)
 
-        // Fresh pairing session should succeed with RSA proof + PIN HMAC
-        let pairSess = server.beginPairing(ttlSeconds: 120)
+        // Fresh pairing session should succeed with RSA proof + PIN HMAC (explicit persistent trust + file transfer)
+        let pairSess = server.beginPairing(ttlSeconds: 120, persistTrust: true, allowFileAccess: true)
         let pairRes = await BoBoStreamClient.pairWithPin(host: "127.0.0.1", port: boundPort, pin: pairSess.pin, identity: clientId)
         XCTAssertTrue(pairRes.ok, "Pair failed: \(pairRes.error)")
 
@@ -318,5 +318,90 @@ final class BoBoGoldenVectorsTests: XCTestCase {
         let inv2 = BoBoProtocol.parseShareInvite("100.83.253.84:49815 9042")
         XCTAssertEqual(inv2?.endpoint, "100.83.253.84:49815")
         XCTAssertEqual(inv2?.pin, "9042")
+    }
+
+    func testV7627AppleHostSessionOnlyMultiEndpointInviteAndReconnectGate() async throws {
+        let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("bobo-apple-v7627-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let hostId = BoBoIdentityStore(storageDir: tmpRoot.appendingPathComponent("host"), defaultDeviceName: "MacHostV7627")
+        let clientId = BoBoIdentityStore(storageDir: tmpRoot.appendingPathComponent("client"), defaultDeviceName: "AppleClientV7627")
+        defer {
+            hostId.removeKeychainIdentity()
+            clientId.removeKeychainIdentity()
+        }
+        hostId.ensureLoaded()
+        clientId.ensureLoaded()
+
+        // 1. P1: Apple host default beginPairing(ttlSeconds: 120) MUST be session-only and block file transfer by default
+        let server = BoBoHostServer(
+            identity: hostId,
+            downloadDir: tmpRoot.appendingPathComponent("downloads"),
+            port: 0
+        )
+        let boundPort = try await server.start()
+        defer { server.stop() }
+
+        let tempSess = server.beginPairing(ttlSeconds: 120)
+        XCTAssertFalse(tempSess.persistTrust)
+        XCTAssertFalse(tempSess.allowFileAccess)
+
+        let pair1 = await BoBoStreamClient.pairWithPin(host: "127.0.0.1", port: boundPort, pin: tempSess.pin, identity: clientId)
+        XCTAssertTrue(pair1.ok)
+        XCTAssertEqual(pair1.error, "SESSION_ONLY")
+        XCTAssertTrue(hostId.listAuthorizedPeers().isEmpty)
+        XCTAssertTrue(clientId.listAuthorizedPeers().isEmpty)
+        XCTAssertTrue(server.hasActiveEphemeralGrant(nodeId: clientId.nodeId, thumbprint: clientId.certThumbprint))
+
+        let sampleURL = tmpRoot.appendingPathComponent("temp-file.txt")
+        try "ephemeral-gate".write(to: sampleURL, atomically: true, encoding: .utf8)
+        let blockedFile = await BoBoStreamClient.sendFile(host: "127.0.0.1", port: boundPort, fileURL: sampleURL, identity: clientId)
+        XCTAssertFalse(blockedFile.ok)
+
+        let fileSess = server.beginPairing(ttlSeconds: 120, persistTrust: false, allowFileAccess: true)
+        let pair2 = await BoBoStreamClient.pairWithPin(host: "127.0.0.1", port: boundPort, pin: fileSess.pin, identity: clientId)
+        XCTAssertTrue(pair2.ok && pair2.error == "SESSION_ONLY")
+        XCTAssertTrue(hostId.listAuthorizedPeers().isEmpty)
+        let allowedFile = await BoBoStreamClient.sendFile(host: "127.0.0.1", port: boundPort, fileURL: sampleURL, identity: clientId)
+        XCTAssertTrue(allowedFile.ok, "Explicit temporary file permission should allow transfer: \(allowedFile.info)")
+
+        server.revokeAllEphemeralGrants()
+        XCTAssertFalse(server.hasActiveEphemeralGrant(nodeId: clientId.nodeId, thumbprint: clientId.certThumbprint))
+        let postRevoke = await BoBoStreamClient.probeHost(host: "127.0.0.1", port: boundPort, identity: clientId)
+        XCTAssertFalse(postRevoke.authorized)
+
+        // 2. P1: Multi-endpoint share invite parsing (primary + backup endpoints + bobo:// URI)
+        let invFull = BoBoProtocol.parseShareInvite(
+            "BoBo设备码：123 456 789  连接地址：100.83.253.84:49810  备用地址：[2409:8900::1]:49810, 192.168.1.5:49810  4位配对码：5829（仅本次）"
+        )
+        XCTAssertEqual(invFull?.endpoints, ["100.83.253.84:49810", "[2409:8900::1]:49810", "192.168.1.5:49810"])
+        XCTAssertEqual(invFull?.pin, "5829")
+
+        let invUri = BoBoProtocol.parseShareInvite(
+            "bobo://100.83.253.84:49810?pin=9042&alt=%5B2409%3A8900%3A%3A1%5D%3A49810,192.168.1.5:49810"
+        )
+        XCTAssertEqual(invUri?.endpoints, ["100.83.253.84:49810", "[2409:8900::1]:49810", "192.168.1.5:49810"])
+        XCTAssertEqual(invUri?.pin, "9042")
+
+        // 3. P1: BoBoReconnectAttemptGate early-finished round 1 timer MUST NOT time out round 2
+        let round2Outcome = await Task { @MainActor in
+            let gate = BoBoReconnectAttemptGate()
+            let r1 = await gate.runAttempt(timeoutNanoseconds: 120_000_000) {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 15_000_000)
+                    gate.resolve(BoBoReconnectAttemptOutcome(started: false, code: "CONNECT_FAILED", message: "fast fail", allowAutoReconnect: true))
+                }
+            }
+            XCTAssertEqual(r1.code, "CONNECT_FAILED")
+            return await gate.runAttempt(timeoutNanoseconds: 600_000_000) {
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 220_000_000)
+                    gate.resolve(BoBoReconnectAttemptOutcome(started: true, code: "OK", message: "", allowAutoReconnect: true))
+                }
+            }
+        }.value
+        XCTAssertTrue(round2Outcome.started, "Stale round-1 timeout must not abort round 2 (got \(round2Outcome.code))")
+        XCTAssertEqual(round2Outcome.code, "OK")
     }
 }

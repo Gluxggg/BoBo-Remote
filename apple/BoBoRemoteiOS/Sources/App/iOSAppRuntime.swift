@@ -14,6 +14,8 @@ public final class iOSAppRuntime: ObservableObject {
     @Published public var authorizedPeers: [BoBoAuthorizedPeer] = []
     @Published public var localPairSession: BoBoLocalPairSession?
     @Published public var pairCountdown: Int = 0
+    @Published public var pairPersistTrust: Bool = false
+    @Published public var pairAllowFiles: Bool = false
     @Published public var allowIncoming: Bool = true
     @Published public var broadcastActive: Bool = false
     @Published public var activeViewerName: String?
@@ -127,7 +129,11 @@ public final class iOSAppRuntime: ObservableObject {
     }
 
     public func generatePairingPin() {
-        localPairSession = hostServer.beginPairing(ttlSeconds: 120)
+        localPairSession = hostServer.beginPairing(
+            ttlSeconds: 120,
+            persistTrust: pairPersistTrust,
+            allowFileAccess: pairAllowFiles
+        )
         pairCountdown = localPairSession?.remainingSeconds ?? 120
     }
 

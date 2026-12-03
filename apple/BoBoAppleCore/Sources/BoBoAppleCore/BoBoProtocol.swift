@@ -110,6 +110,19 @@ public struct BoBoAudioPayload: Sendable {
     }
 }
 
+public struct BoBoShareInvite: Equatable, Sendable {
+    public var endpoints: [String]
+    public var pin: String
+    public var deviceCode: String
+    public var endpoint: String { endpoints.first ?? "" }
+
+    public init(endpoints: [String], pin: String = "", deviceCode: String = "") {
+        self.endpoints = endpoints
+        self.pin = pin
+        self.deviceCode = deviceCode
+    }
+}
+
 public struct BoBoInputPacket: Equatable, Sendable {
     public var kind: UInt8
     public var flags: UInt8
@@ -140,7 +153,7 @@ public struct BoBoFileChunk: Equatable, Sendable {
 public enum BoBoProtocol {
     public static let protocolMagic = "BOBO6"
     public static let protocolVersion = "6.2"
-    public static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "7.6.26"
+    public static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "7.6.27"
     public static let tlsSniHost = "BoBoRemote-V6-Node"
 
     public static let platformWindows = "windows"
@@ -483,9 +496,47 @@ public enum BoBoProtocol {
         return result.isEmpty ? "received.bin" : result
     }
 
-    public static func parseShareInvite(_ raw: String) -> (endpoint: String, pin: String)? {
+    public static func parseShareInvite(_ raw: String) -> BoBoShareInvite? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
+
+        var endpoints: [String] = []
+        func addEndpoint(_ candidate: String) {
+            let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return }
+            if !endpoints.contains(where: { $0.caseInsensitiveCompare(trimmed) == .orderedSame }) {
+                endpoints.append(trimmed)
+            }
+        }
+
+        if text.lowercased().hasPrefix("bobo://") {
+            let body = String(text.dropFirst(7)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let qIdx = body.firstIndex(of: "?")
+            let hostPart = (qIdx.map { String(body[..<$0]) } ?? body).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            addEndpoint(hostPart)
+            var pin = ""
+            var code = ""
+            if let qIdx, body.index(after: qIdx) < body.endIndex {
+                let query = String(body[body.index(after: qIdx)...])
+                for pair in query.split(separator: "&") {
+                    guard let eq = pair.firstIndex(of: "=") else { continue }
+                    let k = String(pair[..<eq]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let rawVal = String(pair[pair.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let v = rawVal.removingPercentEncoding ?? rawVal
+                    if k == "pin", v.utf8.count == 4, v.utf8.allSatisfy({ (48...57).contains($0) }) {
+                        pin = v
+                    } else if k == "code" {
+                        code = v
+                    } else if k == "alt" {
+                        for ep in v.split(whereSeparator: { $0 == "," || $0 == ";" || $0.isWhitespace }) {
+                            addEndpoint(String(ep))
+                        }
+                    }
+                }
+            }
+            return endpoints.isEmpty ? nil : BoBoShareInvite(endpoints: endpoints, pin: pin, deviceCode: code)
+        }
+
         let ns = text as NSString
         let fullRange = NSRange(location: 0, length: ns.length)
 
@@ -498,15 +549,38 @@ public enum BoBoProtocol {
             return ns.substring(with: r).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        if let addr = firstCapture("连接地址\\s*[:：]\\s*([^\\s,，;；]+)"), !addr.isEmpty {
+        let hasLabels = text.contains("连接地址") || text.contains("备用地址") || text.contains("配对码") || text.contains("设备码")
+        if hasLabels {
+            if let addr = firstCapture("连接地址\\s*[:：]\\s*([^\\s,，;；]+)") {
+                addEndpoint(addr)
+            }
+            if let regex = try? NSRegularExpression(pattern: "备用地址\\s*[:：]\\s*([^\\s,，;；]+(?:\\s*[,，]\\s*[^\\s,，;；]+)*)", options: []) {
+                for m in regex.matches(in: text, options: [], range: fullRange) where m.numberOfRanges >= 2 {
+                    let r = m.range(at: 1)
+                    if r.location != NSNotFound {
+                        let rawAlts = ns.substring(with: r)
+                        for part in rawAlts.split(whereSeparator: { $0 == "," || $0 == "，" }) {
+                            addEndpoint(String(part))
+                        }
+                    }
+                }
+            }
             let pin = firstCapture("(?:4位)?配对码\\s*[:：]\\s*(\\d{4})") ?? ""
-            return (addr, pin)
+            let code = firstCapture("设备码\\s*[:：]\\s*(\\d{3}[\\s\\-]?\\d{3}[\\s\\-]?\\d{3})") ?? ""
+            if !endpoints.isEmpty {
+                return BoBoShareInvite(endpoints: endpoints, pin: pin, deviceCode: code)
+            }
+            if !code.isEmpty {
+                return BoBoShareInvite(endpoints: [], pin: pin, deviceCode: code)
+            }
+            return nil
         }
 
         let parts = text.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         if parts.count == 2 && parts[1].utf8.count == 4 && parts[1].utf8.allSatisfy({ (48...57).contains($0) }) &&
             (parts[0].contains(".") || parts[0].contains(":")) {
-            return (parts[0], parts[1])
+            addEndpoint(parts[0])
+            return BoBoShareInvite(endpoints: endpoints, pin: parts[1])
         }
         return nil
     }

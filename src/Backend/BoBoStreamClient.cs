@@ -202,8 +202,16 @@ namespace DualRemote
             internal IPEndPoint EndPoint;
             internal string Kind;
             internal int Rank;
+            internal long LastRxTicks;
             internal byte[] HelloPayload;
             internal byte[] ForceHelloPayload;
+        }
+
+        internal static bool ShouldRefreshActiveUdpSilenceTimer(bool isUdpActive, uint currentActiveProbeId, uint replyProbeId, bool isLegacyReply)
+        {
+            if (!isUdpActive) return true;
+            if (isLegacyReply) return currentActiveProbeId == 0;
+            return replyProbeId != 0 && replyProbeId == currentActiveProbeId;
         }
 
         // Optional V6.3 Encrypted UDP+FEC low-latency transport channel (auto-upgrades from TCP+TLS when reachable)
@@ -986,6 +994,8 @@ namespace DualRemote
                                 }
                             }
 
+                            // Host may prompt for 30s on temporary-session file confirmation; wait 40s for FILE_ACCEPT
+                            hsCts.CancelAfter(40000);
                             var offer = new Dictionary<string, object>();
                             offer["type"] = "FILE_OFFER";
                             offer["transferId"] = prog.TransferId;
@@ -1366,6 +1376,8 @@ namespace DualRemote
                                     }
                                 }
 
+                                // Host may prompt for 30s on temporary-session directory access confirmation; wait 40s
+                                hsCts.CancelAfter(40000);
                                 var req = new Dictionary<string, object>();
                                 req["type"] = "FILE_LIST_REQ";
                                 req["path"] = remotePath ?? "";
@@ -2660,6 +2672,7 @@ namespace DualRemote
             activeUdpProbeId = cand.ProbeId;
             activeUdpPathKind = cand.Kind;
             activeUdpPathRank = cand.Rank;
+            Interlocked.Exchange(ref lastUdpRxTicks, nowTicks);
             udpActive = true;
             if (switchedEp)
             {
@@ -3116,7 +3129,6 @@ namespace DualRemote
                     {
                         if (rxNow >= Interlocked.Read(ref udpFallbackSuppressUntilTicks))
                         {
-                            Interlocked.Exchange(ref lastUdpRxTicks, rxNow);
                             UdpProbeCandidate matchedCand = null;
                             if (plain != null && plain.Length >= 14 &&
                                 plain[0] == 0x42 && plain[1] == 0x4F && plain[2] == 0x37 && plain[3] == 0x34)
@@ -3127,6 +3139,11 @@ namespace DualRemote
 
                             if (matchedCand != null)
                             {
+                                Interlocked.Exchange(ref matchedCand.LastRxTicks, rxNow);
+                                if (ShouldRefreshActiveUdpSilenceTimer(udpActive, activeUdpProbeId, matchedCand.ProbeId, false))
+                                {
+                                    Interlocked.Exchange(ref lastUdpRxTicks, rxNow);
+                                }
                                 uint echoStampMs = BoBoUdpCrypto.ReadUInt32LE(plain, 10);
                                 double probeRttMs = 0.0;
                                 if (echoStampMs != 0u)
@@ -3167,6 +3184,11 @@ namespace DualRemote
                             }
                             else
                             {
+                                bool legacyFromActive = !udpActive || IsPacketFromActiveUdpPath(activeUdpPathKind, udpRemoteEp, pktSender);
+                                if (legacyFromActive && ShouldRefreshActiveUdpSilenceTimer(udpActive, activeUdpProbeId, 0, true))
+                                {
+                                    Interlocked.Exchange(ref lastUdpRxTicks, rxNow);
+                                }
                                 if (!udpActive)
                                 {
                                     assembler.ResetForRecovery(rxNow);

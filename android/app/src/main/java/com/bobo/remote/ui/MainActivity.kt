@@ -321,6 +321,8 @@ private fun BoBoHomeScreen(
     // Local 4-digit pairing code state
     var localPair by remember { mutableStateOf<BoBoLocalPairSession?>(BoBoAppRuntime.hostServer.getActivePairing()) }
     var pairCountdown by remember { mutableIntStateOf(0) }
+    var pairPersistTrust by remember { mutableStateOf(false) }
+    var pairAllowFiles by remember { mutableStateOf(false) }
     var accessibilityEnabled by remember { mutableStateOf(BoBoAccessibilityService.isEnabled) }
 
     LaunchedEffect(Unit) {
@@ -332,62 +334,81 @@ private fun BoBoHomeScreen(
         }
     }
 
-    fun startConnectFlow(target: RemoteTarget?, prefillPin: String = "") {
+    fun startConnectTargets(targets: List<RemoteTarget>, prefillPin: String = "") {
         if (connecting || pairingBusy || pendingPairHost != null) return
-        if (target == null) {
+        if (targets.isEmpty()) {
             statusNotice = "请输入有效的主机地址、端口、邀请口令或同局域网设备码"
             return
         }
         connecting = true
-        statusNotice = "正在探测 ${target.address} ..."
+        statusNotice = if (targets.size > 1) {
+            "正在按顺序探测 ${targets[0].address}（含 ${targets.size - 1} 个备用地址）..."
+        } else {
+            "正在探测 ${targets[0].address} ..."
+        }
         scope.launch {
-            val probe = withContext(Dispatchers.IO) {
-                BoBoStreamClient.probeHost(target.host, target.port, BoBoAppRuntime.identity, 5000)
+            var lastError = "未检测到对方开启 BoBo远程"
+            for (idx in targets.indices) {
+                val target = targets[idx]
+                if (idx > 0) {
+                    statusNotice = "主地址不可达，正在尝试备用地址 ${target.address} ..."
+                }
+                val probe = withContext(Dispatchers.IO) {
+                    BoBoStreamClient.probeHost(target.host, target.port, BoBoAppRuntime.identity, 5000)
+                }
+                if (!probe.reachable || !probe.isBoBoHost) {
+                    if (probe.error.isNotBlank()) lastError = probe.error
+                    continue
+                }
+                val name = probe.hostName.ifBlank { target.name.ifBlank { target.host } }
+                val resolved = target.copy(nodeId = probe.hostNodeId, thumbprint = probe.hostThumbprint)
+                if ((target.nodeId.isNotBlank() && !target.nodeId.equals(probe.hostNodeId, ignoreCase = true)) ||
+                    (target.thumbprint.isNotBlank() && !target.thumbprint.equals(probe.hostThumbprint, ignoreCase = true))) {
+                    lastError = "此地址返回的设备身份与所选设备不符"
+                    continue
+                }
+                connecting = false
+                when {
+                    !probe.allowIncoming -> {
+                        statusNotice = "对方暂未开启屏幕共享或被控权限"
+                    }
+                    !probe.authorized -> {
+                        pendingPairHost = resolved
+                        pendingPairName = name
+                        pinInput = prefillPin
+                        pairError = ""
+                        statusNotice = if (prefillPin.length == 4) "已从邀请口令填入 4 位配对码，请点击配对并连接" else "首次连接 $name，请输入对方 4 位临时配对码"
+                    }
+                    else -> {
+                        statusNotice = ""
+                        onLaunchStream(resolved, name, autoPrivacy)
+                    }
+                }
+                return@launch
             }
             connecting = false
-            val name = probe.hostName.ifBlank { target.name.ifBlank { target.host } }
-            val resolved = target.copy(nodeId = probe.hostNodeId, thumbprint = probe.hostThumbprint)
-            when {
-                !probe.reachable || !probe.isBoBoHost -> {
-                    statusNotice = probe.error.ifBlank { "未检测到对方开启 BoBo远程" }
-                }
-                (target.nodeId.isNotBlank() && !target.nodeId.equals(probe.hostNodeId, ignoreCase = true)) ||
-                    (target.thumbprint.isNotBlank() && !target.thumbprint.equals(probe.hostThumbprint, ignoreCase = true)) -> {
-                    statusNotice = "此地址返回的设备身份与所选设备不符"
-                }
-                !probe.allowIncoming -> {
-                    statusNotice = "对方暂未开启屏幕共享或被控权限"
-                }
-                !probe.authorized -> {
-                    pendingPairHost = resolved
-                    pendingPairName = name
-                    pinInput = prefillPin
-                    pairError = ""
-                    statusNotice = if (prefillPin.length == 4) "已从邀请口令填入 4 位配对码，请点击配对并连接" else "首次连接 $name，请输入对方 4 位临时配对码"
-                }
-                else -> {
-                    statusNotice = ""
-                    onLaunchStream(resolved, name, autoPrivacy)
-                }
-            }
+            statusNotice = lastError
         }
+    }
+
+    fun startConnectFlow(target: RemoteTarget?, prefillPin: String = "") {
+        startConnectTargets(if (target != null) listOf(target) else emptyList(), prefillPin)
     }
 
     fun connectManual() {
         val input = targetInput.trim()
-        val inviteAddrMatch = Regex("连接地址\\s*[:：]\\s*([^\\s,，;；]+)").find(input)
-        val invitePinMatch = Regex("(?:4位)?配对码\\s*[:：]\\s*(\\d{4})").find(input)
-        if (inviteAddrMatch != null) {
-            val addr = inviteAddrMatch.groupValues[1].trim()
-            val pin = invitePinMatch?.groupValues?.getOrNull(1).orEmpty()
-            startConnectFlow(parseAddress(addr), pin)
-            return
-        }
-        val compactParts = input.split(Regex("\\s+")).filter { it.isNotBlank() }
-        if (compactParts.size == 2 && compactParts[1].length == 4 && compactParts[1].all { it.isDigit() }) {
-            val parsed = parseAddress(compactParts[0])
-            if (parsed != null) {
-                startConnectFlow(parsed, compactParts[1])
+        val invite = BoBoProtocol.parseShareInvite(input)
+        if (invite != null) {
+            val targets = invite.endpoints.mapNotNull(::parseAddress)
+            if (targets.isNotEmpty()) {
+                startConnectTargets(targets, invite.pin)
+                return
+            }
+            if (invite.deviceCode.isNotEmpty()) {
+                val code = BoBoIdentityStore.normalizeDeviceCode(invite.deviceCode)
+                val saved = authorizedPeers.firstOrNull { BoBoIdentityStore.normalizeDeviceCode(it.deviceCode) == code }
+                val live = lanPeers.firstOrNull { BoBoIdentityStore.normalizeDeviceCode(it.deviceCode) == code }
+                startConnectFlow(if (saved != null) saved.toTarget(lanPeers) else live?.toTarget(), invite.pin)
                 return
             }
         }
@@ -478,12 +499,20 @@ private fun BoBoHomeScreen(
                     deviceName = BoBoAppRuntime.identity.deviceName,
                     localPair = localPair,
                     countdown = pairCountdown,
+                    pairPersistTrust = pairPersistTrust,
+                    pairAllowFiles = pairAllowFiles,
+                    onPairPersistTrustChange = { pairPersistTrust = it },
+                    onPairAllowFilesChange = { pairAllowFiles = it },
                     projectionGranted = projectionGranted,
                     accessibilityEnabled = accessibilityEnabled,
                     activePeer = activePeer,
                     onCopyCode = { onCopyText("本机设备码", BoBoAppRuntime.identity.deviceCode) },
                     onGeneratePin = {
-                        localPair = BoBoAppRuntime.hostServer.beginPairing(120)
+                        localPair = BoBoAppRuntime.hostServer.beginPairing(
+                            ttlSeconds = 120,
+                            persistTrust = pairPersistTrust,
+                            allowFileAccess = pairAllowFiles
+                        )
                         pairCountdown = localPair?.remainingSeconds ?: 120
                     },
                     onRequestProjection = onRequestProjection,
@@ -788,6 +817,10 @@ private fun LocalHostTab(
     deviceName: String,
     localPair: BoBoLocalPairSession?,
     countdown: Int,
+    pairPersistTrust: Boolean,
+    pairAllowFiles: Boolean,
+    onPairPersistTrustChange: (Boolean) -> Unit,
+    onPairAllowFilesChange: (Boolean) -> Unit,
     projectionGranted: Boolean,
     accessibilityEnabled: Boolean,
     activePeer: String?,
@@ -826,7 +859,61 @@ private fun LocalHostTab(
                         }
                     }
                     Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (!pairPersistTrust) Color.White else Color.White.copy(alpha = 0.16f))
+                                .clickable { onPairPersistTrustChange(false) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                "仅允许本次",
+                                color = if (!pairPersistTrust) BoBoBlue else Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (pairPersistTrust) Color.White else Color.White.copy(alpha = 0.16f))
+                                .clickable { onPairPersistTrustChange(true) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                "记住此设备",
+                                color = if (pairPersistTrust) BoBoBlue else Color.White,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        if (!pairPersistTrust) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (pairAllowFiles) Color(0xFFDCFCE7) else Color.White.copy(alpha = 0.16f))
+                                    .clickable { onPairAllowFilesChange(!pairAllowFiles) }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    if (pairAllowFiles) "✓ 本次可传文件" else "禁传文件",
+                                    color = if (pairAllowFiles) Color(0xFF166534) else Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
                     if (localPair != null && countdown > 0) {
+                        val scopeLabel = if (localPair.persistTrust) "记住此设备"
+                            else if (localPair.allowFileAccess) "仅本次 · 允许传文件"
+                            else "仅本次 · 禁传文件"
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -837,7 +924,7 @@ private fun LocalHostTab(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column {
-                                Text("4 位临时配对码（剩余 ${countdown}s）", color = Color(0xFFDBEAFE), fontSize = 11.sp)
+                                Text("4 位临时配对码（剩余 ${countdown}s · $scopeLabel）", color = Color(0xFFDBEAFE), fontSize = 11.sp)
                                 Text(localPair.pin, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
                             }
                             TextButton(onClick = onGeneratePin) {

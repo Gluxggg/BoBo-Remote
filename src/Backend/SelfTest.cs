@@ -659,6 +659,7 @@ namespace DualRemote
             RunV7624ProxyBypassAppLimitedAndJitterToleranceSelfTests();
             RunV7625AuditFixesSelfTests();
             RunV7626AuditFixesSelfTests();
+            RunV7627ReAuditFixesSelfTests();
             RunDualUiDesignModeSelfTests();
 
             Log("");
@@ -4814,6 +4815,207 @@ namespace DualRemote
                 congestedV6NoHijack && degradedV6SwitchesToTs && staticNoFallback && stallTriggeredFallback,
                 "noHijack=" + congestedV6NoHijack + " swToTs=" + degradedV6SwitchesToTs
                     + " staticOk=" + staticNoFallback + " stallFb=" + stallTriggeredFallback);
+        }
+
+        private static void RunV7627ReAuditFixesSelfTests()
+        {
+            Log("—— v7.6.27 复审收口（临时会话在途文件传输随撤权即时中止 / 备用探针不掩盖当前UDP断流 / 逗号空格邀请解析）自检 ——");
+
+            // 1. P0: Revoking an ephemeral grant must immediately abort in-flight file writes AND in-flight file pulls on separate TLS connections
+            string p0Dir = Path.Combine(Path.GetTempPath(), "bobo-v7627-p0-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(p0Dir);
+            string uniqueUploadName = "bobo-v7627-abort-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".bin";
+            string recvDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "BoBoRemote");
+            try
+            {
+                var hId = new BoBoIdentityStore(Path.Combine(p0Dir, "host"));
+                var cId = new BoBoIdentityStore(Path.Combine(p0Dir, "client"));
+                hId.EnsureLoaded();
+                cId.EnsureLoaded();
+
+                using (var srv = new BoBoHostServer(hId, 0, false))
+                {
+                    srv.AllowIncomingControl = true;
+                    srv.AllowRemoteFileRead = false;
+                    srv.AllowRemoteFileWrite = false;
+                    string sErr;
+                    bool started = srv.Start(out sErr);
+                    int port = srv.ListeningPort;
+
+                    // 1a. In-flight FILE_OFFER + FileChunk upload on a dedicated TLS connection must abort immediately when ephemeral grant is revoked
+                    BoBoLocalPairSession tempSess1 = started ? srv.BeginPairing(120, false, true) : null;
+                    var pair1 = tempSess1 != null
+                        ? BoBoStreamClient.PairWithPinAsync("127.0.0.1", port, tempSess1.Pin, cId, System.Threading.CancellationToken.None).GetAwaiter().GetResult()
+                        : Tuple.Create(false, "", "");
+                    bool inFlightWriteAborted = false;
+                    bool noCommittedFile = false;
+                    if (pair1.Item1)
+                    {
+                        byte[] payload = new byte[131072];
+                        for (int i = 0; i < payload.Length; i++) payload[i] = (byte)(i & 0xFF);
+                        string shaHex;
+                        using (var sha = System.Security.Cryptography.SHA256.Create())
+                        {
+                            byte[] h = sha.ComputeHash(payload);
+                            var sb = new StringBuilder(64);
+                            for (int i = 0; i < h.Length; i++) sb.Append(h[i].ToString("x2"));
+                            shaHex = sb.ToString();
+                        }
+                        string tid = "v7627abort000001";
+                        using (var tcp = new System.Net.Sockets.TcpClient())
+                        {
+                            tcp.Connect("127.0.0.1", port);
+                            string srvThumb = "";
+                            using (var ssl = new System.Net.Security.SslStream(tcp.GetStream(), false,
+                                delegate(object s, System.Security.Cryptography.X509Certificates.X509Certificate cert,
+                                    System.Security.Cryptography.X509Certificates.X509Chain ch, System.Net.Security.SslPolicyErrors errs)
+                                {
+                                    if (cert != null) srvThumb = BoBoIdentityStore.ComputeCertSha256Hex(cert.GetRawCertData());
+                                    return cert != null;
+                                }))
+                            {
+                                ssl.AuthenticateAsClient("BoBoRemote-V6-Node", null, System.Security.Authentication.SslProtocols.Tls12, false);
+                                var hello = new Dictionary<string, object>
+                                {
+                                    { "type", "HELLO" },
+                                    { "protocol", BoBoProtocol.ProtocolMagic },
+                                    { "protocolVersion", BoBoProtocol.ProtocolVersion },
+                                    { "platform", BoBoProtocol.PlatformWindows },
+                                    { "nodeId", cId.NodeId },
+                                    { "deviceCode", cId.DeviceCode },
+                                    { "deviceName", cId.DeviceName },
+                                    { "certThumbprint", cId.CertThumbprint },
+                                    { "clientCertDer", cId.CertDerBase64 },
+                                    { "version", AppUpdater.CurrentVersion }
+                                };
+                                BoBoProtocol.WriteJsonAsync(ssl, hello, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                                var ackF = BoBoProtocol.ReadOneFrameAsync(ssl, System.Threading.CancellationToken.None, BoBoProtocol.MaxPreAuthPayloadBytes).GetAwaiter().GetResult();
+                                var ack = ackF.HasValue ? BoBoProtocol.ParseJsonPayload(ackF.Value.Payload) : null;
+                                string nonce = BoBoProtocol.GetStr(ack, "nonce", "");
+                                var proof = new Dictionary<string, object>
+                                {
+                                    { "type", "AUTH_PROOF" },
+                                    { "signature", cId.SignAuthChallenge(nonce, srvThumb) },
+                                    { "clientCertDer", cId.CertDerBase64 }
+                                };
+                                BoBoProtocol.WriteJsonAsync(ssl, proof, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                                var authF = BoBoProtocol.ReadOneFrameAsync(ssl, System.Threading.CancellationToken.None, BoBoProtocol.MaxPreAuthPayloadBytes).GetAwaiter().GetResult();
+                                var authRes = authF.HasValue ? BoBoProtocol.ParseJsonPayload(authF.Value.Payload) : null;
+                                bool authOk = BoBoProtocol.GetBool(authRes, "ok", false);
+
+                                var offer = new Dictionary<string, object>
+                                {
+                                    { "type", "FILE_OFFER" },
+                                    { "transferId", tid },
+                                    { "fileName", uniqueUploadName },
+                                    { "totalBytes", (long)payload.Length },
+                                    { "sha256", shaHex }
+                                };
+                                BoBoProtocol.WriteJsonAsync(ssl, offer, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                                var accF = BoBoProtocol.ReadOneFrameAsync(ssl, System.Threading.CancellationToken.None, BoBoProtocol.MaxPreAuthPayloadBytes).GetAwaiter().GetResult();
+                                var acc = accF.HasValue ? BoBoProtocol.ParseJsonPayload(accF.Value.Payload) : null;
+                                bool accepted = authOk && BoBoProtocol.GetStr(acc, "type", "") == "FILE_ACCEPT";
+
+                                if (accepted)
+                                {
+                                    byte[] chunk1 = BoBoProtocol.BuildFileChunkPayload(tid, 0, payload, 65536);
+                                    BoBoProtocol.WriteFrameAsync(ssl, BoBoPacketType.FileChunk, 0, chunk1, 0, chunk1.Length, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+
+                                    // Temporary desktop session ends while file upload is in progress!
+                                    srv.RevokeAllEphemeralGrants();
+                                    System.Threading.Thread.Sleep(60);
+
+                                    try
+                                    {
+                                        byte[] chunk2 = BoBoProtocol.BuildFileChunkPayload(tid, 65536, payload, 65536);
+                                        BoBoProtocol.WriteFrameAsync(ssl, BoBoPacketType.FileChunk, 0, chunk2, 0, chunk2.Length, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                                        var doneMsg = new Dictionary<string, object> { { "type", "FILE_DONE" }, { "transferId", tid } };
+                                        BoBoProtocol.WriteJsonAsync(ssl, doneMsg, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                                        var resF = BoBoProtocol.ReadOneFrameAsync(ssl, System.Threading.CancellationToken.None, BoBoProtocol.MaxPreAuthPayloadBytes).GetAwaiter().GetResult();
+                                        if (!resF.HasValue)
+                                        {
+                                            inFlightWriteAborted = true;
+                                        }
+                                        else
+                                        {
+                                            var resObj = BoBoProtocol.ParseJsonPayload(resF.Value.Payload);
+                                            string rt = BoBoProtocol.GetStr(resObj, "type", "");
+                                            inFlightWriteAborted = rt == "ERROR" || !BoBoProtocol.GetBool(resObj, "ok", true);
+                                        }
+                                    }
+                                    catch
+                                    {
+                                        // Socket forcibly closed immediately upon GrantCts cancellation
+                                        inFlightWriteAborted = true;
+                                    }
+                                }
+                            }
+                        }
+                        noCommittedFile = !File.Exists(Path.Combine(recvDir, uniqueUploadName));
+                    }
+
+                    // 1b. In-flight FILE_PULL_REQ must also abort immediately when ephemeral grant is revoked mid-stream
+                    BoBoLocalPairSession tempSess2 = started ? srv.BeginPairing(120, false, true) : null;
+                    var pair2 = tempSess2 != null
+                        ? BoBoStreamClient.PairWithPinAsync("127.0.0.1", port, tempSess2.Pin, cId, System.Threading.CancellationToken.None).GetAwaiter().GetResult()
+                        : Tuple.Create(false, "", "");
+                    bool inFlightPullAborted = false;
+                    if (pair2.Item1)
+                    {
+                        string pullSrc = Path.Combine(p0Dir, "ephem-pull-16m.bin");
+                        using (var fs = new FileStream(pullSrc, FileMode.Create, FileAccess.Write, FileShare.None))
+                        {
+                            byte[] block = new byte[262144];
+                            for (int b = 0; b < 64; b++) fs.Write(block, 0, block.Length); // 16 MiB
+                        }
+                        srv.AddSharedFileRoot(p0Dir);
+                        string pullOutDir = Path.Combine(p0Dir, "pulled");
+                        int revokedOnce = 0;
+                        BoBoFileTransferProgress pullRes = BoBoStreamClient.PullFileAsync(
+                            "127.0.0.1", port, pullSrc, pullOutDir, cId,
+                            delegate(BoBoFileTransferProgress p)
+                            {
+                                if (System.Threading.Interlocked.Exchange(ref revokedOnce, 1) == 0)
+                                {
+                                    srv.RevokeAllEphemeralGrants();
+                                }
+                            },
+                            System.Threading.CancellationToken.None, null, null, null).GetAwaiter().GetResult();
+                        inFlightPullAborted = revokedOnce == 1 && !pullRes.Completed;
+                    }
+
+                    Check("V7.6.27 P0 结束临时协助时即时中止在途跨连接文件上传与文件拉取并清理半成品",
+                        started && pair1.Item1 && inFlightWriteAborted && noCommittedFile && pair2.Item1 && inFlightPullAborted,
+                        "writeAbort=" + inFlightWriteAborted + " noFile=" + noCommittedFile + " pullAbort=" + inFlightPullAborted);
+                }
+            }
+            finally
+            {
+                try { string leaked = Path.Combine(recvDir, uniqueUploadName); if (File.Exists(leaked)) File.Delete(leaked); } catch { }
+                try { if (Directory.Exists(p0Dir)) Directory.Delete(p0Dir, true); } catch { }
+            }
+
+            // 2. P1: Alternate-path HelloAck probes must NEVER refresh active-path 4.8s silence timer + comma-space backup invite parsing
+            bool backupDoesNotMaskSilence = !BoBoStreamClient.ShouldRefreshActiveUdpSilenceTimer(true, 1u, 2u, false);
+            bool activeRefreshesSilence = BoBoStreamClient.ShouldRefreshActiveUdpSilenceTimer(true, 1u, 1u, false);
+            bool legacyDoesNotMaskWhenTracked = !BoBoStreamClient.ShouldRefreshActiveUdpSilenceTimer(true, 1u, 0u, true);
+            bool inactiveAllowsActivation = BoBoStreamClient.ShouldRefreshActiveUdpSilenceTimer(false, 0u, 2u, false);
+
+            string invPri, invPin, invCode;
+            List<string> invAlts;
+            bool multiSpaceParsed = BoBoProtocol.TryParseShareInvite(
+                "BoBo设备码：123 456 789  连接地址：100.83.253.84:49810  备用地址：[2409:8900::1]:49810, 192.168.1.5:49810  4位配对码：5829（仅本次）",
+                out invPri, out invAlts, out invPin, out invCode)
+                && invPri == "100.83.253.84:49810"
+                && invAlts.Count == 2
+                && invAlts[0] == "[2409:8900::1]:49810"
+                && invAlts[1] == "192.168.1.5:49810"
+                && invPin == "5829";
+
+            Check("V7.6.27 P1 备用线路回包不刷新当前线路断流计时 + 含空格多备用地址邀请解析",
+                backupDoesNotMaskSilence && activeRefreshesSilence && legacyDoesNotMaskWhenTracked && inactiveAllowsActivation && multiSpaceParsed,
+                "noMask=" + backupDoesNotMaskSilence + " actOk=" + activeRefreshesSilence
+                    + " legNoMask=" + legacyDoesNotMaskWhenTracked + " invAlts=" + (invAlts != null ? invAlts.Count : -1));
         }
 
         private static void RunDualUiDesignModeSelfTests()

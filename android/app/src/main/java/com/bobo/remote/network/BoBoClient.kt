@@ -817,6 +817,8 @@ class BoBoStreamClient(private val identity: BoBoIdentityStore) {
                     }
                 }
 
+                // Host may prompt for 30s on temporary-session file confirmation; allow 40s for FILE_ACCEPT
+                sock.soTimeout = 40_000
                 BoBoProtocol.writeJson(out, JSONObject().apply {
                     put("type", "FILE_OFFER")
                     put("transferId", tid)
@@ -828,7 +830,10 @@ class BoBoStreamClient(private val identity: BoBoIdentityStore) {
                 val acc = BoBoProtocol.parseJson(accFrame.payload)
                 if (accFrame.type != BoBoPacketType.CONTROL_JSON ||
                     acc?.optString("type") != "FILE_ACCEPT" || acc.optString("transferId") != tid) {
-                    return Pair(false, acc?.optString("message", "对方拒绝了文件传输") ?: "拒绝接收")
+                    val errText = acc?.optString("error").takeIf { !it.isNullOrBlank() }
+                        ?: acc?.optString("message").takeIf { !it.isNullOrBlank() }
+                        ?: "对方拒绝了文件传输"
+                    return Pair(false, errText)
                 }
 
                 val buf = ByteArray(65536)
