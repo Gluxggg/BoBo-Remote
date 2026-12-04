@@ -346,19 +346,15 @@ namespace DualRemote
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
                 float scale = g.DpiX / 96f;
-                float iconSize = (float)Math.Round(28f * scale);
-                float left = (float)Math.Round(14f * scale);
-                float top = (float)Math.Round((Height - iconSize) / 2f);
-                var markRect = new RectangleF(left, top, iconSize, iconSize);
-                Theme.DrawBrandMark(g, markRect);
-                if (Theme.CurrentMode == Theme.UiDesignMode.CodexInset)
-                {
-                    using (var path = Theme.Round(RectangleF.Inflate(markRect, 0.5f, 0.5f), 7f * scale))
-                    using (var pen = new Pen(Color.FromArgb(24, Theme.Ink), 1f))
-                        g.DrawPath(pen, path);
-                }
+                float catW = (float)Math.Round(30f * scale);
+                float catH = (float)Math.Round(27f * scale);
+                float left = (float)Math.Round(13f * scale);
+                float top = (float)Math.Round((Height - catH) / 2f);
+                var catRect = new RectangleF(left, top, catW, catH);
+                // 左上角直接使用抠图后的透明底奶牛猫站在标题左侧，去除外框白卡
+                Theme.DrawBrandCatCutout(g, catRect, false, true);
 
-                int textLeft = (int)Math.Round(left + iconSize + 9f * scale);
+                int textLeft = (int)Math.Round(left + catW + 8f * scale);
                 var titleTextRect = new Rectangle(textLeft, 0, Math.Max(10, Width - textLeft - 8), Height);
                 using (var titleFont = new Font("Microsoft YaHei UI", 10.25f, FontStyle.Bold))
                 {
@@ -398,11 +394,12 @@ namespace DualRemote
             navHostCard = new LocalHostNavPill();
             navHostCard.Click += delegate
             {
+                navHostCard.TriggerCopiedFeedback();
                 ShowPage(AssistPage);
                 CopyHostAddress("本机 BoBo 设备码", BoBoIdentityStore.Default.FormattedDeviceCode);
             };
             navHostCardRow = rail.RowCount;
-            Theme.Row(rail, Theme.CurrentMode == Theme.UiDesignMode.CodexInset ? 56 : 0, navHostCard);
+            Theme.Row(rail, Theme.CurrentMode == Theme.UiDesignMode.CodexInset ? 58 : 0, navHostCard);
             navHostCard.Visible = Theme.CurrentMode == Theme.UiDesignMode.CodexInset;
 
             // Group 1: 我的设备
@@ -478,7 +475,7 @@ namespace DualRemote
             navRail.SuspendLayout();
             if (navHostCardRow >= 0 && navHostCard != null)
             {
-                navRail.RowStyles[navHostCardRow].Height = showHostCard ? (56f * scale) : 0f;
+                navRail.RowStyles[navHostCardRow].Height = showHostCard ? (58f * scale) : 0f;
                 navHostCard.Visible = showHostCard;
             }
             if (navQuickDeviceRow >= 0)
@@ -2612,7 +2609,13 @@ namespace DualRemote
         private sealed class LocalHostNavPill : Control
         {
             private readonly UiTransition hoverTransition;
+            private readonly UiTransition copiedTransition;
+            private readonly Timer breathTimer;
+            private readonly Timer copiedResetTimer;
+            private readonly ToolTip tip;
             private bool hovered;
+            private bool copiedActive;
+            private float breathPhaseSec;
             private string machineName = Environment.MachineName;
             private string codeText = BoBoIdentityStore.Default.FormattedDeviceCode;
             private bool hostReady = true;
@@ -2621,12 +2624,39 @@ namespace DualRemote
             internal LocalHostNavPill()
             {
                 hoverTransition = new UiTransition(this);
+                copiedTransition = new UiTransition(this);
+                breathTimer = new Timer { Interval = 50 };
+                breathTimer.Tick += delegate
+                {
+                    if (IsDisposed || !Visible || !hostReady || !UiTransition.AreAnimationsEnabled())
+                    {
+                        breathTimer.Stop();
+                        return;
+                    }
+                    breathPhaseSec += 0.05f;
+                    if (breathPhaseSec >= 4.2f) breathPhaseSec -= 4.2f;
+                    Invalidate();
+                };
+                copiedResetTimer = new Timer { Interval = 1500 };
+                copiedResetTimer.Tick += delegate
+                {
+                    copiedResetTimer.Stop();
+                    if (copiedActive)
+                    {
+                        copiedActive = false;
+                        copiedTransition.SnapTo(0f);
+                        Invalidate();
+                    }
+                };
+                tip = new ToolTip();
                 Dock = DockStyle.Fill;
                 Margin = new Padding(0, 2, 0, 6);
                 Cursor = Cursors.Hand;
                 DoubleBuffered = true;
                 ResizeRedraw = true;
-                AccessibleName = "本机宿主状态与设备码（点击前往或复制）";
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+                AccessibleName = "本机宿主状态与设备码（点击复制）";
+                SyncTooltipText();
             }
 
             internal void UpdateState(string host, string code, bool ready, string hint)
@@ -2635,13 +2665,78 @@ namespace DualRemote
                 codeText = code ?? "";
                 hostReady = ready;
                 statusHint = hint ?? "";
+                SyncTooltipText();
+                SyncBreathTimer();
                 Invalidate();
+            }
+
+            internal void TriggerCopiedFeedback()
+            {
+                if (IsDisposed || Disposing) return;
+                copiedActive = true;
+                copiedTransition.RestartFrom(0f, 1f, 360, UiEase.UiMomentsSpring);
+                copiedResetTimer.Stop();
+                if (Visible && IsHandleCreated) copiedResetTimer.Start();
+                Invalidate();
+            }
+
+            private void SyncTooltipText()
+            {
+                try
+                {
+                    string tipText = machineName
+                        + (string.IsNullOrEmpty(codeText) ? "" : (" · 设备码 " + codeText))
+                        + (string.IsNullOrEmpty(statusHint) ? "" : (" · " + statusHint))
+                        + "（点击复制设备码）";
+                    tip.SetToolTip(this, tipText);
+                }
+                catch { }
+            }
+
+            private void SyncBreathTimer()
+            {
+                if (IsDisposed) return;
+                bool shouldRun = Visible && IsHandleCreated && hostReady && UiTransition.AreAnimationsEnabled();
+                if (shouldRun && !breathTimer.Enabled) breathTimer.Start();
+                else if (!shouldRun && breathTimer.Enabled) breathTimer.Stop();
+            }
+
+            protected override void OnVisibleChanged(EventArgs e)
+            {
+                base.OnVisibleChanged(e);
+                if (!Visible)
+                {
+                    breathTimer.Stop();
+                    copiedResetTimer.Stop();
+                    copiedActive = false;
+                }
+                else
+                {
+                    SyncBreathTimer();
+                }
+            }
+
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                SyncBreathTimer();
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    try { breathTimer.Stop(); breathTimer.Dispose(); } catch { }
+                    try { copiedResetTimer.Stop(); copiedResetTimer.Dispose(); } catch { }
+                    try { tip.Dispose(); } catch { }
+                }
+                base.Dispose(disposing);
             }
 
             protected override void OnMouseEnter(EventArgs e)
             {
                 hovered = true;
-                hoverTransition.AnimateTo(1f, 110, UiEase.EaseOutExpo);
+                hoverTransition.AnimateTo(1f, 120, UiEase.EaseOutExpo);
                 Invalidate();
                 base.OnMouseEnter(e);
             }
@@ -2649,47 +2744,132 @@ namespace DualRemote
             protected override void OnMouseLeave(EventArgs e)
             {
                 hovered = false;
-                hoverTransition.AnimateTo(0f, 110, UiEase.EaseOutExpo);
+                hoverTransition.AnimateTo(0f, 140, UiEase.EaseOutExpo);
                 Invalidate();
                 base.OnMouseLeave(e);
+            }
+
+            private string BuildCompactSubtitle()
+            {
+                if (copiedActive) return "已复制本机设备码";
+                string shortStatus = hostReady ? "就绪"
+                    : (statusHint.IndexOf("暂停", StringComparison.Ordinal) >= 0 ? "已暂停" : "待启动");
+                if (string.IsNullOrEmpty(codeText)) return string.IsNullOrEmpty(statusHint) ? shortStatus : statusHint;
+                return codeText + " · " + shortStatus;
             }
 
             protected override void OnPaint(PaintEventArgs e)
             {
                 Graphics g = e.Graphics;
                 g.Clear(Theme.Rail);
-                if (Width < 12 || Height < 12) return;
-                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                if (Width < 16 || Height < 16) return;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
 
                 float scale = Math.Max(1f, g.DpiX / 96f);
-                float t = hovered || hoverTransition.IsRunning ? hoverTransition.Value : 0f;
-                Color bg = Color.FromArgb(
-                    255,
-                    (int)Math.Round(Theme.Paper.R + (Theme.NavHover.R - Theme.Paper.R) * (t * 0.45f)),
-                    (int)Math.Round(Theme.Paper.G + (Theme.NavHover.G - Theme.Paper.G) * (t * 0.45f)),
-                    (int)Math.Round(Theme.Paper.B + (Theme.NavHover.B - Theme.Paper.B) * (t * 0.45f)));
-                Theme.Surface(g, new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f), 8f * scale, bg, Theme.Stroke, 1f);
+                float hoverT = hovered || hoverTransition.IsRunning ? hoverTransition.Value : 0f;
+                float copyT = copiedActive ? Math.Max(0f, Math.Min(1f, copiedTransition.Value)) : 0f;
 
-                float dot = Math.Max(6f, 6.5f * scale);
-                float dotX = 11f * scale;
-                float dotY = 12f * scale;
+                var pillRect = new RectangleF(1.5f * scale, 2f * scale, Width - 3f * scale, Height - 5f * scale);
+                float radius = pillRect.Height * 0.5f;
+
+                // 1. 柔和胶囊投影（毛玻璃悬浮感）
+                var shadowRect = new RectangleF(pillRect.X + 0.5f * scale, pillRect.Y + 1.8f * scale, pillRect.Width - 1f * scale, pillRect.Height);
+                using (var sp = Theme.Round(shadowRect, radius))
+                using (var sbr = new SolidBrush(Color.FromArgb(14 + (int)Math.Round(6f * hoverT), 15, 23, 42)))
+                    g.FillPath(sbr, sp);
+
+                // 2. 毛玻璃半透明渐变底 + 细微颗粒噪点纹理 + 对角高光扫光
+                using (var pillPath = Theme.Round(pillRect, radius))
+                {
+                    Color topGlass = copiedActive
+                        ? Color.FromArgb(198, 236, 253, 245)
+                        : Color.FromArgb(158 + (int)Math.Round(42f * hoverT), 255, 255, 255);
+                    Color botGlass = copiedActive
+                        ? Color.FromArgb(148, 220, 252, 231)
+                        : (Theme.CurrentMode == Theme.UiDesignMode.CodexInset
+                            ? Color.FromArgb(92 + (int)Math.Round(34f * hoverT), 240, 240, 235)
+                            : Color.FromArgb(92 + (int)Math.Round(34f * hoverT), 236, 241, 248));
+
+                    using (var glassGrad = new LinearGradientBrush(pillRect, topGlass, botGlass, LinearGradientMode.Vertical))
+                        g.FillPath(glassGrad, pillPath);
+
+                    GraphicsState clipState = g.Save();
+                    g.SetClip(pillPath);
+
+                    // 倾斜玻璃折射高光
+                    var sheenRect = new RectangleF(pillRect.X, pillRect.Y, pillRect.Width * (0.62f + 0.14f * hoverT), pillRect.Height * 0.65f);
+                    using (var sheen = new LinearGradientBrush(
+                        new PointF(sheenRect.Left, sheenRect.Top),
+                        new PointF(sheenRect.Right, sheenRect.Bottom),
+                        Color.FromArgb(96 + (int)Math.Round(40f * hoverT), 255, 255, 255),
+                        Color.FromArgb(0, 255, 255, 255)))
+                    {
+                        g.FillRectangle(sheen, sheenRect);
+                    }
+
+                    // 毛玻璃微观磨砂颗粒
+                    Bitmap noise = Theme.GetFrostedNoiseBitmap();
+                    if (noise != null)
+                    {
+                        using (var tex = new TextureBrush(noise, WrapMode.Tile))
+                            g.FillPath(tex, pillPath);
+                    }
+
+                    // 顶部 1px 内侧高光边线
+                    var innerHighlight = RectangleF.Inflate(pillRect, -1.1f * scale, -1.1f * scale);
+                    using (var innerPath = Theme.Round(innerHighlight, Math.Max(4f, radius - 1.1f * scale)))
+                    using (var innerPen = new Pen(Color.FromArgb(145, 255, 255, 255), 1f))
+                        g.DrawPath(innerPen, innerPath);
+
+                    g.Restore(clipState);
+
+                    // 玻璃轮廓描边（顶部亮白折射，底部柔灰）
+                    Color rimTop = copiedActive ? Theme.SuccessBorder : Color.FromArgb(228, 255, 255, 255);
+                    Color rimBot = copiedActive ? Theme.SuccessBorder : Color.FromArgb(92 + (int)Math.Round(48f * hoverT), Theme.StrokeStrong);
+                    using (var rimBrush = new LinearGradientBrush(pillRect, rimTop, rimBot, LinearGradientMode.Vertical))
+                    using (var rimPen = new Pen(rimBrush, 1.1f))
+                        g.DrawPath(rimPen, pillPath);
+                }
+
+                // 3. 左侧呼吸状态球（Adapted from https://github.com/guanmo-ai/ui-moments Breath Orb）
+                float orbR = Math.Max(3.2f, 3.3f * scale);
+                float orbCx = pillRect.X + 16f * scale;
+                float orbCy = pillRect.Y + 15.5f * scale;
                 Color dotCol = hostReady ? Theme.SuccessDot : Theme.WarningDot;
-                using (var halo = new SolidBrush(Color.FromArgb(42, dotCol)))
-                    g.FillEllipse(halo, dotX - 2f * scale, dotY - 2f * scale, dot + 4f * scale, dot + 4f * scale);
-                using (var db = new SolidBrush(dotCol))
-                    g.FillEllipse(db, dotX, dotY, dot, dot);
+                Theme.DrawBreathOrb(g, new PointF(orbCx, orbCy), orbR, dotCol, breathPhaseSec, hostReady);
 
-                int textLeft = (int)Math.Round(dotX + dot + 7 * scale);
-                var titleRect = new Rectangle(textLeft, (int)Math.Round(5 * scale), Math.Max(8, Width - textLeft - (int)Math.Round(8 * scale)), (int)Math.Round(20 * scale));
-                TextRenderer.DrawText(g, machineName, Theme.GetFont(Theme.TextSize.LabelBold), titleRect, Theme.Ink, bg,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                // 4. 右侧轻量化复制 / 完成对钩（Adapted from https://github.com/guanmo-ai/ui-moments Copy Button）
+                float actionDim = 13f * scale;
+                float actionX = pillRect.Right - 14f * scale - actionDim;
+                float actionY = pillRect.Y + (pillRect.Height - actionDim) * 0.5f;
+                var actionRect = new RectangleF(actionX, actionY, actionDim, actionDim);
+                if (copiedActive)
+                {
+                    Theme.DrawAnimatedCheck(g, actionRect, Theme.Success, copyT, scale);
+                }
+                else
+                {
+                    Color copyCol = Color.FromArgb((int)Math.Round(115f + 120f * hoverT), Theme.Muted);
+                    Theme.DrawGlyph(g, Theme.Glyph.Copy, actionRect, copyCol);
+                }
 
-                var subRect = new Rectangle((int)Math.Round(dotX), (int)Math.Round(25 * scale), Math.Max(8, Width - (int)Math.Round(dotX + 8 * scale)), (int)Math.Round(18 * scale));
-                string sub = string.IsNullOrEmpty(codeText) ? statusHint : ("码 " + codeText + " · " + statusHint);
-                TextRenderer.DrawText(g, sub, Theme.GetFont(Theme.TextSize.Small), subRect, Theme.Muted, bg,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                // 5. 半透明玻璃上直接矢量抗锯齿文字（无实底背景块遮挡毛玻璃）
+                float textLeft = orbCx + orbR + 8f * scale;
+                float textRight = actionX - 6f * scale;
+                float textW = Math.Max(20f, textRight - textLeft);
+                using (var fmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                {
+                    var titleRect = new RectangleF(textLeft, pillRect.Y + 5f * scale, textW, 18f * scale);
+                    using (var titleBr = new SolidBrush(Theme.Ink))
+                        g.DrawString(machineName, Theme.GetFont(Theme.TextSize.LabelBold), titleBr, titleRect, fmt);
+
+                    string sub = BuildCompactSubtitle();
+                    var subRect = new RectangleF(orbCx - orbR - 1f * scale, pillRect.Y + 23.5f * scale, textRight - (orbCx - orbR) + 2f * scale, 16f * scale);
+                    using (var subBr = new SolidBrush(copiedActive ? Theme.Success : Theme.Muted))
+                        g.DrawString(sub, Theme.GetFont(Theme.TextSize.Small), subBr, subRect, fmt);
+                }
             }
         }
     }

@@ -667,6 +667,7 @@ namespace DualRemote
             RunV771ContextMenuSysFaderPrivacySelfTests();
             RunV772StyledChoiceDropdownSelfTests();
             RunV774AuditSecurityHardeningSelfTests();
+            RunV775UiPolishAndPresenceSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -6156,6 +6157,101 @@ namespace DualRemote
                 keptPendingAfterPartialFail && retryRestoredCleanly,
                 "keptPending=" + keptPendingAfterPartialFail + " retryOk=" + retryRestoredCleanly
                     + " animAttempts=" + menuAnimRestoreAttempts + " fadeAttempts=" + menuFadeRestoreAttempts);
+        }
+
+        private static void RunV775UiPolishAndPresenceSelfTests()
+        {
+            // 1. 奶牛猫透明抠图（去除外围白卡框，保留胸腹白色与黑色轮廓）
+            System.Drawing.Bitmap catCutout = RemoteTheme.GetBrandCatCutoutBitmap();
+            bool catCutoutOk = false;
+            string catDetail = "null";
+            if (catCutout != null && catCutout.Width > 32 && catCutout.Height > 32 && catCutout.Width < 256 && catCutout.Height < 256)
+            {
+                bool cornersTransparent = catCutout.GetPixel(0, 0).A == 0
+                    && catCutout.GetPixel(catCutout.Width - 1, 0).A == 0;
+                int darkCount = 0;
+                int whiteChestCount = 0;
+                for (int y = 0; y < catCutout.Height; y++)
+                {
+                    for (int x = 0; x < catCutout.Width; x++)
+                    {
+                        System.Drawing.Color p = catCutout.GetPixel(x, y);
+                        if (p.A < 200) continue;
+                        int lum = (p.R * 299 + p.G * 587 + p.B * 114) / 1000;
+                        if (lum < 90) darkCount++;
+                        else if (lum > 200) whiteChestCount++;
+                    }
+                }
+                catCutoutOk = cornersTransparent && darkCount > 3000 && whiteChestCount > 1000;
+                catDetail = catCutout.Width + "x" + catCutout.Height + " cornersClear=" + cornersTransparent
+                    + " dark=" + darkCount + " white=" + whiteChestCount;
+            }
+            Check("V7.7.5 奶牛猫去外框透明抠图：裁除白底方框并完整保留白色胸腹毛发", catCutoutOk, catDetail);
+
+            // 2. ui-moments 物理阻尼弹簧曲线 + 离屏动效原语渲染校验
+            float sp0 = UiTransition.EvaluateCurve(0f, UiEase.UiMomentsSpring);
+            float spMid = UiTransition.EvaluateCurve(0.50f, UiEase.UiMomentsSpring);
+            float sp1 = UiTransition.EvaluateCurve(1f, UiEase.UiMomentsSpring);
+            bool springOk = sp0 == 0f && spMid > 1.005f && Math.Abs(sp1 - 1f) < 0.0005f;
+
+            bool primDrawOk = false;
+            using (var bmp = new System.Drawing.Bitmap(160, 64))
+            using (var g = System.Drawing.Graphics.FromImage(bmp))
+            {
+                g.Clear(System.Drawing.Color.White);
+                RemoteTheme.DrawBrandCatCutout(g, new System.Drawing.RectangleF(8, 8, 36, 36), false, true);
+                RemoteTheme.DrawBreathOrb(g, new System.Drawing.PointF(62, 26), 4f, RemoteTheme.SuccessDot, 1.1f, true);
+                RemoteTheme.DrawStepTrack(g, new System.Drawing.RectangleF(80, 18, 60, 16), 3, 1, 0.55f, 1f);
+                RemoteTheme.DrawAnimatedCheck(g, new System.Drawing.RectangleF(142, 18, 14, 14), RemoteTheme.Success, 1f, 1f);
+                System.Drawing.Bitmap noise = RemoteTheme.GetFrostedNoiseBitmap();
+                primDrawOk = noise != null && noise.Width == 32 && bmp.GetPixel(62, 26).ToArgb() != System.Drawing.Color.White.ToArgb();
+            }
+            Check("V7.7.5 ui-moments 阻尼弹簧曲线与呼吸球/步骤条/对钩/毛玻璃噪点绘制",
+                springOk && primDrawOk,
+                "spring=" + sp0 + "/" + spMid.ToString("F3") + "/" + sp1 + " draw=" + primDrawOk);
+
+            // 3. 首次登录英文健康提示过滤（杜绝红字 please wait / logged out）
+            bool errSanitizedOk = BoBoEmbeddedTailnet.SanitizeStatusError("Tailscale is starting. Please wait.", "Starting") == ""
+                && BoBoEmbeddedTailnet.SanitizeStatusError("You are logged out. Please log in.", "NeedsLogin") == ""
+                && BoBoEmbeddedTailnet.SanitizeStatusError("context deadline exceeded", "NeedsLogin").IndexOf("超时", StringComparison.Ordinal) >= 0
+                && BoBoEmbeddedTailnet.SanitizeStatusError("custom relay failed", "NeedsLogin") == "custom relay failed";
+            Check("V7.7.5 跨网英文状态过滤：屏蔽 please wait / logged out 英文裸字并保留真实故障",
+                errSanitizedOk, "sanitized=" + errSanitizedOk);
+
+            // 4. Tailscale 设备绿色直接连接 vs 黄色等待验证 vs 灰色未运行区分
+            var pDirect = new TsPeer { HostName = "PC-A", Ip = "100.64.1.1", Port = 49810, TailscaleOnline = true };
+            MainForm.ApplyProbeOutcomeToPeer(pDirect, new BoBoHostProbeResult
+            {
+                Reachable = true, IsBoBoHost = true, AllowIncoming = true, Authorized = true, HostNodeId = "node-a"
+            });
+            string lblA; RemoteTheme.PillTone toneA; RemoteTheme.TileStatus tileA;
+            TsPeer.ResolveCardBadge(pDirect, out lblA, out toneA, out tileA);
+
+            var pNeedAuth = new TsPeer { HostName = "PC-B", Ip = "100.64.1.2", Port = 49810, TailscaleOnline = true };
+            MainForm.ApplyProbeOutcomeToPeer(pNeedAuth, new BoBoHostProbeResult
+            {
+                Reachable = true, IsBoBoHost = true, AllowIncoming = true, Authorized = false, HostNodeId = "node-b"
+            });
+            string lblB; RemoteTheme.PillTone toneB; RemoteTheme.TileStatus tileB;
+            TsPeer.ResolveCardBadge(pNeedAuth, out lblB, out toneB, out tileB);
+
+            var pStopped = new TsPeer { HostName = "PC-C", Ip = "100.64.1.3", Port = 49810, TailscaleOnline = true };
+            MainForm.ApplyProbeOutcomeToPeer(pStopped, new BoBoHostProbeResult
+            {
+                Reachable = false, IsBoBoHost = false, ConnectionRefused = true
+            });
+            string lblC; RemoteTheme.PillTone toneC; RemoteTheme.TileStatus tileC;
+            TsPeer.ResolveCardBadge(pStopped, out lblC, out toneC, out tileC);
+
+            bool presenceSplitOk = pDirect.IsDirectConnectReady
+                && lblA == "直接连接" && toneA == RemoteTheme.PillTone.Success && tileA == RemoteTheme.TileStatus.Online
+                && pNeedAuth.IsOnlineNeedsVerification
+                && lblB == "等待验证" && toneB == RemoteTheme.PillTone.Warning && tileB == RemoteTheme.TileStatus.Warning
+                && pStopped.HostBoBoStopped
+                && lblC == "未运行 BoBo" && toneC == RemoteTheme.PillTone.Neutral && tileC == RemoteTheme.TileStatus.Offline;
+            Check("V7.7.5 跨网设备直连与待验证精确分流（已配对=绿色直接连接、未配对=黄色等待验证、未开BoBo=灰色）",
+                presenceSplitOk,
+                "A=" + lblA + "/" + toneA + " B=" + lblB + "/" + toneB + " C=" + lblC + "/" + toneC);
         }
 
         private static bool IcmpUsable()

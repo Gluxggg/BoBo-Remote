@@ -473,7 +473,7 @@ namespace DualRemote
                         if (string.IsNullOrEmpty(snap.AuthUrl))
                             snap.AuthUrl = GetStr(root, "authUrl", "");
                         if (string.IsNullOrEmpty(snap.Error) && !GetBool(root, "ok", true))
-                            snap.Error = GetStr(root, "error", "未能获取登录授权链接。");
+                            snap.Error = SanitizeStatusError(GetStr(root, "error", "未能获取登录授权链接。"), snap.BackendState);
                         PublishSnapshot(snap);
                         return snap;
                     }
@@ -848,8 +848,9 @@ namespace DualRemote
                 SocksPort = GetInt(dict, "socksPort", 0),
                 Listening49810 = GetBool(dict, "listening49810", false),
                 Listening49811 = GetBool(dict, "listening49811", false),
-                Error = GetStr(dict, "error", "")
+                Error = ""
             };
+            snap.Error = SanitizeStatusError(GetStr(dict, "error", ""), snap.BackendState);
             if (dict.ContainsKey("peers"))
             {
                 var list = dict["peers"] as IEnumerable;
@@ -892,6 +893,36 @@ namespace DualRemote
                 }
             }
             return snap;
+        }
+
+        /// <summary>过滤 Tailscale 未登录/启动过渡期产生的英文健康提示（如 "please wait" / "logged out"），避免前端直接暴露生硬红字。</summary>
+        internal static string SanitizeStatusError(string raw, string backendState)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string trimmed = raw.Trim();
+            string lower = trimmed.ToLowerInvariant();
+            if (!string.Equals(backendState, "Running", StringComparison.OrdinalIgnoreCase))
+            {
+                if (lower.Contains("please wait")
+                    || lower.Contains("is starting")
+                    || lower.Contains("starting up")
+                    || lower.Contains("logged out")
+                    || lower.Contains("not logged in")
+                    || lower.Contains("log in")
+                    || lower.Contains("tailscale is stopped")
+                    || lower.Contains("needslogin")
+                    || lower.Contains("nostate")
+                    || lower.Contains("no state")
+                    || lower == "stopped")
+                {
+                    return "";
+                }
+            }
+            if (lower == "cancelled" || lower == "canceled" || lower.Contains("context canceled"))
+                return "";
+            if (lower.Contains("context deadline exceeded") || lower.Contains("i/o timeout"))
+                return "连接跨网授权服务器超时，请检查网络或代理设置后重试。";
+            return trimmed;
         }
 
         internal static List<TsPeer> ConvertPeersToTsPeers(EmbeddedTailnetSnapshot snap)

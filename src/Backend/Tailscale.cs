@@ -26,6 +26,8 @@ namespace DualRemote
         internal bool Online;
         internal bool TailscaleOnline;
         internal DevicePresenceState? ExplicitPresence;
+        internal bool? MutualAuthorized;
+        internal bool HostBoBoStopped;
         internal string NodeId = "";
         internal string DeviceCode = "";
         internal string CertThumbprint = "";
@@ -42,6 +44,65 @@ namespace DualRemote
             {
                 if (ExplicitPresence.HasValue) return ExplicitPresence.Value;
                 return Online ? DevicePresenceState.Online : DevicePresenceState.Offline;
+            }
+        }
+
+        internal bool IsDirectConnectReady
+        {
+            get { return EffectivePresence == DevicePresenceState.Online && MutualAuthorized == true; }
+        }
+
+        internal bool IsOnlineNeedsVerification
+        {
+            get { return EffectivePresence == DevicePresenceState.Online && MutualAuthorized != true; }
+        }
+
+        internal static void ResolveCardBadge(
+            TsPeer peer,
+            out string label,
+            out RemoteTheme.PillTone tone,
+            out RemoteTheme.TileStatus tileStatus)
+        {
+            if (peer == null)
+            {
+                label = "离线";
+                tone = RemoteTheme.PillTone.Neutral;
+                tileStatus = RemoteTheme.TileStatus.Offline;
+                return;
+            }
+
+            DevicePresenceState state = peer.EffectivePresence;
+            switch (state)
+            {
+                case DevicePresenceState.Online:
+                    if (peer.MutualAuthorized == true)
+                    {
+                        label = "直接连接";
+                        tone = RemoteTheme.PillTone.Success;
+                        tileStatus = RemoteTheme.TileStatus.Online;
+                    }
+                    else
+                    {
+                        label = "等待验证";
+                        tone = RemoteTheme.PillTone.Warning;
+                        tileStatus = RemoteTheme.TileStatus.Warning;
+                    }
+                    return;
+                case DevicePresenceState.HostNotReady:
+                    label = peer.HostBoBoStopped ? "未运行 BoBo" : "已暂停被控";
+                    tone = RemoteTheme.PillTone.Neutral;
+                    tileStatus = RemoteTheme.TileStatus.Offline;
+                    return;
+                case DevicePresenceState.Unverified:
+                    label = peer.TailscaleOnline ? "检测中…" : "待验证";
+                    tone = RemoteTheme.PillTone.Neutral;
+                    tileStatus = RemoteTheme.TileStatus.None;
+                    return;
+                default:
+                    label = "离线";
+                    tone = RemoteTheme.PillTone.Neutral;
+                    tileStatus = RemoteTheme.TileStatus.Offline;
+                    return;
             }
         }
 

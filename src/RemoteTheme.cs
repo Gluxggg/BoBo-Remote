@@ -2366,21 +2366,36 @@ namespace DualRemote
             return new InputShell(inner);
         }
 
+        internal static void TriggerCodeShake(Control target)
+        {
+            var shell = target as InputShell;
+            if (shell != null) shell.TriggerShake();
+        }
+
+        internal static void FlashCopiedFeedback(Button button, string copiedCaption = "已复制")
+        {
+            var action = button as ActionButton;
+            if (action != null) action.TriggerCopiedFeedback(copiedCaption);
+        }
+
         private sealed class InputShell : Panel
         {
             private readonly Control inner;
             private readonly Panel comboClip;
             private readonly UiTransition hoverTransition;
             private readonly UiTransition focusTransition;
+            private readonly UiTransition shakeTransition;
             private bool focused;
             private bool hovered;
             private bool dropped;
+            private bool shaking;
 
             internal InputShell(Control inner)
             {
                 this.inner = inner;
                 hoverTransition = new UiTransition(this);
                 focusTransition = new UiTransition(this);
+                shakeTransition = new UiTransition(this, 1f, HandleShakeTick);
                 Dock = DockStyle.Fill;
                 Margin = Padding.Empty;
                 BackColor = Paper;
@@ -2423,6 +2438,33 @@ namespace DualRemote
                 hoverTransition.AnimateTo(active && hovered ? 1f : 0f, 110, UiEase.EaseOutExpo);
                 focusTransition.AnimateTo(active && (focused || dropped) ? 1f : 0f, 160, UiEase.EaseOutQuint);
                 Invalidate();
+            }
+
+            // Adapted from https://github.com/guanmo-ai/ui-moments (MIT License) — gallery/originals/actions.html (Code Shake: horizontal damped error shake + warn tint)
+            internal void TriggerShake()
+            {
+                if (IsDisposed || Disposing) return;
+                shaking = true;
+                shakeTransition.RestartFrom(0f, 1f, 360, UiEase.EaseOutCubic);
+            }
+
+            private void HandleShakeTick()
+            {
+                if (IsDisposed) return;
+                if (!shakeTransition.IsRunning && shakeTransition.Value >= 0.999f)
+                    shaking = false;
+                PerformLayout();
+                Invalidate();
+            }
+
+            private int ComputeShakeOffsetPx()
+            {
+                if (!shaking && !shakeTransition.IsRunning) return 0;
+                float t = Math.Max(0f, Math.Min(1f, shakeTransition.Value));
+                if (t >= 0.999f) return 0;
+                float scale = GetDpiScale(this);
+                double amp = Math.Sin(t * Math.PI * 5.0) * (1.0 - t) * (4.8 * scale);
+                return (int)Math.Round(amp);
             }
 
             protected override void OnMouseEnter(EventArgs e)
@@ -2483,7 +2525,8 @@ namespace DualRemote
                 else
                 {
                     int y = Math.Max(2, (ClientSize.Height - h) / 2);
-                    inner.Bounds = new Rectangle(padX, y, w, h);
+                    int shakeDx = ComputeShakeOffsetPx();
+                    inner.Bounds = new Rectangle(padX + shakeDx, y, w, h);
                 }
             }
 
@@ -2497,12 +2540,17 @@ namespace DualRemote
                 bool disabled = inner != null && !inner.Enabled;
                 float hoverT = disabled ? 0f : hoverTransition.Value;
                 float focusT = disabled ? 0f : focusTransition.Value;
+                float shakeGlow = (!disabled && (shaking || shakeTransition.IsRunning))
+                    ? Math.Max(0f, 1f - shakeTransition.Value)
+                    : 0f;
                 Color fill = disabled ? SurfaceSubtle : Paper;
-                Color border = disabled ? Stroke : Mix(Mix(StrokeStrong, AccentBorder, hoverT), Accent, focusT);
-                float borderWidth = 1f + 0.45f * focusT;
-                if (!disabled && focusT > 0.01f && !SystemInformation.HighContrast)
+                Color border = disabled ? Stroke : Mix(Mix(Mix(StrokeStrong, AccentBorder, hoverT), Accent, focusT), Alert, shakeGlow);
+                float borderWidth = 1f + Math.Max(0.45f * focusT, 0.7f * shakeGlow);
+                if (!disabled && (focusT > 0.01f || shakeGlow > 0.01f) && !SystemInformation.HighContrast)
                 {
-                    Color halo = Color.FromArgb((int)Math.Round(28f * focusT), Accent);
+                    Color haloBase = shakeGlow > 0.01f ? Alert : Accent;
+                    float haloStrength = Math.Max(focusT, shakeGlow);
+                    Color halo = Color.FromArgb((int)Math.Round(34f * haloStrength), haloBase);
                     Surface(e.Graphics, new RectangleF(1.35f, 1.35f, Width - 2.7f, Height - 2.7f),
                         Math.Max(2f, 6f * scale - 0.8f), Color.Transparent, halo, 1.6f * scale);
                 }
@@ -2557,6 +2605,10 @@ namespace DualRemote
 
         private static Bitmap cachedBrandLogo;
         private static bool brandLogoLoaded;
+        private static Bitmap cachedBrandCatCutout;
+        private static bool brandCatCutoutBuilt;
+        private static Bitmap cachedFrostedNoise;
+        private static readonly object cutoutLock = new object();
 
         internal static Bitmap GetBrandLogoBitmap()
         {
@@ -2620,6 +2672,345 @@ namespace DualRemote
                 g.DrawEllipse(pen, area.X + area.Width * 0.5f - r, area.Y + area.Height * 0.5f - r, r * 2f, r * 2f);
             }
             g.Restore(state);
+        }
+
+        /// <summary>
+        /// 从品牌图标自动抠出纯透明底的奶牛猫剪影（外围洪水填充剔除圆角白卡与灰边框，完整保留胸腹白色毛发与轮廓抗锯齿去白边）。
+        /// </summary>
+        internal static Bitmap GetBrandCatCutoutBitmap()
+        {
+            if (brandCatCutoutBuilt) return cachedBrandCatCutout;
+            lock (cutoutLock)
+            {
+                if (brandCatCutoutBuilt) return cachedBrandCatCutout;
+                brandCatCutoutBuilt = true;
+                Bitmap src = GetBrandLogoBitmap();
+                if (src == null) return null;
+                try
+                {
+                    int w = src.Width;
+                    int h = src.Height;
+                    if (w < 8 || h < 8) return null;
+
+                    bool[,] visited = new bool[w, h];
+                    var q = new System.Collections.Generic.Queue<int>(w * 4);
+                    for (int x = 0; x < w; x++)
+                    {
+                        visited[x, 0] = true; q.Enqueue(x);
+                        if (h > 1) { visited[x, h - 1] = true; q.Enqueue((h - 1) * w + x); }
+                    }
+                    for (int y = 1; y < h - 1; y++)
+                    {
+                        visited[0, y] = true; q.Enqueue(y * w);
+                        if (w > 1) { visited[w - 1, y] = true; q.Enqueue(y * w + (w - 1)); }
+                    }
+
+                    int[] dx = new[] { 1, -1, 0, 0 };
+                    int[] dy = new[] { 0, 0, 1, -1 };
+                    while (q.Count > 0)
+                    {
+                        int idx = q.Dequeue();
+                        int cx = idx % w;
+                        int cy = idx / w;
+                        for (int d = 0; d < 4; d++)
+                        {
+                            int nx = cx + dx[d];
+                            int ny = cy + dy[d];
+                            if (nx < 0 || nx >= w || ny < 0 || ny >= h || visited[nx, ny]) continue;
+                            Color c = src.GetPixel(nx, ny);
+                            int lum = (c.R * 299 + c.G * 587 + c.B * 114) / 1000;
+                            int maxRgb = Math.Max(c.R, Math.Max(c.G, c.B));
+                            int minRgb = Math.Min(c.R, Math.Min(c.G, c.B));
+                            if (c.A < 220 || (lum >= 165 && (maxRgb - minRgb) < 40))
+                            {
+                                visited[nx, ny] = true;
+                                q.Enqueue(ny * w + nx);
+                            }
+                        }
+                    }
+
+                    var cut = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                    int minX = w, maxX = -1, minY = h, maxY = -1;
+                    for (int y = 0; y < h; y++)
+                    {
+                        for (int x = 0; x < w; x++)
+                        {
+                            if (visited[x, y])
+                            {
+                                cut.SetPixel(x, y, Color.FromArgb(0, 0, 0, 0));
+                                continue;
+                            }
+                            Color c = src.GetPixel(x, y);
+                            bool touchesExt = false;
+                            for (int d = 0; d < 4; d++)
+                            {
+                                int nx = x + dx[d];
+                                int ny = y + dy[d];
+                                if (nx >= 0 && nx < w && ny >= 0 && ny < h && visited[nx, ny])
+                                {
+                                    touchesExt = true;
+                                    break;
+                                }
+                            }
+                            Color outColor = c;
+                            if (touchesExt)
+                            {
+                                int lum = (c.R * 299 + c.G * 587 + c.B * 114) / 1000;
+                                if (lum >= 145)
+                                {
+                                    int newA = Math.Max(0, Math.Min(255, (int)Math.Round((238 - lum) * 255.0 / 93.0)));
+                                    int r = Math.Max(20, (int)Math.Round(c.R * 0.55));
+                                    int g = Math.Max(20, (int)Math.Round(c.G * 0.55));
+                                    int b = Math.Max(20, (int)Math.Round(c.B * 0.55));
+                                    outColor = Color.FromArgb(newA, r, g, b);
+                                }
+                            }
+                            cut.SetPixel(x, y, outColor);
+                            if (outColor.A > 16)
+                            {
+                                if (x < minX) minX = x;
+                                if (x > maxX) maxX = x;
+                                if (y < minY) minY = y;
+                                if (y > maxY) maxY = y;
+                            }
+                        }
+                    }
+
+                    if (maxX >= minX && maxY >= minY)
+                    {
+                        int pad = 2;
+                        int cw = (maxX - minX + 1) + pad * 2;
+                        int ch = (maxY - minY + 1) + pad * 2;
+                        var cropped = new Bitmap(cw, ch, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                        using (var cg = Graphics.FromImage(cropped))
+                        {
+                            cg.Clear(Color.Transparent);
+                            cg.DrawImage(cut, new Rectangle(pad, pad, maxX - minX + 1, maxY - minY + 1),
+                                new Rectangle(minX, minY, maxX - minX + 1, maxY - minY + 1), GraphicsUnit.Pixel);
+                        }
+                        cut.Dispose();
+                        cachedBrandCatCutout = cropped;
+                    }
+                    else
+                    {
+                        cachedBrandCatCutout = cut;
+                    }
+                }
+                catch { }
+                return cachedBrandCatCutout;
+            }
+        }
+
+        /// <summary>绘制抠图后的纯透明底奶牛猫（保持原比例且脚掌贴合区域底部，可选水平翻转与接触影）。</summary>
+        internal static void DrawBrandCatCutout(Graphics g, RectangleF area, bool flipHorizontal = false, bool drawGroundShadow = false, float opacity = 1f)
+        {
+            if (area.Width < 2f || area.Height < 2f || opacity <= 0.01f) return;
+            Bitmap cat = GetBrandCatCutoutBitmap();
+            if (cat == null)
+            {
+                DrawBrandMark(g, area);
+                return;
+            }
+
+            float aspect = (float)cat.Width / Math.Max(1, cat.Height);
+            float drawW = area.Width;
+            float drawH = drawW / aspect;
+            if (drawH > area.Height)
+            {
+                drawH = area.Height;
+                drawW = drawH * aspect;
+            }
+            float dx = area.X + (area.Width - drawW) * 0.5f;
+            float dy = area.Bottom - drawH;
+
+            GraphicsState state = g.Save();
+            try
+            {
+                g.SmoothingMode = SmoothingMode.HighQuality;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.CompositingQuality = CompositingQuality.HighQuality;
+
+                if (drawGroundShadow)
+                {
+                    float shW = drawW * 0.68f;
+                    float shH = Math.Max(2f, drawH * 0.11f);
+                    float shX = dx + (drawW - shW) * 0.5f;
+                    float shY = area.Bottom - shH * 0.55f;
+                    int shAlpha = (int)Math.Round(24f * Math.Max(0f, Math.Min(1f, opacity)));
+                    if (shAlpha > 0)
+                    {
+                        using (var shBr = new SolidBrush(Color.FromArgb(shAlpha, Ink)))
+                            g.FillEllipse(shBr, shX, shY, shW, shH);
+                    }
+                }
+
+                using (var attrib = new System.Drawing.Imaging.ImageAttributes())
+                {
+                    attrib.SetWrapMode(WrapMode.Clamp);
+                    if (opacity < 0.995f)
+                    {
+                        var cm = new System.Drawing.Imaging.ColorMatrix
+                        {
+                            Matrix33 = Math.Max(0f, Math.Min(1f, opacity))
+                        };
+                        attrib.SetColorMatrix(cm);
+                    }
+                    PointF[] destPts = flipHorizontal
+                        ? new[]
+                        {
+                            new PointF(dx + drawW, dy),
+                            new PointF(dx, dy),
+                            new PointF(dx + drawW, dy + drawH)
+                        }
+                        : new[]
+                        {
+                            new PointF(dx, dy),
+                            new PointF(dx + drawW, dy),
+                            new PointF(dx, dy + drawH)
+                        };
+                    g.DrawImage(cat, destPts, new RectangleF(0f, 0f, cat.Width, cat.Height), GraphicsUnit.Pixel, attrib);
+                }
+            }
+            finally
+            {
+                g.Restore(state);
+            }
+        }
+
+        internal static Bitmap GetFrostedNoiseBitmap()
+        {
+            if (cachedFrostedNoise != null) return cachedFrostedNoise;
+            lock (cutoutLock)
+            {
+                if (cachedFrostedNoise != null) return cachedFrostedNoise;
+                var bmp = new Bitmap(32, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                uint seed = 0x5A17C9B3u;
+                for (int y = 0; y < 32; y++)
+                {
+                    for (int x = 0; x < 32; x++)
+                    {
+                        seed = seed * 1664525u + 1013904223u;
+                        uint v = (seed >> 24) & 0xFFu;
+                        bool bright = (v & 1u) == 0u;
+                        int alpha = 3 + (int)((v >> 5) & 0x05u);
+                        bmp.SetPixel(x, y, bright
+                            ? Color.FromArgb(alpha, 255, 255, 255)
+                            : Color.FromArgb(alpha, 24, 28, 36));
+                    }
+                }
+                cachedFrostedNoise = bmp;
+                return cachedFrostedNoise;
+            }
+        }
+
+        // Adapted from https://github.com/guanmo-ai/ui-moments (MIT License) — gallery/originals/gestures.html (Breath Orb: concentric staggered rings)
+        internal static void DrawBreathOrb(Graphics g, PointF center, float coreRadius, Color dotColor, float phaseSec, bool animate)
+        {
+            if (coreRadius <= 0.5f) return;
+            if (animate && UiTransition.AreAnimationsEnabled())
+            {
+                const float periodSec = 4.2f;
+                double w1 = 0.62 + 0.38 * (0.5 - 0.5 * Math.Cos(2.0 * Math.PI * ((phaseSec + periodSec - 0.25f) / periodSec)));
+                double w2 = 0.62 + 0.38 * (0.5 - 0.5 * Math.Cos(2.0 * Math.PI * ((phaseSec + periodSec - 0.50f) / periodSec)));
+
+                float r2 = coreRadius * (float)(1.95 * w2 + 0.55);
+                int a2 = (int)Math.Round(20.0 + 18.0 * w2);
+                using (var ring2 = new SolidBrush(Color.FromArgb(a2, dotColor)))
+                    g.FillEllipse(ring2, center.X - r2, center.Y - r2, r2 * 2f, r2 * 2f);
+
+                float r1 = coreRadius * (float)(1.48 * w1 + 0.35);
+                int a1 = (int)Math.Round(42.0 + 36.0 * w1);
+                using (var ring1 = new SolidBrush(Color.FromArgb(a1, dotColor)))
+                    g.FillEllipse(ring1, center.X - r1, center.Y - r1, r1 * 2f, r1 * 2f);
+            }
+            else
+            {
+                float haloR = coreRadius * 1.65f;
+                using (var halo = new SolidBrush(Color.FromArgb(44, dotColor)))
+                    g.FillEllipse(halo, center.X - haloR, center.Y - haloR, haloR * 2f, haloR * 2f);
+            }
+
+            using (var core = new SolidBrush(dotColor))
+                g.FillEllipse(core, center.X - coreRadius, center.Y - coreRadius, coreRadius * 2f, coreRadius * 2f);
+        }
+
+        // Adapted from https://github.com/guanmo-ai/ui-moments (MIT License) — gallery/originals/gestures.html (Step Track: active progress rail + spring node pop)
+        internal static void DrawStepTrack(Graphics g, RectangleF bounds, int totalSteps, int currentStepIndex, float stepPopT, float scale)
+        {
+            if (totalSteps < 2 || bounds.Width < 20f) return;
+            int clamped = Math.Max(0, Math.Min(totalSteps - 1, currentStepIndex));
+            float cy = bounds.Y + bounds.Height * 0.5f;
+            float dotR = 3.4f * scale;
+            float leftX = bounds.X + dotR + 2f * scale;
+            float rightX = bounds.Right - dotR - 2f * scale;
+            if (rightX <= leftX) return;
+
+            float span = rightX - leftX;
+            float fillFrac = (float)clamped / (totalSteps - 1);
+            float trackH = Math.Max(1.6f, 2f * scale);
+
+            using (var trackBr = new SolidBrush(Stroke))
+            using (var activeBr = new SolidBrush(Accent))
+            {
+                g.FillRectangle(trackBr, leftX, cy - trackH * 0.5f, span, trackH);
+                if (fillFrac > 0f)
+                    g.FillRectangle(activeBr, leftX, cy - trackH * 0.5f, span * fillFrac, trackH);
+            }
+
+            for (int i = 0; i < totalSteps; i++)
+            {
+                float x = leftX + span * ((float)i / (totalSteps - 1));
+                bool isOn = i <= clamped;
+                bool isCurrent = i == clamped;
+                float r = dotR;
+                if (isCurrent)
+                {
+                    float pop = 1f + 0.35f * (float)Math.Sin(Math.PI * Math.Max(0f, Math.Min(1f, stepPopT)));
+                    r = dotR * pop;
+                }
+                Color fillCol = isOn ? Accent : Paper;
+                Color rimCol = isOn ? Accent : StrokeStrong;
+                if (isCurrent)
+                {
+                    float ringR = r + 2.5f * scale;
+                    using (var halo = new SolidBrush(Color.FromArgb(34, Accent)))
+                        g.FillEllipse(halo, x - ringR, cy - ringR, ringR * 2f, ringR * 2f);
+                }
+                using (var fb = new SolidBrush(fillCol))
+                using (var pen = new Pen(rimCol, 1.2f * scale))
+                {
+                    g.FillEllipse(fb, x - r, cy - r, r * 2f, r * 2f);
+                    if (!isOn) g.DrawEllipse(pen, x - r, cy - r, r * 2f, r * 2f);
+                }
+            }
+        }
+
+        // Adapted from https://github.com/guanmo-ai/ui-moments (MIT License) — gallery/originals/actions.html (Copy Button: progressive check stroke-dashoffset draw)
+        internal static void DrawAnimatedCheck(Graphics g, RectangleF bounds, Color color, float progress, float scale)
+        {
+            float p = Math.Max(0f, Math.Min(1f, progress));
+            if (p <= 0.01f) return;
+            float strokeW = Math.Max(1.8f, 1.85f * scale);
+            PointF a = new PointF(bounds.X + bounds.Width * 0.18f, bounds.Y + bounds.Height * 0.54f);
+            PointF b = new PointF(bounds.X + bounds.Width * 0.42f, bounds.Y + bounds.Height * 0.78f);
+            PointF c = new PointF(bounds.X + bounds.Width * 0.84f, bounds.Y + bounds.Height * 0.28f);
+
+            using (var pen = new Pen(color, strokeW) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            {
+                float split = 0.42f;
+                if (p <= split)
+                {
+                    float s1 = p / split;
+                    g.DrawLine(pen, a, new PointF(a.X + (b.X - a.X) * s1, a.Y + (b.Y - a.Y) * s1));
+                }
+                else
+                {
+                    float s2 = (p - split) / (1f - split);
+                    g.DrawLine(pen, a, b);
+                    g.DrawLine(pen, b, new PointF(b.X + (c.X - b.X) * s2, b.Y + (c.Y - b.Y) * s2));
+                }
+            }
         }
 
         internal static Icon CreateAppIcon()
@@ -2909,6 +3300,11 @@ namespace DualRemote
             private readonly UiTransition pressTransition;
             private readonly UiTransition activeTransition;
             private readonly UiTransition rippleTransition;
+            private readonly UiTransition copiedTransition;
+            private Timer copiedRevertTimer;
+            private string copiedSavedText;
+            private Glyph copiedSavedIcon;
+            private bool copiedFlashActive;
             private bool hovered;
             private bool pressed;
             private bool keyboardFocus;
@@ -2938,6 +3334,7 @@ namespace DualRemote
                 pressTransition = new UiTransition(this);
                 activeTransition = new UiTransition(this);
                 rippleTransition = new UiTransition(this);
+                copiedTransition = new UiTransition(this);
                 Icon = icon;
                 FlatStyle = FlatStyle.Flat;
                 FlatAppearance.BorderSize = 0;
@@ -2976,10 +3373,55 @@ namespace DualRemote
                 base.OnMouseLeave(e);
             }
 
+            // Adapted from https://github.com/guanmo-ai/ui-moments (MIT License) — gallery/originals/actions.html (Copy Button: morph to progressive checkmark)
+            internal void TriggerCopiedFeedback(string copiedCaption)
+            {
+                if (IsDisposed || Disposing) return;
+                if (!copiedFlashActive)
+                {
+                    copiedSavedText = Text;
+                    copiedSavedIcon = Icon;
+                    copiedFlashActive = true;
+                }
+                if (!string.IsNullOrEmpty(copiedCaption))
+                    Text = copiedCaption;
+                copiedTransition.RestartFrom(0f, 1f, 340, UiEase.UiMomentsSpring);
+                if (copiedRevertTimer == null)
+                {
+                    copiedRevertTimer = new Timer { Interval = 1500 };
+                    copiedRevertTimer.Tick += delegate { ClearCopiedFeedback(); };
+                }
+                copiedRevertTimer.Stop();
+                if (Visible && IsHandleCreated) copiedRevertTimer.Start();
+                Invalidate();
+            }
+
+            private void ClearCopiedFeedback()
+            {
+                if (copiedRevertTimer != null) copiedRevertTimer.Stop();
+                if (!copiedFlashActive) return;
+                copiedFlashActive = false;
+                Text = copiedSavedText ?? "";
+                Icon = copiedSavedIcon;
+                copiedTransition.SnapTo(0f);
+                Invalidate();
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing && copiedRevertTimer != null)
+                {
+                    try { copiedRevertTimer.Stop(); copiedRevertTimer.Dispose(); } catch { }
+                    copiedRevertTimer = null;
+                }
+                base.Dispose(disposing);
+            }
+
             protected override void OnVisibleChanged(EventArgs e)
             {
                 base.OnVisibleChanged(e);
                 if (Visible) return;
+                ClearCopiedFeedback();
                 hovered = false;
                 pressed = false;
                 rippleVisible = false;
@@ -3209,6 +3651,14 @@ namespace DualRemote
                     }
 
                     if (!Enabled && style != ButtonStyle.Primary && style != ButtonStyle.DangerPill) text = Muted;
+                    if (copiedFlashActive && Enabled && style != ButtonStyle.Primary && style != ButtonStyle.DangerPill)
+                    {
+                        float cp = Math.Max(0f, Math.Min(1f, copiedTransition.Value));
+                        background = Mix(background.A == 0 ? surface : background, SuccessLight, 0.85f * Math.Min(1f, cp + 0.4f));
+                        stroke = Mix(stroke.A == 0 ? Stroke : stroke, SuccessBorder, Math.Min(1f, cp + 0.4f));
+                        text = Mix(text, Success, Math.Min(1f, cp + 0.5f));
+                        glyphColor = text;
+                    }
                     if (SystemInformation.HighContrast)
                     {
                         background = active ? SystemColors.Highlight : SystemColors.ButtonFace;
@@ -3392,7 +3842,11 @@ namespace DualRemote
                     if (Icon != Glyph.None)
                     {
                         var iconBounds = new RectangleF((float)Math.Round(startX), (float)Math.Round((Height - iconDim) / 2f), iconDim, iconDim);
-                        if (AnimateGroupChevron && (Icon == Glyph.ChevronRight || Icon == Glyph.ChevronDown))
+                        if (copiedFlashActive)
+                        {
+                            DrawAnimatedCheck(g, iconBounds, Success, copiedTransition.Value, scale);
+                        }
+                        else if (AnimateGroupChevron && (Icon == Glyph.ChevronRight || Icon == Glyph.ChevronDown))
                         {
                             GraphicsState chevState = g.Save();
                             float cx = iconBounds.X + iconBounds.Width * 0.5f;

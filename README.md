@@ -26,7 +26,13 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v7.7.4`）
+### 核心速览（`v7.7.5`）
+
+- **Windows 桌面端交互动效升级、奶牛猫立绘/动画重塑与 Tailscale 直连分流修复（`v7.7.5`）**：
+  - **跨网在线卡片重构 & 消除生硬英文提示 + 猫爬架登录动画**：[main.go](native/bobo-tsnet/main.go) 与 [BoBoEmbeddedTailnet.cs](src/Backend/BoBoEmbeddedTailnet.cs) 过滤启动与未登录阶段的 `"please wait"` / `"logged out"` 等英文裸字；[MainForm.Devices.cs](src/MainForm.Devices.cs) 重构「跨网直连在线」卡片为紧凑单行横排（Breath Orb 呼吸环 + 状态徽标 + 可点击复制 IP 芯片），并在首次登录授权过程呈现透明抠图奶牛猫攀爬三层猫爬架与三步进度动效。
+  - **左上角去框立猫、侧栏毛玻璃胶囊 & 连接页奶牛猫奔跑过场**：[RemoteTheme.cs](src/RemoteTheme.cs) 实现外围洪水填充透明抠图 `GetBrandCatCutoutBitmap` / `DrawBrandCatCutout`；[MainForm.Pages.cs](src/MainForm.Pages.cs) 左上角去掉方框改由立猫直接站立，左侧本机状态块重构为多层毛玻璃质感胶囊（`LocalHostNavPill`）；[NativeStreamForm.cs](src/NativeStreamForm.cs) 将串流连接卡片改为奶牛猫沿贝塞尔链路三步腾跃奔跑、带爪印拖尾与抵达涟漪的过场动画。
+  - **修复 Tailscale 设备「绿色直接连接 / 黄色等待验证」分流逻辑**：[Tailscale.cs](src/Backend/Tailscale.cs)、[MainForm.Devices.cs](src/MainForm.Devices.cs) 与 [MainForm.Connection.cs](src/MainForm.Connection.cs) 扩大并发探测上限至 24 台、提速超时并增加 DERP 唤醒重试与 `NodeId` 二次去重，严格区分已互信配对（绿色「直接连接」）、首次在线未配对（黄色「等待验证」）与未运行（灰色「未运行 BoBo」），并在 4 位码配对成功后即时升为可直连。
+  - **借鉴 MIT 开源交互图鉴 [guanmo-ai/ui-moments](https://github.com/guanmo-ai/ui-moments) 并在源码及 [THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt) 标明归属**：引入阻尼弹簧曲线（`UiMomentsSpring`）、`Breath Orb` 呼吸球、`Copy Button` 渐进对钩、`Step Track` 步骤条、`Code Shake` 配对码抖动与 `Ripple Pad` 抵达涟漪环，并在 [SelfTest.cs](src/Backend/SelfTest.cs) 新增全套 `V7.7.5` 回归自检。
 
 - **全四端安全审核加固与构建合规收口（`v7.7.4`）**：
   - **[P1-1] Windows 锁屏服务强身份核验与可撤销操作授权**：[BoBoSystemService.cs](src/Backend/BoBoSystemService.cs) 淘汰仅凭进程文件名放行的弱校验，在管理员安装/升级时将受保护程序精确路径、SHA-256 与随机操作授权凭据写入 ACL 锁定的 `Program Files\BoBoRemote\Service\service-auth.cfg`；管道接入强制核验最终 NTFS 路径与二进制 SHA-256 一致，并要求每条连接完成随机挑战 HMAC 鉴权（`OpGetChallenge` / `OpAuthenticate`），支持立即撤销与轮换（`RevokeAuthorization` / `OpRevokeAuth`）且即刻踢断旧连接。
@@ -180,7 +186,7 @@
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.7.4`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.7.5`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转（含时间窗丢包监测）** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端、高速传文件常设会员付费墙 | 缺少防窥、双向文件浏览器或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2.8K/4K @ 240 Hz（最高 200 Mbps + GPU CAS 锐化）**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、**会内双向文件浏览/多选拖拽/跨重启断点续传 (2 GiB)** 全部开放 |
@@ -228,7 +234,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v7.7.4` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v7.7.5` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航、iOS 观看与双向文件浏览器 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（240 Hz / 200M + `GPU CAS` + `CABAC`/静止精修 + 原子防抖双击 + `Per-Monitor v2`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + 会内双向/批量断点续传 + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、统一 `RECONFIGURED` 回滚、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -241,11 +247,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v7.7.4`）
+### 当前已落地架构（`BoBo6.2` · `v7.7.5`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.7.4)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.7.5)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]
@@ -345,7 +351,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**`v7.7.4` 已验证测试矩阵**：
+**`v7.7.5` 已验证测试矩阵**：
 - **本地 Windows 与纯 Go 全量回归**：
   - 原生 `BoBoCore.dll` 自检 **`26/26`** 通过（涵盖 `v7.6.23` 编码前积压门控 + 1440p 2.5M VBV 下限兼 `v7.6.22`–`v7.6.18` 全量媒体与渲染用例，MSVC `/W4 /WX` 零警告）
   - 纯 Go `native/bobo-tsnet` **`12/12`** 单测（含 `TestShouldUseSystemProxySplitHorizon` 分流代理绕过校验 + `/udp-bridge` `128` 槽突发回归）+ `--self-test` 通过；纯 Go `tools/bobo-relay` **`7/7`** 单测通过

@@ -879,6 +879,49 @@ func (m *tsManager) watchBus(srv *tsnet.Server, lc *local.Client) {
 	}
 }
 
+func isBenignLifecycleHealth(backendState, msg string) bool {
+	if backendState == "Running" {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	if lower == "" {
+		return true
+	}
+	benign := []string{
+		"please wait",
+		"is starting",
+		"starting up",
+		"logged out",
+		"not logged in",
+		"log in",
+		"tailscale is stopped",
+		"needslogin",
+		"nostate",
+		"no state",
+	}
+	for _, pat := range benign {
+		if strings.Contains(lower, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func filterHealthForState(backendState string, health []string) string {
+	if backendState == "Running" || len(health) == 0 {
+		return ""
+	}
+	kept := make([]string, 0, len(health))
+	for _, h := range health {
+		s := strings.TrimSpace(h)
+		if s == "" || isBenignLifecycleHealth(backendState, s) {
+			continue
+		}
+		kept = append(kept, s)
+	}
+	return strings.Join(kept, "; ")
+}
+
 func (m *tsManager) buildStatus(ctx context.Context) StatusDTO {
 	out := StatusDTO{
 		BackendState: "Stopped",
@@ -930,10 +973,10 @@ func (m *tsManager) buildStatus(ctx context.Context) StatusDTO {
 	} else if out.BackendState != "Running" {
 		out.AuthURL = cachedAuth
 	}
-	if cachedErr != "" {
+	if cachedErr != "" && !isBenignLifecycleHealth(out.BackendState, cachedErr) {
 		out.Error = cachedErr
 	} else if len(st.Health) > 0 && out.BackendState != "Running" {
-		out.Error = strings.Join(st.Health, "; ")
+		out.Error = filterHealthForState(out.BackendState, st.Health)
 	}
 
 	if out.BackendState == "Running" {
@@ -1553,6 +1596,12 @@ func runSelfTest() error {
 	}
 	if sanitizeHostname("My_PC 2026!") != "bobo-my-pc-2026" {
 		return errors.New("hostname sanitize mismatch")
+	}
+	if filterHealthForState("NeedsLogin", []string{"Tailscale is starting. Please wait.", "You are logged out. Please log in."}) != "" {
+		return errors.New("benign lifecycle health message was not suppressed")
+	}
+	if filterHealthForState("NeedsLogin", []string{"control server unreachable"}) != "control server unreachable" {
+		return errors.New("real error health message should be preserved")
 	}
 	known := map[string]bool{"desk.tail123.ts.net": true}
 	if !isAllowedTailnetHost("100.64.0.12", known) || !isAllowedTailnetHost("peer.demo.ts.net", known) {

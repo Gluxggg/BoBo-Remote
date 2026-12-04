@@ -24,11 +24,13 @@ namespace DualRemote
         private int devicesGuideRow = -1;
         private int devicesGuideSpacerRow = -1;
         private Theme.Card devicesGuideCard;
-        private TableLayoutPanel devicesGuideLayout;
-        private Theme.IconTile devicesGuideIcon;
+        private CrossNetGuideHost devicesGuideHost;
+        private CrossNetVisualStage devicesGuideStage;
+        private CrossNetHeadlineBar devicesGuideHeadline;
+        private CrossNetStepTrackBar devicesGuideStepTrack;
         private Label devicesGuideTitleLabel;
         private Label devicesGuideSubLabel;
-        private Panel devicesGuideActionsHost;
+        private GuideActionsStrip devicesGuideActionsHost;
         private Button devicesGuideLoginBtn;
         private Button devicesGuideHelpBtn;
         private Button devicesGuideOpenAuthBtn;
@@ -191,65 +193,71 @@ namespace DualRemote
         private int DevicesGuideCardHeight()
         {
             if (devicesGuideDismissed) return 0;
-            if (devicesGuideLayout == null || devicesGuideCard == null) return DevicePixels(98);
-            int h = SumRows(devicesGuideLayout) + devicesGuideCard.Padding.Vertical;
-            return Math.Max(DevicePixels(92), h);
+            float scale = initialScaleApplied ? CurrentDpiScale() : 1f;
+            if (devicesGuideHost == null || devicesGuideCard == null) return (int)Math.Round(74f * scale);
+            int availW = devicesGuideCard.ClientSize.Width > 80
+                ? devicesGuideCard.ClientSize.Width
+                : (devicesDesk != null && devicesDesk.ClientSize.Width > 80
+                    ? Math.Max(260, devicesDesk.ClientSize.Width - devicesDesk.Padding.Horizontal - devicesGuideCard.Padding.Horizontal)
+                    : (int)Math.Round(720f * scale));
+            int h = devicesGuideHost.ComputeDesiredHeight(availW, scale) + devicesGuideCard.Padding.Vertical;
+            return Math.Max((int)Math.Round(68f * scale), h);
+        }
+
+        private void SyncDevicesGuideRowHeight()
+        {
+            if (devicesGuideDismissed || devicesDesk == null || devicesGuideRow < 0) return;
+            int targetH = DevicesGuideCardHeight();
+            if (Math.Abs(devicesDesk.RowStyles[devicesGuideRow].Height - targetH) >= 1f)
+            {
+                devicesDesk.RowStyles[devicesGuideRow].Height = targetH;
+                RecalculateDevicesDeskHeight();
+                if (devicesViewport != null) devicesViewport.RefreshLayout();
+            }
         }
 
         private Control BuildDevicesGuideCard()
         {
-            var card = new Theme.Card { Padding = new Padding(18, 14, 14, 14) };
+            var card = new Theme.Card { Padding = new Padding(16, 12, 14, 12) };
             devicesGuideCard = card;
-            var root = Theme.Grid(1);
-            Theme.FillColumn(root);
-            devicesGuideLayout = root;
 
-            var top = Theme.Grid(5);
-            Theme.FixedColumn(top, 24);
-            Theme.FixedColumn(top, 10);
-            Theme.FillColumn(top);
-            Theme.FixedColumn(top, 8);
-            Theme.FixedColumn(top, 28);
-
-            devicesGuideIcon = new Theme.IconTile(Theme.Glyph.Info, true, Theme.AccentLight, Theme.Accent, 12f);
+            devicesGuideStage = new CrossNetVisualStage();
             devicesGuideTitleLabel = Theme.Text("添加你的其他设备", Theme.TextSize.LabelBold, Theme.Ink);
+            devicesGuideTitleLabel.Dock = DockStyle.None;
+            devicesGuideTitleLabel.Bounds = Rectangle.Empty;
+            devicesGuideTitleLabel.Visible = false;
+
+            devicesGuideHeadline = new CrossNetHeadlineBar(this, delegate(string ip)
+            {
+                CopyHostAddress("内置 Tailscale IP", ip);
+            });
+
             devicesGuideCloseBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Close);
             devicesGuideCloseBtn.AccessibleName = "收起提示卡片";
             devicesGuideCloseBtn.Click += delegate { DismissDevicesGuideCard(); };
-            Theme.Row(top, 24, devicesGuideIcon, null, devicesGuideTitleLabel, null, devicesGuideCloseBtn);
-            Theme.Row(root, 24, top);
-            Theme.Row(root, 3);
 
-            var subWrap = Theme.Grid(2);
-            Theme.FixedColumn(subWrap, 34);
-            Theme.FillColumn(subWrap);
             devicesGuideSubLabel = Theme.Text("跨网登录同一 Tailscale 账号，或点右上角「添加设备」即可一键远控。", Theme.TextSize.Small, Theme.Muted);
             devicesGuideSubLabel.AutoEllipsis = true;
-            Theme.FillRow(subWrap);
-            subWrap.Controls.Add(devicesGuideSubLabel, 1, 0);
-            Theme.Row(root, 20, subWrap);
-            Theme.Row(root, 10);
+            devicesGuideSubLabel.BackColor = Theme.Paper;
 
-            var actWrap = Theme.Grid(2);
-            Theme.FixedColumn(actWrap, 34);
-            Theme.FillColumn(actWrap);
+            devicesGuideStepTrack = new CrossNetStepTrackBar();
 
-            devicesGuideLoginBtn = Theme.Action("跨网账号登录", Theme.ButtonStyle.Secondary);
+            devicesGuideLoginBtn = Theme.Action("跨网账号登录", Theme.ButtonStyle.AccentSoft);
             devicesGuideLoginBtn.Click += async delegate { await BeginEmbeddedTailnetLoginAsync(); };
 
-            devicesGuideHelpBtn = Theme.Action("如何添加设备", Theme.ButtonStyle.Secondary);
+            devicesGuideHelpBtn = Theme.Action("如何添加", Theme.ButtonStyle.Secondary);
             devicesGuideHelpBtn.Click += delegate { ShowAddDeviceDialog(); };
 
             devicesGuideOpenAuthBtn = Theme.Action("打开登录页", Theme.ButtonStyle.AccentSoft);
             devicesGuideOpenAuthBtn.Click += delegate { OpenEmbeddedAuthUrlInBrowser(); };
 
-            devicesGuideCopyUrlBtn = Theme.Action("复制链接", Theme.ButtonStyle.Secondary);
+            devicesGuideCopyUrlBtn = Theme.Action("复制链接", Theme.ButtonStyle.Secondary, Theme.Glyph.Copy);
             devicesGuideCopyUrlBtn.Click += delegate { CopyEmbeddedAuthUrlToClipboard(); };
 
             devicesGuideCancelBtn = Theme.Action("取消", Theme.ButtonStyle.Secondary);
             devicesGuideCancelBtn.Click += async delegate { await CancelOrLogoutEmbeddedTailnetAsync(); };
 
-            devicesGuideCopyIpBtn = Theme.Action("复制跨网 IP", Theme.ButtonStyle.Secondary);
+            devicesGuideCopyIpBtn = Theme.Action("复制 IP", Theme.ButtonStyle.Secondary, Theme.Glyph.Copy);
             devicesGuideCopyIpBtn.Click += delegate
             {
                 EmbeddedTailnetSnapshot s = BoBoEmbeddedTailnet.Default.LatestSnapshot;
@@ -268,11 +276,18 @@ namespace DualRemote
                 devicesGuideCancelBtn,
                 devicesGuideCopyIpBtn,
                 devicesGuideLogoutBtn);
-            Theme.FillRow(actWrap);
-            actWrap.Controls.Add(devicesGuideActionsHost, 1, 0);
-            Theme.Row(root, 32, actWrap);
 
-            card.Controls.Add(root);
+            devicesGuideHost = new CrossNetGuideHost(
+                this,
+                devicesGuideStage,
+                devicesGuideHeadline,
+                devicesGuideSubLabel,
+                devicesGuideStepTrack,
+                devicesGuideActionsHost,
+                devicesGuideCloseBtn);
+
+            card.Controls.Add(devicesGuideHost);
+            card.Controls.Add(devicesGuideTitleLabel);
             ApplyEmbeddedTailnetUi(BoBoEmbeddedTailnet.Default.LatestSnapshot);
             return card;
         }
@@ -287,6 +302,585 @@ namespace DualRemote
                 if (devicesGuideSpacerRow >= 0) devicesDesk.RowStyles[devicesGuideSpacerRow].Height = 0;
                 RecalculateDevicesDeskHeight();
                 if (devicesViewport != null) devicesViewport.RefreshLayout();
+            }
+        }
+
+        private sealed class CrossNetGuideHost : Panel
+        {
+            private readonly MainForm owner;
+            private readonly CrossNetVisualStage stage;
+            private readonly CrossNetHeadlineBar headline;
+            private readonly Label subLabel;
+            private readonly CrossNetStepTrackBar stepTrack;
+            private readonly GuideActionsStrip actions;
+            private readonly Button closeBtn;
+            private int mode;
+
+            internal CrossNetGuideHost(
+                MainForm owner,
+                CrossNetVisualStage stage,
+                CrossNetHeadlineBar headline,
+                Label subLabel,
+                CrossNetStepTrackBar stepTrack,
+                GuideActionsStrip actions,
+                Button closeBtn)
+            {
+                this.owner = owner;
+                this.stage = stage;
+                this.headline = headline;
+                this.subLabel = subLabel;
+                this.stepTrack = stepTrack;
+                this.actions = actions;
+                this.closeBtn = closeBtn;
+                Dock = DockStyle.Fill;
+                Margin = Padding.Empty;
+                BackColor = Theme.Paper;
+                DoubleBuffered = true;
+
+                Controls.Add(stage);
+                Controls.Add(headline);
+                Controls.Add(subLabel);
+                Controls.Add(stepTrack);
+                Controls.Add(actions);
+                Controls.Add(closeBtn);
+            }
+
+            internal void SetMode(int nextMode)
+            {
+                if (mode != nextMode)
+                {
+                    mode = nextMode;
+                    stepTrack.Visible = (mode == 1);
+                    PerformLayout();
+                }
+            }
+
+            internal int ComputeDesiredHeight(int availWidth, float scale)
+            {
+                if (mode == 1)
+                    return (int)Math.Round(108f * scale);
+                bool compactInline = availWidth >= (int)Math.Round(540f * scale);
+                return compactInline ? (int)Math.Round(48f * scale) : (int)Math.Round(84f * scale);
+            }
+
+            protected override void OnLayout(LayoutEventArgs levent)
+            {
+                base.OnLayout(levent);
+                int w = ClientSize.Width;
+                int h = ClientSize.Height;
+                if (w < 40 || h < 20) return;
+
+                float scale = owner.initialScaleApplied ? owner.CurrentDpiScale() : 1f;
+                int closeSz = (int)Math.Round(28f * scale);
+                int closeX = Math.Max(0, w - closeSz);
+
+                if (mode == 1)
+                {
+                    int stageW = (int)Math.Round(132f * scale);
+                    int stageH = Math.Min(h, (int)Math.Round(96f * scale));
+                    stage.Bounds = new Rectangle(0, Math.Max(0, (h - stageH) / 2), stageW, stageH);
+
+                    int leftX = stageW + (int)Math.Round(14f * scale);
+                    int contentW = Math.Max(60, closeX - leftX - (int)Math.Round(8f * scale));
+                    int titleH = (int)Math.Round(24f * scale);
+                    int subH = (int)Math.Round(18f * scale);
+                    int stepH = (int)Math.Round(18f * scale);
+                    int actH = (int)Math.Round(30f * scale);
+
+                    headline.Bounds = new Rectangle(leftX, 0, contentW, titleH);
+                    closeBtn.Bounds = new Rectangle(closeX, 0, closeSz, closeSz);
+                    subLabel.Bounds = new Rectangle(leftX, titleH + (int)Math.Round(2f * scale), Math.Max(60, w - leftX), subH);
+                    stepTrack.Visible = true;
+                    stepTrack.Bounds = new Rectangle(leftX, titleH + subH + (int)Math.Round(4f * scale), Math.Min((int)Math.Round(250f * scale), Math.Max(80, w - leftX)), stepH);
+                    actions.Bounds = new Rectangle(leftX, Math.Max(titleH + subH + stepH + (int)Math.Round(6f * scale), h - actH), Math.Max(60, w - leftX), actH);
+                    return;
+                }
+
+                stepTrack.Visible = false;
+                int orbW = (int)Math.Round(42f * scale);
+                int orbH = (int)Math.Round(40f * scale);
+                int actionsW = actions.ComputePreferredWidth(scale);
+                bool inlineRow = w >= (int)Math.Round(540f * scale);
+
+                if (inlineRow)
+                {
+                    stage.Bounds = new Rectangle(0, Math.Max(0, (h - orbH) / 2), orbW, orbH);
+                    closeBtn.Bounds = new Rectangle(closeX, Math.Max(0, (h - closeSz) / 2), closeSz, closeSz);
+
+                    int actW = Math.Min(actionsW, Math.Max(120, closeX - orbW - (int)Math.Round(160f * scale)));
+                    int actH = (int)Math.Round(32f * scale);
+                    int actX = Math.Max(orbW + (int)Math.Round(12f * scale), closeX - (int)Math.Round(10f * scale) - actW);
+                    actions.Bounds = new Rectangle(actX, Math.Max(0, (h - actH) / 2), actW, actH);
+
+                    int textX = orbW + (int)Math.Round(12f * scale);
+                    int textW = Math.Max(40, actX - textX - (int)Math.Round(12f * scale));
+                    int headH = (int)Math.Round(24f * scale);
+                    int subH = (int)Math.Round(18f * scale);
+                    int blockTop = Math.Max(0, (h - (headH + subH + (int)Math.Round(2f * scale))) / 2);
+                    headline.Bounds = new Rectangle(textX, blockTop, textW, headH);
+                    subLabel.Bounds = new Rectangle(textX, blockTop + headH + (int)Math.Round(2f * scale), textW, subH);
+                }
+                else
+                {
+                    int textX = orbW + (int)Math.Round(10f * scale);
+                    int headH = (int)Math.Round(24f * scale);
+                    int subH = (int)Math.Round(18f * scale);
+                    stage.Bounds = new Rectangle(0, (int)Math.Round(2f * scale), orbW, orbH);
+                    closeBtn.Bounds = new Rectangle(closeX, 0, closeSz, closeSz);
+                    headline.Bounds = new Rectangle(textX, 0, Math.Max(40, closeX - textX - (int)Math.Round(8f * scale)), headH);
+                    subLabel.Bounds = new Rectangle(textX, headH + (int)Math.Round(2f * scale), Math.Max(40, w - textX), subH);
+                    int actH = (int)Math.Round(30f * scale);
+                    actions.Bounds = new Rectangle(textX, Math.Max(headH + subH + (int)Math.Round(6f * scale), h - actH), Math.Max(60, w - textX), actH);
+                }
+            }
+        }
+
+        private sealed class CrossNetVisualStage : Control
+        {
+            private readonly Timer animTimer;
+            private float phase;
+            private int mode;
+            private bool hasAuthUrl;
+
+            internal CrossNetVisualStage()
+            {
+                Dock = DockStyle.None;
+                Margin = Padding.Empty;
+                TabStop = false;
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+                animTimer = new Timer { Interval = 33 };
+                animTimer.Tick += delegate
+                {
+                    if (IsDisposed || !Visible || (mode != 1 && mode != 2) || !UiTransition.AreAnimationsEnabled())
+                    {
+                        animTimer.Stop();
+                        return;
+                    }
+                    phase += (mode == 1) ? 0.013f : 0.008f;
+                    if (phase >= 1f) phase -= 1f;
+                    Invalidate();
+                };
+            }
+
+            internal void SetState(int nextMode, bool hasUrl)
+            {
+                bool changed = (mode != nextMode || hasAuthUrl != hasUrl);
+                mode = nextMode;
+                hasAuthUrl = hasUrl;
+                SyncTimer();
+                if (changed) Invalidate();
+            }
+
+            private void SyncTimer()
+            {
+                if (IsDisposed) return;
+                bool shouldRun = Visible && IsHandleCreated && (mode == 1 || mode == 2) && UiTransition.AreAnimationsEnabled();
+                if (shouldRun && !animTimer.Enabled) animTimer.Start();
+                else if (!shouldRun && animTimer.Enabled) animTimer.Stop();
+            }
+
+            protected override void OnVisibleChanged(EventArgs e)
+            {
+                base.OnVisibleChanged(e);
+                if (!Visible) animTimer.Stop();
+                else SyncTimer();
+            }
+
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                SyncTimer();
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    try { animTimer.Stop(); animTimer.Dispose(); } catch { }
+                }
+                base.Dispose(disposing);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                Color bg = Theme.ResolveSurface(this, Theme.Paper);
+                g.Clear(bg);
+                if (Width < 12 || Height < 12) return;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                float scale = Math.Max(1f, g.DpiX / 96f);
+
+                if (mode == 2)
+                {
+                    float side = Math.Min(Width - 4f * scale, Height - 4f * scale);
+                    var badgeRect = new RectangleF((Width - side) * 0.5f, (Height - side) * 0.5f, side, side);
+                    Theme.Surface(g, badgeRect, side * 0.5f, Theme.SuccessLight, Theme.SuccessBorder, 1f);
+                    // Adapted from https://github.com/guanmo-ai/ui-moments (MIT License) — gallery/originals/gestures.html (Breath Orb)
+                    Theme.DrawBreathOrb(g, new PointF(Width * 0.5f, Height * 0.5f), 4.2f * scale, Theme.SuccessDot, phase * 4.2f, true);
+                    return;
+                }
+
+                if (mode == 0)
+                {
+                    var standRect = new RectangleF(3f * scale, 4f * scale, Width - 6f * scale, Height - 8f * scale);
+                    Theme.DrawBrandCatCutout(g, standRect, false, true);
+                    return;
+                }
+
+                // mode == 1: 奶牛猫爬上猫爬架专属舞台
+                DrawCatTreeClimbScene(g, scale);
+            }
+
+            private void DrawCatTreeClimbScene(Graphics g, float scale)
+            {
+                var stageRect = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
+                float stageR = 10f * scale;
+                using (var stagePath = Theme.Round(stageRect, stageR))
+                {
+                    using (var stageBg = new SolidBrush(Theme.SurfaceSubtle))
+                        g.FillPath(stageBg, stagePath);
+
+                    GraphicsState clipSave = g.Save();
+                    g.SetClip(stagePath);
+
+                    float floorY = stageRect.Bottom - 9f * scale;
+                    float postX = stageRect.X + stageRect.Width * 0.44f;
+                    float postW = 7f * scale;
+                    float topPlatY = stageRect.Y + 26f * scale;
+                    float midPlatY = stageRect.Y + 48f * scale;
+                    float lowPlatY = stageRect.Y + 68f * scale;
+
+                    // 1. 猫爬架底座、立柱与三层跳板
+                    using (var woodBr = new SolidBrush(Color.FromArgb(228, 224, 214)))
+                    using (var woodPen = new Pen(Theme.StrokeStrong, 1f))
+                    using (var ropePen = new Pen(Color.FromArgb(145, 168, 160, 146), 1.1f * scale))
+                    using (var padBr = new SolidBrush(Theme.Paper))
+                    {
+                        var baseRect = new RectangleF(stageRect.X + 12f * scale, floorY - 5f * scale, stageRect.Width - 24f * scale, 5.5f * scale);
+                        using (var bp = Theme.Round(baseRect, 2.5f * scale))
+                        {
+                            g.FillPath(woodBr, bp);
+                            g.DrawPath(woodPen, bp);
+                        }
+
+                        var postRect = new RectangleF(postX - postW * 0.5f, topPlatY + 3f * scale, postW, floorY - 5f * scale - (topPlatY + 3f * scale));
+                        g.FillRectangle(woodBr, postRect);
+                        g.DrawRectangle(woodPen, postRect.X, postRect.Y, postRect.Width, postRect.Height);
+                        for (float ry = postRect.Y + 4f * scale; ry < postRect.Bottom - 3f * scale; ry += 5.5f * scale)
+                        {
+                            g.DrawLine(ropePen, postRect.X + 1f, ry, postRect.Right - 1f, ry + 2.5f * scale);
+                        }
+
+                        var p1 = new RectangleF(stageRect.X + 16f * scale, lowPlatY, 38f * scale, 5f * scale);
+                        using (var rp1 = Theme.Round(p1, 2.5f * scale)) { g.FillPath(padBr, rp1); g.DrawPath(woodPen, rp1); }
+
+                        var p2 = new RectangleF(postX - 2f * scale, midPlatY, 44f * scale, 5f * scale);
+                        using (var rp2 = Theme.Round(p2, 2.5f * scale)) { g.FillPath(padBr, rp2); g.DrawPath(woodPen, rp2); }
+
+                        var p3 = new RectangleF(postX - 24f * scale, topPlatY, 48f * scale, 6f * scale);
+                        using (var rp3 = Theme.Round(p3, 3f * scale)) { g.FillPath(padBr, rp3); g.DrawPath(woodPen, rp3); }
+                    }
+
+                    // 顶层瞭望台信号光环（Adapted from https://github.com/guanmo-ai/ui-moments Breath Orb）
+                    PointF beaconPt = new PointF(postX + 13f * scale, topPlatY - 7f * scale);
+                    Color beaconCol = hasAuthUrl ? Theme.WarningDot : Theme.Accent;
+                    Theme.DrawBreathOrb(g, beaconPt, 2.6f * scale, beaconCol, phase * 4.2f, true);
+
+                    // 2. 奶牛猫沿猫爬架逐级攀爬位置插值
+                    float catW = 28f * scale;
+                    float catH = 25f * scale;
+                    float catX;
+                    float catY;
+                    float tiltDeg = 0f;
+
+                    if (!hasAuthUrl)
+                    {
+                        float p = phase;
+                        if (p < 0.34f)
+                        {
+                            float t = p / 0.34f;
+                            float e = UiTransition.EvaluateCurve(t, UiEase.UiMomentsSpring);
+                            float arc = (float)Math.Sin(Math.PI * Math.Min(1f, t)) * 10f * scale;
+                            catX = stageRect.X + 18f * scale + 12f * scale * e;
+                            catY = (floorY - 4f * scale) + (lowPlatY - (floorY - 4f * scale)) * e - arc;
+                            tiltDeg = -10f * (float)Math.Sin(Math.PI * Math.Min(1f, t));
+                        }
+                        else if (p < 0.72f)
+                        {
+                            float t = (p - 0.34f) / 0.38f;
+                            float e = UiTransition.EvaluateCurve(t, UiEase.EaseOutCubic);
+                            float arc = (float)Math.Sin(Math.PI * t) * 7f * scale;
+                            catX = (stageRect.X + 30f * scale) + ((postX + 8f * scale) - (stageRect.X + 30f * scale)) * e;
+                            catY = lowPlatY + (midPlatY - lowPlatY) * e - arc;
+                            tiltDeg = -14f * (float)Math.Sin(Math.PI * t);
+                        }
+                        else
+                        {
+                            float t = (p - 0.72f) / 0.28f;
+                            float bob = (float)Math.Abs(Math.Sin(t * Math.PI * 2.0)) * 3.5f * scale;
+                            catX = postX + 8f * scale;
+                            catY = midPlatY - bob;
+                            tiltDeg = -6f * (float)Math.Sin(t * Math.PI * 2.0);
+                        }
+                    }
+                    else
+                    {
+                        float hop = (float)Math.Abs(Math.Sin(phase * Math.PI * 2.0));
+                        catX = postX - 18f * scale + 6f * scale * (float)Math.Sin(phase * Math.PI * 2.0);
+                        catY = midPlatY - (midPlatY - topPlatY) * 0.45f * hop;
+                        tiltDeg = -11f * hop;
+                    }
+                    catY = Math.Max(stageRect.Y + catH + 2f * scale, catY);
+
+                    using (var pawBr = new SolidBrush(Color.FromArgb(80, Theme.Muted)))
+                    {
+                        g.FillEllipse(pawBr, stageRect.X + 24f * scale, floorY - 9f * scale, 2.5f * scale, 2.5f * scale);
+                        g.FillEllipse(pawBr, postX - 9f * scale, lowPlatY - 7f * scale, 2.5f * scale, 2.5f * scale);
+                    }
+
+                    GraphicsState cs = g.Save();
+                    try
+                    {
+                        g.TranslateTransform(catX + catW * 0.5f, catY - catH * 0.5f);
+                        if (Math.Abs(tiltDeg) > 0.1f) g.RotateTransform(tiltDeg);
+                        Theme.DrawBrandCatCutout(g, new RectangleF(-catW * 0.5f, -catH * 0.5f, catW, catH), false, true);
+                    }
+                    finally
+                    {
+                        g.Restore(cs);
+                    }
+
+                    g.Restore(clipSave);
+                    using (var borderPen = new Pen(Theme.Stroke, 1f))
+                        g.DrawPath(borderPen, stagePath);
+                }
+            }
+        }
+
+        private sealed class CrossNetHeadlineBar : Control
+        {
+            private readonly MainForm owner;
+            private readonly Action<string> onCopyIp;
+            private readonly Timer copiedTimer;
+            private string titleText = "添加你的其他设备";
+            private string badgeText = "";
+            private Theme.PillTone badgeTone = Theme.PillTone.Neutral;
+            private string ipChipText = "";
+            private bool ipHovered;
+            private bool ipCopiedFlash;
+            private RectangleF ipChipRect = RectangleF.Empty;
+
+            internal CrossNetHeadlineBar(MainForm owner, Action<string> onCopyIp)
+            {
+                this.owner = owner;
+                this.onCopyIp = onCopyIp;
+                Dock = DockStyle.None;
+                Margin = Padding.Empty;
+                TabStop = false;
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+                copiedTimer = new Timer { Interval = 1400 };
+                copiedTimer.Tick += delegate
+                {
+                    copiedTimer.Stop();
+                    ipCopiedFlash = false;
+                    Invalidate();
+                };
+            }
+
+            internal void SetData(string title, string badge, Theme.PillTone tone, string ipChip)
+            {
+                titleText = title ?? "";
+                badgeText = badge ?? "";
+                badgeTone = tone;
+                ipChipText = ipChip ?? "";
+                Cursor = !string.IsNullOrEmpty(ipChipText) ? Cursors.Hand : Cursors.Default;
+                Invalidate();
+            }
+
+            protected override void OnVisibleChanged(EventArgs e)
+            {
+                base.OnVisibleChanged(e);
+                if (!Visible)
+                {
+                    copiedTimer.Stop();
+                    ipCopiedFlash = false;
+                }
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    try { copiedTimer.Stop(); copiedTimer.Dispose(); } catch { }
+                }
+                base.Dispose(disposing);
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                bool over = !ipChipRect.IsEmpty && ipChipRect.Contains(e.Location);
+                if (over != ipHovered)
+                {
+                    ipHovered = over;
+                    Cursor = over ? Cursors.Hand : Cursors.Default;
+                    Invalidate();
+                }
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                base.OnMouseLeave(e);
+                if (ipHovered)
+                {
+                    ipHovered = false;
+                    Cursor = Cursors.Default;
+                    Invalidate();
+                }
+            }
+
+            protected override void OnMouseClick(MouseEventArgs e)
+            {
+                base.OnMouseClick(e);
+                if (e.Button == MouseButtons.Left && !string.IsNullOrEmpty(ipChipText) && !ipChipRect.IsEmpty && ipChipRect.Contains(e.Location))
+                {
+                    ipCopiedFlash = true;
+                    copiedTimer.Stop();
+                    if (Visible && IsHandleCreated) copiedTimer.Start();
+                    Invalidate();
+                    if (onCopyIp != null) onCopyIp(ipChipText);
+                }
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                Color bg = Theme.ResolveSurface(this, Theme.Paper);
+                g.Clear(bg);
+                if (Width < 16 || Height < 12) return;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+                float scale = Math.Max(1f, g.DpiX / 96f);
+                TextFormatFlags mFlags = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+
+                Font titleFont = Theme.GetFont(Theme.TextSize.LabelBold);
+                Font chipFont = Theme.GetFont(Theme.TextSize.Small);
+                Font ipFont = Theme.GetFont(Theme.TextSize.Code);
+
+                bool hasBadge = !string.IsNullOrEmpty(badgeText);
+                int badgeW = 0;
+                int badgeH = 0;
+                if (hasBadge)
+                {
+                    Size bs = TextRenderer.MeasureText(g, badgeText, chipFont, new Size(int.MaxValue, Height), mFlags);
+                    badgeW = bs.Width + (int)Math.Round(14f * scale);
+                    badgeH = Math.Max((int)Math.Round(18f * scale), bs.Height + (int)Math.Round(3f * scale));
+                }
+
+                string ipDrawText = ipCopiedFlash ? "已复制 IP" : ipChipText;
+                bool hasIp = !string.IsNullOrEmpty(ipDrawText);
+                int ipW = 0;
+                int ipH = 0;
+                if (hasIp)
+                {
+                    Size ips = TextRenderer.MeasureText(g, ipDrawText, ipCopiedFlash ? chipFont : ipFont, new Size(int.MaxValue, Height), mFlags);
+                    ipW = ips.Width + (int)Math.Round(14f * scale);
+                    ipH = Math.Max((int)Math.Round(19f * scale), ips.Height + (int)Math.Round(3f * scale));
+                }
+
+                int gap = (int)Math.Round(7f * scale);
+                int reserve = (hasBadge ? badgeW + gap : 0) + (hasIp ? ipW + gap : 0);
+                int maxTitleW = Math.Max(48, Width - reserve - 2);
+                Size ts = TextRenderer.MeasureText(g, titleText, titleFont, new Size(int.MaxValue, Height), mFlags);
+                int drawTitleW = Math.Min(maxTitleW, ts.Width + (int)Math.Ceiling(4f * scale));
+
+                TextRenderer.DrawText(g, titleText, titleFont, new Rectangle(0, 0, drawTitleW, Height), Theme.Ink, bg,
+                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+
+                float cx = drawTitleW + gap;
+                if (hasBadge && cx + badgeW <= Width)
+                {
+                    Color fill = badgeTone == Theme.PillTone.Success ? Theme.SuccessLight
+                        : (badgeTone == Theme.PillTone.Warning ? Theme.WarningLight : Theme.SurfaceSubtle);
+                    Color bd = badgeTone == Theme.PillTone.Success ? Theme.SuccessBorder
+                        : (badgeTone == Theme.PillTone.Warning ? Theme.WarningBorder : Theme.Stroke);
+                    Color fg = badgeTone == Theme.PillTone.Success ? Theme.Success
+                        : (badgeTone == Theme.PillTone.Warning ? Theme.Warning : Theme.CaptionInk);
+                    var bBox = new RectangleF(cx, (Height - badgeH) * 0.5f, badgeW, badgeH);
+                    Theme.Surface(g, bBox, 4.5f * scale, fill, bd, 1f);
+                    TextRenderer.DrawText(g, badgeText, chipFont, Rectangle.Round(bBox), fg, fill,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    cx += badgeW + gap;
+                }
+
+                ipChipRect = RectangleF.Empty;
+                if (hasIp && cx + ipW <= Width)
+                {
+                    Color ipFill = ipCopiedFlash ? Theme.SuccessLight : (ipHovered ? Theme.NavHover : Theme.SurfaceSubtle);
+                    Color ipBd = ipCopiedFlash ? Theme.SuccessBorder : (ipHovered ? Theme.StrokeStrong : Theme.Stroke);
+                    Color ipFg = ipCopiedFlash ? Theme.Success : Theme.BodyInk;
+                    ipChipRect = new RectangleF(cx, (Height - ipH) * 0.5f, ipW, ipH);
+                    Theme.Surface(g, ipChipRect, 4.5f * scale, ipFill, ipBd, 1f);
+                    TextRenderer.DrawText(g, ipDrawText, ipCopiedFlash ? chipFont : ipFont, Rectangle.Round(ipChipRect), ipFg, ipFill,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                }
+            }
+        }
+
+        private sealed class CrossNetStepTrackBar : Control
+        {
+            private readonly UiTransition stepPopTransition;
+            private int currentStep;
+
+            internal CrossNetStepTrackBar()
+            {
+                stepPopTransition = new UiTransition(this);
+                Dock = DockStyle.None;
+                Margin = Padding.Empty;
+                TabStop = false;
+                DoubleBuffered = true;
+                Visible = false;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            }
+
+            internal void SetStep(int stepIndex)
+            {
+                if (currentStep != stepIndex)
+                {
+                    currentStep = stepIndex;
+                    stepPopTransition.RestartFrom(0f, 1f, 380, UiEase.UiMomentsSpring);
+                    Invalidate();
+                }
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                Color bg = Theme.ResolveSurface(this, Theme.Paper);
+                g.Clear(bg);
+                if (Width < 40 || Height < 10) return;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+                float scale = Math.Max(1f, g.DpiX / 96f);
+                float trackW = Math.Min(Width * 0.48f, 118f * scale);
+                // Adapted from https://github.com/guanmo-ai/ui-moments (MIT License) — gallery/originals/gestures.html (Step Track)
+                Theme.DrawStepTrack(g, new RectangleF(0f, 0f, trackW, Height), 3, currentStep, stepPopTransition.Value, scale);
+
+                string label = currentStep == 0 ? "1/3 准备跨网通道" : (currentStep == 1 ? "2/3 等待浏览器完成登录" : "3/3 跨网直连就绪");
+                int tx = (int)Math.Round(trackW + 10f * scale);
+                if (tx + 20 < Width)
+                {
+                    TextRenderer.DrawText(g, label, Theme.GetFont(Theme.TextSize.Small),
+                        new Rectangle(tx, 0, Width - tx, Height), Theme.Muted, bg,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                }
             }
         }
 
@@ -319,7 +913,7 @@ namespace DualRemote
                 this.cancelBtn = cancelBtn;
                 this.copyIpBtn = copyIpBtn;
                 this.logoutBtn = logoutBtn;
-                Dock = DockStyle.Fill;
+                Dock = DockStyle.None;
                 Margin = Padding.Empty;
                 BackColor = Theme.Paper;
                 DoubleBuffered = true;
@@ -330,6 +924,23 @@ namespace DualRemote
                     all[i].Dock = DockStyle.None;
                     Controls.Add(all[i]);
                 }
+            }
+
+            internal int ComputePreferredWidth(float scale)
+            {
+                int gap = (int)Math.Round(8f * scale);
+                Button[] items = new[] { loginBtn, helpBtn, openAuthBtn, copyUrlBtn, cancelBtn, copyIpBtn, logoutBtn };
+                int[] logicalWidths = new[] { 108, 86, 98, 92, 62, 92, 86 };
+                int total = 0;
+                int visCount = 0;
+                for (int i = 0; i < items.Length; i++)
+                {
+                    if (!items[i].Visible) continue;
+                    if (visCount > 0) total += gap;
+                    total += (int)Math.Round(logicalWidths[i] * scale);
+                    visCount++;
+                }
+                return Math.Max(48, total);
             }
 
             internal void SetMode(int mode, bool busy, bool hasAuthUrl)
@@ -358,19 +969,20 @@ namespace DualRemote
             protected override void OnLayout(LayoutEventArgs levent)
             {
                 base.OnLayout(levent);
-                int gap = owner.DevicePixels(8);
-                int h = Math.Min(ClientSize.Height, owner.DevicePixels(32));
+                float scale = owner.initialScaleApplied ? owner.CurrentDpiScale() : 1f;
+                int gap = (int)Math.Round(8f * scale);
+                int h = Math.Min(ClientSize.Height, (int)Math.Round(30f * scale));
                 int y = Math.Max(0, (ClientSize.Height - h) / 2);
                 int x = 0;
 
                 Button[] items = new[] { loginBtn, helpBtn, openAuthBtn, copyUrlBtn, cancelBtn, copyIpBtn, logoutBtn };
-                int[] logicalWidths = new[] { 116, 112, 98, 86, 62, 108, 88 };
+                int[] logicalWidths = new[] { 108, 86, 98, 92, 62, 92, 86 };
 
                 for (int i = 0; i < items.Length; i++)
                 {
                     Button btn = items[i];
                     if (!btn.Visible) continue;
-                    int bw = Math.Min(owner.DevicePixels(logicalWidths[i]), Math.Max(48, ClientSize.Width - x));
+                    int bw = Math.Min((int)Math.Round(logicalWidths[i] * scale), Math.Max(48, ClientSize.Width - x));
                     btn.Bounds = new Rectangle(x, y, bw, h);
                     x += bw + gap;
                 }
@@ -451,7 +1063,6 @@ namespace DualRemote
 
             if (isRunning)
             {
-                if (devicesGuideIcon != null) devicesGuideIcon.SetColors(Theme.SuccessLight, Theme.Success);
                 string account = (snap != null && !string.IsNullOrEmpty(snap.DisplayName)) ? snap.DisplayName
                     : (snap != null && !string.IsNullOrEmpty(snap.LoginName)) ? snap.LoginName
                     : (snap != null && !string.IsNullOrEmpty(snap.TailnetName)) ? snap.TailnetName
@@ -459,40 +1070,58 @@ namespace DualRemote
                 string ipText = snap != null && !string.IsNullOrEmpty(snap.SelfIp4) ? snap.SelfIp4 : "分配中";
                 int count = snap != null && snap.Peers != null ? snap.Peers.Count : 0;
                 devicesGuideTitleLabel.Text = "跨网直连在线 · " + account + " (" + ipText + ")";
+                if (devicesGuideStage != null) devicesGuideStage.SetState(2, false);
+                if (devicesGuideHeadline != null) devicesGuideHeadline.SetData(account, "跨网直连在线", Theme.PillTone.Success, ipText);
                 devicesGuideSubLabel.ForeColor = Theme.Muted;
                 devicesGuideSubLabel.Text = hostReady
                     ? ("已对接本机被控端口 " + hostPort + " · 发现 " + count + " 台跨网设备")
                     : ("跨网通道已在线（发现 " + count + " 台设备），本机被控端口初始化中");
                 if (actions != null) actions.SetMode(2, embeddedTsBusy, false);
+                if (devicesGuideHost != null) devicesGuideHost.SetMode(2);
             }
             else if (isWaiting || embeddedTsBusy)
             {
-                if (devicesGuideIcon != null) devicesGuideIcon.SetColors(Theme.WarningLight, Theme.Warning);
-                devicesGuideTitleLabel.Text = hasUrl ? "请在浏览器完成 Tailscale 授权" : "正在启动内置跨网通道…";
-                devicesGuideSubLabel.ForeColor = Theme.Warning;
+                devicesGuideTitleLabel.Text = hasUrl ? "请在浏览器完成 Tailscale 授权" : "奶牛猫正在爬上跨网猫爬架…";
+                if (devicesGuideStage != null) devicesGuideStage.SetState(1, hasUrl);
+                if (devicesGuideHeadline != null)
+                {
+                    devicesGuideHeadline.SetData(
+                        hasUrl ? "请在浏览器完成跨网账号授权" : "奶牛猫正在爬上跨网猫爬架…",
+                        hasUrl ? "等待授权" : "准备通道",
+                        Theme.PillTone.Warning,
+                        null);
+                }
+                if (devicesGuideStepTrack != null) devicesGuideStepTrack.SetStep(hasUrl ? 1 : 0);
+                string cleanErr = BoBoEmbeddedTailnet.SanitizeStatusError(snap != null ? snap.Error : null, state);
+                devicesGuideSubLabel.ForeColor = !string.IsNullOrEmpty(cleanErr) ? Theme.Warning : Theme.Muted;
                 devicesGuideSubLabel.Text = hasUrl
-                    ? "授权完成后同账号电脑与手机/平板将自动显示在下方列表。"
-                    : (!string.IsNullOrEmpty(snap != null ? snap.Error : null) ? snap.Error : "正在初始化用户态跨网通道…");
+                    ? "完成授权后，同账号电脑与手机/平板将自动出现在下方列表。"
+                    : (!string.IsNullOrEmpty(cleanErr) ? cleanErr : "正在初始化内置跨网引擎，请稍候片刻…");
                 if (actions != null) actions.SetMode(1, embeddedTsBusy, hasUrl);
+                if (devicesGuideHost != null) devicesGuideHost.SetMode(1);
             }
             else
             {
-                if (devicesGuideIcon != null) devicesGuideIcon.SetColors(Theme.AccentLight, Theme.Accent);
                 devicesGuideTitleLabel.Text = "添加你的其他设备";
-                string err = snap != null ? snap.Error : "";
+                if (devicesGuideStage != null) devicesGuideStage.SetState(0, false);
+                if (devicesGuideHeadline != null)
+                    devicesGuideHeadline.SetData("添加你的其他设备", "免装虚拟网卡", Theme.PillTone.Neutral, null);
+                string err = BoBoEmbeddedTailnet.SanitizeStatusError(snap != null ? snap.Error : "", state);
                 if (!string.IsNullOrEmpty(err))
                 {
-                    devicesGuideSubLabel.ForeColor = Theme.Alert;
+                    devicesGuideSubLabel.ForeColor = Theme.Warning;
                     devicesGuideSubLabel.Text = err;
                 }
                 else
                 {
                     devicesGuideSubLabel.ForeColor = Theme.Muted;
-                    devicesGuideSubLabel.Text = "在另一台电脑或手机打开 BoBo远程（或登录同一 Tailscale 账号），即可在此一键连接。";
+                    devicesGuideSubLabel.Text = "登录同一 Tailscale 账号或点右上角「添加设备」，异地即可直接远控。";
                 }
                 if (actions != null) actions.SetMode(0, embeddedTsBusy, false);
+                if (devicesGuideHost != null) devicesGuideHost.SetMode(0);
             }
-            devicesGuideCard.Invalidate();
+            SyncDevicesGuideRowHeight();
+            devicesGuideCard.Invalidate(true);
         }
 
         private async Task HandleCrossNetCardClickAsync()
@@ -571,6 +1200,7 @@ namespace DualRemote
             try
             {
                 Clipboard.SetText(lastEmbeddedAuthUrl);
+                Theme.FlashCopiedFeedback(devicesGuideCopyUrlBtn, "已复制");
                 SetDevicesHint("已复制 Tailscale 登录授权链接。", Theme.Success);
             }
             catch
@@ -613,6 +1243,7 @@ namespace DualRemote
             if (!initialScaleApplied || devicesDesk == null) return;
             if (devicesGuideRow >= 0 && !devicesGuideDismissed)
                 devicesDesk.RowStyles[devicesGuideRow].Height = DevicesGuideCardHeight();
+            if (devicesGuideHost != null) devicesGuideHost.PerformLayout();
             RecalculateDevicesDeskHeight();
         }
 
@@ -652,6 +1283,8 @@ namespace DualRemote
             try
             {
                 Clipboard.SetText(value);
+                if (label.IndexOf("Tailscale", StringComparison.OrdinalIgnoreCase) >= 0 && devicesGuideCopyIpBtn != null && devicesGuideCopyIpBtn.Visible)
+                    Theme.FlashCopiedFeedback(devicesGuideCopyIpBtn, "已复制");
                 string ok = "已复制本机" + label + "到剪贴板。";
                 SetDevicesHint(ok, Theme.Success);
                 SetStatus(ok, Theme.PillTone.Success);
@@ -827,12 +1460,18 @@ namespace DualRemote
             DevicePresenceState prevPres = prev.EffectivePresence;
             DevicePresenceState candPres = candidate.EffectivePresence;
             if (candidate.TailscaleOnline) prev.TailscaleOnline = true;
+            if (candidate.MutualAuthorized == true)
+                prev.MutualAuthorized = true;
+            else if (!prev.MutualAuthorized.HasValue && candidate.MutualAuthorized.HasValue)
+                prev.MutualAuthorized = candidate.MutualAuthorized;
             if (candPres > prevPres)
             {
                 prev.Ip = candidate.Ip;
                 prev.Port = candidate.Port;
                 prev.Online = candidate.Online;
                 prev.ExplicitPresence = candPres;
+                if (candidate.MutualAuthorized.HasValue) prev.MutualAuthorized = candidate.MutualAuthorized;
+                prev.HostBoBoStopped = candidate.HostBoBoStopped;
                 if (!string.IsNullOrWhiteSpace(candidate.LinkText)) prev.LinkText = candidate.LinkText;
             }
             else if (prevPres == DevicePresenceState.Online && candPres == DevicePresenceState.Online &&
@@ -896,6 +1535,8 @@ namespace DualRemote
                         bool isViewOnly = string.Equals(lp.HostControlMode, BoBoProtocol.ControlModeViewOnly, StringComparison.OrdinalIgnoreCase);
                         int lpPort = (lp.Port > 0 && lp.Port <= 65535) ? lp.Port : BoBoProtocol.DefaultTcpPort;
                         string portTag = lpPort != BoBoProtocol.DefaultTcpPort ? (" · 端口 " + lpPort) : "";
+                        bool lanPaired = !string.IsNullOrWhiteSpace(lp.NodeId)
+                            && BoBoIdentityStore.Default.FindPeerByNodeId(lp.NodeId) != null;
                         var lanPeer = new TsPeer
                         {
                             HostName = lp.DeviceName,
@@ -906,8 +1547,10 @@ namespace DualRemote
                             Os = platTag,
                             Online = lp.AllowIncoming,
                             ExplicitPresence = lp.AllowIncoming ? DevicePresenceState.Online : DevicePresenceState.HostNotReady,
+                            MutualAuthorized = lp.AllowIncoming ? (bool?)lanPaired : false,
+                            HostBoBoStopped = false,
                             LinkText = lp.AllowIncoming
-                                ? (platTag + (isViewOnly ? " · 仅投屏观看" : " · 局域网直连可远控") + portTag + " · 码 " + BoBoIdentityStore.FormatDeviceCode(lp.DeviceCode))
+                                ? (platTag + (isViewOnly ? " · 仅投屏观看" : (lanPaired ? " · 局域网可直接连接" : " · 局域网在线（首次需验证）")) + portTag + " · 码 " + BoBoIdentityStore.FormatDeviceCode(lp.DeviceCode))
                                 : (platTag + " · 局域网设备在线，对方已关闭被控" + portTag)
                         };
                         MergeDedupPeer(merged, identityIndexMap, endpointIndexMap, localIps, selfNodeId, selfDeviceCode, deviceCatalog, lanPeer);
@@ -926,11 +1569,13 @@ namespace DualRemote
                         {
                             tp.Online = false;
                             tp.ExplicitPresence = DevicePresenceState.Unverified;
-                            tp.LinkText = "组网在线 · 正在验证 BoBo 服务…";
+                            tp.MutualAuthorized = null;
+                            tp.LinkText = "组网在线 · 正在检测 BoBo 状态…";
                         }
                         else
                         {
                             tp.ExplicitPresence = DevicePresenceState.Offline;
+                            tp.MutualAuthorized = null;
                         }
                         BoBoAuthorizedPeer matchedAuth = BoBoIdentityStore.Default.FindPeerByAddress(tp.Ip);
                         if (matchedAuth != null)
@@ -1100,6 +1745,7 @@ namespace DualRemote
                 Os = platTag,
                 Online = true,
                 ExplicitPresence = DevicePresenceState.Online,
+                MutualAuthorized = true,
                 LinkText = "当前远控中 · " + (sessionOnly ? "临时协助（不记住）" : platTag) + codePart + portPart
             };
         }
@@ -1209,36 +1855,89 @@ namespace DualRemote
         {
             if (snapshot == null || snapshot.Count == 0) return;
             var toProbe = new List<TsPeer>();
-            for (int i = 0; i < snapshot.Count && toProbe.Count < 8; i++)
+            for (int i = 0; i < snapshot.Count && toProbe.Count < 24; i++)
             {
                 TsPeer p = snapshot[i];
-                if (p != null && p.TailscaleOnline && p.EffectivePresence == DevicePresenceState.Unverified && !string.IsNullOrWhiteSpace(p.Ip))
+                if (p == null || string.IsNullOrWhiteSpace(p.Ip)) continue;
+                bool isPendingTailnet = p.TailscaleOnline && p.EffectivePresence == DevicePresenceState.Unverified;
+                bool isOnlinePeer = p.EffectivePresence == DevicePresenceState.Online;
+                if (isPendingTailnet || isOnlinePeer)
                 {
                     toProbe.Add(p);
                 }
             }
             if (toProbe.Count == 0) return;
 
-            var sem = new System.Threading.SemaphoreSlim(4, 4);
+            var sem = new System.Threading.SemaphoreSlim(6, 6);
             var tasks = new List<Task>(toProbe.Count);
+            int uiSyncScheduled = 0;
+            Action scheduleUiSync = delegate
+            {
+                if (IsDisposed || !IsHandleCreated || refreshGen != deviceRefreshGeneration) return;
+                if (System.Threading.Interlocked.Exchange(ref uiSyncScheduled, 1) != 0) return;
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        System.Threading.Interlocked.Exchange(ref uiSyncScheduled, 0);
+                        if (IsDisposed || refreshGen != deviceRefreshGeneration) return;
+                        DeduplicateProbedPeersByIdentity();
+                        DrawPeerRows(cachedPeers);
+                        UpdateQuickDeviceShortcut();
+                    }));
+                }
+                catch
+                {
+                    System.Threading.Interlocked.Exchange(ref uiSyncScheduled, 0);
+                }
+            };
+
             for (int i = 0; i < toProbe.Count; i++)
             {
                 TsPeer peer = toProbe[i];
+                bool wasLanOnline = !peer.TailscaleOnline && peer.EffectivePresence == DevicePresenceState.Online;
                 tasks.Add(Task.Run(async delegate
                 {
                     await sem.WaitAsync().ConfigureAwait(false);
                     try
                     {
+                        int timeoutMs = peer.TailscaleOnline ? 5000 : 1500;
                         BoBoHostProbeResult probe = await BoBoStreamClient.ProbeHostAsync(
-                            peer.Ip, peer.Port, BoBoIdentityStore.Default, 2400, System.Threading.CancellationToken.None,
-                            peer.NodeId, peer.CertThumbprint).ConfigureAwait(false);
+                            peer.Ip, peer.Port, BoBoIdentityStore.Default, timeoutMs, System.Threading.CancellationToken.None,
+                            null, null).ConfigureAwait(false);
+
+                        if (peer.TailscaleOnline && !probe.Reachable && probe.TransientFailure && !probe.ConnectionRefused)
+                        {
+                            try
+                            {
+                                if (BoBoEmbeddedTailnet.Default.ShouldRouteHost(peer.Ip))
+                                    BoBoEmbeddedTailnet.Default.PingPeerSync(peer.Ip, 1800);
+                            }
+                            catch { }
+                            probe = await BoBoStreamClient.ProbeHostAsync(
+                                peer.Ip, peer.Port, BoBoIdentityStore.Default, 4500, System.Threading.CancellationToken.None,
+                                null, null).ConfigureAwait(false);
+                        }
+
+                        if (wasLanOnline && (!probe.Reachable || !probe.IsBoBoHost))
+                        {
+                            // 局域网广播刚发现的在线节点若偶发单次握手超时，保留其在线可连态，仅在明确握手返回时同步双向授权态
+                            return;
+                        }
                         ApplyProbeOutcomeToPeer(peer, probe);
+                        scheduleUiSync();
                     }
                     catch
                     {
-                        peer.Online = false;
-                        peer.ExplicitPresence = DevicePresenceState.HostNotReady;
-                        peer.LinkText = "设备在线，远控未就绪 · 未检测到对方运行 BoBo远程";
+                        if (!wasLanOnline)
+                        {
+                            peer.Online = false;
+                            peer.ExplicitPresence = DevicePresenceState.HostNotReady;
+                            peer.MutualAuthorized = false;
+                            peer.HostBoBoStopped = true;
+                            peer.LinkText = "设备在线，远控未就绪 · 未检测到对方运行 BoBo远程";
+                            scheduleUiSync();
+                        }
                     }
                     finally
                     {
@@ -1254,11 +1953,32 @@ namespace DualRemote
                 BeginInvoke(new Action(delegate
                 {
                     if (IsDisposed || refreshGen != deviceRefreshGeneration) return;
+                    DeduplicateProbedPeersByIdentity();
                     DrawPeerRows(cachedPeers);
                     UpdateQuickDeviceShortcut();
                 }));
             }
             catch { }
+        }
+
+        private void DeduplicateProbedPeersByIdentity()
+        {
+            if (cachedPeers == null || cachedPeers.Count <= 1) return;
+            var rededup = new List<TsPeer>(cachedPeers.Count);
+            var idMap = new Dictionary<string, int>(StringComparer.Ordinal);
+            var epMap = new Dictionary<string, int>(StringComparer.Ordinal);
+            HashSet<string> localIps = CollectLocalIpSet();
+            string selfNodeId = BoBoIdentityStore.Default.NodeId;
+            string selfDeviceCode = BoBoIdentityStore.Default.DeviceCode;
+            for (int i = 0; i < cachedPeers.Count; i++)
+            {
+                MergeDedupPeer(rededup, idMap, epMap, localIps, selfNodeId, selfDeviceCode, deviceCatalog, cachedPeers[i]);
+            }
+            if (rededup.Count != cachedPeers.Count)
+            {
+                cachedPeers.Clear();
+                cachedPeers.AddRange(rededup);
+            }
         }
 
         internal static void ApplyProbeOutcomeToPeer(TsPeer peer, BoBoHostProbeResult probe)
@@ -1268,6 +1988,8 @@ namespace DualRemote
             {
                 peer.Online = true;
                 peer.ExplicitPresence = DevicePresenceState.Online;
+                peer.MutualAuthorized = probe.Authorized;
+                peer.HostBoBoStopped = false;
                 if (string.IsNullOrEmpty(peer.NodeId) && !string.IsNullOrEmpty(probe.HostNodeId))
                     peer.NodeId = probe.HostNodeId;
                 if (string.IsNullOrEmpty(peer.DeviceCode) && !string.IsNullOrEmpty(probe.HostDeviceCode))
@@ -1278,12 +2000,14 @@ namespace DualRemote
                 string codeTag = !string.IsNullOrEmpty(peer.DeviceCode)
                     ? (" · 码 " + BoBoIdentityStore.FormatDeviceCode(peer.DeviceCode))
                     : "";
-                peer.LinkText = "跨网可远控" + codeTag;
+                peer.LinkText = (probe.Authorized ? "跨网可直接连接" : "跨网在线 · 首次连接需验证配对码") + codeTag;
             }
             else if (probe != null && probe.Reachable && probe.IsBoBoHost && !probe.AllowIncoming)
             {
                 peer.Online = false;
                 peer.ExplicitPresence = DevicePresenceState.HostNotReady;
+                peer.MutualAuthorized = false;
+                peer.HostBoBoStopped = false;
                 peer.LinkText = string.Equals(probe.AllowIncomingReason, "HOST_CLIENT_CLOSED", StringComparison.OrdinalIgnoreCase)
                     ? "设备在线，远控未就绪 · 对方仅托盘静默且未开启后台被控"
                     : "设备在线，远控未就绪 · 对方已关闭「允许本机被控」";
@@ -1292,10 +2016,23 @@ namespace DualRemote
             {
                 peer.Online = false;
                 peer.ExplicitPresence = DevicePresenceState.HostNotReady;
+                peer.MutualAuthorized = false;
+                peer.HostBoBoStopped = true;
                 peer.LinkText = (probe != null && probe.ConnectionRefused)
                     ? "设备在线，远控未就绪 · 对方未启动 BoBo远程"
                     : "设备在线，远控未就绪 · BoBo 端口暂未响应";
             }
+        }
+
+        private static int PeerSortRank(TsPeer p)
+        {
+            if (p == null) return 99;
+            if (p.IsDirectConnectReady) return 0;
+            if (p.IsOnlineNeedsVerification) return 1;
+            DevicePresenceState s = p.EffectivePresence;
+            if (s == DevicePresenceState.Unverified) return 2;
+            if (s == DevicePresenceState.HostNotReady) return p.HostBoBoStopped ? 4 : 3;
+            return 5;
         }
 
         private void UpdateQuickDeviceShortcut()
@@ -1304,7 +2041,7 @@ namespace DualRemote
             foreach (var p in cachedPeers)
             {
                 if (string.IsNullOrWhiteSpace(p.Ip)) continue;
-                if (best == null || (p.EffectivePresence > best.EffectivePresence)) best = p;
+                if (best == null || PeerSortRank(p) < PeerSortRank(best)) best = p;
             }
             if (best != null)
             {
@@ -1313,7 +2050,7 @@ namespace DualRemote
                     : PeerName(best);
                 quickDeviceAddress = best.PrimaryEndpoint;
                 quickDevicePresence = best.EffectivePresence;
-                quickDeviceOnline = best.EffectivePresence == DevicePresenceState.Online;
+                quickDeviceOnline = best.IsDirectConnectReady;
                 quickDevicePeer = best;
                 quickDeviceLink = best.LinkText;
                 quickDeviceIsStream = true;
@@ -1375,6 +2112,14 @@ namespace DualRemote
                     else pcPeers.Add(p);
                 }
             }
+            Comparison<TsPeer> peerSorter = delegate(TsPeer a, TsPeer b)
+            {
+                int cmp = PeerSortRank(a).CompareTo(PeerSortRank(b));
+                if (cmp != 0) return cmp;
+                return StringComparer.OrdinalIgnoreCase.Compare(PeerName(a), PeerName(b));
+            };
+            pcPeers.Sort(peerSorter);
+            mobPeers.Sort(peerSorter);
 
             float scale = CurrentDpiScale();
             peerListHost.SuspendLayout();
@@ -1514,26 +2259,30 @@ namespace DualRemote
             Theme.FixedColumn(row, 14);
             Theme.FillColumn(row);
             Theme.FixedColumn(row, 10);
-            Theme.FixedColumn(row, 84);
+            Theme.FixedColumn(row, 96);
             Theme.FixedColumn(row, 6);
             Theme.FixedColumn(row, 32);
             Theme.FixedColumn(row, 2);
             Theme.FixedColumn(row, 28);
 
+            string primaryPill;
+            Theme.PillTone stateTone;
+            Theme.TileStatus tileStatus;
+            TsPeer.ResolveCardBadge(peer, out primaryPill, out stateTone, out tileStatus);
+
+            bool directReady = peer.IsDirectConnectReady;
+            bool needsVerify = peer.IsOnlineNeedsVerification;
+            Color tileBg = directReady ? Theme.Accent : (needsVerify ? Theme.WarningLight : Theme.SurfaceSubtle);
+            Color tileFg = directReady ? Theme.Paper : (needsVerify ? Theme.Warning : Theme.Muted);
+
             var icon = new Theme.IconTile(
                 PeerOsGlyph(peer),
-                !isOnline,
-                isOnline ? Theme.Accent : Theme.SurfaceSubtle,
-                isOnline ? Theme.Paper : Theme.Muted,
+                !directReady,
+                tileBg,
+                tileFg,
                 8f);
-            icon.Status = isOnline
-                ? Theme.TileStatus.Online
-                : (isHostNotReady ? Theme.TileStatus.Warning : (isUnverified ? Theme.TileStatus.None : Theme.TileStatus.Offline));
+            icon.Status = tileStatus;
 
-            Theme.PillTone stateTone = isOnline
-                ? Theme.PillTone.Success
-                : (isHostNotReady ? Theme.PillTone.Warning : Theme.PillTone.Neutral);
-            string primaryPill = TsPeer.FormatPresenceLabel(presence, false);
             string secondaryPill = (isOnline && hasLanTag) ? "局域网" : null;
             var titleCtrl = new Theme.SelfDeviceTitle(displayName, primaryPill, stateTone, secondaryPill);
             titleCtrl.Cursor = Cursors.Hand;
@@ -1542,12 +2291,14 @@ namespace DualRemote
             {
                 if (canConnect) await ConnectToDeviceAsync(endpoint, displayName, peer);
             };
-            deviceCardToolTip.SetToolTip(titleCtrl, TsPeer.FormatPresenceLabel(presence, true) + " · " + endpoint + " · " + peer.LinkText);
+            deviceCardToolTip.SetToolTip(titleCtrl, primaryPill + " · " + endpoint + " · " + peer.LinkText);
 
-            var connectBtn = Theme.Action(
-                isOnline ? "连接" : (isHostNotReady ? "重试" : (isUnverified ? "连接" : "离线")),
-                isOnline ? Theme.ButtonStyle.AccentSoft : Theme.ButtonStyle.Secondary,
-                canConnect ? Theme.Glyph.Arrow : Theme.Glyph.None);
+            string btnText = directReady ? "连接" : (needsVerify ? "验证连接" : (isHostNotReady ? "重试" : (isUnverified ? "连接" : "离线")));
+            Theme.ButtonStyle btnStyle = directReady ? Theme.ButtonStyle.AccentSoft
+                : (needsVerify ? Theme.ButtonStyle.WarningSoft : Theme.ButtonStyle.Secondary);
+            Theme.Glyph btnGlyph = needsVerify ? Theme.Glyph.Key : (canConnect ? Theme.Glyph.Arrow : Theme.Glyph.None);
+
+            var connectBtn = Theme.Action(btnText, btnStyle, btnGlyph);
             connectBtn.Enabled = canConnect;
             connectBtn.Margin = new Padding(0, 3, 0, 3);
             connectBtn.Click += async delegate { await ConnectToDeviceAsync(endpoint, displayName, peer); };
@@ -2063,11 +2814,22 @@ namespace DualRemote
             if (detailTitleLabel != null) detailTitleLabel.Text = detailDeviceName;
             if (detailStatusBadge != null)
             {
-                string pillText = TsPeer.FormatPresenceLabel(presence, true);
-                Theme.PillTone tone = presence == DevicePresenceState.Online
-                    ? Theme.PillTone.Success
-                    : (presence == DevicePresenceState.HostNotReady ? Theme.PillTone.Warning : Theme.PillTone.Neutral);
-                detailStatusBadge.UpdateStatus(pillText, tone);
+                if (sourcePeer != null)
+                {
+                    string pillText;
+                    Theme.PillTone tone;
+                    Theme.TileStatus unusedTile;
+                    TsPeer.ResolveCardBadge(sourcePeer, out pillText, out tone, out unusedTile);
+                    detailStatusBadge.UpdateStatus(pillText, tone);
+                }
+                else
+                {
+                    string pillText = TsPeer.FormatPresenceLabel(presence, true);
+                    Theme.PillTone tone = presence == DevicePresenceState.Online
+                        ? Theme.PillTone.Success
+                        : (presence == DevicePresenceState.HostNotReady ? Theme.PillTone.Warning : Theme.PillTone.Neutral);
+                    detailStatusBadge.UpdateStatus(pillText, tone);
+                }
             }
             if (detailPreviewCanvas != null)
                 detailPreviewCanvas.SetDevice(detailDeviceName, detailDeviceAddress, detailDeviceLink, presence);

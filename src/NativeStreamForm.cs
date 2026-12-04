@@ -3857,11 +3857,17 @@ namespace DualRemote
                 animTimer = new System.Windows.Forms.Timer { Interval = 28 };
                 animTimer.Tick += delegate
                 {
-                    pulsePhase += 0.015f;
+                    if (IsDisposed || !Visible || errorState || !UiTransition.AreAnimationsEnabled())
+                    {
+                        animTimer.Stop();
+                        return;
+                    }
+                    pulsePhase += 0.013f;
                     if (pulsePhase >= 1f) pulsePhase -= 1f;
                     Invalidate();
                 };
-                animTimer.Start();
+                if (UiTransition.AreAnimationsEnabled())
+                    animTimer.Start();
             }
 
             protected override void OnMouseMove(MouseEventArgs e)
@@ -3918,9 +3924,9 @@ namespace DualRemote
             {
                 scale = Math.Max(1f, Math.Min(2.4f, dpiScale));
                 int w = Math.Min(Math.Max(360, parentClient.Width - 40), (int)Math.Round(544 * scale));
-                int targetH = (int)Math.Round(348 * scale);
+                int targetH = (int)Math.Round(360 * scale);
                 int h = (parentClient.Height >= 320)
-                    ? Math.Min(targetH, Math.Max((int)Math.Round(304 * scale), parentClient.Height - 24))
+                    ? Math.Min(targetH, Math.Max((int)Math.Round(316 * scale), parentClient.Height - 24))
                     : targetH;
                 Size = new Size(w, h);
 
@@ -3985,7 +3991,7 @@ namespace DualRemote
                     float padIn = 14f * scale;
                     float nodeW = Math.Max(98f * scale, Math.Min(142f * scale, stageRect.Width * 0.28f));
                     float nodeH = 42f * scale;
-                    float midY = stageRect.Y + stageRect.Height * 0.45f;
+                    float midY = stageRect.Y + stageRect.Height * 0.50f;
 
                     var leftNode = new RectangleF(stageRect.X + padIn, midY - nodeH * 0.5f, nodeW, nodeH);
                     var rightNode = new RectangleF(stageRect.Right - padIn - nodeW, midY - nodeH * 0.5f, nodeW, nodeH);
@@ -4057,15 +4063,22 @@ namespace DualRemote
                         bezPath.AddBezier(p0, c1, c2, p1);
                         using (var wirePen = new Pen(errorState ? Color.FromArgb(145, Theme.AlertDot) : Theme.StrokeStrong, 1.35f * scale))
                         {
-                            if (errorState) wirePen.DashStyle = DashStyle.Dash;
+                            wirePen.DashStyle = errorState ? DashStyle.Dash : DashStyle.Dot;
                             g.DrawPath(wirePen, bezPath);
                         }
                     }
 
-                    // 3. Smooth Monochrome Charcoal Signal Comet (no neon colors)
+                    // 3. 奶牛猫从本机奔跑跃向远端主机动画（含爪印拖尾、奔跑腾跃倾角与到达涟漪）
                     if (!errorState)
                     {
-                        DrawBezierPulse(g, p0, p1, easedT, 1.0f, inkColor, Theme.Paper);
+                        DrawRunningCowCat(g, p0, p1, easedT, pulsePhase, inkColor);
+                    }
+                    else
+                    {
+                        PointF midPt = EvaluateElasticBezierPoint(p0, p1, 0.5f);
+                        float cw = 32f * scale;
+                        float ch = 28f * scale;
+                        Theme.DrawBrandCatCutout(g, new RectangleF(midPt.X - cw * 0.5f, midPt.Y - ch + 3f * scale, cw, ch), false, true, 0.72f);
                     }
 
                     // 4. Clean Pure-White Minimalist Node Cards (LOCAL -> HOST)
@@ -4076,6 +4089,18 @@ namespace DualRemote
                     float portGlow1 = errorState ? 0.15f : Math.Max(0.2f, 1f - Math.Abs(1f - easedT) * 4.5f);
                     DrawLinkPort(g, p0, inkColor, portGlow0);
                     DrawLinkPort(g, p1, statusDotColor, portGlow1);
+                    if (!errorState && easedT > 0.80f)
+                    {
+                        // Adapted from https://github.com/guanmo-ai/ui-moments (MIT License) — gallery/originals/visual.html (Ripple Pad arrival ring)
+                        float arrT = (easedT - 0.80f) / 0.20f;
+                        float ringR = (5f + 12f * arrT) * scale;
+                        int ringAlpha = (int)Math.Round(120f * (1f - arrT));
+                        if (ringAlpha > 2)
+                        {
+                            using (var rp = new Pen(Color.FromArgb(ringAlpha, statusDotColor), 1.4f * scale))
+                                g.DrawEllipse(rp, p1.X - ringR, p1.Y - ringR, ringR * 2f, ringR * 2f);
+                        }
+                    }
 
                     // 5. Minimalist monochrome encrypted link caption
                     string footLabel = errorState
@@ -4096,38 +4121,65 @@ namespace DualRemote
                 }
             }
 
-            private void DrawBezierPulse(Graphics g, PointF p0, PointF p1, float t, float intensity, Color inkColor, Color coreColor)
+            private void DrawRunningCowCat(Graphics g, PointF p0, PointF p1, float t, float rawPhase, Color inkColor)
             {
-                float fade = (float)Math.Sin(Math.PI * Math.Max(0f, Math.Min(1f, t))) * intensity;
-                if (fade <= 0.03f) return;
+                float fade = 1f;
+                if (t < 0.08f) fade = Math.Max(0.05f, t / 0.08f);
+                else if (t > 0.92f) fade = Math.Max(0.05f, (1f - t) / 0.08f);
 
-                // Sleek monochrome charcoal trail + crisp dark bead
-                using (var br = new SolidBrush(Color.Black))
+                // 1. 沿路径留下逐级淡出的奶牛猫奔跑爪印
+                using (var pawBr = new SolidBrush(Color.Black))
                 {
-                    for (int i = 6; i >= 1; i--)
+                    for (int i = 5; i >= 1; i--)
                     {
-                        float st = t - i * 0.022f;
-                        if (st <= 0.01f) continue;
-                        float sf = (float)Math.Sin(Math.PI * st) * intensity * (1f - i * 0.14f);
-                        if (sf <= 0.02f) continue;
+                        float st = t - i * 0.055f;
+                        if (st <= 0.02f || st >= 0.96f) continue;
+                        float sf = (1f - i * 0.16f) * fade;
+                        if (sf <= 0.04f) continue;
                         PointF sp = EvaluateElasticBezierPoint(p0, p1, st);
-                        float sr = (2.1f - i * 0.22f) * scale;
-                        br.Color = Color.FromArgb((int)Math.Round(135f * sf), inkColor);
-                        g.FillEllipse(br, sp.X - sr, sp.Y - sr, sr * 2f, sr * 2f);
+                        float yOff = ((i % 2 == 0) ? -2.2f : 2.2f) * scale;
+                        float pr = (1.6f - i * 0.15f) * scale;
+                        pawBr.Color = Color.FromArgb((int)Math.Round(105f * sf), inkColor);
+                        g.FillEllipse(pawBr, sp.X - pr, sp.Y + yOff - pr, pr * 2f, pr * 2f);
+                        g.FillEllipse(pawBr, sp.X - pr * 2.1f, sp.Y + yOff - pr * 1.4f, pr * 1.1f, pr * 1.1f);
+                        g.FillEllipse(pawBr, sp.X + pr * 0.8f, sp.Y + yOff - pr * 1.4f, pr * 1.1f, pr * 1.1f);
                     }
+                }
 
-                    PointF head = EvaluateElasticBezierPoint(p0, p1, t);
-                    float ringR = 5.6f * scale;
-                    br.Color = Color.FromArgb((int)Math.Round(28f * fade), inkColor);
-                    g.FillEllipse(br, head.X - ringR, head.Y - ringR, ringR * 2f, ringR * 2f);
+                // 2. 计算三步奔跑腾跃周期：高度抛物线 + 俯仰倾角 + 轻度挤压拉伸
+                PointF groundPt = EvaluateElasticBezierPoint(p0, p1, t);
+                double stride = rawPhase * Math.PI * 6.0;
+                float hopFactor = (float)Math.Abs(Math.Sin(stride));
+                float hopY = -hopFactor * 7.8f * scale;
+                float tiltDeg = -7.5f * (float)Math.Cos(stride);
+                float stretch = (float)Math.Sin(stride * 2.0);
+                float sx = 1f + 0.06f * stretch;
+                float sy = 1f - 0.05f * stretch;
 
-                    float midR = 3.1f * scale;
-                    br.Color = Color.FromArgb((int)Math.Round(235f * fade), inkColor);
-                    g.FillEllipse(br, head.X - midR, head.Y - midR, midR * 2f, midR * 2f);
+                // 地面接触影（跃起越高，影子越轻越小）
+                float shW = (22f - 6f * hopFactor) * scale;
+                float shH = (3.8f - 1.2f * hopFactor) * scale;
+                int shA = (int)Math.Round((28f - 14f * hopFactor) * fade);
+                if (shA > 2)
+                {
+                    using (var shBr = new SolidBrush(Color.FromArgb(shA, inkColor)))
+                        g.FillEllipse(shBr, groundPt.X - shW * 0.5f, groundPt.Y + 4f * scale, shW, shH);
+                }
 
-                    float coreR = 1.15f * scale;
-                    br.Color = Color.FromArgb((int)Math.Round(220f * fade), coreColor);
-                    g.FillEllipse(br, head.X - coreR, head.Y - coreR, coreR * 2f, coreR * 2f);
+                // 3. 绘制奔跑中的抠图奶牛猫
+                float catW = 36f * scale;
+                float catH = 32f * scale;
+                GraphicsState cs = g.Save();
+                try
+                {
+                    g.TranslateTransform(groundPt.X, groundPt.Y + hopY - catH * 0.36f);
+                    if (Math.Abs(tiltDeg) > 0.1f) g.RotateTransform(tiltDeg);
+                    g.ScaleTransform(sx, sy);
+                    Theme.DrawBrandCatCutout(g, new RectangleF(-catW * 0.5f, -catH * 0.5f, catW, catH), false, false, fade);
+                }
+                finally
+                {
+                    g.Restore(cs);
                 }
             }
 
@@ -4200,22 +4252,8 @@ namespace DualRemote
                 int topY = (int)Math.Round(22 * scale);
                 int logoSize = (int)Math.Round(40 * scale);
 
-                // 1. Header Row: BoBo circular logo + Title + Mode Pill
-                Bitmap logo = Theme.GetBrandLogoBitmap();
-                if (logo != null)
-                {
-                    using (var clip = Theme.Round(new Rectangle(padX, topY, logoSize, logoSize), 10f * scale))
-                    {
-                        var st = g.Save();
-                        g.SetClip(clip);
-                        Theme.DrawBrandMark(g, new RectangleF(padX, topY, logoSize, logoSize));
-                        g.Restore(st);
-                    }
-                }
-                else
-                {
-                    Theme.DrawBrandMark(g, new RectangleF(padX, topY, logoSize, logoSize));
-                }
+                // 1. Header Row: 透明抠图奶牛猫站立标识 + Title + Mode Pill
+                Theme.DrawBrandCatCutout(g, new RectangleF(padX, topY, logoSize, logoSize), false, true);
 
                 int textX = padX + logoSize + (int)Math.Round(14 * scale);
                 int textW = Width - textX - padX;
@@ -4237,7 +4275,7 @@ namespace DualRemote
                     // 2. Optical Elastic Bezier Node Flow + Magnetic Micro-Dot Vector Stage
                     int progW = Width - padX * 2;
                     int stageY = topY + logoSize + (int)Math.Round(12 * scale);
-                    int stageH = (int)Math.Round(94 * scale);
+                    int stageH = (int)Math.Round(106 * scale);
                     var stageRect = new RectangleF(padX, stageY, progW, stageH);
                     DrawOpticalLinkStage(g, stageRect);
 

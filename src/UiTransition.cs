@@ -14,7 +14,9 @@ namespace DualRemote
         EaseOutExpo,
         EaseOutBackSoft,
         SpringSettle,
-        SpringSmooth
+        SpringSmooth,
+        // Adapted from https://github.com/guanmo-ai/ui-moments (MIT License) — gallery/originals/interaction.mjs (springValue damped spring)
+        UiMomentsSpring
     }
 
     internal sealed class UiTransition
@@ -23,6 +25,7 @@ namespace DualRemote
         private static readonly object HighResLock = new object();
         private static int highResRefCount;
         private static readonly float SpringSettleNorm = ComputeRawSpring(1f);
+        private static readonly float UiMomentsSpringNorm = ComputeRawUiMomentsSpring(1f);
 
         [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -127,6 +130,12 @@ namespace DualRemote
                     double osc = Math.Cos(4.6 * t) + 1.08 * Math.Sin(4.6 * t);
                     return (float)(1.0 - decay * osc);
                 }
+                case UiEase.UiMomentsSpring:
+                {
+                    // Adapted from https://github.com/guanmo-ai/ui-moments (MIT License) — gallery/originals/interaction.mjs (springValue: exp(-15t)*[cos(13t)+(15/13)sin(13t)])
+                    float norm = UiMomentsSpringNorm > 0.0001f ? UiMomentsSpringNorm : 1f;
+                    return ComputeRawUiMomentsSpring(t) / norm;
+                }
                 default:
                 {
                     float r = 1f - t;
@@ -139,6 +148,12 @@ namespace DualRemote
         private static float ComputeRawSpring(float t)
         {
             return 1f - (float)(Math.Exp(-6.8 * t) * (Math.Cos(7.8 * t) + (6.8 / 7.8) * Math.Sin(7.8 * t)));
+        }
+
+        private static float ComputeRawUiMomentsSpring(float t)
+        {
+            double s = (double)t * 0.48;
+            return (float)(1.0 - Math.Exp(-15.0 * s) * (Math.Cos(13.0 * s) + (15.0 / 13.0) * Math.Sin(13.0 * s)));
         }
 
         internal void MoveTo(float next, int milliseconds)

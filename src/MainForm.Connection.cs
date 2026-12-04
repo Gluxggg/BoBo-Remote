@@ -23,6 +23,7 @@ namespace DualRemote
         private CheckBox clientPairFingerprintConfirmCheck;
         private Label clientPairStatusLabel;
         private TextBox clientPairPinText;
+        private Control clientPairPinWrap;
         private Button clientPairStartButton;
         private Button clientPairCancelButton;
         private bool clientPairBusy;
@@ -846,7 +847,8 @@ namespace DualRemote
             Theme.FixedColumn(pinRow, 168);
             Theme.FixedColumn(pinRow, 12);
             Theme.FillColumn(pinRow);
-            Theme.Row(pinRow, 42, Theme.WrapInput(clientPairPinText), null,
+            clientPairPinWrap = Theme.WrapInput(clientPairPinText);
+            Theme.Row(pinRow, 42, clientPairPinWrap, null,
                 Theme.Text("请在被控端 BoBo远程 点「生成配对码」，并将显示的 4 位数字输入此处。", Theme.TextSize.Small, Theme.Muted));
             Theme.Row(panel, 42, pinRow);
             Theme.Row(panel, 10);
@@ -1741,6 +1743,7 @@ namespace DualRemote
             string pin = (clientPairPinText.Text ?? "").Trim();
             if (!IsFourDigitPin(pin))
             {
+                Theme.TriggerCodeShake(clientPairPinWrap);
                 SetClientPairStatus("请输入 4 位数字配对码。", Theme.Warning);
                 clientPairPinText.Focus();
                 return;
@@ -1779,6 +1782,7 @@ namespace DualRemote
                 {
                     if (!string.IsNullOrEmpty(res.Item2)) clientPairHostName = res.Item2;
                     bool isTempSession = string.Equals(res.Item3, "SESSION_ONLY", StringComparison.Ordinal);
+                    PromoteCachedPeerAfterPairing(host, clientPairNodeId, clientPairThumbprint);
                     SetClientPairPanelVisible(false);
                     SetClientPairStatus(isTempSession ? "临时协助授权完成（仅本次有效）。" : "双向配对授权完成。", Theme.Success);
                     SetStatus(isTempSession
@@ -1788,6 +1792,7 @@ namespace DualRemote
                     return;
                 }
 
+                Theme.TriggerCodeShake(clientPairPinWrap);
                 string errText = string.IsNullOrEmpty(res.Item3)
                     ? "配对未能完成，请核对被控端 BoBo远程 的 4 位配对码后重试。"
                     : res.Item3;
@@ -1809,6 +1814,35 @@ namespace DualRemote
                         SetClientPairBusyUi(false);
                     }
                 }
+            }
+        }
+
+        private void PromoteCachedPeerAfterPairing(string pairedHost, string pairedNodeId, string pairedThumbprint)
+        {
+            if (cachedPeers == null || cachedPeers.Count == 0) return;
+            bool updated = false;
+            for (int i = 0; i < cachedPeers.Count; i++)
+            {
+                TsPeer p = cachedPeers[i];
+                if (p == null) continue;
+                bool matchNode = !string.IsNullOrEmpty(pairedNodeId)
+                    && string.Equals(p.NodeId, pairedNodeId, StringComparison.OrdinalIgnoreCase);
+                bool matchHost = !string.IsNullOrEmpty(pairedHost)
+                    && string.Equals(p.Ip, pairedHost, StringComparison.OrdinalIgnoreCase);
+                if (!matchNode && !matchHost) continue;
+
+                p.Online = true;
+                p.ExplicitPresence = DevicePresenceState.Online;
+                p.MutualAuthorized = true;
+                p.HostBoBoStopped = false;
+                if (string.IsNullOrEmpty(p.NodeId) && !string.IsNullOrEmpty(pairedNodeId)) p.NodeId = pairedNodeId;
+                if (string.IsNullOrEmpty(p.CertThumbprint) && !string.IsNullOrEmpty(pairedThumbprint)) p.CertThumbprint = pairedThumbprint;
+                updated = true;
+            }
+            if (updated)
+            {
+                DrawPeerRows(cachedPeers);
+                UpdateQuickDeviceShortcut();
             }
         }
 
