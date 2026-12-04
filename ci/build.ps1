@@ -10,7 +10,7 @@
 param(
     [string] $OutputDirectory = 'ci-out',
     [ValidatePattern('^[0-9]+[.][0-9]+[.][0-9]+$')]
-    [string] $ReleaseVersion = '7.7.3'
+    [string] $ReleaseVersion = '7.7.4'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -52,7 +52,7 @@ $brandLogo = Join-Path $repoRoot 'assets\bobo-logo.png'
 $referenceNames = @('System.dll', 'System.Core.dll', 'System.Drawing.dll', 'System.Security.dll', 'System.ServiceProcess.dll', 'System.Windows.Forms.dll', 'System.Web.Extensions.dll', 'System.IO.Compression.dll', 'System.IO.Compression.FileSystem.dll')
 $references = @($referenceNames | ForEach-Object { Join-Path $framework $_ })
 
-$outputRoot = Join-Path $repoRoot $OutputDirectory
+$outputRoot = if ([System.IO.Path]::IsPathRooted($OutputDirectory)) { $OutputDirectory } else { Join-Path $repoRoot $OutputDirectory }
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 $versionPath = Join-Path $outputRoot 'app-version.txt'
 [System.IO.File]::WriteAllText($versionPath, $ReleaseVersion, (New-Object System.Text.UTF8Encoding($false)))

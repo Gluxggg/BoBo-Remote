@@ -69,7 +69,9 @@ public extension BoBoHostServerDelegate {
 /// BoBo V6.2 Apple 被控端 TLS 1.2 服务端（供 macOS 全功能被控与 iOS ReplayKit 投屏被看共享）。
 public final class BoBoHostServer: @unchecked Sendable {
     private static let maxConcurrentSessions = 8
+    private static let maxPreAuthSessions = 6
     private static let authFailureDelayNs: UInt64 = 500_000_000
+    public var preAuthTotalTimeoutSeconds: Double = 20.0
 
     private let identity: BoBoIdentityStore
     private let downloadDir: URL
@@ -136,6 +138,7 @@ public final class BoBoHostServer: @unchecked Sendable {
 
     private var listener: NWListener?
     private var sessions: [ObjectIdentifier: ClientSession] = [:]
+    private var preAuthSessionCount: Int = 0
     private var ephemeralGrants: [String: EphemeralPeerGrant] = [:]
     private var activeStream: ClientSession?
     private var activePairSession: BoBoLocalPairSession?
@@ -356,6 +359,54 @@ public final class BoBoHostServer: @unchecked Sendable {
         for s in copy { s.sendSessionEndedAndClose(code: code, reason: reason) }
     }
 
+    @discardableResult
+    public func disconnectPeer(
+        nodeId: String = "",
+        thumbprint: String = "",
+        reason: String = "您的远程控制授权已被主机撤销",
+        code: String = "AUTH_REVOKED"
+    ) -> Int {
+        let normNode = nodeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normThumb = thumbprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normNode.isEmpty || !normThumb.isEmpty else { return 0 }
+
+        func matches(_ s: ClientSession) -> Bool {
+            let nodeMatch = !normNode.isEmpty && s.peerNodeId.caseInsensitiveCompare(normNode) == .orderedSame
+            let thumbMatch = !normThumb.isEmpty && !s.peerThumbprint.isEmpty &&
+                BoBoIdentityStore.fixedTimeEqualsHex(s.peerThumbprint, normThumb)
+            return nodeMatch || thumbMatch
+        }
+
+        let (grantsToRevoke, sessionsToClose) = stateLock.withLock { () -> ([EphemeralPeerGrant], [ClientSession]) in
+            var grants: [EphemeralPeerGrant] = []
+            if !normNode.isEmpty, let g = ephemeralGrants.removeValue(forKey: normNode.lowercased()) {
+                grants.append(g)
+            }
+            if !normThumb.isEmpty {
+                let extraKeys = ephemeralGrants.compactMap { (k, v) -> String? in
+                    BoBoIdentityStore.fixedTimeEqualsHex(v.certThumbprint, normThumb) ? k : nil
+                }
+                for k in extraKeys {
+                    if let g = ephemeralGrants.removeValue(forKey: k) { grants.append(g) }
+                }
+            }
+            var seen = Set<ObjectIdentifier>()
+            var matched: [ClientSession] = []
+            if let active = activeStream, matches(active), seen.insert(ObjectIdentifier(active)).inserted {
+                matched.append(active)
+            }
+            for s in sessions.values where matches(s) {
+                if seen.insert(ObjectIdentifier(s)).inserted {
+                    matched.append(s)
+                }
+            }
+            return (grants, matched)
+        }
+        for g in grantsToRevoke { g.revoke() }
+        for s in sessionsToClose { s.sendSessionEndedAndClose(code: code, reason: reason) }
+        return sessionsToClose.count
+    }
+
     public func disconnectStreamingSessions(reason: String, code: String = "HOST_USER_DISCONNECT") {
         let (session, ephem) = stateLock.withLock { () -> (ClientSession?, EphemeralPeerGrant?) in
             let s = activeStream
@@ -429,12 +480,13 @@ public final class BoBoHostServer: @unchecked Sendable {
         }
         let key = ObjectIdentifier(session)
         stateLock.lock()
-        if !_running || sessions.count >= Self.maxConcurrentSessions {
+        if !_running || sessions.count >= Self.maxConcurrentSessions || preAuthSessionCount >= Self.maxPreAuthSessions {
             stateLock.unlock()
             conn.close()
             return
         }
         sessions[key] = session
+        preAuthSessionCount += 1
         stateLock.unlock()
 
         Task.detached(priority: .userInteractive) { [weak self] in
@@ -457,6 +509,14 @@ public final class BoBoHostServer: @unchecked Sendable {
     }
 
     private func handleSession(_ session: ClientSession) async {
+        let acceptedAt = Date()
+        var holdsPreAuth = true
+        func releasePreAuth() {
+            if holdsPreAuth {
+                holdsPreAuth = false
+                stateLock.withLock { preAuthSessionCount = max(0, preAuthSessionCount - 1) }
+            }
+        }
         let remoteIp = extractRemoteIp(session.conn.connection.endpoint)
         var clientName = remoteIp
         var activeFileHandle: FileHandle?
@@ -484,6 +544,7 @@ public final class BoBoHostServer: @unchecked Sendable {
         }
 
         defer {
+            releasePreAuth()
             cleanupActiveFile()
             if !persistentPaired, let g = ephemGrant, streamStartedOnConn {
                 if clientSentDisconnect || !allowIncomingControl || session.wasEndedByHost {
@@ -516,6 +577,7 @@ public final class BoBoHostServer: @unchecked Sendable {
             let clientThumb = (hello["certThumbprint"] as? String) ?? ""
             let helloClientCertDer = (hello["clientCertDer"] as? String) ?? ""
             session.peerNodeId = clientNodeId
+            session.peerThumbprint = clientThumb
 
             // peerPaired 仅表示证书指纹已在信任表或本次临时会话有效；真正授权必须通过 AUTH_PROOF 或带私钥签名的 PAIR_REQUEST
             persistentPaired = identity.isPersistentlyAuthorized(peerNodeId: clientNodeId, peerThumbprint: clientThumb)
@@ -546,9 +608,24 @@ public final class BoBoHostServer: @unchecked Sendable {
                 "monitors": BoBoProtocol.serializeMonitors(monitors)
             ])
 
+            func isTrustStillValid() -> Bool {
+                guard authorized else { return false }
+                if persistentPaired {
+                    return identity.isPersistentlyAuthorized(peerNodeId: clientNodeId, peerThumbprint: clientThumb)
+                }
+                return ephemGrant?.isActive() == true
+            }
+
             while isRunning {
                 let maxOverride = authorized ? 0 : BoBoProtocol.maxPreAuthPayloadBytes
-                let readTimeout: Double = session.isStreaming ? 25.0 : 45.0
+                let readTimeout: Double
+                if authorized {
+                    readTimeout = session.isStreaming ? 25.0 : 45.0
+                } else {
+                    let remainingPreAuth = preAuthTotalTimeoutSeconds - Date().timeIntervalSince(acceptedAt)
+                    if remainingPreAuth <= 0.0 { break }
+                    readTimeout = min(10.0, max(0.1, remainingPreAuth))
+                }
                 guard let frame = try await session.conn.readFrame(
                     maxPayloadOverride: maxOverride,
                     timeoutSeconds: readTimeout
@@ -556,16 +633,28 @@ public final class BoBoHostServer: @unchecked Sendable {
 
                 switch frame.type {
                 case .inputEvent:
-                    if authorized && session.isStreaming && streamCanContinue(session) && hostControlMode == BoBoProtocol.controlModeFull,
-                       let pkt = BoBoProtocol.parseInputPayload(frame.payload) {
-                        delegate?.hostDidReceiveInput(pkt)
+                    if authorized {
+                        if !isTrustStillValid() {
+                            cleanupActiveFile()
+                            session.sendSessionEndedAndClose(code: "AUTH_REVOKED", reason: "您的远程控制授权已被主机撤销")
+                            return
+                        }
+                        if session.isStreaming && streamCanContinue(session) && hostControlMode == BoBoProtocol.controlModeFull,
+                           let pkt = BoBoProtocol.parseInputPayload(frame.payload) {
+                            delegate?.hostDidReceiveInput(pkt)
+                        }
                     }
                 case .fileChunk:
                     if authorized, let fh = activeFileHandle {
-                        let writeAllowed = allowIncomingControl &&
+                        let trustValid = isTrustStillValid()
+                        let writeAllowed = allowIncomingControl && trustValid &&
                             (persistentPaired || (ephemGrant?.isFileAccessActive() == true))
                         if !writeAllowed {
                             cleanupActiveFile()
+                            if !trustValid && persistentPaired {
+                                session.sendSessionEndedAndClose(code: "AUTH_REVOKED", reason: "您的远程控制授权已被主机撤销，文件传输已中止")
+                                return
+                            }
                             try await sendError(session, code: "FILE_WRITE_DISABLED", message: "临时协助会话已结束或文件权限已撤销，传输已中止")
                             continue
                         }
@@ -614,6 +703,7 @@ public final class BoBoHostServer: @unchecked Sendable {
                         )
                         if sigOk {
                             authorized = true
+                            releasePreAuth()
                             try await session.conn.sendJson(["type": "AUTH_RESULT", "ok": true])
                         } else {
                             try? await Task.sleep(nanoseconds: Self.authFailureDelayNs)
@@ -734,6 +824,7 @@ public final class BoBoHostServer: @unchecked Sendable {
                             ephemGrant = grant
                         }
                         authorized = true
+                        releasePreAuth()
                         try await session.conn.sendJson([
                             "type": "PAIR_RESULT",
                             "ok": true,
@@ -751,7 +842,12 @@ public final class BoBoHostServer: @unchecked Sendable {
                             try await sendError(session, code: "PAIR_REQUIRED", message: "尚未完成 BoBo 双端配对授权或私钥认证")
                             continue
                         }
-                        if !persistentPaired {
+                        if persistentPaired {
+                            if !identity.isPersistentlyAuthorized(peerNodeId: clientNodeId, peerThumbprint: clientThumb) {
+                                try await sendError(session, code: "AUTH_REVOKED", message: "您的远程控制授权已被主机撤销，请重新配对。")
+                                return
+                            }
+                        } else {
                             guard let g = ephemGrant, g.attachStream() else {
                                 try await sendError(session, code: "AUTH_REVOKED", message: "临时协助授权已失效，请在被控端重新生成 4 位配对码。")
                                 return
@@ -848,6 +944,11 @@ public final class BoBoHostServer: @unchecked Sendable {
                             try await sendError(session, code: "PAIR_REQUIRED", message: "未授权设备")
                             continue
                         }
+                        if !isTrustStillValid() {
+                            cleanupActiveFile()
+                            session.sendSessionEndedAndClose(code: "AUTH_REVOKED", reason: "您的远程控制授权已被主机撤销，文件传输已拒绝")
+                            return
+                        }
                         guard allowIncomingControl else {
                             try await sendError(session, code: "FILE_REJECTED", message: "对方已关闭「允许本机被控」")
                             continue
@@ -896,14 +997,16 @@ public final class BoBoHostServer: @unchecked Sendable {
                     case "FILE_DONE":
                         guard authorized else { continue }
                         let tid = (msg["transferId"] as? String) ?? ""
-                        if !allowIncomingControl || (!persistentPaired && ephemGrant?.isFileAccessActive() != true) {
+                        let trustValid = isTrustStillValid()
+                        if !allowIncomingControl || !trustValid || (!persistentPaired && ephemGrant?.isFileAccessActive() != true) {
                             cleanupActiveFile()
                             try await session.conn.sendJson([
                                 "type": "FILE_ACK",
                                 "transferId": tid,
                                 "ok": false,
-                                "error": !persistentPaired ? "临时协助会话已结束或文件权限已撤销，文件写入已中止" : "对方已关闭「允许本机被控」"
+                                "error": (!trustValid && persistentPaired) ? "您的远程控制授权已被主机撤销，文件写入已中止" : (!persistentPaired ? "临时协助会话已结束或文件权限已撤销，文件写入已中止" : "对方已关闭「允许本机被控」")
                             ])
+                            if !trustValid && persistentPaired { return }
                             continue
                         }
                         try? activeFileHandle?.close()
@@ -966,13 +1069,13 @@ public final class BoBoHostServer: @unchecked Sendable {
                             continue
                         }
 
-                        guard allowIncomingControl && (persistentPaired || ephemGrant?.isFileAccessActive() == true) else {
+                        guard allowIncomingControl && isTrustStillValid() && (persistentPaired || ephemGrant?.isFileAccessActive() == true) else {
                             try? FileManager.default.removeItem(at: tmp)
                             try await session.conn.sendJson([
                                 "type": "FILE_ACK",
                                 "transferId": tid,
                                 "ok": false,
-                                "error": "临时协助会话已结束或文件权限已撤销，文件写入已中止"
+                                "error": persistentPaired ? "您的远程控制授权已被主机撤销，文件写入已中止" : "临时协助会话已结束或文件权限已撤销，文件写入已中止"
                             ])
                             continue
                         }
@@ -1071,11 +1174,16 @@ public final class BoBoHostServer: @unchecked Sendable {
         private var closed = false
         private var _endedByHost = false
         private var _peerNodeId = ""
+        private var _peerThumbprint = ""
         var isClosed: Bool { lock.withLock { closed } }
         var wasEndedByHost: Bool { lock.withLock { _endedByHost } }
         var peerNodeId: String {
             get { lock.withLock { _peerNodeId } }
             set { lock.withLock { _peerNodeId = newValue } }
+        }
+        var peerThumbprint: String {
+            get { lock.withLock { _peerThumbprint } }
+            set { lock.withLock { _peerThumbprint = newValue } }
         }
         private var videoInFlight = 0
         private var audioInFlight = 0

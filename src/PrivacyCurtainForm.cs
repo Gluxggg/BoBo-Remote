@@ -942,16 +942,14 @@ namespace DualRemote
                 lock (syncRoot)
                 {
                     if (!suppressed) return;
-                    suppressed = false;
-                    bool anim = restoreMenuAnimation;
-                    bool fade = restoreMenuFade;
-                    bool selFade = restoreSelectionFade;
-                    restoreMenuAnimation = false;
-                    restoreMenuFade = false;
-                    restoreSelectionFade = false;
-                    if (anim) setter(SPI_SETMENUANIMATION, true);
-                    if (fade) setter(SPI_SETMENUFADE, true);
-                    if (selFade) setter(SPI_SETSELECTIONFADE, true);
+                    if (restoreMenuAnimation && setter(SPI_SETMENUANIMATION, true))
+                        restoreMenuAnimation = false;
+                    if (restoreMenuFade && setter(SPI_SETMENUFADE, true))
+                        restoreMenuFade = false;
+                    if (restoreSelectionFade && setter(SPI_SETSELECTIONFADE, true))
+                        restoreSelectionFade = false;
+                    if (!restoreMenuAnimation && !restoreMenuFade && !restoreSelectionFade)
+                        suppressed = false;
                 }
             }
 

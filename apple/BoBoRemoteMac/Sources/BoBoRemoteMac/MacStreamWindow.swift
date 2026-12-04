@@ -251,7 +251,8 @@ public final class MacStreamSessionModel: ObservableObject, BoBoStreamClientDele
                     var idrNudged = false
                     var frameShown = false
                     while !Task.isCancelled && !self.finished {
-                        if self.connected && self.videoSize != .zero {
+                        if self.connected && self.videoSize != .zero &&
+                            self.displayLayer.status != .failed && !self.displayLayer.requiresFlushToResumeDecoding {
                             frameShown = true
                             break
                         }
@@ -365,6 +366,10 @@ public final class MacStreamSessionModel: ObservableObject, BoBoStreamClientDele
                     return
                 }
                 self.displayLayer.enqueue(frame.sample)
+                if self.displayLayer.status == .failed || self.displayLayer.requiresFlushToResumeDecoding {
+                    self.recoverVideo()
+                    return
+                }
                 let dimensions = CMSampleBufferGetFormatDescription(frame.sample).map {
                     CMVideoFormatDescriptionGetPresentationDimensions($0, usePixelAspectRatio: true, useCleanAperture: true)
                 } ?? frame.size

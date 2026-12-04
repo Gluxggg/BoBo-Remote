@@ -819,6 +819,9 @@ class BoBoUdpChannel(
     @Volatile private var latestRttMs: Double = 20.0
     @Volatile private var prevRttMs: Double = 0.0
     @Volatile private var latestJitterMs: Double = 0.0
+    private val rxMediaBytes = AtomicLong(0L)
+    @Volatile private var rxWindowStartNs: Long = 0L
+    @Volatile private var measuredRecvKbps: Int = 0
 
     val isActive: Boolean get() = running.get() && activated.get()
 
@@ -868,10 +871,14 @@ class BoBoUdpChannel(
                     BoBoUdpPacketType.HELLO_ACK -> {
                         if (activated.compareAndSet(false, true)) {
                             assembler.reset(nowNs)
+                            rxMediaBytes.set(0L)
+                            rxWindowStartNs = nowNs
+                            measuredRecvKbps = 0
                         }
                     }
                     BoBoUdpPacketType.VIDEO_SHARD -> {
                         if (!activated.get()) continue
+                        rxMediaBytes.addAndGet(packet.length.toLong())
                         assembler.recordReceivedUdpSeq(opened.seq, nowNs)
                         ready.clear()
                         val needPli = assembler.processShard(opened.plaintext, latestRttMs, ready, nowNs)
@@ -888,6 +895,7 @@ class BoBoUdpChannel(
                     }
                     BoBoUdpPacketType.AUDIO -> {
                         if (!activated.get()) continue
+                        rxMediaBytes.addAndGet(packet.length.toLong())
                         assembler.recordReceivedUdpSeq(opened.seq, nowNs)
                         BoBoProtocol.parseAudioPayload(opened.plaintext)?.let { onAudio(it) }
                     }
@@ -964,16 +972,34 @@ class BoBoUdpChannel(
         sendRaw(ds, addr, BoBoUdpPacketType.NACK, payload)
     }
 
+    private fun sampleRecvKbps(nowNs: Long): Int {
+        val start = rxWindowStartNs
+        if (start == 0L) {
+            rxWindowStartNs = nowNs
+            return measuredRecvKbps
+        }
+        val elapsedNs = nowNs - start
+        if (elapsedNs >= 250_000_000L) {
+            val bytes = rxMediaBytes.getAndSet(0L)
+            rxWindowStartNs = nowNs
+            val instant = ((bytes * 8.0 * 1_000_000.0) / elapsedNs).toInt().coerceAtLeast(0)
+            measuredRecvKbps = if (measuredRecvKbps > 0) ((measuredRecvKbps * 3 + instant) / 4) else instant
+        }
+        return measuredRecvKbps
+    }
+
     private fun sendFeedback(ds: DatagramSocket, addr: InetSocketAddress, requestPli: Boolean) {
-        val fb = ByteArray(11)
+        val fb = ByteArray(15)
         val lossX100 = (assembler.latestLossPct * 100.0).toInt().coerceIn(0, 10000)
         val rttX10 = (latestRttMs * 10.0).toInt().coerceIn(0, 65000)
         val jitterX10 = (latestJitterMs * 10.0).toInt().coerceIn(0, 65535)
+        val recvKbps = sampleRecvKbps(System.nanoTime()).coerceAtLeast(0)
         BoBoUdpAesGcmCrypto.writeUInt16LE(fb, 0, lossX100)
         BoBoUdpAesGcmCrypto.writeUInt16LE(fb, 2, rttX10)
         BoBoUdpAesGcmCrypto.writeUInt16LE(fb, 4, jitterX10)
         BoBoUdpAesGcmCrypto.writeUInt32LE(fb, 6, assembler.lastDeliveredId)
         fb[10] = if (requestPli) 1 else 0
+        BoBoUdpAesGcmCrypto.writeUInt32LE(fb, 11, recvKbps.toLong())
         sendRaw(ds, addr, BoBoUdpPacketType.FEEDBACK, fb)
     }
 

@@ -114,12 +114,14 @@ public struct BoBoShareInvite: Equatable, Sendable {
     public var endpoints: [String]
     public var pin: String
     public var deviceCode: String
+    public var fingerprint: String
     public var endpoint: String { endpoints.first ?? "" }
 
-    public init(endpoints: [String], pin: String = "", deviceCode: String = "") {
+    public init(endpoints: [String], pin: String = "", deviceCode: String = "", fingerprint: String = "") {
         self.endpoints = endpoints
         self.pin = pin
         self.deviceCode = deviceCode
+        self.fingerprint = fingerprint
     }
 }
 
@@ -153,7 +155,7 @@ public struct BoBoFileChunk: Equatable, Sendable {
 public enum BoBoProtocol {
     public static let protocolMagic = "BOBO6"
     public static let protocolVersion = "6.2"
-    public static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "7.7.3"
+    public static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "7.7.4"
     public static let tlsSniHost = "BoBoRemote-V6-Node"
 
     public static let platformWindows = "windows"
@@ -496,6 +498,16 @@ public enum BoBoProtocol {
         return result.isEmpty ? "received.bin" : result
     }
 
+    public static func formatShortFingerprint(_ hex64: String) -> String {
+        let clean = hex64.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard clean.count >= 16 else { return clean }
+        let s0 = clean.prefix(4)
+        let s1 = clean.dropFirst(4).prefix(4)
+        let e0 = clean.suffix(8).prefix(4)
+        let e1 = clean.suffix(4)
+        return "\(s0)-\(s1) … \(e0)-\(e1)"
+    }
+
     public static func parseShareInvite(_ raw: String) -> BoBoShareInvite? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
@@ -516,6 +528,7 @@ public enum BoBoProtocol {
             addEndpoint(hostPart)
             var pin = ""
             var code = ""
+            var fp = ""
             if let qIdx, body.index(after: qIdx) < body.endIndex {
                 let query = String(body[body.index(after: qIdx)...])
                 for pair in query.split(separator: "&") {
@@ -527,6 +540,8 @@ public enum BoBoProtocol {
                         pin = v
                     } else if k == "code" {
                         code = v
+                    } else if (k == "fp" || k == "thumb" || k == "thumbprint"), isValidHexSha256(v) {
+                        fp = v.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                     } else if k == "alt" {
                         for ep in v.split(whereSeparator: { $0 == "," || $0 == ";" || $0.isWhitespace }) {
                             addEndpoint(String(ep))
@@ -534,7 +549,7 @@ public enum BoBoProtocol {
                     }
                 }
             }
-            return endpoints.isEmpty ? nil : BoBoShareInvite(endpoints: endpoints, pin: pin, deviceCode: code)
+            return endpoints.isEmpty ? nil : BoBoShareInvite(endpoints: endpoints, pin: pin, deviceCode: code, fingerprint: fp)
         }
 
         let ns = text as NSString
@@ -549,7 +564,7 @@ public enum BoBoProtocol {
             return ns.substring(with: r).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        let hasLabels = text.contains("连接地址") || text.contains("备用地址") || text.contains("配对码") || text.contains("设备码")
+        let hasLabels = text.contains("连接地址") || text.contains("备用地址") || text.contains("配对码") || text.contains("设备码") || text.contains("证书指纹")
         if hasLabels {
             if let addr = firstCapture("连接地址\\s*[:：]\\s*([^\\s,，;；]+)") {
                 addEndpoint(addr)
@@ -567,11 +582,13 @@ public enum BoBoProtocol {
             }
             let pin = firstCapture("(?:4位)?配对码\\s*[:：]\\s*(\\d{4})") ?? ""
             let code = firstCapture("设备码\\s*[:：]\\s*(\\d{3}[\\s\\-]?\\d{3}[\\s\\-]?\\d{3})") ?? ""
+            let rawFp = firstCapture("(?:证书)?指纹\\s*[:：]\\s*([0-9a-fA-F]{64})") ?? ""
+            let fp = isValidHexSha256(rawFp) ? rawFp.lowercased() : ""
             if !endpoints.isEmpty {
-                return BoBoShareInvite(endpoints: endpoints, pin: pin, deviceCode: code)
+                return BoBoShareInvite(endpoints: endpoints, pin: pin, deviceCode: code, fingerprint: fp)
             }
             if !code.isEmpty {
-                return BoBoShareInvite(endpoints: [], pin: pin, deviceCode: code)
+                return BoBoShareInvite(endpoints: [], pin: pin, deviceCode: code, fingerprint: fp)
             }
             return nil
         }

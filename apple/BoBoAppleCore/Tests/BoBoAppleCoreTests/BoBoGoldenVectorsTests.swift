@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Security
 import XCTest
 @testable import BoBoAppleCore
@@ -403,5 +404,169 @@ final class BoBoGoldenVectorsTests: XCTestCase {
         }.value
         XCTAssertTrue(round2Outcome.started, "Stale round-1 timeout must not abort round 2 (got \(round2Outcome.code))")
         XCTAssertEqual(round2Outcome.code, "OK")
+    }
+
+    func testV774AuditSecurityHardening() async throws {
+        let tmpRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bobo-v774-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+
+        let hostId = BoBoIdentityStore(storageDir: tmpRoot.appendingPathComponent("host"), defaultDeviceName: "AppleHost")
+        let clientA = BoBoIdentityStore(storageDir: tmpRoot.appendingPathComponent("clientA"), defaultDeviceName: "PeerA")
+        let clientB = BoBoIdentityStore(storageDir: tmpRoot.appendingPathComponent("clientB"), defaultDeviceName: "PeerB")
+        hostId.ensureLoaded()
+        clientA.ensureLoaded()
+        clientB.ensureLoaded()
+
+        let dlDir = tmpRoot.appendingPathComponent("downloads", isDirectory: true)
+        let server = BoBoHostServer(identity: hostId, downloadDir: dlDir, port: 0)
+        let boundPort = try await server.start()
+        defer { server.stop() }
+
+        // 1. P1-3: Share invite fingerprint parsing + pre-send expectedHostThumbprint gate
+        let sampleFp = hostId.certThumbprint
+        let invText = BoBoProtocol.parseShareInvite(
+            "BoBo设备码：123 456 789  连接地址：100.83.253.84:49810  4位配对码：5829  证书指纹：\(sampleFp)"
+        )
+        XCTAssertEqual(invText?.fingerprint.lowercased(), sampleFp.lowercased())
+        let invUri = BoBoProtocol.parseShareInvite("bobo://100.83.253.84:49810?pin=9042&fp=\(sampleFp)")
+        XCTAssertEqual(invUri?.fingerprint.lowercased(), sampleFp.lowercased())
+        XCTAssertGreaterThanOrEqual(BoBoProtocol.formatShortFingerprint(sampleFp).count, 17)
+
+        let fpSess = server.beginPairing(ttlSeconds: 120, persistTrust: true, allowFileAccess: true)
+        let wrongFp = String(repeating: sampleFp.hasPrefix("0") ? "1" : "0", count: 64)
+        let badPair = await BoBoStreamClient.pairWithPin(
+            host: "127.0.0.1", port: boundPort, pin: fpSess.pin, identity: clientA, expectedHostThumbprint: wrongFp
+        )
+        XCTAssertFalse(badPair.ok, "Mismatched fingerprint must be rejected before PAIR_REQUEST")
+        XCTAssertEqual(server.getActivePairing()?.failedAttempts, 0, "Host must record 0 failed PIN attempts")
+
+        let okPairA = await BoBoStreamClient.pairWithPin(
+            host: "127.0.0.1", port: boundPort, pin: fpSess.pin, identity: clientA, expectedHostThumbprint: sampleFp
+        )
+        XCTAssertTrue(okPairA.ok, "Matching fingerprint should pair: \(okPairA.error)")
+
+        let sessB = server.beginPairing(ttlSeconds: 120, persistTrust: true, allowFileAccess: true)
+        let okPairB = await BoBoStreamClient.pairWithPin(
+            host: "127.0.0.1", port: boundPort, pin: sessB.pin, identity: clientB, expectedHostThumbprint: sampleFp
+        )
+        XCTAssertTrue(okPairB.ok)
+
+        final class TestThumbBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = ""
+            func set(_ v: String) { lock.lock(); value = v; lock.unlock() }
+            func get() -> String { lock.lock(); defer { lock.unlock() }; return value }
+        }
+
+        func openFramed() async throws -> (BoBoFramedConnection, String) {
+            let box = TestThumbBox()
+            let nw = NWConnection(
+                host: NWEndpoint.Host("127.0.0.1"),
+                port: NWEndpoint.Port(rawValue: UInt16(boundPort))!,
+                using: BoBoFramedConnection.makeClientParameters { box.set($0) }
+            )
+            let fc = BoBoFramedConnection(connection: nw, queueLabel: "com.bobo.test.v774")
+            try await fc.start(timeoutSeconds: 5.0)
+            return (fc, box.get())
+        }
+
+        func openAuthed(_ cid: BoBoIdentityStore) async throws -> BoBoFramedConnection {
+            let (fc, srvThumb) = try await openFramed()
+            try await fc.sendJson([
+                "type": "HELLO",
+                "protocol": BoBoProtocol.protocolMagic,
+                "protocolVersion": BoBoProtocol.protocolVersion,
+                "nodeId": cid.nodeId,
+                "deviceCode": cid.deviceCode,
+                "deviceName": cid.deviceName,
+                "certThumbprint": cid.certThumbprint,
+                "clientCertDer": cid.certificateDerBase64
+            ])
+            let ackFrame = try XCTUnwrap(try await fc.readFrame(timeoutSeconds: 5.0))
+            let ack = try XCTUnwrap(BoBoProtocol.parseJson(ackFrame.payload))
+            let nonce = (ack["nonce"] as? String) ?? ""
+            try await fc.sendJson([
+                "type": "AUTH_PROOF",
+                "signature": cid.signAuthChallenge(nonceHex: nonce, hostThumbprint: srvThumb),
+                "clientCertDer": cid.certificateDerBase64
+            ])
+            let resFrame = try XCTUnwrap(try await fc.readFrame(timeoutSeconds: 5.0))
+            let res = try XCTUnwrap(BoBoProtocol.parseJson(resFrame.payload))
+            XCTAssertEqual((res["ok"] as? NSNumber)?.boolValue, true)
+            return fc
+        }
+
+        // 2. P1-2: Revoking peer A disconnects A & aborts its file transfer while peer B stays alive
+        let connA = try await openAuthed(clientA)
+        let connB = try await openAuthed(clientB)
+        defer { connA.close(); connB.close() }
+
+        try await connA.sendJson([
+            "type": "FILE_OFFER",
+            "transferId": "applerevoke00001",
+            "fileName": "aborted-a.bin",
+            "totalBytes": 65536,
+            "sha256": String(repeating: "c", count: 64)
+        ])
+        let accFrame = try XCTUnwrap(try await connA.readFrame(timeoutSeconds: 5.0))
+        let acc = try XCTUnwrap(BoBoProtocol.parseJson(accFrame.payload))
+        XCTAssertEqual(acc["type"] as? String, "FILE_ACCEPT")
+
+        hostId.removeAuthorizedPeer(thumbprint: clientA.certThumbprint)
+        let closedCount = server.disconnectPeer(nodeId: clientA.nodeId, thumbprint: clientA.certThumbprint)
+        XCTAssertEqual(closedCount, 1)
+
+        var aClosed = false
+        do {
+            if let endF = try await connA.readFrame(timeoutSeconds: 3.0) {
+                let endM = BoBoProtocol.parseJson(endF.payload)
+                aClosed = (endM?["code"] as? String) == "AUTH_REVOKED"
+            } else {
+                aClosed = true
+            }
+        } catch {
+            aClosed = true
+        }
+        XCTAssertTrue(aClosed, "Revoked peer A must receive AUTH_REVOKED or close")
+
+        try await connB.sendJson(["type": "PING", "ts": 77403])
+        let pongF = try XCTUnwrap(try await connB.readFrame(timeoutSeconds: 3.0))
+        let pong = try XCTUnwrap(BoBoProtocol.parseJson(pongF.payload))
+        XCTAssertEqual(pong["type"] as? String, "PONG")
+        XCTAssertEqual((pong["ts"] as? NSNumber)?.int64Value, 77403)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dlDir.appendingPathComponent("aborted-a.bin").path))
+
+        // 3. P1-4: Unauthenticated PING squatter must be closed by preAuthTotalTimeoutSeconds
+        server.preAuthTotalTimeoutSeconds = 0.9
+        let (squatConn, _) = try await openFramed()
+        defer { squatConn.close() }
+        try await squatConn.sendJson([
+            "type": "HELLO",
+            "protocol": BoBoProtocol.protocolMagic,
+            "protocolVersion": BoBoProtocol.protocolVersion,
+            "nodeId": "squatter-apple",
+            "deviceCode": "111222333",
+            "deviceName": "Squatter",
+            "certThumbprint": String(repeating: "d", count: 64)
+        ])
+        XCTAssertNotNil(try await squatConn.readFrame(timeoutSeconds: 3.0))
+
+        let start = Date()
+        var closedByServer = false
+        while Date().timeIntervalSince(start) < 3.5 {
+            do {
+                try await squatConn.sendJson(["type": "PING", "ts": 1])
+                guard (try await squatConn.readFrame(timeoutSeconds: 1.0)) != nil else {
+                    closedByServer = true
+                    break
+                }
+                try await Task.sleep(nanoseconds: 150_000_000)
+            } catch {
+                closedByServer = true
+                break
+            }
+        }
+        XCTAssertTrue(closedByServer, "Unauthenticated PING squatter must be terminated by total pre-auth deadline")
     }
 }

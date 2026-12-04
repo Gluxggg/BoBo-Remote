@@ -1075,7 +1075,9 @@ namespace DualRemote
             };
             Theme.Row(pinLine, 38, localPairCodeLabel, null, localPairEyeButton);
             Theme.Row(pinCol, 38, pinLine);
-            Theme.Row(pinCol, 24, Theme.Text("点击「生成配对码」立即刷新", Theme.TextSize.Small, Theme.Muted));
+            BoBoIdentityStore.Default.EnsureLoaded();
+            string localShortFp = BoBoProtocol.FormatShortFingerprint(BoBoIdentityStore.Default.CertThumbprint);
+            Theme.Row(pinCol, 24, Theme.Text("指纹核对：" + localShortFp, Theme.TextSize.Small, Theme.Muted));
             Theme.FillRow(pinCol);
 
             var actionCol = Theme.Grid(1);
@@ -1253,17 +1255,20 @@ namespace DualRemote
             {
                 scopeHint = localPairSession.PersistTrust ? "（记住设备）" : "（仅本次）";
             }
+            BoBoIdentityStore.Default.EnsureLoaded();
+            string certFp = BoBoIdentityStore.Default.CertThumbprint ?? "";
             string share = "BoBo设备码：" + code
                 + (string.IsNullOrEmpty(primaryAddr) ? "" : ("  连接地址：" + primaryAddr))
                 + backupText
-                + (hasPin ? ("  4位配对码：" + localPairPin + scopeHint) : "");
+                + (hasPin ? ("  4位配对码：" + localPairPin + scopeHint) : "")
+                + (BoBoProtocol.IsValidHexSha256(certFp) ? ("  证书指纹：" + certFp) : "");
             try
             {
                 Clipboard.SetText(share);
                 TriggerCopyButtonFlash(localCopyShareBtn, "复制并分享");
                 SetStatus(hasPin
-                    ? "已复制完整邀请口令（含地址、备用地址与 4 位配对码），对方直接粘贴到「远控伙伴设备」即可一键连入。"
-                    : "已将本机 BoBo 设备码与连接地址复制到剪贴板（先点「生成配对码」可一并分享 4 位码）。",
+                    ? "已复制完整邀请口令（含地址、4 位配对码与证书指纹），对方粘贴到「远控伙伴设备」即可自动核验身份并连入。"
+                    : "已将本机 BoBo 设备码、连接地址与证书指纹复制到剪贴板（先点「生成配对码」可一并分享 4 位码）。",
                     Theme.PillTone.Success);
             }
             catch
@@ -2159,7 +2164,8 @@ namespace DualRemote
                     if (idx < 0 || idx >= list.Count) return;
                     BoBoAuthorizedPeer target = list[idx];
                     BoBoIdentityStore.Default.RevokePeer(target.NodeId);
-                    if (boboHostServer != null) boboHostServer.DisconnectAllActiveStreams("您的远程控制授权已被主机撤销", "AUTH_REVOKED");
+                    if (boboHostServer != null)
+                        boboHostServer.DisconnectPeer(target.NodeId, target.CertThumbprint, "您的远程控制授权已被主机撤销", "AUTH_REVOKED");
                     reload();
                     UpdateDiagnosticsUi();
                     SetStatus("已撤销 " + target.DeviceName + " 的远程控制授权。", Theme.PillTone.Info);

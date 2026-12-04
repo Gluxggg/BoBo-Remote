@@ -6,12 +6,14 @@ using System.IO;
 using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Security.Principal;
 using System.ServiceProcess;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 
 namespace DualRemote
 {
@@ -130,6 +132,291 @@ namespace DualRemote
         internal static string GetProtectedServiceCoreDllPath()
         {
             return Path.Combine(GetProtectedServiceDirectory(), "BoBoCore.dll");
+        }
+
+        internal static string GetProtectedServiceAuthFilePath()
+        {
+            return Path.Combine(GetProtectedServiceDirectory(), "service-auth.cfg");
+        }
+
+        internal sealed class ServiceAuthGrant
+        {
+            internal string ClientPath = "";
+            internal string ClientSha256 = "";
+            internal string GrantId = "";
+            internal string GrantSecret = "";
+            internal bool Revoked;
+            internal long LastWriteUtcTicks;
+
+            internal bool IsValidForAuth()
+            {
+                return !Revoked
+                    && !string.IsNullOrWhiteSpace(GrantId)
+                    && !string.IsNullOrWhiteSpace(GrantSecret)
+                    && GrantSecret.Length >= 32;
+            }
+        }
+
+        private static readonly object testGrantsGate = new object();
+        private static readonly Dictionary<string, ServiceAuthGrant> inProcessTestGrants =
+            new Dictionary<string, ServiceAuthGrant>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly object imageHashCacheGate = new object();
+        private static string cachedHashPath = "";
+        private static long cachedHashLen = -1;
+        private static long cachedHashWriteTicks = -1;
+        private static string cachedHashSha256 = "";
+
+        private static readonly object svcExeHashCacheGate = new object();
+        private static long cachedSvcExeLen = -1;
+        private static long cachedSvcExeWriteTicks = -1;
+        private static string cachedSvcExeSha256 = "";
+
+        private static void RegisterInProcessTestGrant(string pipeName, ServiceAuthGrant grant)
+        {
+            if (string.IsNullOrWhiteSpace(pipeName)) return;
+            lock (testGrantsGate)
+            {
+                if (grant == null) inProcessTestGrants.Remove(pipeName);
+                else inProcessTestGrants[pipeName] = grant;
+            }
+        }
+
+        private static ServiceAuthGrant TryGetInProcessTestGrant(string pipeName)
+        {
+            if (string.IsNullOrWhiteSpace(pipeName)) return null;
+            lock (testGrantsGate)
+            {
+                ServiceAuthGrant g;
+                return inProcessTestGrants.TryGetValue(pipeName, out g) ? g : null;
+            }
+        }
+
+        internal static string ComputeFileSha256HexSafe(string filePath)
+        {
+            if (string.IsNullOrWhiteSpace(filePath)) return "";
+            try
+            {
+                var fi = new FileInfo(filePath);
+                if (!fi.Exists) return "";
+                long len = fi.Length;
+                long writeTicks = fi.LastWriteTimeUtc.Ticks;
+                lock (imageHashCacheGate)
+                {
+                    if (string.Equals(cachedHashPath, filePath, StringComparison.OrdinalIgnoreCase) &&
+                        cachedHashLen == len && cachedHashWriteTicks == writeTicks &&
+                        !string.IsNullOrEmpty(cachedHashSha256))
+                    {
+                        return cachedHashSha256;
+                    }
+                }
+                string hex;
+                using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
+                using (var sha = SHA256.Create())
+                {
+                    byte[] h = sha.ComputeHash(fs);
+                    var sb = new StringBuilder(64);
+                    for (int i = 0; i < h.Length; i++) sb.Append(h[i].ToString("x2"));
+                    hex = sb.ToString();
+                }
+                lock (imageHashCacheGate)
+                {
+                    cachedHashPath = filePath;
+                    cachedHashLen = len;
+                    cachedHashWriteTicks = writeTicks;
+                    cachedHashSha256 = hex;
+                }
+                return hex;
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static string GetProtectedServiceExeSha256Cached(string protectedSvcExe)
+        {
+            if (string.IsNullOrWhiteSpace(protectedSvcExe)) return "";
+            try
+            {
+                var fi = new FileInfo(protectedSvcExe);
+                if (!fi.Exists) return "";
+                long len = fi.Length;
+                long writeTicks = fi.LastWriteTimeUtc.Ticks;
+                lock (svcExeHashCacheGate)
+                {
+                    if (cachedSvcExeLen == len && cachedSvcExeWriteTicks == writeTicks && !string.IsNullOrEmpty(cachedSvcExeSha256))
+                        return cachedSvcExeSha256;
+                }
+                string hex = ComputeFileSha256HexSafe(protectedSvcExe);
+                if (!string.IsNullOrEmpty(hex))
+                {
+                    lock (svcExeHashCacheGate)
+                    {
+                        cachedSvcExeLen = len;
+                        cachedSvcExeWriteTicks = writeTicks;
+                        cachedSvcExeSha256 = hex;
+                    }
+                }
+                return hex;
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        internal static string NormalizeCanonicalExePath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return "";
+            try
+            {
+                string trimmed = path.Trim().Trim('"');
+                if (trimmed.StartsWith(@"\\?\", StringComparison.Ordinal))
+                    trimmed = trimmed.Substring(4);
+                return Path.GetFullPath(trimmed);
+            }
+            catch
+            {
+                return (path ?? "").Trim().Trim('"');
+            }
+        }
+
+        private static string ResolveFinalFilePath(string path)
+        {
+            string norm = NormalizeCanonicalExePath(path);
+            if (string.IsNullOrEmpty(norm)) return "";
+            try
+            {
+                using (SafeFileHandle h = CreateFileW(norm, FileAccessReadAttributes, FileShareAll, IntPtr.Zero, OpenExisting, 0u, IntPtr.Zero))
+                {
+                    if (h != null && !h.IsInvalid)
+                    {
+                        var sb = new StringBuilder(1024);
+                        uint n = GetFinalPathNameByHandleW(h, sb, (uint)sb.Capacity, VolumeNameDos);
+                        if (n > 0 && n < sb.Capacity)
+                        {
+                            return NormalizeCanonicalExePath(sb.ToString(0, (int)n));
+                        }
+                    }
+                }
+            }
+            catch { }
+            return norm;
+        }
+
+        private static FileSecurity BuildProtectedAuthFileSecurity(SecurityIdentifier allowedConsoleSid)
+        {
+            var fs = new FileSecurity();
+            fs.SetAccessRuleProtection(true, false);
+            var sys = new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null);
+            var admins = new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null);
+            fs.AddAccessRule(new FileSystemAccessRule(sys, FileSystemRights.FullControl, AccessControlType.Allow));
+            fs.AddAccessRule(new FileSystemAccessRule(admins, FileSystemRights.FullControl, AccessControlType.Allow));
+            if (allowedConsoleSid != null)
+            {
+                fs.AddAccessRule(new FileSystemAccessRule(allowedConsoleSid, FileSystemRights.Read | FileSystemRights.Synchronize, AccessControlType.Allow));
+            }
+            return fs;
+        }
+
+        private static void WriteProtectedServiceAuthGrant(string authFilePath, ServiceAuthGrant grant, SecurityIdentifier allowedConsoleSid)
+        {
+            if (string.IsNullOrWhiteSpace(authFilePath) || grant == null) return;
+            string body = string.Join("\r\n", new string[]
+            {
+                "version=1",
+                "clientPath=" + NormalizeCanonicalExePath(grant.ClientPath),
+                "clientSha256=" + (grant.ClientSha256 ?? "").Trim().ToLowerInvariant(),
+                "grantId=" + (grant.GrantId ?? "").Trim().ToLowerInvariant(),
+                "grantSecret=" + (grant.GrantSecret ?? "").Trim().ToLowerInvariant(),
+                "revoked=" + (grant.Revoked ? "1" : "0")
+            });
+            string tmp = authFilePath + ".tmp";
+            File.WriteAllText(tmp, body, new UTF8Encoding(false));
+            try { File.SetAccessControl(tmp, BuildProtectedAuthFileSecurity(allowedConsoleSid)); } catch { }
+            if (File.Exists(authFilePath)) File.Delete(authFilePath);
+            File.Move(tmp, authFilePath);
+            try { File.SetAccessControl(authFilePath, BuildProtectedAuthFileSecurity(allowedConsoleSid)); } catch { }
+        }
+
+        private static void SyncServiceAuthFileConsoleUserAcl(SecurityIdentifier allowedConsoleSid)
+        {
+            if (allowedConsoleSid == null) return;
+            try
+            {
+                string authFile = GetProtectedServiceAuthFilePath();
+                if (File.Exists(authFile))
+                {
+                    File.SetAccessControl(authFile, BuildProtectedAuthFileSecurity(allowedConsoleSid));
+                }
+            }
+            catch { }
+        }
+
+        internal static ServiceAuthGrant TryLoadServiceAuthGrant(string authFilePath = null)
+        {
+            string path = string.IsNullOrWhiteSpace(authFilePath) ? GetProtectedServiceAuthFilePath() : authFilePath;
+            try
+            {
+                if (!File.Exists(path)) return null;
+                var fi = new FileInfo(path);
+                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+                var grant = new ServiceAuthGrant { LastWriteUtcTicks = fi.LastWriteTimeUtc.Ticks };
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    string line = (lines[i] ?? "").Trim();
+                    if (line.Length == 0) continue;
+                    int eq = line.IndexOf('=');
+                    if (eq <= 0) continue;
+                    string k = line.Substring(0, eq).Trim();
+                    string v = line.Substring(eq + 1).Trim();
+                    if (string.Equals(k, "clientPath", StringComparison.OrdinalIgnoreCase)) grant.ClientPath = NormalizeCanonicalExePath(v);
+                    else if (string.Equals(k, "clientSha256", StringComparison.OrdinalIgnoreCase)) grant.ClientSha256 = v.ToLowerInvariant();
+                    else if (string.Equals(k, "grantId", StringComparison.OrdinalIgnoreCase)) grant.GrantId = v.ToLowerInvariant();
+                    else if (string.Equals(k, "grantSecret", StringComparison.OrdinalIgnoreCase)) grant.GrantSecret = v.ToLowerInvariant();
+                    else if (string.Equals(k, "revoked", StringComparison.OrdinalIgnoreCase)) grant.Revoked = (v == "1" || string.Equals(v, "true", StringComparison.OrdinalIgnoreCase));
+                }
+                return grant;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        internal static byte[] ComputePipeAuthProof(string grantSecret, byte[] nonce, uint clientPid, uint clientSessionId)
+        {
+            if (string.IsNullOrEmpty(grantSecret) || nonce == null || nonce.Length != 16) return null;
+            byte[] key = Encoding.UTF8.GetBytes("BOBO-SVC-AUTH:" + grantSecret.Trim().ToLowerInvariant());
+            byte[] msg = new byte[24];
+            Buffer.BlockCopy(nonce, 0, msg, 0, 16);
+            WriteUInt32LE(msg, 16, clientPid);
+            WriteUInt32LE(msg, 20, clientSessionId);
+            using (var hmac = new HMACSHA256(key))
+            {
+                return hmac.ComputeHash(msg);
+            }
+        }
+
+        private static bool FixedTimeEqualsBytes(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length || a.Length == 0) return false;
+            int diff = 0;
+            for (int i = 0; i < a.Length; i++) diff |= a[i] ^ b[i];
+            return diff == 0;
+        }
+
+        private static bool IsHex64(string value)
+        {
+            if (string.IsNullOrEmpty(value) || value.Length != 64) return false;
+            for (int i = 0; i < 64; i++)
+            {
+                char c = value[i];
+                bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                if (!ok) return false;
+            }
+            return true;
         }
 
         internal static bool IsPathUnderProtectedProgramFiles(string candidatePath)
@@ -323,6 +610,12 @@ namespace DualRemote
                 reason = "受保护服务目录缺少核心模块，需同步修复。";
                 return true;
             }
+            ServiceAuthGrant authGrant = TryLoadServiceAuthGrant();
+            if (authGrant == null || !authGrant.IsValidForAuth() || !IsHex64(authGrant.ClientSha256))
+            {
+                reason = "锁屏服务缺少可信身份与可撤销操作授权配置，需同步升级修复。";
+                return true;
+            }
             if (string.IsNullOrEmpty(binVer) || AppUpdater.CompareVersions(binVer, AppUpdater.CurrentVersion) < 0)
             {
                 reason = "锁屏服务版本（" + (string.IsNullOrEmpty(binVer) ? "未知" : "v" + binVer) + "）落后于当前主程序 v" + AppUpdater.CurrentVersion + "。";
@@ -482,6 +775,18 @@ namespace DualRemote
                 {
                     try { File.Copy(targetVerFile + ".bak", targetVerFile, true); } catch { }
                 }
+                string targetAuthFile = GetProtectedServiceAuthFilePath();
+                if (File.Exists(targetAuthFile + ".bak"))
+                {
+                    try
+                    {
+                        File.Copy(targetAuthFile + ".bak", targetAuthFile, true);
+                        int curSid = GetActiveConsoleSessionIdSafe();
+                        SecurityIdentifier cSid = curSid >= 0 ? TryGetSessionUserSid(curSid) : null;
+                        File.SetAccessControl(targetAuthFile, BuildProtectedAuthFileSecurity(cSid));
+                    }
+                    catch { }
+                }
                 if (!string.IsNullOrWhiteSpace(prevRegisteredExe) &&
                     IsPathUnderProtectedProgramFiles(prevRegisteredExe) &&
                     File.Exists(prevRegisteredExe))
@@ -572,6 +877,7 @@ namespace DualRemote
             string targetExe = GetProtectedServiceExePath();
             string targetCoreDll = GetProtectedServiceCoreDllPath();
             string targetVerFile = Path.Combine(svcDir, "service-version.txt");
+            string targetAuthFile = GetProtectedServiceAuthFilePath();
             string prevRegisteredExe = QueryRegisteredServiceBinaryPath();
 
             try
@@ -610,7 +916,7 @@ namespace DualRemote
             bool createdBackup = false;
             try
             {
-                CleanupBackupFiles(targetExe + ".bak", targetCoreDll + ".bak", targetVerFile + ".bak");
+                CleanupBackupFiles(targetExe + ".bak", targetCoreDll + ".bak", targetVerFile + ".bak", targetAuthFile + ".bak");
                 if (File.Exists(targetExe))
                 {
                     File.Copy(targetExe, targetExe + ".bak", true);
@@ -624,6 +930,10 @@ namespace DualRemote
                 if (File.Exists(targetVerFile))
                 {
                     File.Copy(targetVerFile, targetVerFile + ".bak", true);
+                }
+                if (File.Exists(targetAuthFile))
+                {
+                    File.Copy(targetAuthFile, targetAuthFile + ".bak", true);
                 }
 
                 bool sameBinary = false;
@@ -644,6 +954,23 @@ namespace DualRemote
 
                 File.WriteAllText(targetVerFile, AppUpdater.CurrentVersion ?? "", new UTF8Encoding(false));
                 EnsureProtectedDirectoryAcl(svcDir);
+
+                string approvedClientExe = ResolveFinalFilePath(
+                    !string.IsNullOrWhiteSpace(firewallAppExeOverride) ? firewallAppExeOverride : sourceExe);
+                string approvedSha = ComputeFileSha256HexSafe(targetExe);
+                if (!IsHex64(approvedSha))
+                    throw new InvalidOperationException("无法计算受保护服务程序的 SHA-256 校验值。");
+                int activeSidForAcl = GetActiveConsoleSessionIdSafe();
+                SecurityIdentifier consoleSidForAcl = activeSidForAcl >= 0 ? TryGetSessionUserSid(activeSidForAcl) : null;
+                var newGrant = new ServiceAuthGrant
+                {
+                    ClientPath = approvedClientExe,
+                    ClientSha256 = approvedSha,
+                    GrantId = BoBoIdentityStore.GenerateRandomNonceHex(16),
+                    GrantSecret = BoBoIdentityStore.GenerateRandomNonceHex(32),
+                    Revoked = false
+                };
+                WriteProtectedServiceAuthGrant(targetAuthFile, newGrant, consoleSidForAcl);
             }
             catch (Exception ex)
             {
@@ -767,7 +1094,7 @@ namespace DualRemote
                     }
                 }
 
-                CleanupBackupFiles(targetExe + ".bak", targetCoreDll + ".bak", targetVerFile + ".bak");
+                CleanupBackupFiles(targetExe + ".bak", targetCoreDll + ".bak", targetVerFile + ".bak", targetAuthFile + ".bak");
                 message = "锁屏穿透服务已部署至受保护目录并启动校验通过（v" + AppUpdater.CurrentVersion + "）。";
                 return true;
             }
@@ -775,6 +1102,47 @@ namespace DualRemote
             {
                 if (createdBackup) RollbackProtectedServiceFiles(targetExe, targetCoreDll, targetVerFile, prevRegisteredExe);
                 message = "服务启动校验失败：" + ex.Message;
+                return false;
+            }
+        }
+
+        internal static bool RevokeServiceAuthorization(out string message)
+        {
+            if (!IsProcessElevated() && !IsRunningAsSystem())
+            {
+                message = "需要管理员权限才能撤销锁屏服务授权。";
+                return false;
+            }
+            try
+            {
+                string authFile = GetProtectedServiceAuthFilePath();
+                ServiceAuthGrant cur = TryLoadServiceAuthGrant(authFile);
+                if (cur != null)
+                {
+                    cur.Revoked = true;
+                    cur.GrantSecret = "";
+                    int sid = GetActiveConsoleSessionIdSafe();
+                    SecurityIdentifier cSid = sid >= 0 ? TryGetSessionUserSid(sid) : null;
+                    WriteProtectedServiceAuthGrant(authFile, cur, cSid);
+                }
+                int activeSid = GetActiveConsoleSessionIdSafe();
+                if (activeSid >= 0)
+                {
+                    try
+                    {
+                        using (DesktopHelperClient client = DesktopHelperClient.TryConnect(GetPipeNameForSession(activeSid), 400))
+                        {
+                            if (client != null) client.RevokeServerAuthorization();
+                        }
+                    }
+                    catch { }
+                }
+                message = "锁屏服务操作授权已撤销，所有已连接客户端均已断开。";
+                return true;
+            }
+            catch (Exception ex)
+            {
+                message = "撤销锁屏服务授权失败：" + ex.Message;
                 return false;
             }
         }
@@ -1182,6 +1550,9 @@ namespace DualRemote
         private const byte OpSetDisplayScale = 21;
         private const byte OpRestoreDisplayScale = 22;
         private const byte OpSetTransportBacklogMs = 23;
+        private const byte OpGetChallenge = 24;
+        private const byte OpAuthenticate = 25;
+        private const byte OpRevokeAuth = 26;
 
         private const byte OpVideoFrame = 100;
         private const byte OpAudioFrame = 101;
@@ -1193,6 +1564,8 @@ namespace DualRemote
         private const byte OpBitrateReply = 108;
         private const byte OpRefreshHzReply = 109;
         private const byte OpDisplayScaleReply = 110;
+        private const byte OpChallengeReply = 111;
+        private const byte OpAuthReply = 112;
 
         private static bool WritePipeMessage(Stream stream, object writeLock, byte op, byte[] payload)
         {
@@ -1305,6 +1678,7 @@ namespace DualRemote
             private readonly AutoResetEvent inputWakeEvent = new AutoResetEvent(false);
             private readonly object hostGate = new object();
             private readonly object clientsGate = new object();
+            private readonly object grantGate = new object();
             private readonly List<NamedPipeServerStream> activeClientPipes = new List<NamedPipeServerStream>();
             private readonly NamedPipeServerStream[] activeAcceptPipes = new NamedPipeServerStream[2];
             private readonly Thread inputThread;
@@ -1318,21 +1692,136 @@ namespace DualRemote
             private BoBoCoreInterop.BoBoHostNativeHandle activeHostHandle;
             private long sessionToken;
             private long lastInputDesktopSyncTicks;
+            private ServiceAuthGrant inMemoryGrant;
+            private volatile bool runtimeAuthRevoked;
 
             internal int InjectedPacketCount { get { return Volatile.Read(ref injectedPackets); } }
             internal int SasCallCount { get { return Volatile.Read(ref sasCalls); } }
+
+            internal string ActiveGrantId
+            {
+                get
+                {
+                    ServiceAuthGrant g = ResolveActiveGrant();
+                    return g != null && g.IsValidForAuth() ? g.GrantId : "";
+                }
+            }
+
+            internal string ActiveGrantSecret
+            {
+                get
+                {
+                    ServiceAuthGrant g = ResolveActiveGrant();
+                    return g != null && g.IsValidForAuth() ? g.GrantSecret : "";
+                }
+            }
 
             internal DesktopHelperServer(string customPipeName, int sessionId, bool restrictAclToSession)
             {
                 pipeName = customPipeName;
                 targetSessionId = sessionId;
                 restrictToConsoleUser = restrictAclToSession;
+                if (!restrictAclToSession)
+                {
+                    inMemoryGrant = new ServiceAuthGrant
+                    {
+                        GrantId = BoBoIdentityStore.GenerateRandomNonceHex(16),
+                        GrantSecret = BoBoIdentityStore.GenerateRandomNonceHex(32),
+                        Revoked = false
+                    };
+                    RegisterInProcessTestGrant(pipeName, inMemoryGrant);
+                }
                 inputThread = new Thread(InputWorkerLoop)
                 {
                     IsBackground = true,
                     Name = "BoBoHelperInputThread"
                 };
                 inputThread.Start();
+            }
+
+            private ServiceAuthGrant ResolveActiveGrant()
+            {
+                if (runtimeAuthRevoked) return null;
+                if (!restrictToConsoleUser)
+                {
+                    lock (grantGate)
+                    {
+                        return (inMemoryGrant != null && inMemoryGrant.IsValidForAuth()) ? inMemoryGrant : null;
+                    }
+                }
+                ServiceAuthGrant loaded = TryLoadServiceAuthGrant();
+                if (loaded == null || !loaded.IsValidForAuth()) return null;
+                return loaded;
+            }
+
+            private bool IsGrantStillActive(string grantId)
+            {
+                if (string.IsNullOrEmpty(grantId)) return false;
+                ServiceAuthGrant active = ResolveActiveGrant();
+                if (active == null || !active.IsValidForAuth()) return false;
+                return BoBoIdentityStore.FixedTimeEqualsHex(active.GrantId, grantId);
+            }
+
+            internal void RevokeAuthorization()
+            {
+                runtimeAuthRevoked = true;
+                if (!restrictToConsoleUser)
+                {
+                    lock (grantGate)
+                    {
+                        if (inMemoryGrant != null)
+                        {
+                            inMemoryGrant.Revoked = true;
+                            inMemoryGrant.GrantSecret = "";
+                        }
+                    }
+                    RegisterInProcessTestGrant(pipeName, null);
+                }
+                DisconnectAllAuthorizedClients();
+            }
+
+            internal void RotateAuthorization(out string newGrantId, out string newGrantSecret)
+            {
+                newGrantId = BoBoIdentityStore.GenerateRandomNonceHex(16);
+                newGrantSecret = BoBoIdentityStore.GenerateRandomNonceHex(32);
+                var rotated = new ServiceAuthGrant
+                {
+                    GrantId = newGrantId,
+                    GrantSecret = newGrantSecret,
+                    Revoked = false
+                };
+                if (!restrictToConsoleUser)
+                {
+                    lock (grantGate)
+                    {
+                        inMemoryGrant = rotated;
+                    }
+                    runtimeAuthRevoked = false;
+                    RegisterInProcessTestGrant(pipeName, rotated);
+                }
+                DisconnectAllAuthorizedClients();
+            }
+
+            private void DisconnectAllAuthorizedClients()
+            {
+                lock (hostGate)
+                {
+                    Interlocked.Increment(ref sessionToken);
+                    if (activeHostHandle != null)
+                    {
+                        try { activeHostHandle.Dispose(); } catch { }
+                        activeHostHandle = null;
+                    }
+                }
+                List<NamedPipeServerStream> clientsCopy;
+                lock (clientsGate)
+                {
+                    clientsCopy = new List<NamedPipeServerStream>(activeClientPipes);
+                }
+                for (int i = 0; i < clientsCopy.Count; i++)
+                {
+                    try { clientsCopy[i].Dispose(); } catch { }
+                }
             }
 
             internal DesktopHelperServer(string customPipeName, int sessionId)
@@ -1378,6 +1867,10 @@ namespace DualRemote
                     {
                         SecurityIdentifier grantedUserSid;
                         pipe = CreateSecuredPipeServer(pipeName, targetSessionId, restrictToConsoleUser, out grantedUserSid);
+                        if (restrictToConsoleUser && grantedUserSid != null)
+                        {
+                            SyncServiceAuthFileConsoleUserAcl(grantedUserSid);
+                        }
                         activeAcceptPipes[slot] = pipe;
                         IAsyncResult ar = pipe.BeginWaitForConnection(null, null);
                         try { listenerReady.Set(); } catch { }
@@ -1398,6 +1891,7 @@ namespace DualRemote
                                 SecurityIdentifier nowSid = TryGetSessionUserSid(targetSessionId);
                                 if (nowSid != null && !nowSid.Equals(grantedUserSid))
                                 {
+                                    SyncServiceAuthFileConsoleUserAcl(nowSid);
                                     recreateForUserLogon = true;
                                     break;
                                 }
@@ -1410,7 +1904,9 @@ namespace DualRemote
                         }
 
                         pipe.EndWaitForConnection(ar);
-                        if (!VerifyPipeClientProcess(pipe, targetSessionId, restrictToConsoleUser))
+                        uint clientPid;
+                        uint clientSid;
+                        if (!VerifyPipeClientProcess(pipe, targetSessionId, restrictToConsoleUser, ResolveActiveGrant(), out clientPid, out clientSid))
                         {
                             try { pipe.Dispose(); } catch { }
                             continue;
@@ -1434,7 +1930,9 @@ namespace DualRemote
                         }
                         if (queued)
                         {
-                            ThreadPool.QueueUserWorkItem(delegate { HandleClientConnection(connectedPipe); });
+                            uint capturedPid = clientPid;
+                            uint capturedSid = clientSid;
+                            ThreadPool.QueueUserWorkItem(delegate { HandleClientConnection(connectedPipe, capturedPid, capturedSid); });
                         }
                     }
                     catch
@@ -1452,10 +1950,17 @@ namespace DualRemote
                 }
             }
 
-            private void HandleClientConnection(NamedPipeServerStream pipe)
+            private void HandleClientConnection(NamedPipeServerStream pipe, uint clientPid, uint clientSid)
             {
                 var writeLock = new object();
                 long connSessionToken = 0;
+                bool authenticated = false;
+                string authedGrantId = "";
+                byte[] authNonce = new byte[16];
+                using (var rng = new RNGCryptoServiceProvider())
+                {
+                    rng.GetBytes(authNonce);
+                }
 
                 try
                 {
@@ -1475,6 +1980,72 @@ namespace DualRemote
                             rep[1] = uipi;
                             if (verBytes.Length > 0) Buffer.BlockCopy(verBytes, 0, rep, 2, verBytes.Length);
                             WritePipeMessage(pipe, writeLock, OpPong, rep);
+                            continue;
+                        }
+                        if (op == OpGetChallenge)
+                        {
+                            ServiceAuthGrant activeGrant = ResolveActiveGrant();
+                            if (activeGrant == null || !activeGrant.IsValidForAuth())
+                            {
+                                WritePipeMessage(pipe, writeLock, OpChallengeReply, new byte[0]);
+                                break;
+                            }
+                            byte[] gidBytes = Encoding.UTF8.GetBytes(activeGrant.GrantId);
+                            byte[] rep = new byte[16 + gidBytes.Length];
+                            Buffer.BlockCopy(authNonce, 0, rep, 0, 16);
+                            if (gidBytes.Length > 0) Buffer.BlockCopy(gidBytes, 0, rep, 16, gidBytes.Length);
+                            WritePipeMessage(pipe, writeLock, OpChallengeReply, rep);
+                            continue;
+                        }
+                        if (op == OpAuthenticate)
+                        {
+                            bool ok = false;
+                            ServiceAuthGrant activeGrant = ResolveActiveGrant();
+                            if (activeGrant != null && activeGrant.IsValidForAuth() && payload != null && payload.Length >= 34)
+                            {
+                                int gidLen = ReadInt16LE(payload, 0);
+                                if (gidLen > 0 && 2 + gidLen + 32 == payload.Length)
+                                {
+                                    string reqGrantId = Encoding.UTF8.GetString(payload, 2, gidLen);
+                                    byte[] reqMac = new byte[32];
+                                    Buffer.BlockCopy(payload, 2 + gidLen, reqMac, 0, 32);
+                                    byte[] expectedMac = ComputePipeAuthProof(activeGrant.GrantSecret, authNonce, clientPid, clientSid);
+                                    if (BoBoIdentityStore.FixedTimeEqualsHex(reqGrantId, activeGrant.GrantId) &&
+                                        FixedTimeEqualsBytes(reqMac, expectedMac))
+                                    {
+                                        ok = true;
+                                        authenticated = true;
+                                        authedGrantId = activeGrant.GrantId;
+                                    }
+                                }
+                            }
+                            WritePipeMessage(pipe, writeLock, OpAuthReply, new byte[] { ok ? (byte)1 : (byte)0 });
+                            if (!ok) break;
+                            continue;
+                        }
+
+                        if (!authenticated || !IsGrantStillActive(authedGrantId))
+                        {
+                            if (op == OpCreateSession)
+                            {
+                                SendCreateReply(pipe, writeLock, false, 0, 0, "未通过锁屏服务可撤销授权校验，已拒绝操作。");
+                            }
+                            else if (op == OpEnumerateMonitors)
+                            {
+                                WritePipeMessage(pipe, writeLock, OpMonitorsReply, new byte[] { 0, 0, 0, 0 });
+                            }
+                            else if (op == OpDestroySession || op == OpReconfigure || op == OpRestoreSuperDisplay || op == OpRestoreDisplayScale)
+                            {
+                                WritePipeMessage(pipe, writeLock, OpAck, new byte[] { 0 });
+                            }
+                            break;
+                        }
+
+                        if (op == OpRevokeAuth)
+                        {
+                            WritePipeMessage(pipe, writeLock, OpAck, new byte[] { 1 });
+                            RevokeAuthorization();
+                            break;
                         }
                         else if (op == OpCreateSession)
                         {
@@ -1865,6 +2436,10 @@ namespace DualRemote
             {
                 if (disposed) return;
                 disposed = true;
+                if (!restrictToConsoleUser)
+                {
+                    RegisterInProcessTestGrant(pipeName, null);
+                }
                 try { stopEvent.Set(); } catch { }
                 try { listenerReady.Set(); } catch { }
                 try { inputWakeEvent.Set(); } catch { }
@@ -1915,23 +2490,55 @@ namespace DualRemote
             }
         }
 
-        internal static bool IsAuthorizedHelperClientImage(string imgPath, uint clientSid, int targetSessionId, string protectedSvcExe)
+        internal static bool IsAuthorizedHelperClientImage(
+            string imgPath,
+            uint clientSid,
+            int targetSessionId,
+            string protectedSvcExe,
+            string authorizedClientExe,
+            string actualImgSha256,
+            string expectedExeSha256)
         {
-            if (string.IsNullOrWhiteSpace(imgPath)) return false;
-            if (clientSid == 0 && !string.IsNullOrEmpty(protectedSvcExe) &&
-                string.Equals(imgPath, protectedSvcExe, StringComparison.OrdinalIgnoreCase))
+            if (string.IsNullOrWhiteSpace(imgPath) || string.IsNullOrWhiteSpace(protectedSvcExe)) return false;
+            if (!IsHex64(actualImgSha256) || !IsHex64(expectedExeSha256)) return false;
+            if (!BoBoIdentityStore.FixedTimeEqualsHex(actualImgSha256, expectedExeSha256)) return false;
+
+            string normImg = NormalizeCanonicalExePath(imgPath);
+            string normProtected = NormalizeCanonicalExePath(protectedSvcExe);
+            if (string.IsNullOrEmpty(normImg) || string.IsNullOrEmpty(normProtected)) return false;
+
+            if (clientSid == 0)
             {
-                return true;
+                return string.Equals(normImg, normProtected, StringComparison.OrdinalIgnoreCase);
             }
             if (targetSessionId < 0 || clientSid != (uint)targetSessionId) return false;
-            return string.Equals(Path.GetFileName(imgPath), "BoBo远程.exe", StringComparison.OrdinalIgnoreCase);
+            if (string.Equals(normImg, normProtected, StringComparison.OrdinalIgnoreCase)) return true;
+
+            if (!string.IsNullOrWhiteSpace(authorizedClientExe))
+            {
+                string normAuthorized = NormalizeCanonicalExePath(authorizedClientExe);
+                return !string.IsNullOrEmpty(normAuthorized) &&
+                    string.Equals(normImg, normAuthorized, StringComparison.OrdinalIgnoreCase);
+            }
+
+            // Fallback when no custom portable path is registered: allow only the protected Program Files install binary.
+            string defaultInstalledExe = NormalizeCanonicalExePath(Path.Combine(GetProtectedRootDirectory(), "BoBo远程.exe"));
+            return IsPathUnderProtectedProgramFiles(normImg) &&
+                string.Equals(normImg, defaultInstalledExe, StringComparison.OrdinalIgnoreCase);
         }
 
-        private static bool VerifyPipeClientProcess(NamedPipeServerStream pipe, int targetSessionId, bool restrictToConsoleUser)
+        private static bool VerifyPipeClientProcess(
+            NamedPipeServerStream pipe,
+            int targetSessionId,
+            bool restrictToConsoleUser,
+            ServiceAuthGrant activeGrant,
+            out uint clientPid,
+            out uint clientSid)
         {
+            clientPid = 0;
+            clientSid = 0;
             if (pipe == null) return false;
             bool addedRef = false;
-            uint clientPid = 0;
             try
             {
                 pipe.SafePipeHandle.DangerousAddRef(ref addedRef);
@@ -1947,13 +2554,20 @@ namespace DualRemote
                 if (addedRef) { try { pipe.SafePipeHandle.DangerousRelease(); } catch { } }
             }
 
+            if (!ProcessIdToSessionId(clientPid, out clientSid)) return false;
+
             if (!restrictToConsoleUser)
             {
                 return clientPid == unchecked((uint)Process.GetCurrentProcess().Id);
             }
 
-            uint clientSid;
-            if (!ProcessIdToSessionId(clientPid, out clientSid)) return false;
+            if (activeGrant == null || !activeGrant.IsValidForAuth() || !IsHex64(activeGrant.ClientSha256))
+                return false;
+
+            string protectedSvcExe = ResolveFinalFilePath(GetProtectedServiceExePath());
+            string protectedSha = GetProtectedServiceExeSha256Cached(protectedSvcExe);
+            if (!IsHex64(protectedSha) || !BoBoIdentityStore.FixedTimeEqualsHex(protectedSha, activeGrant.ClientSha256))
+                return false;
 
             IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, clientPid);
             if (hProc == IntPtr.Zero) return false;
@@ -1962,10 +2576,17 @@ namespace DualRemote
                 var sb = new StringBuilder(1024);
                 uint cap = (uint)sb.Capacity;
                 if (!QueryFullProcessImageNameW(hProc, 0, sb, ref cap) || cap == 0) return false;
-                string imgPath = sb.ToString();
-                if (!IsAuthorizedHelperClientImage(imgPath, clientSid, targetSessionId, GetProtectedServiceExePath()))
-                    return false;
-                return File.Exists(imgPath);
+                string imgPath = ResolveFinalFilePath(sb.ToString());
+                if (string.IsNullOrEmpty(imgPath) || !File.Exists(imgPath)) return false;
+                string actualSha = ComputeFileSha256HexSafe(imgPath);
+                return IsAuthorizedHelperClientImage(
+                    imgPath,
+                    clientSid,
+                    targetSessionId,
+                    protectedSvcExe,
+                    activeGrant.ClientPath,
+                    actualSha,
+                    protectedSha);
             }
             catch
             {
@@ -2101,6 +2722,16 @@ namespace DualRemote
 
             internal static DesktopHelperClient TryConnect(string pipeName, int timeoutMs)
             {
+                return TryConnect(pipeName, timeoutMs, null, null, true);
+            }
+
+            internal static DesktopHelperClient TryConnect(
+                string pipeName,
+                int timeoutMs,
+                string overrideGrantId,
+                string overrideGrantSecret,
+                bool authenticate = true)
+            {
                 int budgetMs = Math.Max(150, timeoutMs);
                 Stopwatch sw = Stopwatch.StartNew();
                 for (int attempt = 0; attempt < 3; attempt++)
@@ -2115,7 +2746,8 @@ namespace DualRemote
                         p.Connect(Math.Max(60, remainingMs));
                         var c = new DesktopHelperClient(p);
                         p = null;
-                        if (c.Ping()) return c;
+                        if (c.Ping() && (!authenticate || c.Authenticate(pipeName, overrideGrantId, overrideGrantSecret)))
+                            return c;
                         c.Dispose();
                     }
                     catch (System.TimeoutException)
@@ -2139,6 +2771,42 @@ namespace DualRemote
                     }
                 }
                 return null;
+            }
+
+            internal bool Authenticate(string pipeName, string overrideGrantId = null, string overrideGrantSecret = null)
+            {
+                string gid = overrideGrantId;
+                string gsec = overrideGrantSecret;
+                if (string.IsNullOrEmpty(gid) || string.IsNullOrEmpty(gsec))
+                {
+                    ServiceAuthGrant grant = TryGetInProcessTestGrant(pipeName) ?? TryLoadServiceAuthGrant();
+                    if (grant == null || !grant.IsValidForAuth()) return false;
+                    gid = grant.GrantId;
+                    gsec = grant.GrantSecret;
+                }
+
+                byte[] ch = SendRpc(OpGetChallenge, null, OpChallengeReply, 1200);
+                if (ch == null || ch.Length < 16) return false;
+                byte[] nonce = new byte[16];
+                Buffer.BlockCopy(ch, 0, nonce, 0, 16);
+                uint myPid = unchecked((uint)Process.GetCurrentProcess().Id);
+                uint mySid = unchecked((uint)Process.GetCurrentProcess().SessionId);
+                byte[] mac = ComputePipeAuthProof(gsec, nonce, myPid, mySid);
+                if (mac == null || mac.Length != 32) return false;
+
+                byte[] gidBytes = Encoding.UTF8.GetBytes(gid);
+                byte[] req = new byte[2 + gidBytes.Length + 32];
+                WriteInt16LE(req, 0, (short)gidBytes.Length);
+                Buffer.BlockCopy(gidBytes, 0, req, 2, gidBytes.Length);
+                Buffer.BlockCopy(mac, 0, req, 2 + gidBytes.Length, 32);
+                byte[] rep = SendRpc(OpAuthenticate, req, OpAuthReply, 1200);
+                return rep != null && rep.Length >= 1 && rep[0] != 0;
+            }
+
+            internal bool RevokeServerAuthorization()
+            {
+                byte[] rep = SendRpc(OpRevokeAuth, null, OpAck, 1200);
+                return rep != null && rep.Length >= 1 && rep[0] != 0;
             }
 
             internal bool Ping()
@@ -2478,7 +3146,7 @@ namespace DualRemote
                         }
                         else if (op == OpCreateReply || op == OpAck || op == OpPong || op == OpSuperDisplayReply ||
                                  op == OpMonitorsReply || op == OpBitrateReply || op == OpRefreshHzReply ||
-                                 op == OpDisplayScaleReply)
+                                 op == OpDisplayScaleReply || op == OpChallengeReply || op == OpAuthReply)
                         {
                             lock (rpcStateLock)
                             {
@@ -3491,6 +4159,27 @@ namespace DualRemote
         private static extern bool DestroyEnvironmentBlock(IntPtr lpEnvironment);
 
         private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000u;
+        private const uint FileAccessReadAttributes = 0x80u;
+        private const uint FileShareAll = 0x00000007u;
+        private const uint OpenExisting = 3u;
+        private const uint VolumeNameDos = 0x0u;
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern SafeFileHandle CreateFileW(
+            string lpFileName,
+            uint dwDesiredAccess,
+            uint dwShareMode,
+            IntPtr lpSecurityAttributes,
+            uint dwCreationDisposition,
+            uint dwFlagsAndAttributes,
+            IntPtr hTemplateFile);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetFinalPathNameByHandleW(
+            SafeFileHandle hFile,
+            StringBuilder lpszFilePath,
+            uint cchFilePath,
+            uint dwFlags);
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]

@@ -279,7 +279,8 @@ public final class iOSStreamSessionModel: ObservableObject, BoBoStreamClientDele
                     var idrNudged = false
                     var frameShown = false
                     while !Task.isCancelled && !self.finished {
-                        if self.connected && self.videoSize != .zero {
+                        if self.connected && self.videoSize != .zero &&
+                            self.displayLayer.status != .failed && !self.displayLayer.requiresFlushToResumeDecoding {
                             frameShown = true
                             break
                         }
@@ -384,6 +385,11 @@ public final class iOSStreamSessionModel: ObservableObject, BoBoStreamClientDele
             return
         }
         displayLayer.enqueue(sample)
+        if displayLayer.status == .failed || displayLayer.requiresFlushToResumeDecoding {
+            resetRendering(removeImage: true)
+            requestKeyframe(force: true)
+            return
+        }
         let presentationSize = CMSampleBufferGetFormatDescription(sample).map {
             CMVideoFormatDescriptionGetPresentationDimensions($0, usePixelAspectRatio: true, useCleanAperture: true)
         } ?? size

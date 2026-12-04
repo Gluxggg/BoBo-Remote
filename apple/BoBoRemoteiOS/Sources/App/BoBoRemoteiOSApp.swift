@@ -55,6 +55,8 @@ struct iOSMainTabView: View {
     @State private var showPairSheet = false
     @State private var pairAddress: Address?
     @State private var pairThumbprint = ""
+    @State private var pairThumbprintTrusted = false
+    @State private var pairThumbprintConfirmed = false
     @State private var pairName = ""
     @State private var pairPin = ""
     @State private var pairError = ""
@@ -153,6 +155,8 @@ struct iOSMainTabView: View {
                                 VStack(alignment: .leading) {
                                     Text("4 位临时配对码（剩余 \(runtime.pairCountdown)s · \(session.persistTrust ? "记住此设备" : (session.allowFileAccess ? "仅本次·可传文件" : "仅本次·禁传文件"))）").font(.caption).foregroundColor(.secondary)
                                     Text(session.pin).font(.largeTitle.monospaced().bold()).foregroundColor(.blue)
+                                    Text("指纹核对：\(BoBoProtocol.formatShortFingerprint(runtime.identity.certThumbprint))")
+                                        .font(.caption2.monospaced()).foregroundColor(.secondary)
                                 }
                                 Spacer()
                                 Button("刷新") { runtime.generatePairingPin() }
@@ -208,8 +212,10 @@ struct iOSMainTabView: View {
                         }
                         .onDelete { indexes in
                             for index in indexes {
-                                let thumbprint = runtime.authorizedPeers[index].certThumbprint
+                                let peer = runtime.authorizedPeers[index]
+                                let thumbprint = peer.certThumbprint
                                 runtime.identity.removeAuthorizedPeer(thumbprint: thumbprint)
+                                runtime.hostServer.disconnectPeer(nodeId: peer.nodeId, thumbprint: thumbprint)
                                 UserDefaults.standard.removeObject(forKey: portKey(for: thumbprint))
                             }
                             runtime.authorizedPeers = runtime.identity.listAuthorizedPeers()
@@ -224,6 +230,16 @@ struct iOSMainTabView: View {
             NavigationStack {
                 Form {
                     Section("首次连接「\(pairName)」") {
+                        Text(pairThumbprintTrusted
+                             ? "✓ 已核验邀请证书指纹：\(BoBoProtocol.formatShortFingerprint(pairThumbprint))"
+                             : "⚠ 手工地址未绑定邀请指纹，对方当前指纹：\(BoBoProtocol.formatShortFingerprint(pairThumbprint))")
+                            .font(.caption.monospaced())
+                            .foregroundColor(pairThumbprintTrusted ? .green : .orange)
+                        if !pairThumbprintTrusted {
+                            Toggle("我已与被控端核对上述证书指纹一致", isOn: $pairThumbprintConfirmed)
+                                .font(.caption)
+                                .disabled(pairing)
+                        }
                         TextField("输入对方 4 位临时配对码", text: $pairPin)
                             .keyboardType(.numberPad)
                             .disabled(pairing)
@@ -232,7 +248,7 @@ struct iOSMainTabView: View {
                         }
                     }
                     Button(pairing ? "正在配对..." : "配对并连接") { submitPair() }
-                        .disabled(pairing || pairPin.utf8.count != 4 || !pairPin.utf8.allSatisfy { (48...57).contains($0) })
+                        .disabled(pairing || (!pairThumbprintTrusted && !pairThumbprintConfirmed) || pairPin.utf8.count != 4 || !pairPin.utf8.allSatisfy { (48...57).contains($0) })
                 }
                 .navigationTitle("BoBo 配对授权")
                 .toolbar {
@@ -250,17 +266,22 @@ struct iOSMainTabView: View {
         if let invite = BoBoProtocol.parseShareInvite(input) {
             let targets = invite.endpoints.compactMap { parseAddress($0, defaultPort: BoBoProtocol.defaultTcpPort) }
             if let first = targets.first {
-                connect(targets, name: first.display, prefillPin: invite.pin)
+                connect(targets, name: first.display, prefillPin: invite.pin, expectedFingerprint: invite.fingerprint)
                 return
             }
             if !invite.deviceCode.isEmpty {
                 let code = BoBoIdentityStore.normalizeDeviceCode(invite.deviceCode)
                 if let saved = runtime.identity.findPeerByCodeOrHost(code) {
+                    if !invite.fingerprint.isEmpty &&
+                        saved.certThumbprint.caseInsensitiveCompare(invite.fingerprint) != .orderedSame {
+                        statusNotice = "邀请口令中的证书指纹与本地已授权设备不一致，已拒绝连接"
+                        return
+                    }
                     connectSaved(saved)
                     return
                 } else if let live = runtime.discovery.getPeers().first(where: { BoBoIdentityStore.normalizeDeviceCode($0.deviceCode) == code }),
                           let addr = parseAddress(live.host, defaultPort: live.port) {
-                    connect([addr], name: live.deviceName, prefillPin: invite.pin)
+                    connect([addr], name: live.deviceName, prefillPin: invite.pin, expectedFingerprint: invite.fingerprint)
                     return
                 }
             }
@@ -307,12 +328,13 @@ struct iOSMainTabView: View {
         connect(addresses, name: peer.deviceName, expectedPeer: peer)
     }
 
-    private func connect(_ addresses: [Address], name: String, expectedPeer: BoBoAuthorizedPeer? = nil, prefillPin: String = "") {
+    private func connect(_ addresses: [Address], name: String, expectedPeer: BoBoAuthorizedPeer? = nil, prefillPin: String = "", expectedFingerprint: String = "") {
         guard !busy else { return }
         guard let first = addresses.first else {
             statusNotice = "未找到该设备的可用地址"
             return
         }
+        let pinnedThumbprint = expectedPeer?.certThumbprint ?? expectedFingerprint
         busy = true
         statusNotice = addresses.count > 1
             ? "正在按顺序探测 \(first.display)（含 \(addresses.count - 1) 个备用地址）..."
@@ -329,8 +351,8 @@ struct iOSMainTabView: View {
                     if !probe.error.isEmpty { error = probe.error }
                     continue
                 }
-                if let expectedPeer, expectedPeer.certThumbprint.caseInsensitiveCompare(probe.hostThumbprint) != .orderedSame {
-                    error = "远端证书与已授权设备不一致"
+                if !pinnedThumbprint.isEmpty, pinnedThumbprint.caseInsensitiveCompare(probe.hostThumbprint) != .orderedSame {
+                    error = "远端证书指纹与可信设备或邀请记录不一致"
                     continue
                 }
                 guard probe.allowIncoming else {
@@ -344,8 +366,11 @@ struct iOSMainTabView: View {
                     rememberPort(address, thumbprint: probe.hostThumbprint)
                     onLaunchStream(address.host, address.port, displayName, autoPrivacy, probe.hostThumbprint)
                 } else {
+                    let trusted = BoBoProtocol.isValidHexSha256(pinnedThumbprint)
                     pairAddress = address
-                    pairThumbprint = probe.hostThumbprint
+                    pairThumbprint = trusted ? pinnedThumbprint : probe.hostThumbprint
+                    pairThumbprintTrusted = trusted
+                    pairThumbprintConfirmed = trusted
                     pairName = displayName
                     pairPin = prefillPin
                     pairError = ""

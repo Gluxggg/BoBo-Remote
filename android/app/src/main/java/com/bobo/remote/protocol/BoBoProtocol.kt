@@ -13,7 +13,8 @@ import java.nio.charset.StandardCharsets
 data class BoBoShareInvite(
     val endpoints: List<String>,
     val pin: String = "",
-    val deviceCode: String = ""
+    val deviceCode: String = "",
+    val fingerprint: String = ""
 )
 
 enum class BoBoPacketType(val code: Byte) {
@@ -472,6 +473,12 @@ object BoBoProtocol {
         return out
     }
 
+    fun formatShortFingerprint(hex64: String): String {
+        val clean = hex64.trim().uppercase()
+        if (clean.length < 16) return clean
+        return "${clean.substring(0, 4)}-${clean.substring(4, 8)} … ${clean.substring(clean.length - 8, clean.length - 4)}-${clean.substring(clean.length - 4)}"
+    }
+
     fun parseShareInvite(rawInput: String): BoBoShareInvite? {
         val text = rawInput.trim()
         if (text.isEmpty()) return null
@@ -491,6 +498,7 @@ object BoBoProtocol {
             addEndpoint(hostPart)
             var pin = ""
             var code = ""
+            var fp = ""
             if (qIdx >= 0 && qIdx + 1 < body.length) {
                 for (pair in body.substring(qIdx + 1).split('&')) {
                     val eq = pair.indexOf('=')
@@ -502,15 +510,16 @@ object BoBoProtocol {
                     when (k) {
                         "pin" -> if (v.length == 4 && v.all { it.isDigit() }) pin = v
                         "code" -> code = v
+                        "fp", "thumb", "thumbprint" -> if (isValidHexSha256(v)) fp = v.trim().lowercase()
                         "alt" -> v.split(',', ';', ' ').forEach { addEndpoint(it) }
                     }
                 }
             }
-            return if (endpoints.isNotEmpty()) BoBoShareInvite(endpoints, pin, code) else null
+            return if (endpoints.isNotEmpty()) BoBoShareInvite(endpoints, pin, code, fp) else null
         }
 
         val hasLabels = text.contains("连接地址") || text.contains("备用地址") ||
-            text.contains("配对码") || text.contains("设备码")
+            text.contains("配对码") || text.contains("设备码") || text.contains("证书指纹")
         if (hasLabels) {
             Regex("连接地址\\s*[:：]\\s*([^\\s,，;；]+)").find(text)?.let {
                 addEndpoint(it.groupValues[1])
@@ -520,11 +529,13 @@ object BoBoProtocol {
             }
             val pin = Regex("(?:4位)?配对码\\s*[:：]\\s*(\\d{4})").find(text)?.groupValues?.getOrNull(1).orEmpty()
             val code = Regex("设备码\\s*[:：]\\s*(\\d{3}[\\s\\-]?\\d{3}[\\s\\-]?\\d{3})").find(text)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+            val fp = Regex("(?:证书)?指纹\\s*[:：]\\s*([0-9a-fA-F]{64})").find(text)?.groupValues?.getOrNull(1)
+                ?.trim()?.lowercase()?.takeIf { isValidHexSha256(it) }.orEmpty()
             if (endpoints.isNotEmpty()) {
-                return BoBoShareInvite(endpoints, pin, code)
+                return BoBoShareInvite(endpoints, pin, code, fp)
             }
             if (code.isNotEmpty()) {
-                return BoBoShareInvite(emptyList(), pin, code)
+                return BoBoShareInvite(emptyList(), pin, code, fp)
             }
             return null
         }

@@ -38,6 +38,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -314,6 +315,8 @@ private fun BoBoHomeScreen(
     // Pairing dialog state
     var pendingPairHost by remember { mutableStateOf<RemoteTarget?>(null) }
     var pendingPairName by remember { mutableStateOf("") }
+    var pendingPairThumbprintTrusted by remember { mutableStateOf(false) }
+    var pairThumbConfirmed by remember { mutableStateOf(false) }
     var pinInput by remember { mutableStateOf("") }
     var pairError by remember { mutableStateOf("") }
     var pairingBusy by remember { mutableStateOf(false) }
@@ -361,10 +364,11 @@ private fun BoBoHomeScreen(
                     continue
                 }
                 val name = probe.hostName.ifBlank { target.name.ifBlank { target.host } }
+                val targetHasTrustedThumb = BoBoProtocol.isValidHexSha256(target.thumbprint)
                 val resolved = target.copy(nodeId = probe.hostNodeId, thumbprint = probe.hostThumbprint)
                 if ((target.nodeId.isNotBlank() && !target.nodeId.equals(probe.hostNodeId, ignoreCase = true)) ||
                     (target.thumbprint.isNotBlank() && !target.thumbprint.equals(probe.hostThumbprint, ignoreCase = true))) {
-                    lastError = "此地址返回的设备身份与所选设备不符"
+                    lastError = "此地址返回的设备身份与所选设备或邀请指纹不符"
                     continue
                 }
                 connecting = false
@@ -375,9 +379,15 @@ private fun BoBoHomeScreen(
                     !probe.authorized -> {
                         pendingPairHost = resolved
                         pendingPairName = name
+                        pendingPairThumbprintTrusted = targetHasTrustedThumb
+                        pairThumbConfirmed = targetHasTrustedThumb
                         pinInput = prefillPin
                         pairError = ""
-                        statusNotice = if (prefillPin.length == 4) "已从邀请口令填入 4 位配对码，请点击配对并连接" else "首次连接 $name，请输入对方 4 位临时配对码"
+                        statusNotice = when {
+                            prefillPin.length == 4 && targetHasTrustedThumb -> "已核验邀请指纹并填入 4 位配对码，请点击配对并连接"
+                            prefillPin.length == 4 -> "已填入 4 位配对码，请先核对对方证书指纹一致并勾选确认"
+                            else -> "首次连接 $name，请先核对指纹并输入对方 4 位临时配对码"
+                        }
                     }
                     else -> {
                         statusNotice = ""
@@ -399,7 +409,10 @@ private fun BoBoHomeScreen(
         val input = targetInput.trim()
         val invite = BoBoProtocol.parseShareInvite(input)
         if (invite != null) {
-            val targets = invite.endpoints.mapNotNull(::parseAddress)
+            val inviteFp = invite.fingerprint
+            val targets = invite.endpoints.mapNotNull(::parseAddress).map {
+                if (inviteFp.isNotBlank()) it.copy(thumbprint = inviteFp) else it
+            }
             if (targets.isNotEmpty()) {
                 startConnectTargets(targets, invite.pin)
                 return
@@ -408,7 +421,16 @@ private fun BoBoHomeScreen(
                 val code = BoBoIdentityStore.normalizeDeviceCode(invite.deviceCode)
                 val saved = authorizedPeers.firstOrNull { BoBoIdentityStore.normalizeDeviceCode(it.deviceCode) == code }
                 val live = lanPeers.firstOrNull { BoBoIdentityStore.normalizeDeviceCode(it.deviceCode) == code }
-                startConnectFlow(if (saved != null) saved.toTarget(lanPeers) else live?.toTarget(), invite.pin)
+                val baseTarget = if (saved != null) saved.toTarget(lanPeers) else live?.toTarget()
+                if (baseTarget != null && inviteFp.isNotBlank() &&
+                    baseTarget.thumbprint.isNotBlank() &&
+                    !baseTarget.thumbprint.equals(inviteFp, ignoreCase = true)
+                ) {
+                    statusNotice = "邀请口令中的证书指纹与本地已授权设备不一致，已拒绝连接"
+                    return
+                }
+                val pinnedTarget = if (baseTarget != null && inviteFp.isNotBlank()) baseTarget.copy(thumbprint = inviteFp) else baseTarget
+                startConnectFlow(pinnedTarget, invite.pin)
                 return
             }
         }
@@ -623,7 +645,31 @@ private fun BoBoHomeScreen(
                         fontSize = 13.sp,
                         color = BoBoInkMuted
                     )
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(8.dp))
+                    val shortFp = BoBoProtocol.formatShortFingerprint(pairTarget.thumbprint)
+                    Text(
+                        if (pendingPairThumbprintTrusted) "✓ 已核验邀请证书指纹：$shortFp"
+                        else "⚠ 手工地址未绑定邀请指纹，对方当前指纹：$shortFp",
+                        fontSize = 12.sp,
+                        color = if (pendingPairThumbprintTrusted) BoBoSuccess else BoBoWarning,
+                        fontWeight = FontWeight.Medium
+                    )
+                    if (!pendingPairThumbprintTrusted) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !pairingBusy) { pairThumbConfirmed = !pairThumbConfirmed }
+                                .padding(top = 4.dp)
+                        ) {
+                            Checkbox(
+                                checked = pairThumbConfirmed,
+                                onCheckedChange = { if (!pairingBusy) pairThumbConfirmed = it }
+                            )
+                            Text("我已与被控端核对上述指纹一致", fontSize = 12.sp, color = BoBoInkDark)
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = pinInput,
                         onValueChange = { if (it.length <= 4 && it.all { c -> c.isDigit() }) pinInput = it },
@@ -639,7 +685,7 @@ private fun BoBoHomeScreen(
             },
             confirmButton = {
                 Button(
-                    enabled = pinInput.length == 4 && !pairingBusy,
+                    enabled = pinInput.length == 4 && !pairingBusy && (pendingPairThumbprintTrusted || pairThumbConfirmed),
                     onClick = {
                         pairingBusy = true
                         pairError = ""
@@ -926,6 +972,11 @@ private fun LocalHostTab(
                             Column {
                                 Text("4 位临时配对码（剩余 ${countdown}s · $scopeLabel）", color = Color(0xFFDBEAFE), fontSize = 11.sp)
                                 Text(localPair.pin, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    "指纹核对：${BoBoProtocol.formatShortFingerprint(BoBoAppRuntime.identity.certThumbprint)}",
+                                    color = Color(0xFFDBEAFE),
+                                    fontSize = 11.sp
+                                )
                             }
                             TextButton(onClick = onGeneratePin) {
                                 Text("换一个", color = Color.White)
@@ -1089,6 +1140,10 @@ private fun SettingsTab(
                     }
                     TextButton(onClick = {
                         identity.removeAuthorizedPeer(p.certThumbprint)
+                        BoBoAppRuntime.hostServer.disconnectPeer(
+                            peerNodeId = p.nodeId,
+                            peerThumbprint = p.certThumbprint
+                        )
                         BoBoAppRuntime.refreshAuthorizedPeers()
                     }) {
                         Text("移除", color = BoBoDanger)

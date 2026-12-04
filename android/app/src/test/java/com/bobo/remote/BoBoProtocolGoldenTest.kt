@@ -21,7 +21,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.InetSocketAddress
 import java.nio.file.Files
+import javax.net.ssl.SSLSocket
 
 /**
  * 强校验 Android 端与 protocol/golden-vectors.json 字节级一致，并运行真实 TLS 1.2 端到端回环测试。
@@ -431,6 +433,168 @@ class BoBoProtocolGoldenTest {
             assertTrue(inv2 != null)
             assertEquals(listOf("100.83.253.84:49810", "[2409:8900::1]:49810", "192.168.1.5:49810"), inv2!!.endpoints)
             assertEquals("9042", inv2.pin)
+        } finally {
+            rootDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun verifyV774AuditSecurityHardening() {
+        val rootDir = Files.createTempDirectory("bobo6-v774-").toFile()
+        try {
+            val hostId = BoBoIdentityStore(File(rootDir, "host"), "AndroidHost").apply { ensureLoaded() }
+            val clientA = BoBoIdentityStore(File(rootDir, "clientA"), "PeerA").apply { ensureLoaded() }
+            val clientB = BoBoIdentityStore(File(rootDir, "clientB"), "PeerB").apply { ensureLoaded() }
+            val dlDir = File(rootDir, "downloads").apply { mkdirs() }
+            val server = BoBoHostServer(
+                identity = hostId,
+                downloadDir = dlDir,
+                requestedPort = 0,
+                isCaptureReadyProvider = { true }
+            )
+            assertTrue(server.start().isSuccess)
+            val port = server.boundPort
+            try {
+                // 1. P1-3: Share invite fingerprint parsing + pre-send expectedHostThumbprint gate
+                val sampleFp = hostId.certThumbprint
+                val invText = BoBoProtocol.parseShareInvite(
+                    "BoBo设备码：123 456 789  连接地址：100.83.253.84:49810  4位配对码：5829  证书指纹：$sampleFp"
+                )
+                assertTrue(invText != null && invText.fingerprint.equals(sampleFp, ignoreCase = true))
+                val invUri = BoBoProtocol.parseShareInvite("bobo://100.83.253.84:49810?pin=9042&fp=$sampleFp")
+                assertTrue(invUri != null && invUri.fingerprint.equals(sampleFp, ignoreCase = true))
+                assertTrue(BoBoProtocol.formatShortFingerprint(sampleFp).length >= 17)
+
+                val fpSess = server.beginPairing(120, persistTrust = true, allowFileAccess = true)
+                val wrongFp = (if (sampleFp.startsWith("0")) "1" else "0").repeat(64)
+                val badPair = BoBoStreamClient.pairWithPin(
+                    "127.0.0.1", port, fpSess.pin, clientA, expectedHostThumbprint = wrongFp
+                )
+                assertFalse("Mismatched fingerprint must be rejected before PAIR_REQUEST", badPair.first)
+                assertEquals(
+                    "Host must see 0 failed PIN attempts when rejected before PAIR_REQUEST",
+                    0,
+                    server.getActivePairing()?.failedAttempts ?: -1
+                )
+                val okPairA = BoBoStreamClient.pairWithPin(
+                    "127.0.0.1", port, fpSess.pin, clientA, expectedHostThumbprint = sampleFp
+                )
+                assertTrue("Matching fingerprint must pair cleanly: ${okPairA.third}", okPairA.first)
+
+                val sessB = server.beginPairing(120, persistTrust = true, allowFileAccess = true)
+                val okPairB = BoBoStreamClient.pairWithPin(
+                    "127.0.0.1", port, sessB.pin, clientB, expectedHostThumbprint = sampleFp
+                )
+                assertTrue(okPairB.first)
+
+                // Helper to open raw TLS socket
+                fun openTls(): Pair<SSLSocket, String> {
+                    var srvThumb = ""
+                    val ctx = BoBoIdentityStore.createCapturingClientSslContext { srvThumb = it }
+                    val sock = ctx.socketFactory.createSocket() as SSLSocket
+                    sock.connect(InetSocketAddress("127.0.0.1", port), 4000)
+                    sock.soTimeout = 3000
+                    sock.startHandshake()
+                    return sock to srvThumb
+                }
+
+                fun openAuthed(cid: BoBoIdentityStore): SSLSocket {
+                    val (sock, srvThumb) = openTls()
+                    BoBoProtocol.writeJson(sock.outputStream, JSONObject().apply {
+                        put("type", "HELLO")
+                        put("protocol", BoBoProtocol.PROTOCOL_MAGIC)
+                        put("protocolVersion", BoBoProtocol.PROTOCOL_VERSION)
+                        put("nodeId", cid.nodeId)
+                        put("deviceCode", cid.deviceCode)
+                        put("deviceName", cid.deviceName)
+                        put("certThumbprint", cid.certThumbprint)
+                        put("clientCertDer", cid.certificateDerBase64)
+                    })
+                    val ackFrame = BoBoProtocol.readFrame(sock.inputStream)!!
+                    val nonce = BoBoProtocol.parseJson(ackFrame.payload)!!.optString("nonce")
+                    BoBoProtocol.writeJson(sock.outputStream, JSONObject().apply {
+                        put("type", "AUTH_PROOF")
+                        put("signature", cid.signAuthChallenge(nonce, srvThumb))
+                        put("clientCertDer", cid.certificateDerBase64)
+                    })
+                    val resFrame = BoBoProtocol.readFrame(sock.inputStream)!!
+                    assertTrue(BoBoProtocol.parseJson(resFrame.payload)!!.optBoolean("ok"))
+                    return sock
+                }
+
+                // 2. P1-2: Revoking peer A disconnects A and aborts its file transfer while peer B stays alive
+                val sockA = openAuthed(clientA)
+                val sockB = openAuthed(clientB)
+                try {
+                    BoBoProtocol.writeJson(sockA.outputStream, JSONObject().apply {
+                        put("type", "FILE_OFFER")
+                        put("transferId", "andrevoke0000001")
+                        put("fileName", "aborted-a.bin")
+                        put("totalBytes", 65536L)
+                        put("sha256", "c".repeat(64))
+                    })
+                    val accFrame = BoBoProtocol.readFrame(sockA.inputStream)!!
+                    assertEquals("FILE_ACCEPT", BoBoProtocol.parseJson(accFrame.payload)!!.optString("type"))
+
+                    hostId.removeAuthorizedPeer(clientA.certThumbprint)
+                    val closedCount = server.disconnectPeer(peerNodeId = clientA.nodeId, peerThumbprint = clientA.certThumbprint)
+                    assertEquals(1, closedCount)
+
+                    val aClosed = try {
+                        val endF = BoBoProtocol.readFrame(sockA.inputStream)
+                        endF == null || BoBoProtocol.parseJson(endF.payload)?.optString("code") == "AUTH_REVOKED"
+                    } catch (_: Exception) { true }
+                    assertTrue("Revoked peer A must receive AUTH_REVOKED or disconnect", aClosed)
+
+                    // Peer B remains alive and receives PONG
+                    BoBoProtocol.writeJson(sockB.outputStream, JSONObject().apply {
+                        put("type", "PING")
+                        put("ts", 77402L)
+                    })
+                    val pongF = BoBoProtocol.readFrame(sockB.inputStream)!!
+                    val pong = BoBoProtocol.parseJson(pongF.payload)!!
+                    assertEquals("PONG", pong.optString("type"))
+                    assertEquals(77402L, pong.optLong("ts"))
+                    assertFalse(File(dlDir, "aborted-a.bin").exists())
+                } finally {
+                    try { sockA.close() } catch (_: Exception) {}
+                    try { sockB.close() } catch (_: Exception) {}
+                }
+
+                // 3. P1-4: Unauthenticated PING squatter must be closed by preAuthTotalTimeoutMs
+                server.preAuthTotalTimeoutMs = 900L
+                val (squatSock, _) = openTls()
+                try {
+                    BoBoProtocol.writeJson(squatSock.outputStream, JSONObject().apply {
+                        put("type", "HELLO")
+                        put("protocol", BoBoProtocol.PROTOCOL_MAGIC)
+                        put("protocolVersion", BoBoProtocol.PROTOCOL_VERSION)
+                        put("nodeId", "squatter-android")
+                        put("deviceCode", "111222333")
+                        put("deviceName", "Squatter")
+                        put("certThumbprint", "d".repeat(64))
+                    })
+                    assertTrue(BoBoProtocol.readFrame(squatSock.inputStream) != null)
+                    val deadline = System.currentTimeMillis() + 3000L
+                    var closedByServer = false
+                    while (System.currentTimeMillis() < deadline) {
+                        try {
+                            BoBoProtocol.writeJson(squatSock.outputStream, JSONObject().put("type", "PING").put("ts", 1L))
+                            val pf = BoBoProtocol.readFrame(squatSock.inputStream)
+                            if (pf == null) { closedByServer = true; break }
+                            Thread.sleep(150L)
+                        } catch (_: Exception) {
+                            closedByServer = true
+                            break
+                        }
+                    }
+                    assertTrue("Pre-auth PING loop must be terminated by total timeout", closedByServer)
+                } finally {
+                    try { squatSock.close() } catch (_: Exception) {}
+                }
+            } finally {
+                server.stop()
+            }
         } finally {
             rootDir.deleteRecursively()
         }

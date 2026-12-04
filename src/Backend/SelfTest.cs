@@ -666,6 +666,7 @@ namespace DualRemote
             RunV7630ConnectedDeviceRefreshVisibilitySelfTests();
             RunV771ContextMenuSysFaderPrivacySelfTests();
             RunV772StyledChoiceDropdownSelfTests();
+            RunV774AuditSecurityHardeningSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -2922,10 +2923,38 @@ namespace DualRemote
             string pipeName = "BoBoRemote.SelfTest762." + Guid.NewGuid().ToString("N");
             bool pipeNoLeakOk = false;
             bool multiPipeOk = false;
-            bool peerGuardOk = BoBoSystemService.IsAuthorizedHelperClientImage(@"C:\Users\A\AppData\Local\BoBoRemote\BoBo远程.exe", 1u, 1, @"C:\Program Files\BoBoRemote\Service\BoBo远程.exe")
-                && BoBoSystemService.IsAuthorizedHelperClientImage(@"C:\Program Files\BoBoRemote\Service\BoBo远程.exe", 0u, 1, @"C:\Program Files\BoBoRemote\Service\BoBo远程.exe")
-                && !BoBoSystemService.IsAuthorizedHelperClientImage(@"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", 1u, 1, @"C:\Program Files\BoBoRemote\Service\BoBo远程.exe")
-                && !BoBoSystemService.IsAuthorizedHelperClientImage(@"C:\Users\A\AppData\Local\BoBoRemote\BoBo远程.exe", 2u, 1, @"C:\Program Files\BoBoRemote\Service\BoBo远程.exe");
+            string expectedSha = new string('a', 64);
+            string tamperedSha = new string('b', 64);
+            bool peerGuardOk = BoBoSystemService.IsAuthorizedHelperClientImage(
+                    @"C:\Program Files\BoBoRemote\BoBo远程.exe", 1u, 1,
+                    @"C:\Program Files\BoBoRemote\Service\BoBo远程.exe",
+                    @"C:\Program Files\BoBoRemote\BoBo远程.exe",
+                    expectedSha, expectedSha)
+                && BoBoSystemService.IsAuthorizedHelperClientImage(
+                    @"C:\Program Files\BoBoRemote\Service\BoBo远程.exe", 0u, 1,
+                    @"C:\Program Files\BoBoRemote\Service\BoBo远程.exe",
+                    @"C:\Program Files\BoBoRemote\BoBo远程.exe",
+                    expectedSha, expectedSha)
+                && !BoBoSystemService.IsAuthorizedHelperClientImage(
+                    @"C:\Users\A\AppData\Local\Temp\BoBo远程.exe", 1u, 1,
+                    @"C:\Program Files\BoBoRemote\Service\BoBo远程.exe",
+                    @"C:\Program Files\BoBoRemote\BoBo远程.exe",
+                    expectedSha, expectedSha)
+                && !BoBoSystemService.IsAuthorizedHelperClientImage(
+                    @"C:\Program Files\BoBoRemote\BoBo远程.exe", 1u, 1,
+                    @"C:\Program Files\BoBoRemote\Service\BoBo远程.exe",
+                    @"C:\Program Files\BoBoRemote\BoBo远程.exe",
+                    tamperedSha, expectedSha)
+                && !BoBoSystemService.IsAuthorizedHelperClientImage(
+                    @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", 1u, 1,
+                    @"C:\Program Files\BoBoRemote\Service\BoBo远程.exe",
+                    @"C:\Program Files\BoBoRemote\BoBo远程.exe",
+                    expectedSha, expectedSha)
+                && !BoBoSystemService.IsAuthorizedHelperClientImage(
+                    @"C:\Program Files\BoBoRemote\BoBo远程.exe", 2u, 1,
+                    @"C:\Program Files\BoBoRemote\Service\BoBo远程.exe",
+                    @"C:\Program Files\BoBoRemote\BoBo远程.exe",
+                    expectedSha, expectedSha);
 
             using (var srv = new BoBoSystemService.DesktopHelperServer(pipeName, -1))
             using (var bridge = new BoBoSystemService.BoBoSecureDesktopBridge(delegate { return pipeName; }))
@@ -4830,7 +4859,8 @@ namespace DualRemote
             string p0Dir = Path.Combine(Path.GetTempPath(), "bobo-v7627-p0-" + Guid.NewGuid().ToString("N").Substring(0, 8));
             Directory.CreateDirectory(p0Dir);
             string uniqueUploadName = "bobo-v7627-abort-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".bin";
-            string recvDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "BoBoRemote");
+            string recvDir = Path.Combine(p0Dir, "recv");
+            Directory.CreateDirectory(recvDir);
             try
             {
                 var hId = new BoBoIdentityStore(Path.Combine(p0Dir, "host"));
@@ -4840,6 +4870,7 @@ namespace DualRemote
 
                 using (var srv = new BoBoHostServer(hId, 0, false))
                 {
+                    srv.ReceiveDirectoryOverride = recvDir;
                     srv.AllowIncomingControl = true;
                     srv.AllowRemoteFileRead = false;
                     srv.AllowRemoteFileWrite = false;
@@ -5793,6 +5824,338 @@ namespace DualRemote
             Check("V7.7.3 下拉交互：划过多行仅原选中项保留单对钩、极细胶囊滑块(<=6.5px)、真鼠标点击无 ObjectDisposedException 与零残留",
                 singleCheckOnHover && slimThumbOk && keyNavAndCloseOk && zeroTimerLeak,
                 "singleChk=" + singleCheckOnHover + " thumb=" + slimThumbOk + " keyNav=" + keyNavAndCloseOk + " leak0=" + zeroTimerLeak);
+        }
+
+        private static void RunV774AuditSecurityHardeningSelfTests()
+        {
+            Log("");
+            Log("—— v7.7.4 安全审核加固（锁屏服务强鉴权撤权 / 按设备精准撤权 / 配对指纹核验 / 认证前限额与总时限 / 防窥恢复重试）自检 ——");
+
+            // 1. P1-1: Lock-screen service pipe requires challenge-response auth and immediately honors revocation & rotation
+            string pipeName = "BoBoRemote.SelfTest774." + Guid.NewGuid().ToString("N");
+            bool unauthBlocked = false;
+            bool wrongSecretBlocked = false;
+            bool validAuthWorks = false;
+            bool revokeDisconnectsAndBlocks = false;
+            bool rotateReauthorizes = false;
+            using (var srv = new BoBoSystemService.DesktopHelperServer(pipeName, -1))
+            {
+                // Unauthenticated pipe client must be rejected on privileged ops
+                using (var rawClient = BoBoSystemService.DesktopHelperClient.TryConnect(pipeName, 1200, null, null, false))
+                {
+                    if (rawClient != null)
+                    {
+                        string createErr;
+                        bool created = rawClient.CreateHostSession(0, 640, 360, 30, 2000, false, true, false, false, delegate { }, delegate { }, out createErr);
+                        unauthBlocked = !created;
+                    }
+                }
+                // Wrong grant secret must fail authentication
+                using (var badClient = BoBoSystemService.DesktopHelperClient.TryConnect(pipeName, 800, srv.ActiveGrantId, new string('0', 64), true))
+                {
+                    wrongSecretBlocked = (badClient == null);
+                }
+                // Valid grant connects and succeeds
+                string oldGid = srv.ActiveGrantId;
+                string oldSecret = srv.ActiveGrantSecret;
+                using (var goodClient = BoBoSystemService.DesktopHelperClient.TryConnect(pipeName, 1500, oldGid, oldSecret, true))
+                {
+                    validAuthWorks = goodClient != null && goodClient.IsConnected && goodClient.EnumerateMonitors().Count >= 0;
+                    srv.RevokeAuthorization();
+                    for (int w = 0; w < 20 && goodClient != null && goodClient.IsConnected; w++) System.Threading.Thread.Sleep(25);
+                    bool droppedAfterRevoke = goodClient == null || !goodClient.IsConnected;
+                    using (var afterRevoke = BoBoSystemService.DesktopHelperClient.TryConnect(pipeName, 600, oldGid, oldSecret, true))
+                    {
+                        revokeDisconnectsAndBlocks = droppedAfterRevoke && afterRevoke == null;
+                    }
+                }
+                // Rotating grant rejects old secret and accepts rotated secret
+                string newGid, newSecret;
+                srv.RotateAuthorization(out newGid, out newSecret);
+                using (var staleClient = BoBoSystemService.DesktopHelperClient.TryConnect(pipeName, 600, oldGid, oldSecret, true))
+                using (var freshClient = BoBoSystemService.DesktopHelperClient.TryConnect(pipeName, 1500, newGid, newSecret, true))
+                {
+                    rotateReauthorizes = staleClient == null && freshClient != null && freshClient.IsConnected;
+                }
+            }
+            Check("V7.7.4 P1-1 锁屏服务管道强鉴权：拒绝未认证/错令牌，撤权即刻断开并封禁，轮换新令牌放行",
+                unauthBlocked && wrongSecretBlocked && validAuthWorks && revokeDisconnectsAndBlocks && rotateReauthorizes,
+                "unauth=" + unauthBlocked + " wrong=" + wrongSecretBlocked + " valid=" + validAuthWorks + " revoke=" + revokeDisconnectsAndBlocks + " rotate=" + rotateReauthorizes);
+
+            // 2. P1-2 & P1-3 & P1-4: Targeted revocation (peer B survives), invite fingerprint pre-pair gate, pre-auth caps & total timeout
+            string secDir = Path.Combine(Path.GetTempPath(), "bobo-v774-sec-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(secDir);
+            string isolatedRecvDir = Path.Combine(secDir, "recv");
+            Directory.CreateDirectory(isolatedRecvDir);
+            try
+            {
+                var hostId = new BoBoIdentityStore(Path.Combine(secDir, "host"));
+                var clientA = new BoBoIdentityStore(Path.Combine(secDir, "clientA"));
+                var clientB = new BoBoIdentityStore(Path.Combine(secDir, "clientB"));
+                hostId.EnsureLoaded();
+                clientA.EnsureLoaded();
+                clientB.EnsureLoaded();
+
+                // Invite fingerprint parsing + short check code
+                string sampleFp = hostId.CertThumbprint;
+                string invPri, invPin, invCode, invFp;
+                List<string> invAlts;
+                bool textFpOk = BoBoProtocol.TryParseShareInvite(
+                    "BoBo设备码：123 456 789  连接地址：100.83.253.84:49810  4位配对码：5829（仅本次）  证书指纹：" + sampleFp,
+                    out invPri, out invAlts, out invPin, out invCode, out invFp)
+                    && BoBoIdentityStore.FixedTimeEqualsHex(invFp, sampleFp) && invPin == "5829";
+                bool uriFpOk = BoBoProtocol.TryParseShareInvite(
+                    "bobo://100.83.253.84:49810?pin=9042&fp=" + sampleFp,
+                    out invPri, out invAlts, out invPin, out invCode, out invFp)
+                    && BoBoIdentityStore.FixedTimeEqualsHex(invFp, sampleFp) && invPin == "9042";
+                bool shortFpOk = BoBoProtocol.FormatShortFingerprint(sampleFp).Length >= 17;
+
+                using (var srv = new BoBoHostServer(hostId, 0, false))
+                {
+                    srv.ReceiveDirectoryOverride = isolatedRecvDir;
+                    srv.AllowIncomingControl = true;
+                    srv.AllowRemoteFileWrite = true;
+                    string sErr;
+                    bool started = srv.Start(out sErr);
+                    int port = srv.ListeningPort;
+
+                    // P1-3: Mismatched expectedThumbprint MUST reject BEFORE sending PAIR_REQUEST (0 failed attempts on host!)
+                    BoBoLocalPairSession fpSess = started ? srv.BeginPairing(120, true, true) : null;
+                    string wrongFp = new string(sampleFp[0] == '0' ? '1' : '0', 64);
+                    var mismatchRes = fpSess != null
+                        ? BoBoStreamClient.PairWithPinAsync("127.0.0.1", port, fpSess.Pin, clientA, System.Threading.CancellationToken.None, null, wrongFp).GetAwaiter().GetResult()
+                        : Tuple.Create(false, "", "");
+                    BoBoLocalPairSession stillActiveAfterMismatch = srv.GetActivePairing();
+                    bool preSendGateOk = !mismatchRes.Item1
+                        && stillActiveAfterMismatch != null
+                        && stillActiveAfterMismatch.FailedAttempts == 0;
+                    var goodPairA = fpSess != null
+                        ? BoBoStreamClient.PairWithPinAsync("127.0.0.1", port, fpSess.Pin, clientA, System.Threading.CancellationToken.None, hostId.NodeId, sampleFp).GetAwaiter().GetResult()
+                        : Tuple.Create(false, "", "");
+
+                    Check("V7.7.4 P1-3 首次配对目标指纹核验：邀请提取64位指纹 + 假端点在发PAIR_REQUEST前拦截(0在线失败) + 真指纹放行",
+                        textFpOk && uriFpOk && shortFpOk && preSendGateOk && goodPairA.Item1,
+                        "textFp=" + textFpOk + " uriFp=" + uriFpOk + " gate=" + preSendGateOk + " pairOk=" + goodPairA.Item1);
+
+                    // Authorize peer B persistently as well
+                    BoBoLocalPairSession sessB = srv.BeginPairing(120, true, true);
+                    var goodPairB = BoBoStreamClient.PairWithPinAsync("127.0.0.1", port, sessB.Pin, clientB, System.Threading.CancellationToken.None, hostId.NodeId, sampleFp).GetAwaiter().GetResult();
+
+                    // P1-2: Peer A & Peer B both connected; revoking Peer A kills A's upload & connection while Peer B stays alive!
+                    bool peerAAborted = false;
+                    bool peerBSurvived = false;
+                    bool noCommittedAFile = false;
+                    if (goodPairA.Item1 && goodPairB.Item1)
+                    {
+                        Func<BoBoIdentityStore, Tuple<System.Net.Sockets.TcpClient, System.Net.Security.SslStream>> openAuthed = delegate(BoBoIdentityStore cid)
+                        {
+                            var tc = new System.Net.Sockets.TcpClient();
+                            tc.Connect("127.0.0.1", port);
+                            string srvTh = "";
+                            var ss = new System.Net.Security.SslStream(tc.GetStream(), false,
+                                delegate(object s, System.Security.Cryptography.X509Certificates.X509Certificate cert,
+                                    System.Security.Cryptography.X509Certificates.X509Chain ch, System.Net.Security.SslPolicyErrors errs)
+                                {
+                                    if (cert != null) srvTh = BoBoIdentityStore.ComputeCertSha256Hex(cert.GetRawCertData());
+                                    return cert != null;
+                                });
+                            ss.AuthenticateAsClient("BoBoRemote-V6-Node", null, System.Security.Authentication.SslProtocols.Tls12, false);
+                            var hello = new Dictionary<string, object>
+                            {
+                                { "type", "HELLO" }, { "protocol", BoBoProtocol.ProtocolMagic }, { "protocolVersion", BoBoProtocol.ProtocolVersion },
+                                { "nodeId", cid.NodeId }, { "deviceCode", cid.DeviceCode }, { "deviceName", cid.DeviceName },
+                                { "certThumbprint", cid.CertThumbprint }, { "clientCertDer", cid.CertDerBase64 }
+                            };
+                            BoBoProtocol.WriteJsonAsync(ss, hello, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                            var ackF = BoBoProtocol.ReadOneFrameAsync(ss, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                            var ackM = ackF.HasValue ? BoBoProtocol.ParseJsonPayload(ackF.Value.Payload) : null;
+                            string nonce = BoBoProtocol.GetStr(ackM, "nonce", "");
+                            var proof = new Dictionary<string, object>
+                            {
+                                { "type", "AUTH_PROOF" },
+                                { "signature", cid.SignAuthChallenge(nonce, srvTh) },
+                                { "clientCertDer", cid.CertDerBase64 }
+                            };
+                            BoBoProtocol.WriteJsonAsync(ss, proof, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                            BoBoProtocol.ReadOneFrameAsync(ss, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                            return Tuple.Create(tc, ss);
+                        };
+
+                        var connA = openAuthed(clientA);
+                        var connB = openAuthed(clientB);
+                        try
+                        {
+                            // Peer A starts an in-flight upload
+                            string fileNameA = "revoke-peer-a.bin";
+                            var offer = new Dictionary<string, object>
+                            {
+                                { "type", "FILE_OFFER" }, { "transferId", "v774revoketid001" },
+                                { "fileName", fileNameA }, { "totalBytes", 65536L }, { "sha256", new string('c', 64) }
+                            };
+                            BoBoProtocol.WriteJsonAsync(connA.Item2, offer, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                            var accF = BoBoProtocol.ReadOneFrameAsync(connA.Item2, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                            var accM = accF.HasValue ? BoBoProtocol.ParseJsonPayload(accF.Value.Payload) : null;
+                            if (BoBoProtocol.GetStr(accM, "type", "") == "FILE_ACCEPT")
+                            {
+                                // Revoke ONLY Peer A
+                                hostId.RevokePeer(clientA.NodeId);
+                                int disconnectedCount = srv.DisconnectPeer(clientA.NodeId, clientA.CertThumbprint, "授权已撤销", "AUTH_REVOKED");
+                                using (var readCts = new System.Threading.CancellationTokenSource(2000))
+                                {
+                                    try
+                                    {
+                                        var endF = BoBoProtocol.ReadOneFrameAsync(connA.Item2, readCts.Token).GetAwaiter().GetResult();
+                                        if (!endF.HasValue) peerAAborted = (disconnectedCount == 1);
+                                        else
+                                        {
+                                            var endM = BoBoProtocol.ParseJsonPayload(endF.Value.Payload);
+                                            peerAAborted = disconnectedCount == 1 &&
+                                                BoBoProtocol.GetStr(endM, "type", "") == "SESSION_ENDED" &&
+                                                BoBoProtocol.GetStr(endM, "code", "") == "AUTH_REVOKED";
+                                        }
+                                    }
+                                    catch { peerAAborted = (disconnectedCount == 1); }
+                                }
+                                // Peer B must STILL be connected and answering PING -> PONG
+                                var pingB = new Dictionary<string, object> { { "type", "PING" }, { "ts", 77401L } };
+                                BoBoProtocol.WriteJsonAsync(connB.Item2, pingB, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                                using (var bCts = new System.Threading.CancellationTokenSource(2000))
+                                {
+                                    var pongF = BoBoProtocol.ReadOneFrameAsync(connB.Item2, bCts.Token).GetAwaiter().GetResult();
+                                    var pongM = pongF.HasValue ? BoBoProtocol.ParseJsonPayload(pongF.Value.Payload) : null;
+                                    peerBSurvived = BoBoProtocol.GetStr(pongM, "type", "") == "PONG" && BoBoProtocol.GetLong(pongM, "ts", 0) == 77401L;
+                                }
+                                noCommittedAFile = !File.Exists(Path.Combine(isolatedRecvDir, fileNameA));
+                            }
+                        }
+                        finally
+                        {
+                            try { connA.Item2.Dispose(); } catch { }
+                            try { connA.Item1.Close(); } catch { }
+                            try { connB.Item2.Dispose(); } catch { }
+                            try { connB.Item1.Close(); } catch { }
+                        }
+                    }
+                    Check("V7.7.4 P1-2 按设备精准撤权：撤销设备A即时中止其连接与在途文件，设备B保活不受波及",
+                        peerAAborted && peerBSurvived && noCommittedAFile,
+                        "aAborted=" + peerAAborted + " bAlive=" + peerBSurvived + " noFile=" + noCommittedAFile);
+
+                    // P1-4: Pre-auth concurrency cap + total pre-auth deadline even under continuous PINGs
+                    srv.MaxPreAuthConnectionsPerIp = 2;
+                    srv.MaxConcurrentPreAuthConnections = 3;
+                    srv.PreAuthTotalTimeoutMs = 900;
+                    bool capRejectedThird = false;
+                    bool totalTimeoutKilledPingSquatter = false;
+                    var heldClients = new List<System.Net.Sockets.TcpClient>();
+                    var heldStreams = new List<System.Net.Security.SslStream>();
+                    try
+                    {
+                        for (int i = 0; i < 2; i++)
+                        {
+                            var tc = new System.Net.Sockets.TcpClient();
+                            tc.Connect("127.0.0.1", port);
+                            var ss = new System.Net.Security.SslStream(tc.GetStream(), false, delegate { return true; });
+                            ss.AuthenticateAsClient("BoBoRemote-V6-Node", null, System.Security.Authentication.SslProtocols.Tls12, false);
+                            var hello = new Dictionary<string, object>
+                            {
+                                { "type", "HELLO" }, { "protocol", BoBoProtocol.ProtocolMagic }, { "protocolVersion", BoBoProtocol.ProtocolVersion },
+                                { "nodeId", "squatter-" + i }, { "deviceCode", "111222333" }, { "deviceName", "Squatter" },
+                                { "certThumbprint", new string('d', 64) }
+                            };
+                            BoBoProtocol.WriteJsonAsync(ss, hello, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                            BoBoProtocol.ReadOneFrameAsync(ss, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                            heldClients.Add(tc);
+                            heldStreams.Add(ss);
+                        }
+                        // 3rd simultaneous unauthenticated socket from same IP must be rejected immediately!
+                        using (var third = new System.Net.Sockets.TcpClient())
+                        {
+                            third.Connect("127.0.0.1", port);
+                            using (var thirdSsl = new System.Net.Security.SslStream(third.GetStream(), false, delegate { return true; }))
+                            {
+                                try
+                                {
+                                    thirdSsl.ReadTimeout = 1000;
+                                    thirdSsl.AuthenticateAsClient("BoBoRemote-V6-Node", null, System.Security.Authentication.SslProtocols.Tls12, false);
+                                    capRejectedThird = false;
+                                }
+                                catch { capRejectedThird = true; }
+                            }
+                        }
+                        // Keep sending PING on heldStreams[0] every 150ms — total pre-auth deadline (900ms) MUST still close it!
+                        var swDead = Stopwatch.StartNew();
+                        while (swDead.ElapsedMilliseconds < 2800)
+                        {
+                            try
+                            {
+                                var ping = new Dictionary<string, object> { { "type", "PING" }, { "ts", swDead.ElapsedMilliseconds } };
+                                BoBoProtocol.WriteJsonAsync(heldStreams[0], ping, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                                using (var pCts = new System.Threading.CancellationTokenSource(400))
+                                {
+                                    var pf = BoBoProtocol.ReadOneFrameAsync(heldStreams[0], pCts.Token).GetAwaiter().GetResult();
+                                    if (!pf.HasValue) { totalTimeoutKilledPingSquatter = true; break; }
+                                }
+                                System.Threading.Thread.Sleep(150);
+                            }
+                            catch { totalTimeoutKilledPingSquatter = true; break; }
+                        }
+                    }
+                    finally
+                    {
+                        for (int i = 0; i < heldStreams.Count; i++) { try { heldStreams[i].Dispose(); } catch { } }
+                        for (int i = 0; i < heldClients.Count; i++) { try { heldClients[i].Close(); } catch { } }
+                    }
+                    Check("V7.7.4 P1-4 认证前资源防护：单IP未认证超限即刻拒绝 + 持续PING仍被总鉴权时限强制断开",
+                        capRejectedThird && totalTimeoutKilledPingSquatter,
+                        "capReject=" + capRejectedThird + " totalTimeout=" + totalTimeoutKilledPingSquatter);
+                }
+            }
+            finally
+            {
+                try { Directory.Delete(secDir, true); } catch { }
+            }
+
+            // 3. Privacy menu-effect restore partial failure retry regression
+            int menuAnimRestoreAttempts = 0;
+            int menuFadeRestoreAttempts = 0;
+            bool menuAnimVal = true;
+            bool menuFadeVal = true;
+            bool selFadeVal = true;
+            var retryGuard = new PrivacyCurtainManager.MenuEffectSuppressionGuard(
+                delegate(uint action, out bool value)
+                {
+                    if (action == PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_GETMENUANIMATION) { value = menuAnimVal; return true; }
+                    if (action == PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_GETMENUFADE) { value = menuFadeVal; return true; }
+                    if (action == PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_GETSELECTIONFADE) { value = selFadeVal; return true; }
+                    value = false;
+                    return false;
+                },
+                delegate(uint action, bool value)
+                {
+                    if (action == PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_SETMENUANIMATION)
+                    {
+                        if (value)
+                        {
+                            menuAnimRestoreAttempts++;
+                            if (menuAnimRestoreAttempts == 1) return false; // Simulate transient Win32 failure on 1st Restore
+                        }
+                        menuAnimVal = value;
+                        return true;
+                    }
+                    if (action == PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_SETMENUFADE) { if (value) menuFadeRestoreAttempts++; menuFadeVal = value; return true; }
+                    if (action == PrivacyCurtainManager.MenuEffectSuppressionGuard.SPI_SETSELECTIONFADE) { selFadeVal = value; return true; }
+                    return false;
+                },
+                false);
+            retryGuard.Suppress();
+            retryGuard.Restore(); // 1st restore fails SPI_SETMENUANIMATION -> must keep IsSuppressed == true
+            bool keptPendingAfterPartialFail = retryGuard.IsSuppressed && !menuAnimVal && menuFadeVal && selFadeVal;
+            retryGuard.Restore(); // 2nd restore retries ONLY failed flag and clears IsSuppressed
+            bool retryRestoredCleanly = !retryGuard.IsSuppressed && menuAnimVal && menuAnimRestoreAttempts == 2 && menuFadeRestoreAttempts == 1;
+            Check("V7.7.4 防窥系统动画恢复：部分 Win32 调用失败后保留待恢复状态并仅重试失败项",
+                keptPendingAfterPartialFail && retryRestoredCleanly,
+                "keptPending=" + keptPendingAfterPartialFail + " retryOk=" + retryRestoredCleanly
+                    + " animAttempts=" + menuAnimRestoreAttempts + " fadeAttempts=" + menuFadeRestoreAttempts);
         }
 
         private static bool IcmpUsable()

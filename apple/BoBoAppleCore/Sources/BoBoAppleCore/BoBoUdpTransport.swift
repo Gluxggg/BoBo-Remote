@@ -789,6 +789,9 @@ public final class BoBoUdpChannel: @unchecked Sendable {
     private var latestRttMs: Double = 20.0
     private var prevRttMs: Double = 0.0
     private var latestJitterMs: Double = 0.0
+    private var rxMediaBytes: UInt64 = 0
+    private var rxWindowStartNs: UInt64 = 0
+    private var measuredRecvKbps: UInt32 = 0
     private var helloBurstRemaining = 15
 
     private let onVideo: @Sendable (BoBoVideoPayload, UInt32) -> Void
@@ -910,7 +913,7 @@ public final class BoBoUdpChannel: @unchecked Sendable {
         connection.receiveMessage { [weak self] content, _, _, error in
             guard let self else { return }
             if let data = content, !data.isEmpty, let opened = self.crypto.open(datagram: data) {
-                self.handleOpenedPacket(opened)
+                self.handleOpenedPacket(opened, wireBytes: data.count)
             }
             let keepGoing = self.stateLock.withLock { !self._closed }
             if error == nil && keepGoing {
@@ -919,7 +922,7 @@ public final class BoBoUdpChannel: @unchecked Sendable {
         }
     }
 
-    private func handleOpenedPacket(_ opened: OpenedUdpPacket) {
+    private func handleOpenedPacket(_ opened: OpenedUdpPacket, wireBytes: Int) {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         guard let ptype = BoBoUdpPacketType(rawValue: opened.packetType) else { return }
         switch ptype {
@@ -929,6 +932,9 @@ public final class BoBoUdpChannel: @unchecked Sendable {
                 lastRxNs = nowNs
                 if !_activated {
                     _activated = true
+                    rxMediaBytes = 0
+                    rxWindowStartNs = nowNs
+                    measuredRecvKbps = 0
                     return true
                 }
                 return false
@@ -938,6 +944,7 @@ public final class BoBoUdpChannel: @unchecked Sendable {
             let rtt: Double? = stateLock.withLock {
                 guard !_closed && _activated else { return nil }
                 lastRxNs = nowNs
+                rxMediaBytes &+= UInt64(max(0, wireBytes))
                 return latestRttMs
             }
             guard let curRtt = rtt else { return }
@@ -959,6 +966,7 @@ public final class BoBoUdpChannel: @unchecked Sendable {
             let ok = stateLock.withLock {
                 guard !_closed && _activated else { return false }
                 lastRxNs = nowNs
+                rxMediaBytes &+= UInt64(max(0, wireBytes))
                 return true
             }
             guard ok else { return }
@@ -991,8 +999,23 @@ public final class BoBoUdpChannel: @unchecked Sendable {
     }
 
     private func sendFeedback(requestPli: Bool) {
-        let (rtt, jitter) = stateLock.withLock { (latestRttMs, latestJitterMs) }
-        var fb = Data(capacity: 11)
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let (rtt, jitter, recvKbps) = stateLock.withLock { () -> (Double, Double, UInt32) in
+            if rxWindowStartNs == 0 {
+                rxWindowStartNs = nowNs
+            } else if nowNs >= rxWindowStartNs {
+                let elapsedNs = nowNs - rxWindowStartNs
+                if elapsedNs >= 250_000_000 {
+                    let bytes = rxMediaBytes
+                    rxMediaBytes = 0
+                    rxWindowStartNs = nowNs
+                    let instant = UInt32(min(Double(UInt32.max), (Double(bytes) * 8.0 * 1_000_000.0) / Double(elapsedNs)))
+                    measuredRecvKbps = measuredRecvKbps > 0 ? ((measuredRecvKbps &* 3 &+ instant) / 4) : instant
+                }
+            }
+            return (latestRttMs, latestJitterMs, measuredRecvKbps)
+        }
+        var fb = Data(capacity: 15)
         let lossX100 = UInt16(max(0, min(10000, Int((assembler.latestLossPct * 100.0).rounded()))))
         let rttX10 = UInt16(max(0, min(65000, Int((rtt * 10.0).rounded()))))
         let jitterX10 = UInt16(max(0, min(65535, Int((jitter * 10.0).rounded()))))
@@ -1001,6 +1024,7 @@ public final class BoBoUdpChannel: @unchecked Sendable {
         BoBoProtocol.appendUInt16LE(&fb, jitterX10)
         BoBoProtocol.appendUInt32LE(&fb, assembler.lastDeliveredId)
         fb.append(requestPli ? 1 : 0)
+        BoBoProtocol.appendUInt32LE(&fb, recvKbps)
         sendRaw(type: .feedback, payload: fb)
     }
 

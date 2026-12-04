@@ -45,6 +45,8 @@ struct MacMainView: View {
     @State private var pairTargetPort = BoBoProtocol.defaultTcpPort
     @State private var pairTargetName = ""
     @State private var pairTargetThumbprint = ""
+    @State private var pairThumbprintTrusted = false
+    @State private var pairThumbprintConfirmed = false
     @State private var pairPinInput = ""
     @State private var pairError = ""
     @State private var pairing = false
@@ -94,6 +96,8 @@ struct MacMainView: View {
                             VStack(alignment: .leading) {
                                 Text("4 位临时配对码（\(runtime.pairCountdown)s · \(sess.persistTrust ? "记住设备" : (sess.allowFileAccess ? "仅本次·可传文件" : "仅本次·禁传文件"))）").font(.caption2).foregroundColor(.secondary)
                                 Text(sess.pin).font(.system(size: 22, weight: .bold, design: .monospaced)).foregroundColor(.blue)
+                                Text("指纹核对：\(BoBoProtocol.formatShortFingerprint(runtime.identity.certThumbprint))")
+                                    .font(.caption2.monospaced()).foregroundColor(.secondary)
                             }
                             Spacer()
                             Button("刷新") { runtime.generatePairingPin() }.buttonStyle(.bordered)
@@ -234,6 +238,7 @@ struct MacMainView: View {
                                 Spacer()
                                 Button("移除") {
                                     runtime.identity.removeAuthorizedPeer(thumbprint: peer.certThumbprint)
+                                    runtime.hostServer.disconnectPeer(nodeId: peer.nodeId, thumbprint: peer.certThumbprint)
                                     runtime.authorizedPeers = runtime.identity.listAuthorizedPeers()
                                 }
                                 .buttonStyle(.bordered)
@@ -257,6 +262,17 @@ struct MacMainView: View {
             VStack(spacing: 14) {
                 Text("BoBo 双端配对授权").font(.headline)
                 Text("请输入「\(pairTargetName)」上生成的 4 位临时配对码：").font(.subheadline).foregroundColor(.secondary)
+                Text(pairThumbprintTrusted
+                     ? "✓ 已核验邀请证书指纹：\(BoBoProtocol.formatShortFingerprint(pairTargetThumbprint))"
+                     : "⚠ 手工地址未绑定邀请指纹，对方当前指纹：\(BoBoProtocol.formatShortFingerprint(pairTargetThumbprint))")
+                    .font(.caption.monospaced())
+                    .foregroundColor(pairThumbprintTrusted ? .green : .orange)
+                    .multilineTextAlignment(.center)
+                if !pairThumbprintTrusted {
+                    Toggle("我已与被控端核对上述证书指纹一致", isOn: $pairThumbprintConfirmed)
+                        .font(.caption)
+                        .disabled(pairing)
+                }
                 TextField("4 位数字配对码", text: $pairPinInput)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 180)
@@ -268,11 +284,11 @@ struct MacMainView: View {
                         .disabled(pairing)
                     Button(pairing ? "正在配对…" : "配对并连接") { submitPair() }
                         .buttonStyle(.borderedProminent)
-                        .disabled(pairing || !validPairPin)
+                        .disabled(pairing || !validPairPin || (!pairThumbprintTrusted && !pairThumbprintConfirmed))
                 }
             }
             .padding(24)
-            .frame(width: 340)
+            .frame(width: 400)
             .interactiveDismissDisabled(pairing)
         }
     }
@@ -281,9 +297,11 @@ struct MacMainView: View {
         guard !busy else { return }
         var input = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         var invitePin = ""
+        var inviteFingerprint = ""
         var inviteEndpoints: [(host: String, port: Int)] = []
         if expectedPeer == nil, let invite = BoBoProtocol.parseShareInvite(input) {
             invitePin = invite.pin
+            inviteFingerprint = invite.fingerprint
             inviteEndpoints = invite.endpoints.compactMap { BoBoProtocol.parseAddress($0, defaultPort: port) }
             if let first = invite.endpoints.first {
                 input = first
@@ -294,6 +312,12 @@ struct MacMainView: View {
         let code = BoBoIdentityStore.normalizeDeviceCode(input)
         let isDeviceCode = inviteEndpoints.isEmpty && code.count == 9 && input.utf8.allSatisfy { (48...57).contains($0) || $0 == 32 || $0 == 45 }
         let savedPeer = expectedPeer ?? (isDeviceCode ? runtime.identity.findPeerByCodeOrHost(code) : nil)
+        if let savedPeer, !inviteFingerprint.isEmpty,
+           savedPeer.certThumbprint.caseInsensitiveCompare(inviteFingerprint) != .orderedSame {
+            statusNotice = "邀请口令中的证书指纹与本地已授权设备不一致，已拒绝连接"
+            return
+        }
+        let pinnedThumbprint = savedPeer?.certThumbprint ?? inviteFingerprint
         let livePeer = runtime.discovery.getPeers().first { peer in
             if let savedPeer { return peer.nodeId == savedPeer.nodeId }
             return isDeviceCode && BoBoIdentityStore.normalizeDeviceCode(peer.deviceCode) == code
@@ -329,8 +353,8 @@ struct MacMainView: View {
                     if !probe.error.isEmpty { lastError = probe.error }
                     continue
                 }
-                if let savedPeer, probe.hostThumbprint.caseInsensitiveCompare(savedPeer.certThumbprint) != .orderedSame {
-                    lastError = "远端证书与保存的设备不匹配"
+                if !pinnedThumbprint.isEmpty, probe.hostThumbprint.caseInsensitiveCompare(pinnedThumbprint) != .orderedSame {
+                    lastError = "远端证书指纹与可信设备或邀请记录不匹配"
                     continue
                 }
                 if !probe.allowIncoming {
@@ -338,10 +362,13 @@ struct MacMainView: View {
                     return
                 }
                 if !probe.authorized {
+                    let trusted = BoBoProtocol.isValidHexSha256(pinnedThumbprint)
                     pairTargetHost = endpoint.host
                     pairTargetPort = endpoint.port
                     pairTargetName = probe.hostName.isEmpty ? (name.isEmpty ? endpoint.host : name) : probe.hostName
-                    pairTargetThumbprint = probe.hostThumbprint
+                    pairTargetThumbprint = trusted ? pinnedThumbprint : probe.hostThumbprint
+                    pairThumbprintTrusted = trusted
+                    pairThumbprintConfirmed = trusted
                     pairPinInput = invitePin
                     pairError = ""
                     statusNotice = ""

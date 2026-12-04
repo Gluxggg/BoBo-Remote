@@ -709,6 +709,14 @@ namespace DualRemote
             return (short)(b[o] | (b[o + 1] << 8));
         }
 
+        internal static string FormatShortFingerprint(string hex64)
+        {
+            string clean = (hex64 ?? "").Trim().ToUpperInvariant();
+            if (clean.Length < 16) return clean;
+            return clean.Substring(0, 4) + "-" + clean.Substring(4, 4) + " … " +
+                clean.Substring(clean.Length - 8, 4) + "-" + clean.Substring(clean.Length - 4, 4);
+        }
+
         internal static bool TryParseShareInvite(
             string rawInput,
             out string primaryEndpoint,
@@ -716,10 +724,23 @@ namespace DualRemote
             out string pin,
             out string deviceCode)
         {
+            string ignoredFp;
+            return TryParseShareInvite(rawInput, out primaryEndpoint, out backupEndpoints, out pin, out deviceCode, out ignoredFp);
+        }
+
+        internal static bool TryParseShareInvite(
+            string rawInput,
+            out string primaryEndpoint,
+            out List<string> backupEndpoints,
+            out string pin,
+            out string deviceCode,
+            out string fingerprint)
+        {
             primaryEndpoint = "";
             backupEndpoints = new List<string>();
             pin = "";
             deviceCode = "";
+            fingerprint = "";
             if (string.IsNullOrWhiteSpace(rawInput)) return false;
 
             string text = rawInput.Trim();
@@ -740,6 +761,8 @@ namespace DualRemote
                         string v = Uri.UnescapeDataString(pairs[i].Substring(eq + 1).Trim());
                         if (k == "pin" && v.Length == 4) pin = v;
                         else if (k == "code") deviceCode = v;
+                        else if ((k == "fp" || k == "thumb" || k == "thumbprint") && IsValidHexSha256(v))
+                            fingerprint = v.Trim().ToLowerInvariant();
                         else if (k == "alt" && !string.IsNullOrEmpty(v))
                         {
                             string[] alts = v.Split(new[] { ',', ';', ' ' }, StringSplitOptions.RemoveEmptyEntries);
@@ -754,7 +777,8 @@ namespace DualRemote
                 text.IndexOf("连接地址", StringComparison.Ordinal) >= 0 ||
                 text.IndexOf("备用地址", StringComparison.Ordinal) >= 0 ||
                 text.IndexOf("配对码", StringComparison.Ordinal) >= 0 ||
-                text.IndexOf("设备码", StringComparison.Ordinal) >= 0;
+                text.IndexOf("设备码", StringComparison.Ordinal) >= 0 ||
+                text.IndexOf("证书指纹", StringComparison.Ordinal) >= 0;
 
             if (hasInviteLabels)
             {
@@ -778,6 +802,10 @@ namespace DualRemote
 
                 var codeMatch = System.Text.RegularExpressions.Regex.Match(text, @"设备码\s*[:：]\s*(\d{3}[\s\-]?\d{3}[\s\-]?\d{3})");
                 if (codeMatch.Success) deviceCode = codeMatch.Groups[1].Value.Trim();
+
+                var fpMatch = System.Text.RegularExpressions.Regex.Match(text, @"(?:证书)?指纹\s*[:：]\s*([0-9a-fA-F]{64})");
+                if (fpMatch.Success && IsValidHexSha256(fpMatch.Groups[1].Value))
+                    fingerprint = fpMatch.Groups[1].Value.Trim().ToLowerInvariant();
 
                 if (string.IsNullOrEmpty(primaryEndpoint) && backupEndpoints.Count > 0)
                 {

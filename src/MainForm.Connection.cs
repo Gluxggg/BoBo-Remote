@@ -19,6 +19,8 @@ namespace DualRemote
         private int clientPairPanelRow;
         private int assistStreamCardRow = -1;
         private Label clientPairTargetLabel;
+        private Label clientPairFingerprintLabel;
+        private CheckBox clientPairFingerprintConfirmCheck;
         private Label clientPairStatusLabel;
         private TextBox clientPairPinText;
         private Button clientPairStartButton;
@@ -32,6 +34,7 @@ namespace DualRemote
         private string clientPairDisplayInput = "";
         private string clientPairNodeId = "";
         private string clientPairThumbprint = "";
+        private bool clientPairHasTrustedThumbprint;
         private System.Collections.Generic.List<string> clientPairAlternateEndpoints = new System.Collections.Generic.List<string>();
         private int connectRequestGeneration;
         private ComboBox connectionRouteChoice;
@@ -802,7 +805,33 @@ namespace DualRemote
 
             clientPairTargetLabel = Theme.Text("这台电脑首次通过 BoBo远程 连接，需要完成一次 4 位临时码双向授权。", Theme.TextSize.LabelBold, Theme.Ink);
             Theme.Row(panel, 26, clientPairTargetLabel);
-            Theme.Row(panel, 8);
+            Theme.Row(panel, 4);
+
+            clientPairFingerprintLabel = Theme.Text("对方证书指纹核对：等待探测…", Theme.TextSize.Small, Theme.Muted);
+            Theme.Row(panel, 22, clientPairFingerprintLabel);
+
+            clientPairFingerprintConfirmCheck = new CheckBox
+            {
+                Text = "我已与被控端核对上述证书指纹一致（手工地址首次配对必选）",
+                Checked = false,
+                AutoSize = false,
+                Dock = DockStyle.Fill,
+                TextAlign = ContentAlignment.MiddleLeft,
+                ForeColor = Theme.BodyInk,
+                BackColor = Theme.Paper,
+                Font = Theme.GetFont(Theme.TextSize.Small),
+                Cursor = Cursors.Hand,
+                Margin = Padding.Empty
+            };
+            clientPairFingerprintConfirmCheck.CheckedChanged += delegate
+            {
+                if (!clientPairBusy && clientPairStartButton != null)
+                {
+                    clientPairStartButton.Enabled = clientPairHasTrustedThumbprint || clientPairFingerprintConfirmCheck.Checked;
+                }
+            };
+            Theme.Row(panel, 26, clientPairFingerprintConfirmCheck);
+            Theme.Row(panel, 6);
 
             clientPairPinText = Theme.InputBox("4 位配对码", "");
             clientPairPinText.MaxLength = 4;
@@ -889,9 +918,13 @@ namespace DualRemote
         private void SetClientPairBusyUi(bool busy)
         {
             if (clientPairPinText != null) clientPairPinText.Enabled = !busy;
+            if (clientPairFingerprintConfirmCheck != null)
+                clientPairFingerprintConfirmCheck.Enabled = !busy && !clientPairHasTrustedThumbprint;
             if (clientPairStartButton != null)
             {
-                clientPairStartButton.Enabled = !busy;
+                bool fpReady = clientPairHasTrustedThumbprint ||
+                    (clientPairFingerprintConfirmCheck != null && clientPairFingerprintConfirmCheck.Checked);
+                clientPairStartButton.Enabled = !busy && fpReady;
                 clientPairStartButton.Text = busy ? "双向验证中…" : "配对并连接";
                 clientPairStartButton.AccessibleName = clientPairStartButton.Text;
             }
@@ -1149,6 +1182,7 @@ namespace DualRemote
             BoBoCustomRelay activeRelay = customRelayStore != null ? customRelayStore.ActiveRelay : null;
             string rawTrimmed = (host ?? "").Trim();
             string inviteAutoPin = "";
+            string inviteFingerprint = "";
             var inviteBackupEndpoints = new System.Collections.Generic.List<string>();
 
             if (sourcePeer == null && !string.IsNullOrWhiteSpace(rawTrimmed))
@@ -1157,10 +1191,12 @@ namespace DualRemote
                 System.Collections.Generic.List<string> invAlts;
                 string invPin;
                 string invCode;
-                if (BoBoProtocol.TryParseShareInvite(rawTrimmed, out invPrimary, out invAlts, out invPin, out invCode))
+                string invFp;
+                if (BoBoProtocol.TryParseShareInvite(rawTrimmed, out invPrimary, out invAlts, out invPin, out invCode, out invFp))
                 {
                     rawTrimmed = invPrimary;
                     inviteAutoPin = invPin ?? "";
+                    inviteFingerprint = invFp ?? "";
                     if (invAlts != null && invAlts.Count > 0) inviteBackupEndpoints.AddRange(invAlts);
                 }
             }
@@ -1184,6 +1220,16 @@ namespace DualRemote
                     SetStatus(error, Theme.PillTone.Warning);
                     streamHost.Focus();
                     return;
+                }
+                if (BoBoProtocol.IsValidHexSha256(inviteFingerprint))
+                {
+                    if (!string.IsNullOrEmpty(resolvedExpectedThumbprint) &&
+                        !BoBoIdentityStore.FixedTimeEqualsHex(resolvedExpectedThumbprint, inviteFingerprint))
+                    {
+                        SetStatus("邀请口令中的证书指纹与本地已授权设备记录不一致，已拒绝连接。", Theme.PillTone.Alert);
+                        return;
+                    }
+                    resolvedExpectedThumbprint = inviteFingerprint;
                 }
                 string primaryFmt = Engines.FormatHostPort(cleanHost, targetPort);
                 for (int bi = 0; bi < inviteBackupEndpoints.Count; bi++)
@@ -1252,6 +1298,7 @@ namespace DualRemote
             clientPairHostName = string.IsNullOrEmpty(hostName) && directToRelayOnly ? activeRelay.Name : (hostName ?? "");
             clientPairNodeId = directToRelayOnly ? "" : (resolvedExpectedNodeId ?? "");
             clientPairThumbprint = directToRelayOnly ? "" : (resolvedExpectedThumbprint ?? "");
+            clientPairHasTrustedThumbprint = !directToRelayOnly && BoBoProtocol.IsValidHexSha256(clientPairThumbprint);
             clientPairAlternateEndpoints = directToRelayOnly
                 ? new System.Collections.Generic.List<string>()
                 : new System.Collections.Generic.List<string>(alternateEndpoints);
@@ -1505,6 +1552,7 @@ namespace DualRemote
                 clientPairNodeId = probe.HostNodeId;
             if (string.IsNullOrEmpty(clientPairThumbprint) && !string.IsNullOrEmpty(probe.HostThumbprint))
                 clientPairThumbprint = probe.HostThumbprint;
+            // Remember: clientPairHasTrustedThumbprint stays false unless the full 64-hex fingerprint came from a trusted invite or saved peer!
 
             BoBoConnectionRoute route;
             string effectiveHost;
@@ -1620,8 +1668,15 @@ namespace DualRemote
             if (IsFourDigitPin(inviteAutoPin))
             {
                 clientPairPinText.Text = inviteAutoPin;
-                SetClientPairStatus("已从邀请口令自动提取 4 位配对码，正在完成双向加密验证…", Theme.Accent);
-                await StartClientPairingAsync();
+                if (clientPairHasTrustedThumbprint)
+                {
+                    SetClientPairStatus("已核验邀请口令中的完整证书指纹并自动填入 4 位配对码，正在完成双向加密验证…", Theme.Accent);
+                    await StartClientPairingAsync();
+                }
+                else
+                {
+                    SetClientPairStatus("已填入 4 位配对码，但邀请口令未附带完整证书指纹；请先核对上述指纹一致并勾选确认后再点「配对并连接」。", Theme.Warning);
+                }
             }
         }
 
@@ -1635,12 +1690,33 @@ namespace DualRemote
                 : BoBoProtocol.DefaultTcpPort;
             clientPairRoute = route;
             clientPairTargetLabel.Text = "连接 " + label + " 需要 BoBo 双端配对授权（仅首次一次）";
+            string shortFp = BoBoProtocol.FormatShortFingerprint(clientPairThumbprint);
+            if (clientPairFingerprintLabel != null)
+            {
+                if (clientPairHasTrustedThumbprint)
+                {
+                    clientPairFingerprintLabel.ForeColor = Theme.Success;
+                    clientPairFingerprintLabel.Text = "✓ 已通过可信邀请核验对方证书指纹：" + shortFp;
+                }
+                else
+                {
+                    clientPairFingerprintLabel.ForeColor = Theme.Warning;
+                    clientPairFingerprintLabel.Text = "⚠ 手工地址未绑定邀请指纹，对方当前证书指纹：" + (string.IsNullOrEmpty(shortFp) ? "未知" : shortFp);
+                }
+            }
+            if (clientPairFingerprintConfirmCheck != null)
+            {
+                clientPairFingerprintConfirmCheck.Checked = clientPairHasTrustedThumbprint;
+                clientPairFingerprintConfirmCheck.Visible = !clientPairHasTrustedThumbprint;
+            }
             clientPairPinText.Text = "";
             SetClientPairPanelVisible(true);
             SetClientPairBusyUi(false);
             SetClientPairStatus(string.IsNullOrEmpty(detail) ? "请输入被控端 BoBo远程 显示的 4 位临时配对码。" : detail,
                 readable ? Theme.Muted : Theme.Warning);
-            SetStatus("请在被控端 BoBo远程 点击「生成配对码」，并将 4 位码输入下方。", Theme.PillTone.Info);
+            SetStatus(clientPairHasTrustedThumbprint
+                ? "已核验目标证书指纹，请在被控端点击「生成配对码」并输入 4 位码。"
+                : "请先与被控端核对证书指纹一致并勾选确认，再输入 4 位临时配对码。", Theme.PillTone.Info);
             clientPairPinText.Focus();
         }
 
@@ -1653,6 +1729,12 @@ namespace DualRemote
             if (string.IsNullOrWhiteSpace(host))
             {
                 SetClientPairStatus("目标主机地址无效，请重新点击连接。", Theme.Alert);
+                return;
+            }
+
+            if (!clientPairHasTrustedThumbprint && (clientPairFingerprintConfirmCheck == null || !clientPairFingerprintConfirmCheck.Checked))
+            {
+                SetClientPairStatus("发送配对码前，请先与被控端核对证书指纹一致并勾选下方确认框，或直接粘贴带完整指纹的邀请口令。", Theme.Warning);
                 return;
             }
 
@@ -1725,7 +1807,6 @@ namespace DualRemote
                     if (!IsDisposed && clientPairPanel != null && clientPairPanel.Visible)
                     {
                         SetClientPairBusyUi(false);
-                        if (clientPairStartButton != null) clientPairStartButton.Enabled = true;
                     }
                 }
             }

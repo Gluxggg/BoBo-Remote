@@ -26,7 +26,14 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v7.7.3`)
+### At a Glance (`v7.7.4`)
+
+- **Four-Platform Security Audit Hardening & Build/License Fixes (`v7.7.4`)**:
+  - **[P1-1] Strong Caller Identity & Revocable Operation Grants for Windows Lock-Screen Service**: [BoBoSystemService.cs](src/Backend/BoBoSystemService.cs) replaces filename-only checks with canonical final NTFS path + SHA-256 verification against the ACL-protected service binary (`Program Files\BoBoRemote\Service\service-auth.cfg`), plus per-connection challenge-response HMAC auth (`OpGetChallenge` / `OpAuthenticate`) and immediate grant revocation/rotation (`RevokeAuthorization` / `OpRevokeAuth`).
+  - **[P1-2] Unified Per-Peer Revocation Across All Four Platforms**: Windows ([BoBoHostServer.cs](src/Backend/BoBoHostServer.cs), [MainForm.cs](src/MainForm.cs)), Android ([BoBoHostServer.kt](android/app/src/main/java/com/bobo/remote/network/BoBoHostServer.kt), [MainActivity.kt](android/app/src/main/java/com/bobo/remote/ui/MainActivity.kt)), macOS ([BoBoRemoteMacApp.swift](apple/BoBoRemoteMac/Sources/BoBoRemoteMac/BoBoRemoteMacApp.swift)), and iOS ([BoBoRemoteiOSApp.swift](apple/BoBoRemoteiOS/Sources/App/BoBoRemoteiOSApp.swift), [BoBoHostServer.swift](apple/BoBoAppleCore/Sources/BoBoAppleCore/BoBoHostServer.swift)) now expose targeted `DisconnectPeer` / `disconnectPeer` and live persistent-trust re-checks so revoking a peer immediately terminates its active stream, input, and file transfers without disconnecting unrelated peers.
+  - **[P1-3] Independent Target Fingerprint Verification Before First Pairing**: Windows share invites now include the full 64-hex `证书指纹`; all four platforms parse full fingerprints from labeled invites and `bobo://...?fp=` URIs and verify TLS identity before sending `PAIR_REQUEST` (blocking impostors with 0 online PIN attempts); manual IP first pairing displays the peer fingerprint check code alongside the host PIN card and requires explicit confirmation before sending the PIN proof.
+  - **[P1-4] Pre-Auth Concurrency Caps, Total Auth Deadlines & Deferred Resource Allocation**: Windows [BoBoHostServer.cs](src/Backend/BoBoHostServer.cs) enforces global/per-IP pre-auth caps (`MaxConcurrentPreAuthConnections=8`, `MaxPreAuthConnectionsPerIp=3`), a non-resettable `20s` total pre-auth deadline, and defers `BoBoSecureDesktopBridge` allocation until authenticated; Android and Apple host servers add matching pre-auth concurrency caps and total auth deadlines.
+  - **Additional Audit & Compliance Polish**: Retries failed Win32 calls in [PrivacyCurtainForm.cs](src/PrivacyCurtainForm.cs) `MenuEffectSuppressionGuard.Restore()`, fixes rooted `-OutputDirectory` handling in [ci/build.ps1](ci/build.ps1), isolates file-transfer self-tests from the user Downloads folder in [SelfTest.cs](src/Backend/SelfTest.cs), bundles Tailscale's full BSD-3-Clause license ([THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt)) in [build.ps1](build.ps1), adds 15-byte UDP `recvKbps` feedback on Android/Apple plus Apple `AVSampleBufferDisplayLayer` failure checks on reconnect, and adds cross-platform security regression tests across Windows, Android, and Apple.
 
 - **Fixed `ObjectDisposedException: StyledChoicePopup` Crash on Dropdown Item Click & Polish (`v7.7.3`)**:
   - **Deferred Popup Disposal Past Active WinForms Mouse Message Frames**: Updates `StyledChoiceBox.ClosePopup` in [RemoteTheme.cs](src/RemoteTheme.cs) to stop animations and hide immediately (`StopAnimationsAndHide`) while deferring `Close`/`Dispose` via `BeginInvoke` so `Control.WmMouseUp` never accesses a disposed `StyledChoicePopup`; attaches owner-form dismiss hooks after `Show`, intercepts orphaned `WM_LBUTTONUP`, sets `AutoScaleMode.None` and pre-show entrance state to eliminate first-frame flicker, and keeps hover-pill/scrollbar synchronized while wheel-scrolling.
@@ -170,7 +177,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.7.3`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.7.4`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -212,7 +219,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v7.7.3` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v7.7.4` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -225,11 +232,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v7.7.3`)
+### Shipped Architecture (`BoBo6.2` · `v7.7.4`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.7.3)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.7.4)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]
@@ -329,7 +336,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**Verified Test Coverage (`v7.7.3`)**
+**Verified Test Coverage (`v7.7.4`)**
 - **Local Windows & Pure-Go suite**:
   - **`26/26`** native `BoBoCore.dll` self-tests (`MSVC /W4 /WX` zero warnings, covering `v7.6.23` pre-encode backlog gating & 1440p 2.5M VBV floor through `v7.6.18` encoder/renderer suites)
   - **`12/12`** pure-Go `native/bobo-tsnet` unit tests (including `TestShouldUseSystemProxySplitHorizon` + `/udp-bridge` `128`-slot burst stall-drop regression) + `--self-test`, and **`7/7`** pure-Go `tools/bobo-relay` unit tests
