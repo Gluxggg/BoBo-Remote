@@ -483,7 +483,8 @@ final class BoBoGoldenVectorsTests: XCTestCase {
                 "certThumbprint": cid.certThumbprint,
                 "clientCertDer": cid.certificateDerBase64
             ])
-            let ackFrame = try XCTUnwrap(try await fc.readFrame(timeoutSeconds: 5.0))
+            let rawAckFrame = try await fc.readFrame(timeoutSeconds: 5.0)
+            let ackFrame = try XCTUnwrap(rawAckFrame)
             let ack = try XCTUnwrap(BoBoProtocol.parseJson(ackFrame.payload))
             let nonce = (ack["nonce"] as? String) ?? ""
             try await fc.sendJson([
@@ -491,7 +492,8 @@ final class BoBoGoldenVectorsTests: XCTestCase {
                 "signature": cid.signAuthChallenge(nonceHex: nonce, hostThumbprint: srvThumb),
                 "clientCertDer": cid.certificateDerBase64
             ])
-            let resFrame = try XCTUnwrap(try await fc.readFrame(timeoutSeconds: 5.0))
+            let rawResFrame = try await fc.readFrame(timeoutSeconds: 5.0)
+            let resFrame = try XCTUnwrap(rawResFrame)
             let res = try XCTUnwrap(BoBoProtocol.parseJson(resFrame.payload))
             XCTAssertEqual((res["ok"] as? NSNumber)?.boolValue, true)
             return fc
@@ -509,7 +511,8 @@ final class BoBoGoldenVectorsTests: XCTestCase {
             "totalBytes": 65536,
             "sha256": String(repeating: "c", count: 64)
         ])
-        let accFrame = try XCTUnwrap(try await connA.readFrame(timeoutSeconds: 5.0))
+        let rawAccFrame = try await connA.readFrame(timeoutSeconds: 5.0)
+        let accFrame = try XCTUnwrap(rawAccFrame)
         let acc = try XCTUnwrap(BoBoProtocol.parseJson(accFrame.payload))
         XCTAssertEqual(acc["type"] as? String, "FILE_ACCEPT")
 
@@ -531,7 +534,8 @@ final class BoBoGoldenVectorsTests: XCTestCase {
         XCTAssertTrue(aClosed, "Revoked peer A must receive AUTH_REVOKED or close")
 
         try await connB.sendJson(["type": "PING", "ts": 77403])
-        let pongF = try XCTUnwrap(try await connB.readFrame(timeoutSeconds: 3.0))
+        let rawPongF = try await connB.readFrame(timeoutSeconds: 3.0)
+        let pongF = try XCTUnwrap(rawPongF)
         let pong = try XCTUnwrap(BoBoProtocol.parseJson(pongF.payload))
         XCTAssertEqual(pong["type"] as? String, "PONG")
         XCTAssertEqual((pong["ts"] as? NSNumber)?.int64Value, 77403)
@@ -550,7 +554,8 @@ final class BoBoGoldenVectorsTests: XCTestCase {
             "deviceName": "Squatter",
             "certThumbprint": String(repeating: "d", count: 64)
         ])
-        XCTAssertNotNil(try await squatConn.readFrame(timeoutSeconds: 3.0))
+        let squatAck = try await squatConn.readFrame(timeoutSeconds: 3.0)
+        XCTAssertNotNil(squatAck)
 
         let start = Date()
         var closedByServer = false
