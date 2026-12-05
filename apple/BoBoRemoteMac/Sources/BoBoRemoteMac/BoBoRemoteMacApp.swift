@@ -56,9 +56,9 @@ struct MacMainView: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 10) {
                     RoundedRectangle(cornerRadius: 9)
-                        .fill(LinearGradient(colors: [.blue, .cyan], startPoint: .topLeading, endPoint: .bottomTrailing))
+                        .fill(LinearGradient(colors: [Color(red: 0.102, green: 0.102, blue: 0.102), Color(red: 0.227, green: 0.227, blue: 0.227)], startPoint: .topLeading, endPoint: .bottomTrailing))
                         .frame(width: 34, height: 34)
-                        .overlay(Text("B").font(.title3.bold()).foregroundColor(.white))
+                        .overlay(Text("B").font(.title3.bold()).foregroundColor(Color(red: 0.953, green: 0.937, blue: 0.902)))
                     VStack(alignment: .leading, spacing: 2) {
                         Text("BoBo远程").font(.headline)
                         Text("V\(BoBoProtocol.appVersion) · 四端互通").font(.caption).foregroundColor(.secondary)
@@ -95,7 +95,7 @@ struct MacMainView: View {
                         HStack {
                             VStack(alignment: .leading) {
                                 Text("4 位临时配对码（\(runtime.pairCountdown)s · \(sess.persistTrust ? "记住设备" : (sess.allowFileAccess ? "仅本次·可传文件" : "仅本次·禁传文件"))）").font(.caption2).foregroundColor(.secondary)
-                                Text(sess.pin).font(.system(size: 22, weight: .bold, design: .monospaced)).foregroundColor(.blue)
+                                Text(sess.pin).font(.system(size: 22, weight: .bold, design: .monospaced)).foregroundColor(Color(red: 0.102, green: 0.102, blue: 0.102))
                                 Text("指纹核对：\(BoBoProtocol.formatShortFingerprint(runtime.identity.certThumbprint))")
                                     .font(.caption2.monospaced()).foregroundColor(.secondary)
                             }
@@ -103,7 +103,7 @@ struct MacMainView: View {
                             Button("刷新") { runtime.generatePairingPin() }.buttonStyle(.bordered)
                         }
                         .padding(8)
-                        .background(Color.blue.opacity(0.08))
+                        .background(Color(red: 0.910, green: 0.886, blue: 0.831).opacity(0.65))
                         .cornerRadius(8)
                     } else {
                         Button("生成 4 位临时配对码") { runtime.generatePairingPin() }
@@ -205,7 +205,7 @@ struct MacMainView: View {
                         ForEach(runtime.lanPeers) { peer in
                             HStack {
                                 Image(systemName: platformSymbol(peer.platform))
-                                    .font(.title2).foregroundColor(.blue)
+                                    .font(.title2).foregroundColor(Color(red: 0.169, green: 0.169, blue: 0.169))
                                     .frame(width: 34)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(peer.deviceName).font(.headline)

@@ -591,7 +591,7 @@ namespace DualRemote
                 float oy = Math.Max(2f, (Height - standH - targetH) / 2f);
 
                 var outer = new RectangleF(ox, oy, targetW, targetH);
-                Theme.Surface(g, outer, 8f * scale, Color.FromArgb(24, 30, 42), Theme.StrokeStrong, 1.1f);
+                Theme.Surface(g, outer, 8f * scale, Color.FromArgb(26, 26, 26), Theme.StrokeStrong, 1.1f);
 
                 int pad = Math.Max(4, (int)Math.Round(5 * scale));
                 var screenRect = new Rectangle(
@@ -612,10 +612,10 @@ namespace DualRemote
                 // Minimal monitor stand
                 float neckW = 14f * scale;
                 float baseW = 54f * scale;
-                using (var sb = new SolidBrush(Color.FromArgb(212, 217, 226)))
+                using (var sb = new SolidBrush(Color.FromArgb(218, 210, 194)))
                 {
                     g.FillRectangle(sb, ox + (targetW - neckW) / 2f, outer.Bottom, neckW, 8f * scale);
-                    Theme.Surface(g, new RectangleF(ox + (targetW - baseW) / 2f, outer.Bottom + 7f * scale, baseW, 4f * scale), 2f * scale, Color.FromArgb(196, 202, 214), Color.Transparent);
+                    Theme.Surface(g, new RectangleF(ox + (targetW - baseW) / 2f, outer.Bottom + 7f * scale, baseW, 4f * scale), 2f * scale, Color.FromArgb(196, 187, 168), Color.Transparent);
                 }
             }
         }

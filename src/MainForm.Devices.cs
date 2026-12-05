@@ -2932,8 +2932,8 @@ namespace DualRemote
                             Size lsz = TextRenderer.MeasureText(g, liveText, lf, new Size(260, 26),
                                 TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
                             var livePill = new RectangleF(16f * scale, 14f * scale, lsz.Width + 22f * scale, 26f * scale);
-                            Theme.Surface(g, livePill, 13f * scale, Color.FromArgb(235, Theme.Success), Color.FromArgb(110, 255, 255, 255), 1f);
-                            TextRenderer.DrawText(g, liveText, lf, Rectangle.Round(livePill), Color.White,
+                            Theme.Surface(g, livePill, 13f * scale, Color.FromArgb(238, Theme.Success), Color.FromArgb(115, 243, 239, 230), 1f);
+                            TextRenderer.DrawText(g, liveText, lf, Rectangle.Round(livePill), Theme.Paper,
                                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                         }
                     }
@@ -2950,10 +2950,10 @@ namespace DualRemote
                         float shufflePress = hoverShuffle ? press : 0f;
                         RectangleF drawShuffle = shuffleRect;
                         drawShuffle.Y += shufflePress * 0.7f * scale;
-                        int sAlpha = (int)Math.Round(148f + 70f * Math.Max(shuffleHover, shufflePress));
-                        Color sBg = Color.FromArgb(sAlpha, 20, 31, 48);
-                        Theme.Surface(g, drawShuffle, sh * 0.5f, sBg, Color.FromArgb(95 + (int)Math.Round(45f * shuffleHover), 255, 255, 255), 1f);
-                        TextRenderer.DrawText(g, shuffleLabel, sf, Rectangle.Round(drawShuffle), Color.FromArgb(245, 249, 255),
+                        int sAlpha = (int)Math.Round(168f + 62f * Math.Max(shuffleHover, shufflePress));
+                        Color sBg = Color.FromArgb(sAlpha, 26, 26, 26);
+                        Theme.Surface(g, drawShuffle, sh * 0.5f, sBg, Color.FromArgb(95 + (int)Math.Round(45f * shuffleHover), 243, 239, 230), 1f);
+                        TextRenderer.DrawText(g, shuffleLabel, sf, Rectangle.Round(drawShuffle), Color.FromArgb(243, 239, 230),
                             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                     }
 
@@ -2977,7 +2977,7 @@ namespace DualRemote
                         // Soft elevation shadow so pill stands out crisply over bright scenic photos
                         int shadowAlpha = (int)Math.Round((68f + 26f * ctaHover) * (1f - 0.35f * ctaPress));
                         var shadowRect = new RectangleF(ctaRect.X, ctaRect.Y + (3f - 1.2f * ctaPress + 0.8f * ctaHover) * scale, ctaRect.Width, ctaRect.Height);
-                        Theme.Surface(g, shadowRect, ctaH * 0.5f, Color.FromArgb(Math.Max(20, shadowAlpha), 10, 18, 32), Color.Transparent, 0f);
+                        Theme.Surface(g, shadowRect, ctaH * 0.5f, Color.FromArgb(Math.Max(20, shadowAlpha), 26, 24, 21), Color.Transparent, 0f);
 
                         Color ctaBg;
                         if (controlling)
@@ -2988,23 +2988,23 @@ namespace DualRemote
                         else if (presence == DevicePresenceState.Unverified || presence == DevicePresenceState.HostNotReady)
                         {
                             Color neutralBase = presence == DevicePresenceState.HostNotReady
-                                ? Color.FromArgb(232, 180, 83, 9)
-                                : Color.FromArgb(228, 44, 62, 88);
+                                ? Color.FromArgb(236, Theme.Warning)
+                                : Color.FromArgb(236, 43, 43, 43);
                             Color neutralHot = presence == DevicePresenceState.HostNotReady
-                                ? Color.FromArgb(245, 217, 119, 6)
-                                : Color.FromArgb(242, 37, 99, 235);
+                                ? Color.FromArgb(246, Theme.WarningDot)
+                                : Color.FromArgb(246, 26, 26, 26);
                             ctaBg = MixPreviewColor(neutralBase, neutralHot, Math.Max(ctaHover, ctaPress));
                         }
                         else if (!online)
                         {
-                            ctaBg = Color.FromArgb(204, 102, 112, 128);
+                            ctaBg = Color.FromArgb(206, 118, 111, 99);
                         }
                         else
                         {
                             ctaBg = MixPreviewColor(MixPreviewColor(Theme.Accent, Theme.AccentHover, ctaHover), Theme.AccentPressed, ctaPress);
                         }
 
-                        Theme.Surface(g, ctaRect, ctaH * 0.5f, ctaBg, Color.FromArgb(130, 255, 255, 255), 1.1f);
+                        Theme.Surface(g, ctaRect, ctaH * 0.5f, ctaBg, Color.FromArgb(135, 243, 239, 230), 1.1f);
 
                         float startX = (float)Math.Round(ctaRect.X + (ctaW - contentW) / 2f);
                         Theme.Glyph ctaGlyph = controlling ? Theme.Glyph.Close : Theme.Glyph.Desktop;
@@ -3021,7 +3021,7 @@ namespace DualRemote
                         Size sz = TextRenderer.MeasureText(g, meta, mf, new Size((int)(w - 40), 26),
                             TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
                         var chip = new RectangleF(16f * scale, h - 36f * scale, Math.Min(w - 32f * scale, sz.Width + 22f * scale), 24f * scale);
-                        Theme.Surface(g, chip, 5f * scale, Color.FromArgb(230, 255, 255, 255), Color.FromArgb(72, 20, 28, 40), 1f);
+                        Theme.Surface(g, chip, chip.Height * 0.5f, Color.FromArgb(236, 243, 239, 230), Color.FromArgb(90, 26, 26, 26), 1f);
                         TextRenderer.DrawText(g, meta, mf, Rectangle.Round(chip), Theme.Ink,
                             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                     }

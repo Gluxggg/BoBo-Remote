@@ -761,33 +761,31 @@ namespace DualRemote
                         using (var hole = Theme.Round(spotRect, spotRadius))
                             scrimPath.AddPath(hole, false);
                     }
-                    using (var scrimBrush = new SolidBrush(Color.FromArgb(146, 15, 23, 38)))
+                    using (var scrimBrush = new SolidBrush(Color.FromArgb(146, 26, 24, 21)))
                         g.FillPath(scrimBrush, scrimPath);
                 }
 
                 if (hasSpot)
                 {
                     using (var hole = Theme.Round(spotRect, spotRadius))
-                    using (var hitGuard = new SolidBrush(Color.FromArgb(1, 255, 255, 255)))
+                    using (var hitGuard = new SolidBrush(Color.FromArgb(1, 243, 239, 230)))
                         g.FillPath(hitGuard, hole);
 
                     using (var outerHalo = Theme.Round(RectangleF.Inflate(spotRect, 2.5f * scale, 2.5f * scale), spotRadius + 2f * scale))
-                    using (var haloPen = new Pen(Color.FromArgb(88, 255, 255, 255), 3.5f * scale))
+                    using (var haloPen = new Pen(Color.FromArgb(92, 243, 239, 230), 3.5f * scale))
                         g.DrawPath(haloPen, outerHalo);
 
                     using (var whiteRing = Theme.Round(spotRect, spotRadius))
-                    using (var whitePen = new Pen(Color.FromArgb(245, 255, 255, 255), 2.2f * scale))
+                    using (var whitePen = new Pen(Color.FromArgb(245, 250, 247, 240), 2.2f * scale))
                         g.DrawPath(whitePen, whiteRing);
 
-                    Color ringAccent = Theme.CurrentMode == Theme.UiDesignMode.CodexInset
-                        ? Color.FromArgb(145, Theme.Ink)
-                        : Color.FromArgb(185, Theme.Accent);
+                    Color ringAccent = Color.FromArgb(165, Theme.Ink);
                     using (var accentRing = Theme.Round(RectangleF.Inflate(spotRect, -1.2f * scale, -1.2f * scale), Math.Max(2f, spotRadius - 1.2f * scale)))
                     using (var accentPen = new Pen(ringAccent, 1.1f * scale))
                         g.DrawPath(accentPen, accentRing);
                 }
 
-                // 2. Soft layered drop shadow + anti-aliased pure-white rounded card shell + directional arrow
+                // 2. Soft warm ink drop shadow + warm archival paper rounded card shell + directional arrow
                 RectangleF card = layout.CardRect;
                 float cardRadius = 12f * scale;
                 float arrowSize = 9f * scale;
@@ -797,15 +795,15 @@ namespace DualRemote
                     float spread = layer * 2.5f * scale;
                     var shadowRect = new RectangleF(card.X - spread * 0.45f, card.Y + layer * 2.4f * scale, card.Width + spread * 0.9f, card.Height + spread * 0.6f);
                     using (var sp = Theme.Round(shadowRect, cardRadius + spread * 0.4f))
-                    using (var sb = new SolidBrush(Color.FromArgb(14 + (4 - layer) * 8, 12, 24, 46)))
+                    using (var sb = new SolidBrush(Color.FromArgb(14 + (4 - layer) * 8, 26, 24, 21)))
                         g.FillPath(sb, sp);
                 }
 
                 using (var cardPath = BuildCardWithArrowPath(card, cardRadius, layout.Side, layout.ArrowCenter, arrowSize))
                 {
-                    using (var fill = new SolidBrush(Color.FromArgb(255, 255, 255, 255)))
+                    using (var fill = new SolidBrush(Theme.Paper))
                         g.FillPath(fill, cardPath);
-                    using (var borderPen = new Pen(Color.FromArgb(255, 220, 230, 240), 1.1f * scale))
+                    using (var borderPen = new Pen(Theme.StrokeStrong, 1.1f * scale))
                         g.DrawPath(borderPen, cardPath);
                 }
             }
@@ -817,7 +815,7 @@ namespace DualRemote
             OnboardingHitTarget hover, int hoverDot, OnboardingHitTarget pressed,
             out Rectangle skipRect, out Rectangle prevRect, out Rectangle nextRect, out Rectangle[] dotRects)
         {
-            g.Clear(Color.White);
+            g.Clear(Theme.Paper);
             g.SmoothingMode = SmoothingMode.HighQuality;
             g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
@@ -858,20 +856,20 @@ namespace DualRemote
                 TextRenderer.DrawText(g, skipText, btnLightFont, skipRect, hover == OnboardingHitTarget.Skip ? Theme.Ink : Theme.Muted,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
 
-                // Title (crisp native ClearType)
-                TextRenderer.DrawText(g, step.Title ?? "", titleFont, m.TitleRect, Color.FromArgb(17, 24, 39), WrapFlags);
+                // Title (crisp native ClearType, archival obsidian ink)
+                TextRenderer.DrawText(g, step.Title ?? "", titleFont, m.TitleRect, Theme.Ink, WrapFlags);
 
-                // Description (crisp high-contrast native ClearType)
-                TextRenderer.DrawText(g, step.Description ?? "", bodyFont, m.BodyRect, Color.FromArgb(45, 55, 72), WrapFlags);
+                // Description (crisp high-contrast native ClearType, mid charcoal)
+                TextRenderer.DrawText(g, step.Description ?? "", bodyFont, m.BodyRect, Theme.BodyInk, WrapFlags);
 
-                // Practical Tip pill
+                // Practical Tip pill (warm sand surface + charcoal ink)
                 if (m.HasTip)
                 {
-                    Theme.Surface(g, m.TipBoxRect, 8f * scale, Color.FromArgb(241, 247, 254), Color.FromArgb(212, 229, 249), 1f);
+                    Theme.Surface(g, m.TipBoxRect, 8f * scale, Theme.SurfaceSubtle, Theme.Stroke, 1f);
                     float dotD = 6f * scale;
                     using (var dotB = new SolidBrush(Theme.Accent))
                         g.FillEllipse(dotB, m.TipBoxRect.Left + 10f * scale, m.TipBoxRect.Top + (m.TipBoxRect.Height - dotD) * 0.5f, dotD, dotD);
-                    TextRenderer.DrawText(g, step.Tip, tipFont, m.TipTextRect, Color.FromArgb(30, 74, 148), WrapFlags);
+                    TextRenderer.DrawText(g, step.Tip, tipFont, m.TipTextRect, Theme.BodyInk, WrapFlags);
                 }
 
                 // Footer: measure action buttons first so dots never overlap Prev/Next on narrow/high-DPI screens
@@ -883,7 +881,7 @@ namespace DualRemote
                 nextRect = new Rectangle(m.FooterRect.Right - nextW, m.FooterRect.Top, nextW, m.FooterRect.Height);
                 Color nextBg = (pressed == OnboardingHitTarget.Next) ? Theme.AccentPressed : (hover == OnboardingHitTarget.Next) ? Theme.AccentHover : Theme.Accent;
                 Theme.Surface(g, nextRect, 7f * scale, nextBg, Color.Transparent);
-                TextRenderer.DrawText(g, nextLabel, btnFont, nextRect, Color.White,
+                TextRenderer.DrawText(g, nextLabel, btnFont, nextRect, Theme.Paper,
                     TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
 
                 int btnLeftEdge = nextRect.Left;

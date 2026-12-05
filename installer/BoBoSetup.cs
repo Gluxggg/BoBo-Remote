@@ -453,7 +453,7 @@ namespace BoBoSetup
                 }
             }
             catch { }
-            return "8.1.0";
+            return "8.1.1";
         }
 
         internal static Bitmap LoadBrandLogo()
@@ -1292,16 +1292,17 @@ namespace BoBoSetup
 
     internal static class SetupPalette
     {
-        internal static readonly Color Chrome = Color.FromArgb(240, 245, 248);       // #F0F5F8
-        internal static readonly Color Workspace = Color.FromArgb(247, 251, 254);    // #F7FBFE
-        internal static readonly Color Card = Color.White;
-        internal static readonly Color Border = Color.FromArgb(218, 229, 240);       // #DAE5F0
-        internal static readonly Color Ink = Color.FromArgb(22, 34, 52);
-        internal static readonly Color Muted = Color.FromArgb(95, 113, 136);
-        internal static readonly Color Accent = Color.FromArgb(51, 122, 255);        // #337AFF
-        internal static readonly Color AccentHover = Color.FromArgb(35, 104, 240);
-        internal static readonly Color Success = Color.FromArgb(18, 155, 96);
-        internal static readonly Color SoftBlue = Color.FromArgb(234, 243, 255);
+        // Dot Screen warm archival paper & ink palette (#F3EFE6 / #E8E2D4 / #3A3A3A / #2B2B2B / #1A1A1A)
+        internal static readonly Color Chrome = Color.FromArgb(232, 226, 212);       // #E8E2D4
+        internal static readonly Color Workspace = Color.FromArgb(243, 239, 230);    // #F3EFE6
+        internal static readonly Color Card = Color.FromArgb(250, 247, 240);         // #FAF7F0
+        internal static readonly Color Border = Color.FromArgb(221, 213, 197);       // #DDD5C5
+        internal static readonly Color Ink = Color.FromArgb(26, 26, 26);             // #1A1A1A
+        internal static readonly Color Muted = Color.FromArgb(118, 111, 99);         // warm graphite
+        internal static readonly Color Accent = Color.FromArgb(26, 26, 26);          // #1A1A1A
+        internal static readonly Color AccentHover = Color.FromArgb(43, 43, 43);     // #2B2B2B
+        internal static readonly Color Success = Color.FromArgb(38, 99, 71);         // harmonized forest sage
+        internal static readonly Color SoftBlue = Color.FromArgb(232, 226, 212);     // #E8E2D4 warm sand pill
     }
 
     internal sealed class RoundedButton : Control
@@ -1332,10 +1333,10 @@ namespace BoBoSetup
             using (GraphicsPath path = RoundedRect(rect, Math.Max(2, (int)Math.Round(8f * scale))))
             {
                 Color fill = !Enabled
-                    ? Color.FromArgb(214, 224, 236)
+                    ? Color.FromArgb(228, 222, 209)
                     : primary
                         ? (hovered ? SetupPalette.AccentHover : SetupPalette.Accent)
-                        : (hovered ? Color.FromArgb(236, 243, 251) : Color.White);
+                        : (hovered ? Color.FromArgb(236, 230, 217) : SetupPalette.Card);
 
                 using (var br = new SolidBrush(fill)) g.FillPath(br, path);
                 if (!primary)
@@ -1344,7 +1345,7 @@ namespace BoBoSetup
                 }
             }
 
-            Color fg = !Enabled ? SetupPalette.Muted : (primary ? Color.White : SetupPalette.Ink);
+            Color fg = !Enabled ? SetupPalette.Muted : (primary ? SetupPalette.Workspace : SetupPalette.Ink);
             TextRenderer.DrawText(g, Text, Font, new Rectangle(0, 0, Width, Height), fg,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
         }
@@ -1399,7 +1400,7 @@ namespace BoBoSetup
 
             Rectangle track = new Rectangle(0, 0, Width - 1, Height - 1);
             using (GraphicsPath trackPath = RoundedButton.RoundedRect(track, Height / 2))
-            using (var trackBrush = new SolidBrush(Color.FromArgb(228, 237, 247)))
+            using (var trackBrush = new SolidBrush(Color.FromArgb(216, 208, 192)))
             {
                 g.FillPath(trackBrush, trackPath);
             }
@@ -1409,7 +1410,7 @@ namespace BoBoSetup
                 int fillW = Math.Max(Height, (int)Math.Round((Width - 1) * (value / 100.0)));
                 Rectangle fill = new Rectangle(0, 0, Math.Min(Width - 1, fillW), Height - 1);
                 using (GraphicsPath fillPath = RoundedButton.RoundedRect(fill, Height / 2))
-                using (var fillBrush = new LinearGradientBrush(fill, Color.FromArgb(51, 122, 255), Color.FromArgb(38, 152, 255), 0f))
+                using (var fillBrush = new LinearGradientBrush(fill, Color.FromArgb(26, 26, 26), Color.FromArgb(58, 58, 58), 0f))
                 {
                     g.FillPath(fillBrush, fillPath);
                 }
@@ -1559,7 +1560,7 @@ namespace BoBoSetup
                 Cursor = Cursors.Hand,
                 BackColor = Color.Transparent
             };
-            closeBtn.MouseEnter += delegate { closeBtn.BackColor = Color.FromArgb(232, 17, 35); closeBtn.ForeColor = Color.White; };
+            closeBtn.MouseEnter += delegate { closeBtn.BackColor = Color.FromArgb(166, 52, 41); closeBtn.ForeColor = SetupPalette.Workspace; };
             closeBtn.MouseLeave += delegate { closeBtn.BackColor = Color.Transparent; closeBtn.ForeColor = SetupPalette.Muted; };
             closeBtn.Click += delegate
             {
@@ -1578,7 +1579,7 @@ namespace BoBoSetup
                 Cursor = Cursors.Hand,
                 BackColor = Color.Transparent
             };
-            minBtn.MouseEnter += delegate { minBtn.BackColor = Color.FromArgb(224, 234, 244); };
+            minBtn.MouseEnter += delegate { minBtn.BackColor = Color.FromArgb(218, 211, 196); };
             minBtn.MouseLeave += delegate { minBtn.BackColor = Color.Transparent; };
             minBtn.Click += delegate { WindowState = FormWindowState.Minimized; };
 
@@ -1639,7 +1640,11 @@ namespace BoBoSetup
                     Rectangle pill = new Rectangle(titleX + brandSz.Width + S(12, sc), titleY + (titleH - pillH) / 2, pillW, pillH);
                     using (GraphicsPath pp = RoundedButton.RoundedRect(pill, pillH / 2))
                     using (var pb = new SolidBrush(SetupPalette.SoftBlue))
+                    using (var pPen = new Pen(Color.FromArgb(197, 187, 168), 1f))
+                    {
                         e.Graphics.FillPath(pb, pp);
+                        e.Graphics.DrawPath(pPen, pp);
+                    }
                     TextRenderer.DrawText(e.Graphics, pillText, pillFont,
                         pill, SetupPalette.Accent, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
 
@@ -1821,7 +1826,7 @@ namespace BoBoSetup
                 int d = S(60, sc);
                 int cx = (card.Width - d) / 2;
                 int cy = S(22, sc);
-                using (var br = new SolidBrush(Color.FromArgb(232, 249, 240)))
+                using (var br = new SolidBrush(Color.FromArgb(230, 239, 230)))
                     e.Graphics.FillEllipse(br, cx, cy, d, d);
                 using (var pen = new Pen(SetupPalette.Success, Math.Max(2.5f, 4f * sc)))
                 {

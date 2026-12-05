@@ -703,8 +703,8 @@ namespace DualRemote
 
             settingsUiModeCombo = Theme.Choice("桌面端界面风格", false);
             settingsUiModeCombo.DropDownWidth = 280;
-            settingsUiModeCombo.Items.Add("Codex 极简内嵌画布（推荐）");
-            settingsUiModeCombo.Items.Add("经典分组白卡（原版界面）");
+            settingsUiModeCombo.Items.Add("暖纸墨韵 · 极简画布（推荐）");
+            settingsUiModeCombo.Items.Add("暖砂深炭 · 经典分组卡");
             settingsUiModeCombo.SelectedIndex = uiDesignMode == Theme.UiDesignMode.ClassicCard ? 1 : 0;
             settingsUiModeCombo.SelectedIndexChanged += delegate
             {
@@ -715,7 +715,7 @@ namespace DualRemote
                 ApplyUiDesignMode(next, true, true);
             };
             AddGroupedSettingRow(basicList, false, Theme.Glyph.LayoutSwitch, "界面视觉风格",
-                "在 Codex 极简画布与经典分组白卡之间即时切换",
+                "在暖纸墨韵极简画布与暖砂深炭经典分组卡之间即时切换",
                 Theme.WrapInput(settingsUiModeCombo), 248);
 
             AddGroupedSettingRow(basicList, true, Theme.Glyph.Power, "开机自动启动",
@@ -1260,7 +1260,7 @@ namespace DualRemote
             }
             AddPopupItem(menu, "刷新全部设备与本机状态", delegate { var _ = RefreshDashboardAsync(); }, Theme.Glyph.Refresh);
             AddPopupItem(menu,
-                uiDesignMode == Theme.UiDesignMode.CodexInset ? "切换界面风格：经典分组白卡（原版）" : "切换界面风格：Codex 极简内嵌画布",
+                uiDesignMode == Theme.UiDesignMode.CodexInset ? "切换界面风格：暖砂深炭 · 经典分组卡" : "切换界面风格：暖纸墨韵 · 极简画布",
                 delegate { ToggleUiDesignMode(); }, Theme.Glyph.LayoutSwitch);
             AddPopupItem(menu, "切换防窥屏壁纸 (Ctrl+Alt+Shift+P)", delegate { TogglePrivacyCurtain(false); }, Theme.Glyph.Privacy);
             AddPopupItem(menu, "新手引导使用教程", delegate { StartOnboardingTour(false); }, Theme.Glyph.Compass);
@@ -2495,6 +2495,7 @@ namespace DualRemote
             Color prevChrome = Theme.ChromeBg;
             Color prevWorkspace = Theme.Workspace;
             Color prevPaper = Theme.Paper;
+            Color prevSubtle = Theme.SurfaceSubtle;
             Color prevDivider = Theme.Divider;
             Color prevStroke = Theme.Stroke;
             Color prevStrokeStrong = Theme.StrokeStrong;
@@ -2508,7 +2509,7 @@ namespace DualRemote
             if (borderFrame != null) borderFrame.BackColor = Theme.WindowBorder;
             BackColor = Theme.ChromeBg;
 
-            RefreshControlTreeTheme(this, prevChrome, prevWorkspace, prevPaper, prevDivider, prevStroke, prevStrokeStrong,
+            RefreshControlTreeTheme(this, prevChrome, prevWorkspace, prevPaper, prevSubtle, prevDivider, prevStroke, prevStrokeStrong,
                 prevAccent, prevMuted, prevBodyInk, prevCaptionInk, prevInk);
 
             if (workspaceFrame != null) workspaceFrame.SyncModeMetrics();
@@ -2534,8 +2535,8 @@ namespace DualRemote
 
             if (save) SavePreferences();
             ShowSettingsBanner(nextMode == Theme.UiDesignMode.CodexInset
-                ? "已切换至 Codex 极简内嵌画布风格。"
-                : "已切换至经典分组白卡（原版）风格。", Theme.PillTone.Success);
+                ? "已切换至暖纸墨韵 · 极简画布风格。"
+                : "已切换至暖砂深炭 · 经典分组卡风格。", Theme.PillTone.Success);
             Invalidate(true);
             Update();
         }
@@ -2552,7 +2553,7 @@ namespace DualRemote
 
         private static void RefreshControlTreeTheme(
             Control root,
-            Color prevChrome, Color prevWorkspace, Color prevPaper, Color prevDivider,
+            Color prevChrome, Color prevWorkspace, Color prevPaper, Color prevSubtle, Color prevDivider,
             Color prevStroke, Color prevStrokeStrong, Color prevAccent, Color prevMuted,
             Color prevBodyInk, Color prevCaptionInk, Color prevInk)
         {
@@ -2585,7 +2586,7 @@ namespace DualRemote
             {
                 if (bg == prevPaper || bg == prevWorkspace)
                     root.BackColor = Theme.Paper;
-                else if (bg == Color.FromArgb(248, 248, 246) || bg == Color.FromArgb(242, 244, 248))
+                else if (bg == prevSubtle)
                     root.BackColor = Theme.SurfaceSubtle;
                 else if (bg == prevDivider)
                     root.BackColor = Theme.Divider;
@@ -2616,7 +2617,7 @@ namespace DualRemote
             {
                 root.BackColor = Theme.Stroke;
             }
-            else if (bg == Color.FromArgb(248, 248, 246) || bg == Color.FromArgb(242, 244, 248))
+            else if (bg == prevSubtle)
             {
                 root.BackColor = Theme.SurfaceSubtle;
             }
@@ -2631,7 +2632,7 @@ namespace DualRemote
             root.Invalidate();
             foreach (Control child in root.Controls)
             {
-                RefreshControlTreeTheme(child, prevChrome, prevWorkspace, prevPaper, prevDivider, prevStroke, prevStrokeStrong,
+                RefreshControlTreeTheme(child, prevChrome, prevWorkspace, prevPaper, prevSubtle, prevDivider, prevStroke, prevStrokeStrong,
                     prevAccent, prevMuted, prevBodyInk, prevCaptionInk, prevInk);
             }
         }
@@ -2804,23 +2805,21 @@ namespace DualRemote
                 var pillRect = new RectangleF(1.5f * scale, 2f * scale, Width - 3f * scale, Height - 5f * scale);
                 float radius = pillRect.Height * 0.5f;
 
-                // 1. 柔和胶囊投影（毛玻璃悬浮感）
+                // 1. 柔和暖墨胶囊投影（暖纸毛玻璃悬浮感）
                 var shadowRect = new RectangleF(pillRect.X + 0.5f * scale, pillRect.Y + 1.8f * scale, pillRect.Width - 1f * scale, pillRect.Height);
                 using (var sp = Theme.Round(shadowRect, radius))
-                using (var sbr = new SolidBrush(Color.FromArgb(14 + (int)Math.Round(6f * hoverT), 15, 23, 42)))
+                using (var sbr = new SolidBrush(Color.FromArgb(14 + (int)Math.Round(6f * hoverT), 26, 24, 21)))
                     g.FillPath(sbr, sp);
 
-                // 2. 毛玻璃半透明渐变底 + 细微颗粒噪点纹理 + 对角高光扫光
+                // 2. 暖纸半透明渐变底 + 细微颗粒噪点纹理 + 柔和象牙高光
                 using (var pillPath = Theme.Round(pillRect, radius))
                 {
                     Color topGlass = copiedActive
-                        ? Color.FromArgb(198, 236, 253, 245)
-                        : Color.FromArgb(158 + (int)Math.Round(42f * hoverT), 255, 255, 255);
+                        ? Color.FromArgb(215, Theme.SuccessLight)
+                        : Color.FromArgb(192 + (int)Math.Round(38f * hoverT), 250, 247, 240);
                     Color botGlass = copiedActive
-                        ? Color.FromArgb(148, 220, 252, 231)
-                        : (Theme.CurrentMode == Theme.UiDesignMode.CodexInset
-                            ? Color.FromArgb(92 + (int)Math.Round(34f * hoverT), 240, 240, 235)
-                            : Color.FromArgb(92 + (int)Math.Round(34f * hoverT), 236, 241, 248));
+                        ? Color.FromArgb(182, Theme.SuccessLight)
+                        : Color.FromArgb(136 + (int)Math.Round(40f * hoverT), 232, 226, 212);
 
                     using (var glassGrad = new LinearGradientBrush(pillRect, topGlass, botGlass, LinearGradientMode.Vertical))
                         g.FillPath(glassGrad, pillPath);
@@ -2828,18 +2827,16 @@ namespace DualRemote
                     GraphicsState clipState = g.Save();
                     g.SetClip(pillPath);
 
-                    // 倾斜玻璃折射高光
                     var sheenRect = new RectangleF(pillRect.X, pillRect.Y, pillRect.Width * (0.62f + 0.14f * hoverT), pillRect.Height * 0.65f);
                     using (var sheen = new LinearGradientBrush(
                         new PointF(sheenRect.Left, sheenRect.Top),
                         new PointF(sheenRect.Right, sheenRect.Bottom),
-                        Color.FromArgb(96 + (int)Math.Round(40f * hoverT), 255, 255, 255),
-                        Color.FromArgb(0, 255, 255, 255)))
+                        Color.FromArgb(92 + (int)Math.Round(36f * hoverT), 252, 250, 245),
+                        Color.FromArgb(0, 252, 250, 245)))
                     {
                         g.FillRectangle(sheen, sheenRect);
                     }
 
-                    // 毛玻璃微观磨砂颗粒
                     Bitmap noise = Theme.GetFrostedNoiseBitmap();
                     if (noise != null)
                     {
@@ -2847,17 +2844,15 @@ namespace DualRemote
                             g.FillPath(tex, pillPath);
                     }
 
-                    // 顶部 1px 内侧高光边线
                     var innerHighlight = RectangleF.Inflate(pillRect, -1.1f * scale, -1.1f * scale);
                     using (var innerPath = Theme.Round(innerHighlight, Math.Max(4f, radius - 1.1f * scale)))
-                    using (var innerPen = new Pen(Color.FromArgb(145, 255, 255, 255), 1f))
+                    using (var innerPen = new Pen(Color.FromArgb(150, 252, 250, 245), 1f))
                         g.DrawPath(innerPen, innerPath);
 
                     g.Restore(clipState);
 
-                    // 玻璃轮廓描边（顶部亮白折射，底部柔灰）
-                    Color rimTop = copiedActive ? Theme.SuccessBorder : Color.FromArgb(228, 255, 255, 255);
-                    Color rimBot = copiedActive ? Theme.SuccessBorder : Color.FromArgb(92 + (int)Math.Round(48f * hoverT), Theme.StrokeStrong);
+                    Color rimTop = copiedActive ? Theme.SuccessBorder : Color.FromArgb(228, 250, 247, 240);
+                    Color rimBot = copiedActive ? Theme.SuccessBorder : Color.FromArgb(130 + (int)Math.Round(48f * hoverT), Theme.StrokeStrong);
                     using (var rimBrush = new LinearGradientBrush(pillRect, rimTop, rimBot, LinearGradientMode.Vertical))
                     using (var rimPen = new Pen(rimBrush, 1.1f))
                         g.DrawPath(rimPen, pillPath);

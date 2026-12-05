@@ -92,7 +92,7 @@ struct iOSMainTabView: View {
                             ForEach(runtime.lanPeers) { peer in
                                 Button { connectDiscovered(peer) } label: {
                                     HStack {
-                                        Image(systemName: iconName(peer.platform)).foregroundColor(.blue)
+                                        Image(systemName: iconName(peer.platform)).foregroundColor(Color(red: 0.102, green: 0.102, blue: 0.102))
                                         VStack(alignment: .leading) {
                                             Text(peer.deviceName).foregroundColor(.primary).bold()
                                             Text("\(peer.platform.uppercased()) · \(Address(host: peer.host, port: peer.port).display) · 码 \(BoBoIdentityStore.formatDeviceCode(peer.deviceCode))")
@@ -100,7 +100,7 @@ struct iOSMainTabView: View {
                                         }
                                         Spacer()
                                         Text(peer.hostControlMode == BoBoProtocol.controlModeViewOnly ? "观看" : "连接")
-                                            .font(.caption.bold()).foregroundColor(.blue)
+                                            .font(.caption.bold()).foregroundColor(Color(red: 0.102, green: 0.102, blue: 0.102))
                                     }
                                 }
                                 .disabled(busy || !peer.allowIncoming)
@@ -154,7 +154,7 @@ struct iOSMainTabView: View {
                             HStack {
                                 VStack(alignment: .leading) {
                                     Text("4 位临时配对码（剩余 \(runtime.pairCountdown)s · \(session.persistTrust ? "记住此设备" : (session.allowFileAccess ? "仅本次·可传文件" : "仅本次·禁传文件"))）").font(.caption).foregroundColor(.secondary)
-                                    Text(session.pin).font(.largeTitle.monospaced().bold()).foregroundColor(.blue)
+                                    Text(session.pin).font(.largeTitle.monospaced().bold()).foregroundColor(Color(red: 0.102, green: 0.102, blue: 0.102))
                                     Text("指纹核对：\(BoBoProtocol.formatShortFingerprint(runtime.identity.certThumbprint))")
                                         .font(.caption2.monospaced()).foregroundColor(.secondary)
                                 }

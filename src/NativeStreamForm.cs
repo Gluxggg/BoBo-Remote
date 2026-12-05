@@ -5486,7 +5486,7 @@ namespace DualRemote
                 // Subtle soft drop line under white minimalist card
                 var shadowRect = new RectangleF(rect.X, rect.Y + 1.5f * scale, rect.Width, rect.Height);
                 using (var sp = Theme.Round(shadowRect, r))
-                using (var sbr = new SolidBrush(Color.FromArgb(14, 20, 20, 19)))
+                using (var sbr = new SolidBrush(Color.FromArgb(14, 26, 24, 21)))
                     g.FillPath(sbr, sp);
 
                 using (var p = Theme.Round(rect, r))
@@ -6581,13 +6581,13 @@ namespace DualRemote
                     int alpha = layer == 1 ? 30 : (layer == 2 ? 16 : 8);
                     RectangleF sr = new RectangleF(rect.X - spread * 0.5f, rect.Y + yOff, rect.Width + spread, rect.Height + spread * 0.4f);
                     using (var sp = Theme.Round(sr, Math.Min(sr.Height * 0.5f, radius + spread * 0.35f)))
-                    using (var sb = new SolidBrush(Color.FromArgb(alpha, 15, 20, 28)))
+                    using (var sb = new SolidBrush(Color.FromArgb(alpha, 26, 24, 21)))
                         g.FillPath(sb, sp);
                 }
 
                 bool codex = Theme.CurrentMode == Theme.UiDesignMode.CodexInset;
-                Color topC = codex ? Color.FromArgb(244, 253, 253, 252) : Color.FromArgb(244, 249, 252, 255);
-                Color botC = codex ? Color.FromArgb(236, 244, 244, 241) : Color.FromArgb(236, 239, 245, 252);
+                Color topC = codex ? Color.FromArgb(246, 250, 247, 240) : Color.FromArgb(244, 243, 239, 230);
+                Color botC = codex ? Color.FromArgb(240, 236, 230, 217) : Color.FromArgb(238, 232, 226, 212);
                 using (var path = Theme.Round(rect, radius))
                 {
                     using (var lg = new LinearGradientBrush(rect, topC, botC, LinearGradientMode.Vertical))
@@ -6602,7 +6602,7 @@ namespace DualRemote
                             g.FillRectangle(tb, rect);
                     }
                     using (var sheen = new LinearGradientBrush(
-                        rect, Color.FromArgb(62, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), 32f))
+                        rect, Color.FromArgb(58, 252, 250, 245), Color.FromArgb(0, 252, 250, 245), 32f))
                     {
                         g.FillRectangle(sheen, rect);
                     }
@@ -6611,10 +6611,10 @@ namespace DualRemote
 
                     RectangleF innerRim = new RectangleF(rect.X + 0.8f, rect.Y + 0.8f, rect.Width - 1.6f, rect.Height - 1.6f);
                     using (var ip = Theme.Round(innerRim, Math.Max(2f, radius - 0.8f)))
-                    using (var innerPen = new Pen(Color.FromArgb(140, 255, 255, 255), 1f))
+                    using (var innerPen = new Pen(Color.FromArgb(150, 252, 250, 245), 1f))
                         g.DrawPath(innerPen, ip);
 
-                    using (var borderPen = new Pen(Color.FromArgb(196, Theme.StrokeStrong), 1f))
+                    using (var borderPen = new Pen(Color.FromArgb(206, Theme.StrokeStrong), 1f))
                         g.DrawPath(borderPen, path);
                 }
             }
@@ -7637,39 +7637,37 @@ namespace DualRemote
 
                         float radius = pillRect.Height * 0.5f;
 
-                        // 1. Soft multi-layer ambient shadow (matches BoBoRemote floating pills)
+                        // 1. Soft multi-layer warm ink shadow (matches Dot Screen warm archival paper overlays)
                         var shOuter = new RectangleF(pillRect.X, pillRect.Y + 3.2f * s, pillRect.Width, pillRect.Height);
                         using (var sp1 = Theme.Round(RectangleF.Inflate(shOuter, 1.5f * s, 1.5f * s), radius + 1.5f * s))
-                        using (var sb1 = new SolidBrush(Color.FromArgb(20, 15, 18, 24)))
+                        using (var sb1 = new SolidBrush(Color.FromArgb(20, 26, 24, 21)))
                             g.FillPath(sb1, sp1);
                         var shInner = new RectangleF(pillRect.X, pillRect.Y + 1.6f * s, pillRect.Width, pillRect.Height);
                         using (var sp2 = Theme.Round(shInner, radius))
-                        using (var sb2 = new SolidBrush(Color.FromArgb(30, 15, 18, 24)))
+                        using (var sb2 = new SolidBrush(Color.FromArgb(30, 26, 24, 21)))
                             g.FillPath(sb2, sp2);
 
-                        // 2. Frosted warm paper / stone glass pill body (adapts to CodexInset & ClassicCard)
+                        // 2. Frosted warm archival paper pill body (#FAF7F0 -> #E8E2D4)
                         using (var pillPath = Theme.Round(pillRect, radius))
                         {
-                            Color topGlass = Color.FromArgb(244, Theme.Paper);
+                            Color topGlass = Color.FromArgb(246, Theme.Paper);
                             Color botGlass = Theme.CurrentMode == Theme.UiDesignMode.CodexInset
-                                ? Color.FromArgb(236, 245, 245, 241)
-                                : Color.FromArgb(236, 242, 245, 250);
+                                ? Color.FromArgb(240, 236, 230, 217)
+                                : Color.FromArgb(238, 228, 222, 208);
                             using (var bodyGrad = new LinearGradientBrush(pillRect, topGlass, botGlass, LinearGradientMode.Vertical))
                                 g.FillPath(bodyGrad, pillPath);
 
                             GraphicsState clipSt = g.Save();
                             g.SetClip(pillPath);
 
-                            // Subtle top specular liquid-glass sheen
                             var sheenRect = new RectangleF(pillRect.X, pillRect.Y, pillRect.Width * 0.68f, pillRect.Height * 0.56f);
                             using (var sheen = new LinearGradientBrush(
                                 new PointF(sheenRect.Left, sheenRect.Top),
                                 new PointF(sheenRect.Right, sheenRect.Bottom),
-                                Color.FromArgb(115, 255, 255, 255),
-                                Color.FromArgb(0, 255, 255, 255)))
+                                Color.FromArgb(110, 252, 250, 245),
+                                Color.FromArgb(0, 252, 250, 245)))
                                 g.FillRectangle(sheen, sheenRect);
 
-                            // Micro-frosted noise texture matching LocalHostNavPill
                             Bitmap noise = Theme.GetFrostedNoiseBitmap();
                             if (noise != null)
                             {
@@ -7677,19 +7675,17 @@ namespace DualRemote
                                     g.FillPath(tex, pillPath);
                             }
 
-                            // 1px bright inner Fresnel rim
                             var innerRim = RectangleF.Inflate(pillRect, -1.0f * s, -1.0f * s);
                             using (var innerPath = Theme.Round(innerRim, Math.Max(3f, radius - 1.0f * s)))
-                            using (var innerPen = new Pen(Color.FromArgb(165, 255, 255, 255), 1.0f))
+                            using (var innerPen = new Pen(Color.FromArgb(165, 252, 250, 245), 1.0f))
                                 g.DrawPath(innerPen, innerPath);
 
                             g.Restore(clipSt);
 
-                            // Hairline glass border
                             using (var rimBrush = new LinearGradientBrush(
                                 pillRect,
-                                Color.FromArgb(220, 255, 255, 255),
-                                Color.FromArgb(175, Theme.StrokeStrong),
+                                Color.FromArgb(224, 250, 247, 240),
+                                Color.FromArgb(186, Theme.StrokeStrong),
                                 LinearGradientMode.Vertical))
                             using (var rimPen = new Pen(rimBrush, 1.05f))
                                 g.DrawPath(rimPen, pillPath);

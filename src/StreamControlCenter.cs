@@ -2583,15 +2583,16 @@ namespace DualRemote
 
             float thumbY = sliderTrackRect.Top + sliderTrackRect.Height / 2f;
             float emphasis = sliderEmphasis.Value;
-            float radius = (7.5f + emphasis * 0.75f) * dpiScale;
+            float radius = (6.0f + emphasis * 0.9f) * dpiScale;
             if (emphasis > 0f)
             {
-                float halo = radius + 2.5f * dpiScale;
-                using (var brush = new SolidBrush(Color.FromArgb((int)Math.Round(42f * emphasis), Theme.Accent)))
+                float halo = radius + 2.6f * dpiScale;
+                using (var brush = new SolidBrush(Color.FromArgb((int)Math.Round(34f * emphasis), Theme.Accent)))
                     g.FillEllipse(brush, thumbX - halo, thumbY - halo, halo * 2f, halo * 2f);
             }
-            using (var fill = new SolidBrush(Theme.Paper))
-            using (var ring = new Pen(draggingSlider ? Theme.AccentPressed : Theme.Accent, 1.7f * dpiScale))
+            // Dot Screen editorial solid charcoal thumb with crisp warm-paper rim
+            using (var fill = new SolidBrush(draggingSlider ? Theme.AccentPressed : Theme.Accent))
+            using (var ring = new Pen(Theme.Paper, 1.5f * dpiScale))
             {
                 var thumb = new RectangleF(thumbX - radius, thumbY - radius, radius * 2f, radius * 2f);
                 g.FillEllipse(fill, thumb);
@@ -2623,15 +2624,15 @@ namespace DualRemote
 
             float thumbY = sliderTrackRect.Top + sliderTrackRect.Height / 2f;
             float emphasis = sliderEmphasis != null ? sliderEmphasis.Value : 0f;
-            float radius = (7.2f + emphasis * 0.8f) * dpiScale;
+            float radius = (6.0f + emphasis * 0.9f) * dpiScale;
             if (emphasis > 0f)
             {
                 float halo = radius + 2.6f * dpiScale;
-                using (var brush = new SolidBrush(Color.FromArgb((int)Math.Round(42f * emphasis), Theme.Accent)))
+                using (var brush = new SolidBrush(Color.FromArgb((int)Math.Round(34f * emphasis), Theme.Accent)))
                     g.FillEllipse(brush, thumbX - halo, thumbY - halo, halo * 2f, halo * 2f);
             }
-            using (var fill = new SolidBrush(Theme.Paper))
-            using (var ring = new Pen(draggingSlider ? Theme.AccentPressed : Theme.Accent, 1.7f * dpiScale))
+            using (var fill = new SolidBrush(draggingSlider ? Theme.AccentPressed : Theme.Accent))
+            using (var ring = new Pen(Theme.Paper, 1.5f * dpiScale))
             {
                 var thumb = new RectangleF(thumbX - radius, thumbY - radius, radius * 2f, radius * 2f);
                 g.FillEllipse(fill, thumb);
@@ -4037,24 +4038,27 @@ namespace DualRemote
         private void PaintSlider(Graphics g, Rectangle track, float pos, float emphasis, bool dragging)
         {
             float clamped = Math.Max(0f, Math.Min(1f, pos));
-            Theme.Surface(g, track, track.Height * 0.5f, Theme.SwitchOffTrack, Color.Transparent);
+            // Razor-clean Dot Screen editorial track + solid obsidian ink thumb
+            float sleekH = Math.Max(2.5f, 3.2f * dpiScale);
+            var sleekTrack = new RectangleF(track.Left, track.Top + (track.Height - sleekH) * 0.5f, track.Width, sleekH);
+            Theme.Surface(g, sleekTrack, sleekH * 0.5f, Theme.SwitchOffTrack, Color.Transparent);
             int thumbX = track.Left + (int)Math.Round(track.Width * clamped);
-            int fillW = thumbX - track.Left;
-            if (fillW > 0)
+            float fillW = thumbX - sleekTrack.Left;
+            if (fillW > 0.5f)
             {
-                var fillRect = new Rectangle(track.Left, track.Top, fillW, track.Height);
-                Theme.Surface(g, fillRect, track.Height * 0.5f, Theme.Accent, Color.Transparent);
+                var fillRect = new RectangleF(sleekTrack.Left, sleekTrack.Top, fillW, sleekH);
+                Theme.Surface(g, fillRect, sleekH * 0.5f, Theme.Accent, Color.Transparent);
             }
             float cy = track.Top + track.Height * 0.5f;
-            float r = (6.5f + emphasis * 0.8f) * dpiScale;
+            float r = (5.6f + emphasis * 0.9f) * dpiScale;
             if (emphasis > 0.01f)
             {
-                float halo = r + 2.4f * dpiScale;
-                using (var hb = new SolidBrush(Color.FromArgb((int)Math.Round(34f * emphasis), Theme.Accent)))
+                float halo = r + 2.5f * dpiScale;
+                using (var hb = new SolidBrush(Color.FromArgb((int)Math.Round(30f * emphasis), Theme.Accent)))
                     g.FillEllipse(hb, thumbX - halo, cy - halo, halo * 2f, halo * 2f);
             }
-            using (var fill = new SolidBrush(Theme.Paper))
-            using (var ring = new Pen(dragging ? Theme.AccentPressed : Theme.Accent, 1.7f * dpiScale))
+            using (var fill = new SolidBrush(dragging ? Theme.AccentPressed : Theme.Accent))
+            using (var ring = new Pen(Theme.Paper, 1.5f * dpiScale))
             {
                 var thumb = new RectangleF(thumbX - r, cy - r, r * 2f, r * 2f);
                 g.FillEllipse(fill, thumb);

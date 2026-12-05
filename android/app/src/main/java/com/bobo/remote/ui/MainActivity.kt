@@ -453,10 +453,10 @@ private fun BoBoHomeScreen(
                             modifier = Modifier
                                 .size(30.dp)
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(Brush.linearGradient(listOf(BoBoBlue, Color(0xFF0EA5E9)))),
+                                .background(Brush.linearGradient(listOf(Color(0xFF1A1A1A), Color(0xFF3A3A3A)))),
                             contentAlignment = Alignment.Center
                         ) {
-                            Text("B", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                            Text("B", color = Color(0xFFF3EFE6), fontWeight = FontWeight.Bold, fontSize = 16.sp)
                         }
                         Spacer(Modifier.width(10.dp))
                         Column {
@@ -886,7 +886,7 @@ private fun LocalHostTab(
                 colors = CardDefaults.cardColors(containerColor = BoBoBlue)
             ) {
                 Column(modifier = Modifier.padding(18.dp)) {
-                    Text("本机 Android 设备码（$deviceName）", color = Color(0xFFDBEAFE), fontSize = 12.sp)
+                    Text("本机 Android 设备码（$deviceName）", color = Color(0xFFE8E2D4), fontSize = 12.sp)
                     Spacer(Modifier.height(6.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -895,13 +895,13 @@ private fun LocalHostTab(
                     ) {
                         Text(
                             deviceCode.ifBlank { "--- --- ---" },
-                            color = Color.White,
+                            color = Color(0xFFF3EFE6),
                             fontSize = 28.sp,
                             fontWeight = FontWeight.ExtraBold,
                             letterSpacing = 1.sp
                         )
                         IconButton(onClick = onCopyCode) {
-                            Icon(painterResource(R.drawable.ic_bobo_copy), contentDescription = "复制", tint = Color.White)
+                            Icon(painterResource(R.drawable.ic_bobo_copy), contentDescription = "复制", tint = Color(0xFFF3EFE6))
                         }
                     }
                     Spacer(Modifier.height(10.dp))
@@ -913,13 +913,13 @@ private fun LocalHostTab(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(if (!pairPersistTrust) Color.White else Color.White.copy(alpha = 0.16f))
+                                .background(if (!pairPersistTrust) Color(0xFFF3EFE6) else Color(0xFFF3EFE6).copy(alpha = 0.16f))
                                 .clickable { onPairPersistTrustChange(false) }
                                 .padding(horizontal = 10.dp, vertical = 6.dp)
                         ) {
                             Text(
                                 "仅允许本次",
-                                color = if (!pairPersistTrust) BoBoBlue else Color.White,
+                                color = if (!pairPersistTrust) BoBoBlue else Color(0xFFF3EFE6),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -927,13 +927,13 @@ private fun LocalHostTab(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
-                                .background(if (pairPersistTrust) Color.White else Color.White.copy(alpha = 0.16f))
+                                .background(if (pairPersistTrust) Color(0xFFF3EFE6) else Color(0xFFF3EFE6).copy(alpha = 0.16f))
                                 .clickable { onPairPersistTrustChange(true) }
                                 .padding(horizontal = 10.dp, vertical = 6.dp)
                         ) {
                             Text(
                                 "记住此设备",
-                                color = if (pairPersistTrust) BoBoBlue else Color.White,
+                                color = if (pairPersistTrust) BoBoBlue else Color(0xFFF3EFE6),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold
                             )
@@ -942,13 +942,13 @@ private fun LocalHostTab(
                             Box(
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(if (pairAllowFiles) Color(0xFFDCFCE7) else Color.White.copy(alpha = 0.16f))
+                                    .background(if (pairAllowFiles) Color(0xFFE6EFE6) else Color(0xFFF3EFE6).copy(alpha = 0.16f))
                                     .clickable { onPairAllowFilesChange(!pairAllowFiles) }
                                     .padding(horizontal = 10.dp, vertical = 6.dp)
                             ) {
                                 Text(
                                     if (pairAllowFiles) "✓ 本次可传文件" else "禁传文件",
-                                    color = if (pairAllowFiles) Color(0xFF166534) else Color.White,
+                                    color = if (pairAllowFiles) BoBoSuccess else Color(0xFFF3EFE6),
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium
                                 )
@@ -970,22 +970,22 @@ private fun LocalHostTab(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column {
-                                Text("4 位临时配对码（剩余 ${countdown}s · $scopeLabel）", color = Color(0xFFDBEAFE), fontSize = 11.sp)
-                                Text(localPair.pin, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                                Text("4 位临时配对码（剩余 ${countdown}s · $scopeLabel）", color = Color(0xFFE8E2D4), fontSize = 11.sp)
+                                Text(localPair.pin, color = Color(0xFFF3EFE6), fontSize = 26.sp, fontWeight = FontWeight.Bold)
                                 Text(
                                     "指纹核对：${BoBoProtocol.formatShortFingerprint(BoBoAppRuntime.identity.certThumbprint)}",
-                                    color = Color(0xFFDBEAFE),
+                                    color = Color(0xFFE8E2D4),
                                     fontSize = 11.sp
                                 )
                             }
                             TextButton(onClick = onGeneratePin) {
-                                Text("换一个", color = Color.White)
+                                Text("换一个", color = Color(0xFFF3EFE6))
                             }
                         }
                     } else {
                         Button(
                             onClick = onGeneratePin,
-                            colors = ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = BoBoBlue),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFF3EFE6), contentColor = BoBoBlue),
                             shape = RoundedCornerShape(10.dp)
                         ) {
                             Text("生成 4 位临时配对码（120秒有效）", fontWeight = FontWeight.Bold)
@@ -999,7 +999,7 @@ private fun LocalHostTab(
             item {
                 Card(
                     shape = RoundedCornerShape(14.dp),
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFFFEF2F2))
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFFF4E4E0))
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(14.dp),
@@ -1176,7 +1176,7 @@ private fun PeerCard(
                 modifier = Modifier
                     .size(42.dp)
                     .clip(CircleShape)
-                    .background(Color(0xFFEFF6FF)),
+                    .background(Color(0xFFE8E2D4)),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(painterResource(platformIcon(platform)), contentDescription = null, tint = BoBoBlue)

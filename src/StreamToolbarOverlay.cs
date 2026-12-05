@@ -1045,14 +1045,14 @@ namespace DualRemote
             float cardRadius = 11f * s;
             using (var cardPath = Theme.Round(cardRect, cardRadius))
             {
-                Color topTone = BlendOverlayColor(Color.FromArgb(255, 255, 255), cardFill, 0.20f);
-                Color bottomTone = BlendOverlayColor(cardFill, Color.FromArgb(240, 240, 236), 0.35f + 0.25f * activeOptics);
+                Color topTone = BlendOverlayColor(Color.FromArgb(250, 247, 240), cardFill, 0.22f);
+                Color bottomTone = BlendOverlayColor(cardFill, Color.FromArgb(232, 226, 212), 0.35f + 0.25f * activeOptics);
                 using (var bodyGrad = new LinearGradientBrush(cardRect, topTone, bottomTone, LinearGradientMode.Vertical))
                     g.FillPath(bodyGrad, cardPath);
 
-                // Subtle top liquid-glass specular sheen band
+                // Subtle top warm-ivory specular sheen band
                 var sheenRect = new RectangleF(cardRect.X + 1.2f, cardRect.Y + 1.0f, Math.Max(2f, cardRect.Width - 2.4f), Math.Max(2f, cardRect.Height * 0.40f));
-                using (var sheenGrad = new LinearGradientBrush(sheenRect, Color.FromArgb(145, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), LinearGradientMode.Vertical))
+                using (var sheenGrad = new LinearGradientBrush(sheenRect, Color.FromArgb(140, 252, 250, 245), Color.FromArgb(0, 252, 250, 245), LinearGradientMode.Vertical))
                 {
                     var st = g.Save();
                     g.SetClip(cardPath);
@@ -1116,9 +1116,9 @@ namespace DualRemote
                 blend.Positions = new[] { 0f, 0.48f, 1f };
                 blend.Colors = new[]
                 {
-                    Color.FromArgb((int)Math.Round(215f * clamped), 255, 255, 255),
-                    Color.FromArgb(14, 255, 255, 255),
-                    Color.FromArgb((int)Math.Round(110f * clamped), 162, 162, 156)
+                    Color.FromArgb((int)Math.Round(215f * clamped), 252, 250, 245),
+                    Color.FromArgb(14, 252, 250, 245),
+                    Color.FromArgb((int)Math.Round(118f * clamped), 184, 174, 154)
                 };
                 rimBrush.InterpolationColors = blend;
                 using (var rimPen = new Pen(rimBrush, 1.15f))

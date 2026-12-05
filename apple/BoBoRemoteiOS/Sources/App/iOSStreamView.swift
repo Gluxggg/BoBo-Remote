@@ -61,7 +61,7 @@ public struct iOSStreamView: View {
                                 Button("输入文字") { showTextAlert = true }
                                     .font(.caption.bold())
                                     .padding(.horizontal, 12).padding(.vertical, 8)
-                                    .background(Color.blue).foregroundColor(.white).cornerRadius(8)
+                                    .background(Color(red: 0.953, green: 0.937, blue: 0.902)).foregroundColor(Color(red: 0.102, green: 0.102, blue: 0.102)).cornerRadius(8)
                             }
                             .padding(.horizontal, 12).padding(.vertical, 8)
                         }
@@ -71,12 +71,12 @@ public struct iOSStreamView: View {
 
                 if model.connected {
                     HStack(spacing: 5) {
-                        Image(systemName: "slider.horizontal.3").foregroundColor(.cyan)
+                        Image(systemName: "slider.horizontal.3").foregroundColor(Color(red: 0.910, green: 0.886, blue: 0.831))
                         Text(model.rttMs > 0.1 ? "\(Int(model.rttMs.rounded()))ms" : "BoBo")
-                            .font(.caption.bold()).foregroundColor(.white)
+                            .font(.caption.bold()).foregroundColor(Color(red: 0.953, green: 0.937, blue: 0.902))
                     }
                     .padding(.horizontal, 10).padding(.vertical, 8)
-                    .background(Color(red: 0.12, green: 0.16, blue: 0.24).opacity(0.9))
+                    .background(Color(red: 0.169, green: 0.169, blue: 0.169).opacity(0.92))
                     .cornerRadius(12)
                     .shadow(radius: 5)
                     .position(ballPos)

@@ -136,99 +136,102 @@ namespace DualRemote
             CurrentMode = mode;
             if (mode == UiDesignMode.CodexInset)
             {
-                _chromeBg = Color.FromArgb(245, 245, 243);
-                _workspace = Color.FromArgb(255, 255, 255);
-                _paper = Color.FromArgb(255, 255, 255);
-                _surfaceSubtle = Color.FromArgb(248, 248, 246);
-                _navHover = Color.FromArgb(236, 236, 231);
-                _navActive = Color.FromArgb(229, 229, 223);
+                // Dot Screen warm archival paper & ink palette (#F3EFE6 / #E8E2D4 / #3A3A3A / #2B2B2B / #1A1A1A)
+                _chromeBg = Color.FromArgb(232, 226, 212);      // #E8E2D4 warm sand rail
+                _workspace = Color.FromArgb(243, 239, 230);     // #F3EFE6 archival cream paper
+                _paper = Color.FromArgb(250, 247, 240);         // #FAF7F0 softly lifted ivory card
+                _surfaceSubtle = Color.FromArgb(236, 230, 217); // #ECE6D9 subtle recessed stone
+                _navHover = Color.FromArgb(223, 216, 200);
+                _navActive = Color.FromArgb(215, 208, 191);
 
-                _ink = Color.FromArgb(20, 20, 19);
-                _bodyInk = Color.FromArgb(58, 58, 55);
-                _captionInk = Color.FromArgb(108, 108, 103);
-                _muted = Color.FromArgb(120, 120, 114);
-                _placeholder = Color.FromArgb(163, 163, 157);
+                _ink = Color.FromArgb(26, 26, 26);              // #1A1A1A primary ink
+                _bodyInk = Color.FromArgb(58, 58, 58);          // #3A3A3A mid charcoal
+                _captionInk = Color.FromArgb(102, 96, 85);      // warm editorial graphite
+                _muted = Color.FromArgb(125, 118, 106);
+                _placeholder = Color.FromArgb(166, 158, 144);
 
-                _stroke = Color.FromArgb(229, 229, 224);
-                _strokeStrong = Color.FromArgb(212, 212, 206);
-                _divider = Color.FromArgb(238, 238, 234);
+                _stroke = Color.FromArgb(221, 213, 197);
+                _strokeStrong = Color.FromArgb(197, 187, 168);
+                _divider = Color.FromArgb(228, 221, 208);
 
-                _accent = Color.FromArgb(24, 24, 23);
-                _accentHover = Color.FromArgb(44, 44, 42);
-                _accentPressed = Color.FromArgb(10, 10, 9);
-                _accentLight = Color.FromArgb(242, 242, 238);
-                _accentBorder = Color.FromArgb(206, 206, 200);
-                _accentSky = Color.FromArgb(148, 148, 142);
+                _accent = Color.FromArgb(26, 26, 26);           // #1A1A1A
+                _accentHover = Color.FromArgb(43, 43, 43);      // #2B2B2B
+                _accentPressed = Color.FromArgb(58, 58, 58);    // #3A3A3A
+                _accentLight = Color.FromArgb(232, 226, 212);   // #E8E2D4
+                _accentBorder = Color.FromArgb(186, 176, 158);
+                _accentSky = Color.FromArgb(143, 135, 120);
 
-                _disabledBg = Color.FromArgb(235, 235, 230);
-                _disabledText = Color.FromArgb(148, 148, 142);
+                _disabledBg = Color.FromArgb(228, 222, 209);
+                _disabledText = Color.FromArgb(157, 149, 134);
 
-                _success = Color.FromArgb(21, 128, 61);
-                _successDot = Color.FromArgb(22, 163, 74);
-                _successLight = Color.FromArgb(240, 253, 244);
-                _successBorder = Color.FromArgb(187, 247, 208);
-                _warning = Color.FromArgb(180, 83, 9);
-                _warningDot = Color.FromArgb(217, 119, 6);
-                _warningLight = Color.FromArgb(255, 251, 235);
-                _warningBorder = Color.FromArgb(253, 230, 138);
-                _alert = Color.FromArgb(185, 28, 28);
-                _alertDot = Color.FromArgb(220, 38, 38);
-                _alertLight = Color.FromArgb(254, 242, 242);
-                _alertBorder = Color.FromArgb(254, 202, 202);
-                _switchOffTrack = Color.FromArgb(220, 220, 214);
-                _switchOffHover = Color.FromArgb(202, 202, 196);
-                _videoBackdrop = Color.FromArgb(18, 18, 17);
-                _overlaySurface = Color.FromArgb(34, 34, 32);
-                _overlayInk = Color.FromArgb(245, 245, 243);
-                _overlayMuted = Color.FromArgb(184, 184, 178);
+                // Harmonized mineral editorial status accents
+                _success = Color.FromArgb(38, 99, 71);
+                _successDot = Color.FromArgb(47, 125, 87);
+                _successLight = Color.FromArgb(230, 239, 230);
+                _successBorder = Color.FromArgb(183, 206, 186);
+                _warning = Color.FromArgb(154, 91, 19);
+                _warningDot = Color.FromArgb(194, 120, 28);
+                _warningLight = Color.FromArgb(244, 235, 220);
+                _warningBorder = Color.FromArgb(222, 196, 154);
+                _alert = Color.FromArgb(166, 52, 41);
+                _alertDot = Color.FromArgb(201, 70, 56);
+                _alertLight = Color.FromArgb(244, 228, 224);
+                _alertBorder = Color.FromArgb(220, 182, 174);
+                _switchOffTrack = Color.FromArgb(212, 204, 187);
+                _switchOffHover = Color.FromArgb(196, 187, 168);
+                _videoBackdrop = Color.FromArgb(26, 26, 26);    // #1A1A1A
+                _overlaySurface = Color.FromArgb(43, 43, 43);   // #2B2B2B
+                _overlayInk = Color.FromArgb(243, 239, 230);    // #F3EFE6
+                _overlayMuted = Color.FromArgb(184, 176, 160);
             }
             else
             {
-                _chromeBg = Color.FromArgb(243, 245, 248);
-                _workspace = Color.FromArgb(248, 249, 252);
-                _paper = Color.FromArgb(255, 255, 255);
-                _surfaceSubtle = Color.FromArgb(242, 244, 248);
-                _navHover = Color.FromArgb(232, 236, 243);
-                _navActive = Color.FromArgb(226, 236, 253);
+                // Warm Sand & Deep Charcoal grouped-card edition (same #F3EFE6/#E8E2D4/#3A3A3A/#2B2B2B/#1A1A1A family)
+                _chromeBg = Color.FromArgb(225, 218, 202);      // deeper linen rail
+                _workspace = Color.FromArgb(232, 226, 212);     // #E8E2D4 warm sand workspace
+                _paper = Color.FromArgb(243, 239, 230);         // #F3EFE6 warm paper grouped cards
+                _surfaceSubtle = Color.FromArgb(236, 230, 217); // #ECE6D9
+                _navHover = Color.FromArgb(216, 209, 192);
+                _navActive = Color.FromArgb(243, 239, 230);
 
-                _ink = Color.FromArgb(17, 24, 39);
-                _bodyInk = Color.FromArgb(55, 65, 81);
-                _captionInk = Color.FromArgb(71, 85, 105);
-                _muted = Color.FromArgb(100, 116, 139);
-                _placeholder = Color.FromArgb(148, 163, 184);
+                _ink = Color.FromArgb(26, 26, 26);              // #1A1A1A
+                _bodyInk = Color.FromArgb(58, 58, 58);          // #3A3A3A
+                _captionInk = Color.FromArgb(96, 90, 79);
+                _muted = Color.FromArgb(118, 111, 99);
+                _placeholder = Color.FromArgb(158, 150, 136);
 
-                _stroke = Color.FromArgb(231, 235, 242);
-                _strokeStrong = Color.FromArgb(203, 213, 225);
-                _divider = Color.FromArgb(236, 239, 244);
+                _stroke = Color.FromArgb(212, 204, 187);
+                _strokeStrong = Color.FromArgb(184, 174, 154);
+                _divider = Color.FromArgb(220, 212, 196);
 
-                _accent = Color.FromArgb(37, 99, 235);
-                _accentHover = Color.FromArgb(29, 78, 216);
-                _accentPressed = Color.FromArgb(30, 64, 175);
-                _accentLight = Color.FromArgb(239, 246, 255);
-                _accentBorder = Color.FromArgb(191, 219, 254);
-                _accentSky = Color.FromArgb(134, 159, 198);
+                _accent = Color.FromArgb(43, 43, 43);           // #2B2B2B deep charcoal
+                _accentHover = Color.FromArgb(58, 58, 58);      // #3A3A3A
+                _accentPressed = Color.FromArgb(26, 26, 26);    // #1A1A1A
+                _accentLight = Color.FromArgb(227, 220, 205);
+                _accentBorder = Color.FromArgb(175, 165, 146);
+                _accentSky = Color.FromArgb(132, 124, 110);
 
-                _disabledBg = Color.FromArgb(230, 233, 239);
+                _disabledBg = Color.FromArgb(222, 215, 200);
                 _disabledText = _muted;
 
-                _success = Color.FromArgb(4, 120, 87);
-                _successDot = Color.FromArgb(16, 185, 129);
-                _successLight = Color.FromArgb(236, 253, 245);
-                _successBorder = Color.FromArgb(167, 243, 208);
-                _warning = Color.FromArgb(180, 83, 9);
-                _warningDot = Color.FromArgb(245, 158, 11);
-                _warningLight = Color.FromArgb(255, 251, 235);
-                _warningBorder = Color.FromArgb(253, 230, 138);
-                _alert = Color.FromArgb(185, 28, 28);
-                _alertDot = Color.FromArgb(239, 68, 68);
-                _alertLight = Color.FromArgb(254, 242, 242);
-                _alertBorder = Color.FromArgb(254, 202, 202);
-                _switchOffTrack = Color.FromArgb(220, 227, 237);
-                _switchOffHover = Color.FromArgb(203, 213, 225);
-                _videoBackdrop = Color.FromArgb(19, 24, 34);
-                _overlaySurface = Color.FromArgb(35, 44, 59);
-                _overlayInk = Color.FromArgb(242, 245, 250);
-                _overlayMuted = Color.FromArgb(189, 201, 222);
+                _success = Color.FromArgb(38, 99, 71);
+                _successDot = Color.FromArgb(47, 125, 87);
+                _successLight = Color.FromArgb(230, 239, 230);
+                _successBorder = Color.FromArgb(183, 206, 186);
+                _warning = Color.FromArgb(154, 91, 19);
+                _warningDot = Color.FromArgb(194, 120, 28);
+                _warningLight = Color.FromArgb(244, 235, 220);
+                _warningBorder = Color.FromArgb(222, 196, 154);
+                _alert = Color.FromArgb(166, 52, 41);
+                _alertDot = Color.FromArgb(201, 70, 56);
+                _alertLight = Color.FromArgb(244, 228, 224);
+                _alertBorder = Color.FromArgb(220, 182, 174);
+                _switchOffTrack = Color.FromArgb(206, 198, 181);
+                _switchOffHover = Color.FromArgb(189, 180, 162);
+                _videoBackdrop = Color.FromArgb(26, 26, 26);    // #1A1A1A
+                _overlaySurface = Color.FromArgb(43, 43, 43);   // #2B2B2B
+                _overlayInk = Color.FromArgb(243, 239, 230);    // #F3EFE6
+                _overlayMuted = Color.FromArgb(184, 176, 160);
             }
             EventHandler handler = ModeChanged;
             if (handler != null) handler(null, EventArgs.Empty);
@@ -4038,7 +4041,7 @@ namespace DualRemote
                 Surface(e.Graphics, box, radius, fillCol, borderCol, 1f);
                 if (!SystemInformation.HighContrast && Width > 24 && Height > 12)
                 {
-                    using (var topHi = new Pen(Color.FromArgb(145, 255, 255, 255), 1f))
+                    using (var topHi = new Pen(Color.FromArgb(150, 252, 250, 245), 1f))
                         e.Graphics.DrawLine(topHi, box.X + radius, box.Y + 1f, box.Right - radius, box.Y + 1f);
                 }
             }
@@ -4855,7 +4858,7 @@ namespace DualRemote
                 int pillH = Math.Max((int)Math.Round(18 * scale), Math.Min(Height - 2, (int)Math.Round(22 * scale)));
                 float boxX = AlignRight ? Math.Max(1f, Width - pillW - 1f) : 1f;
                 var box = new RectangleF(boxX, (Height - pillH) / 2f, pillW, pillH);
-                Surface(g, box, 5f * scale, fill, border, 1f);
+                Surface(g, box, box.Height * 0.5f, fill, border, 1f);
 
                 float dot = 5.4f * scale;
                 float dotX = box.X + (float)Math.Round(7.5f * scale);

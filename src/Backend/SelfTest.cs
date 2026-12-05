@@ -396,7 +396,7 @@ namespace DualRemote
                     for (int x = 250; x < 590; x += 2)
                     {
                         System.Drawing.Color p = frame.GetPixel(x, y);
-                        if (p.A == 255 && p.R >= 250 && p.G >= 250 && p.B >= 250) opaqueWhiteCount++;
+                        if (p.A == 255 && p.R >= 240 && p.G >= 235 && p.B >= 225) opaqueWhiteCount++;
                         else if (p.A == 255 && p.R < 90 && p.G < 100 && p.B < 120) opaqueInkCount++;
                     }
                 }
@@ -5074,10 +5074,14 @@ namespace DualRemote
             try
             {
                 RemoteTheme.ApplyMode(RemoteTheme.UiDesignMode.CodexInset);
-                bool codexColorsOk = RemoteTheme.Workspace.ToArgb() == System.Drawing.Color.White.ToArgb()
-                    && RemoteTheme.Accent.R <= 30 && RemoteTheme.Accent.G <= 30 && RemoteTheme.Accent.B <= 30;
+                bool codexColorsOk = RemoteTheme.Workspace == System.Drawing.Color.FromArgb(243, 239, 230)
+                    && RemoteTheme.ChromeBg == System.Drawing.Color.FromArgb(232, 226, 212)
+                    && RemoteTheme.Accent == System.Drawing.Color.FromArgb(26, 26, 26)
+                    && RemoteTheme.BodyInk == System.Drawing.Color.FromArgb(58, 58, 58);
                 RemoteTheme.ApplyMode(RemoteTheme.UiDesignMode.ClassicCard);
-                bool classicColorsOk = RemoteTheme.Accent.B >= 200 && RemoteTheme.Workspace.ToArgb() != System.Drawing.Color.White.ToArgb();
+                bool classicColorsOk = RemoteTheme.Workspace == System.Drawing.Color.FromArgb(232, 226, 212)
+                    && RemoteTheme.Paper == System.Drawing.Color.FromArgb(243, 239, 230)
+                    && RemoteTheme.Accent == System.Drawing.Color.FromArgb(43, 43, 43);
                 RemoteTheme.ApplyMode(RemoteTheme.UiDesignMode.CodexInset);
 
                 var fCode = RemoteTheme.GetFont(RemoteTheme.TextSize.Code);
@@ -5095,7 +5099,7 @@ namespace DualRemote
                             if (logoBmp.GetPixel(x, y).A > 20) { brandDrawnOk = true; break; }
                 }
 
-                Check("双 UI 模式调色板（Codex 极简内嵌 vs 经典蓝白卡）、等宽字重与奶牛猫徽章绘制通过",
+                Check("双 UI 模式暖纸墨韵调色板（#F3EFE6/#E8E2D4/#3A3A3A/#2B2B2B/#1A1A1A）、等宽字重与奶牛猫徽章绘制通过",
                     codexColorsOk && classicColorsOk && fontOk && brandDrawnOk,
                     "codex=" + codexColorsOk + " classic=" + classicColorsOk + " font=" + fontOk + " brand=" + brandDrawnOk);
 
