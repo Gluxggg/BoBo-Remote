@@ -44,6 +44,10 @@ public:
     // Captures current desktop frame into an even-aligned NV12 CPU buffer (width=outW, height=outH, stride=outW).
     bool CaptureNv12Frame(int timeoutMs, std::vector<uint8_t>& outNv12, bool& outChanged, std::string& outError);
 
+    // Captures the last acquired desktop surface as exact BGRA 4:4:4 (scaled cleanly to targetW x targetH if needed).
+    bool CaptureLastDesktopBgra(uint32_t targetW, uint32_t targetH,
+                                std::vector<uint8_t>& outBgra, uint32_t& outW, uint32_t& outH);
+
     // Low-latency unified capture supporting zero-copy GPU NV12 texture output (when preferGpuNv12 && !compositeCursor)
     // and cached-desktop cursor-only fast compositing (when compositeCursor == true).
     // When !forceProduce and neither desktop nor cursor changed, returns true with outChanged=false without GPU/CPU copy!

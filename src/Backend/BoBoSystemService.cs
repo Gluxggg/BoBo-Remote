@@ -3739,6 +3739,14 @@ namespace DualRemote
                 }
             }
 
+            // shortcut: SYSTEM helper pipe does not yet forward 4:4:4 frames; active in user-session host mode, extend helper IPC when adding service-side 4:4:4
+            internal void SetChroma444(bool enable, Action<byte[], bool, int, int, uint> onLossless444)
+            {
+                if (disposed) return;
+                BoBoCoreInterop.BoBoHostNativeHandle lh = localHandle;
+                if (lh != null) lh.SetChroma444(enable, onLossless444);
+            }
+
             internal int ActualBitrateKbps
             {
                 get

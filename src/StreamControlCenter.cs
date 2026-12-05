@@ -54,6 +54,8 @@ namespace DualRemote
         internal double FrameIntervalP99Ms = 0.0;
         internal double LiveRttMs = 0.0;
         internal string ChromaFormat = "NV12 4:2:0";
+        internal bool Chroma444Enabled = false;
+        internal bool Chroma444Active = false;
         internal int PacingMode = 0; // 0=低延迟直出, 1=平滑出画
         internal int QualityScenario = 0; // 0=自动/自定义, 1=文字清晰, 2=动作流畅
         internal int CurrentWidth = 1920;
@@ -130,6 +132,8 @@ namespace DualRemote
         internal Action<int> OnSelectSharpnessPreset;
         internal Action<int> OnSelectQualityScenario; // 1=文字清晰, 2=动作流畅
         internal Action<int> OnSelectPacingMode; // 0=低延迟直出, 1=平滑出画
+        internal Action<bool> OnToggleChroma444;
+        internal Action OnExportPacingBenchmark;
         internal Action<bool> OnToggleAutoClipboardSync;
         internal Action OnSelectWeakNetwork;
 
@@ -597,6 +601,8 @@ namespace DualRemote
             model.SharpnessPreset = updated.SharpnessPreset;
             model.PacingMode = updated.PacingMode;
             model.QualityScenario = updated.QualityScenario;
+            model.Chroma444Enabled = updated.Chroma444Enabled;
+            model.Chroma444Active = updated.Chroma444Active;
             model.ReconfigurePending = updated.ReconfigurePending;
             model.PendingQualityTier = updated.PendingQualityTier;
             model.PendingFps = updated.PendingFps;
@@ -989,7 +995,7 @@ namespace DualRemote
             items.Add(new CcMenuItem
             {
                 Text = "文字清晰（办公 / 代码 / CAD）",
-                Subtitle = "低延迟直出 · RCAS 46% 锐化 · 原生/超清细节优先",
+                Subtitle = "真 RGB 4:4:4 无损文字精修 · 低延迟直出 · RCAS 46%",
                 RadioSelected = m.QualityScenario == 1,
                 OnClick = delegate { if (m.OnSelectQualityScenario != null) m.OnSelectQualityScenario(1); }
             });
@@ -999,6 +1005,13 @@ namespace DualRemote
                 Subtitle = "平滑出画稳帧 · 零边缘锐化 · 高刷新率优先",
                 RadioSelected = m.QualityScenario == 2,
                 OnClick = delegate { if (m.OnSelectQualityScenario != null) m.OnSelectQualityScenario(2); }
+            });
+            items.Add(new CcMenuItem
+            {
+                Text = m.Chroma444Active ? "真 RGB 4:4:4 无损精修（已激活）" : "真 RGB 4:4:4 无损精修",
+                Subtitle = "静止 140ms 自动字节级无损 RGB 补帧，彻底消除红蓝细字串色",
+                CheckSelected = m.Chroma444Enabled,
+                OnClick = delegate { if (m.OnToggleChroma444 != null) m.OnToggleChroma444(!m.Chroma444Enabled); }
             });
             items.Add(new CcMenuItem { IsSeparator = true });
             bool pendAuto = m.ReconfigurePending && (m.PendingAutoBitrate || m.PendingQualityTier == ControlQualityTier.Auto) && !(m.AutoBitrate || activeTier == ControlQualityTier.Auto);
@@ -1164,6 +1177,13 @@ namespace DualRemote
 
             items.Add(new CcMenuItem { IsSeparator = true });
 
+            items.Add(new CcMenuItem
+            {
+                Icon = CcIcon.Activity,
+                Text = "导出帧间隔体检报告 (P50/P95/P99)",
+                Subtitle = "保存当前 DXGI 出画率、三路丢帧归因与弹层状态 CSV/Markdown (Ctrl+Alt+Shift+D)",
+                OnClick = m.OnExportPacingBenchmark
+            });
             items.Add(new CcMenuItem
             {
                 Icon = CcIcon.Activity,
@@ -3038,14 +3058,14 @@ namespace DualRemote
             divList.Add(new Rectangle(padX, y, innerW, 1));
             y += S(8);
 
-            // Row 0: Scenario Preset & Frame Pacing (文字清晰 / 动作流畅 / 平滑出画|低延迟)
+            // Row 0: Scenario Preset, True 4:4:4 Lossless & Frame Pacing (文字清晰 / 动作流畅 / 真4:4:4 / 平滑|低延迟)
             int labelColW = S(68);
             int segLeft = padX + labelColW;
             int segW = w - padX - segLeft;
-            int segGap = S(5);
+            int segGap = S(4);
             scenarioRowY = y;
-            int scW = (segW - segGap * 2) / 3;
-            int scLastW = Math.Max(scW, segW - 2 * (scW + segGap));
+            int scW = (segW - segGap * 3) / 4;
+            int scLastW = Math.Max(scW, segW - 3 * (scW + segGap));
             hotspots.Add(new CommandHotspot
             {
                 Id = "scen_text",
@@ -3055,6 +3075,7 @@ namespace DualRemote
                 OnClick = delegate
                 {
                     model.QualityScenario = 1;
+                    model.Chroma444Enabled = true;
                     if (model.OnSelectQualityScenario != null) model.OnSelectQualityScenario(1);
                     BuildLayout();
                     Invalidate();
@@ -3069,6 +3090,7 @@ namespace DualRemote
                 OnClick = delegate
                 {
                     model.QualityScenario = 2;
+                    model.Chroma444Enabled = false;
                     if (model.OnSelectQualityScenario != null) model.OnSelectQualityScenario(2);
                     BuildLayout();
                     Invalidate();
@@ -3076,9 +3098,24 @@ namespace DualRemote
             });
             hotspots.Add(new CommandHotspot
             {
+                Id = "scen_444",
+                Rect = new Rectangle(segLeft + 2 * (scW + segGap), y, scW, S(24)),
+                Label = model.Chroma444Active ? "4:4:4✓" : "真4:4:4",
+                Active = model.Chroma444Enabled,
+                OnClick = delegate
+                {
+                    bool next444 = !model.Chroma444Enabled;
+                    model.Chroma444Enabled = next444;
+                    if (model.OnToggleChroma444 != null) model.OnToggleChroma444(next444);
+                    BuildLayout();
+                    Invalidate();
+                }
+            });
+            hotspots.Add(new CommandHotspot
+            {
                 Id = "scen_pacing",
-                Rect = new Rectangle(segLeft + 2 * (scW + segGap), y, scLastW, S(24)),
-                Label = model.PacingMode == 1 ? "平滑出画" : "低延迟出画",
+                Rect = new Rectangle(segLeft + 3 * (scW + segGap), y, scLastW, S(24)),
+                Label = model.PacingMode == 1 ? "平滑出画" : "低延迟",
                 Active = model.PacingMode == 1,
                 OnClick = delegate
                 {
@@ -3090,6 +3127,7 @@ namespace DualRemote
                 }
             });
             y += S(29);
+            segGap = S(5);
 
             // Row 1: Quality Tier Segmented Pills (自动 / 高清 / 超清 / 原画)
             tierRowY = y;

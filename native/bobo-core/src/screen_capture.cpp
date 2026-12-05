@@ -1036,6 +1036,81 @@ bool ScreenCapturer::ConvertBgraTextureToCpuNv12(ID3D11Texture2D* bgraTex, std::
     return true;
 }
 
+bool ScreenCapturer::CaptureLastDesktopBgra(uint32_t targetW, uint32_t targetH,
+                                            std::vector<uint8_t>& outBgra, uint32_t& outW, uint32_t& outH) {
+    outBgra.clear();
+    outW = 0;
+    outH = 0;
+    const uint32_t wantW = targetW >= 16u ? targetW : outW_;
+    const uint32_t wantH = targetH >= 16u ? targetH : outH_;
+    if (wantW < 16u || wantH < 16u) return false;
+
+    auto copyOrScaleBgra = [&](const uint8_t* src, uint32_t srcW, uint32_t srcH, uint32_t srcStride) -> bool {
+        if (!src || srcW < 16u || srcH < 16u || srcStride < srcW * 4u) return false;
+        outW = wantW;
+        outH = wantH;
+        outBgra.resize(static_cast<size_t>(wantW) * static_cast<size_t>(wantH) * 4u);
+        if (srcW == wantW && srcH == wantH) {
+            const size_t rowBytes = static_cast<size_t>(wantW) * 4u;
+            for (uint32_t y = 0; y < wantH; ++y) {
+                std::memcpy(outBgra.data() + static_cast<size_t>(y) * rowBytes,
+                            src + static_cast<size_t>(y) * srcStride, rowBytes);
+            }
+            return true;
+        }
+        // Fast crisp nearest/point-aligned sampling for 4:4:4 when stream resolution differs from physical monitor
+        std::vector<uint32_t> xMap(wantW);
+        for (uint32_t x = 0; x < wantW; ++x) {
+            uint32_t sx = static_cast<uint32_t>((static_cast<uint64_t>(x) * srcW) / wantW);
+            if (sx >= srcW) sx = srcW - 1u;
+            xMap[x] = sx;
+        }
+        for (uint32_t y = 0; y < wantH; ++y) {
+            uint32_t sy = static_cast<uint32_t>((static_cast<uint64_t>(y) * srcH) / wantH);
+            if (sy >= srcH) sy = srcH - 1u;
+            const uint32_t* sRow = reinterpret_cast<const uint32_t*>(src + static_cast<size_t>(sy) * srcStride);
+            uint32_t* dRow = reinterpret_cast<uint32_t*>(outBgra.data() + static_cast<size_t>(y) * wantW * 4u);
+            for (uint32_t x = 0; x < wantW; ++x) {
+                dRow[x] = sRow[xMap[x]] | 0xFF000000u;
+            }
+        }
+        return true;
+    };
+
+    if (dxgiReady_ && lastDesktopTex_ && device_ && context_) {
+        D3D11_TEXTURE2D_DESC srcDesc = {};
+        lastDesktopTex_->GetDesc(&srcDesc);
+        if (srcDesc.Width >= 16u && srcDesc.Height >= 16u) {
+            if (!bgraStagingTex_ || bgraStageW_ != srcDesc.Width || bgraStageH_ != srcDesc.Height) {
+                bgraStagingTex_.Reset();
+                D3D11_TEXTURE2D_DESC sd = srcDesc;
+                sd.Usage = D3D11_USAGE_STAGING;
+                sd.BindFlags = 0;
+                sd.MiscFlags = 0;
+                sd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                if (FAILED(device_->CreateTexture2D(&sd, nullptr, bgraStagingTex_.GetAddressOf()))) {
+                    return false;
+                }
+                bgraStageW_ = srcDesc.Width;
+                bgraStageH_ = srcDesc.Height;
+            }
+            context_->CopyResource(bgraStagingTex_.Get(), lastDesktopTex_.Get());
+            D3D11_MAPPED_SUBRESOURCE mapped = {};
+            if (SUCCEEDED(context_->Map(bgraStagingTex_.Get(), 0, D3D11_MAP_READ, 0, &mapped))) {
+                bool ok = copyOrScaleBgra(static_cast<const uint8_t*>(mapped.pData),
+                                          srcDesc.Width, srcDesc.Height, mapped.RowPitch);
+                context_->Unmap(bgraStagingTex_.Get(), 0);
+                return ok;
+            }
+        }
+    }
+
+    if (dibBits_ && dibW_ >= 16u && dibH_ >= 16u) {
+        return copyOrScaleBgra(dibBits_, dibW_, dibH_, dibW_ * 4u);
+    }
+    return false;
+}
+
 bool ScreenCapturer::HasCursorMovedOrChanged(bool& outVisible, POINT& outPt, HCURSOR& outHandle) const {
     outPt = POINT{ -99999, -99999 };
     outHandle = ReadHostCursor(outPt);

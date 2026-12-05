@@ -164,6 +164,7 @@ namespace DualRemote
         internal const int AudioCodecAac = 1;
         internal const int VideoCodecH264 = 0;
         internal const int VideoCodecHevc = 1;
+        internal const int VideoCodecLossless444 = 2;
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
         private static extern IntPtr LoadLibraryW(string lpFileName);
@@ -285,6 +286,9 @@ namespace DualRemote
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void FnHostSetPreferHevc(IntPtr handle, int preferHevc);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void FnHostSetChroma444(IntPtr handle, int enable, BoBoVideoFrameNativeCallback onLossless444);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int FnHostGetMonitorRefreshHz(int monitorIndex);
@@ -473,6 +477,15 @@ namespace DualRemote
         private delegate void FnClientSetPacingMode(IntPtr handle, int pacingMode);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnClientPushLossless444(IntPtr handle, byte[] data, int length, int srcWidth, int srcHeight);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnClientIsChroma444Active(IntPtr handle);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnClientGetFrameIntervalSummary(IntPtr handle, out double p50, out double p95, out double p99, out double maxMs);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int FnClientCaptureFrameBgra(IntPtr handle, IntPtr outBuf, int bufBytes, out int outWidth, out int outHeight);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -502,6 +515,7 @@ namespace DualRemote
         private static FnHostSetFps fnHostSetFps;
         private static FnHostSetTransportBacklogMs fnHostSetTransportBacklogMs;
         private static FnHostSetPreferHevc fnHostSetPreferHevc;
+        private static FnHostSetChroma444 fnHostSetChroma444;
         private static FnHostGetMonitorRefreshHz fnHostGetMonitorRefreshHz;
         private static FnHostSetCompositeCursor fnHostSetCompositeCursor;
         private static FnHostGetCursorShape fnHostGetCursorShape;
@@ -550,6 +564,9 @@ namespace DualRemote
         private static FnClientGetPresentationStats fnClientGetPresentationStats;
         private static FnClientGetPacingStats fnClientGetPacingStats;
         private static FnClientSetPacingMode fnClientSetPacingMode;
+        private static FnClientPushLossless444 fnClientPushLossless444;
+        private static FnClientIsChroma444Active fnClientIsChroma444Active;
+        private static FnClientGetFrameIntervalSummary fnClientGetFrameIntervalSummary;
         private static FnClientCaptureFrameBgra fnClientCaptureFrameBgra;
         private static FnClientDestroy fnClientDestroy;
 
@@ -623,6 +640,7 @@ namespace DualRemote
                     fnHostSetFps = TryBind<FnHostSetFps>(mod, "BoBoHost_SetFps");
                     fnHostSetTransportBacklogMs = TryBind<FnHostSetTransportBacklogMs>(mod, "BoBoHost_SetTransportBacklogMs");
                     fnHostSetPreferHevc = TryBind<FnHostSetPreferHevc>(mod, "BoBoHost_SetPreferHevc");
+                    fnHostSetChroma444 = TryBind<FnHostSetChroma444>(mod, "BoBoHost_SetChroma444");
                     fnHostGetMonitorRefreshHz = TryBind<FnHostGetMonitorRefreshHz>(mod, "BoBoHost_GetMonitorRefreshHz");
                     fnHostSetCompositeCursor = TryBind<FnHostSetCompositeCursor>(mod, "BoBoHost_SetCompositeCursor");
                     fnHostGetCursorShape = TryBind<FnHostGetCursorShape>(mod, "BoBoHost_GetCursorShape");
@@ -669,6 +687,9 @@ namespace DualRemote
                     fnClientGetPresentationStats = TryBind<FnClientGetPresentationStats>(mod, "BoBoClient_GetPresentationStats");
                     fnClientGetPacingStats = TryBind<FnClientGetPacingStats>(mod, "BoBoClient_GetPacingStats");
                     fnClientSetPacingMode = TryBind<FnClientSetPacingMode>(mod, "BoBoClient_SetPacingMode");
+                    fnClientPushLossless444 = TryBind<FnClientPushLossless444>(mod, "BoBoClient_PushLossless444");
+                    fnClientIsChroma444Active = TryBind<FnClientIsChroma444Active>(mod, "BoBoClient_IsChroma444Active");
+                    fnClientGetFrameIntervalSummary = TryBind<FnClientGetFrameIntervalSummary>(mod, "BoBoClient_GetFrameIntervalSummary");
                     fnClientCaptureFrameBgra = TryBind<FnClientCaptureFrameBgra>(mod, "BoBoClient_CaptureFrameBgra");
                     fnClientDestroy = Bind<FnClientDestroy>(mod, "BoBoClient_Destroy");
 
@@ -1251,6 +1272,7 @@ namespace DualRemote
             // Keep strong refs so native callbacks cannot be GC'd
             private readonly BoBoVideoFrameNativeCallback keepVid;
             private readonly BoBoAudioFrameNativeCallback keepAud;
+            private BoBoVideoFrameNativeCallback keepLossless444;
 
             internal BoBoHostNativeHandle(IntPtr ptr, BoBoVideoFrameNativeCallback vid, BoBoAudioFrameNativeCallback aud)
             {
@@ -1347,6 +1369,30 @@ namespace DualRemote
                         fnHostSetPreferHevc(handle, preferHevc ? 1 : 0);
                 }
                 finally { rwLock.ExitReadLock(); }
+            }
+
+            internal void SetChroma444(bool enable, Action<byte[], bool, int, int, uint> onLossless444)
+            {
+                rwLock.EnterWriteLock();
+                try
+                {
+                    if (handle == IntPtr.Zero || fnHostSetChroma444 == null) return;
+                    if (!enable || onLossless444 == null)
+                    {
+                        fnHostSetChroma444(handle, 0, null);
+                        keepLossless444 = null;
+                        return;
+                    }
+                    keepLossless444 = delegate(IntPtr dataPtr, int len, int isFull, int w, int h, uint tsMs, IntPtr ctx)
+                    {
+                        if (dataPtr == IntPtr.Zero || len <= 0) return;
+                        byte[] buf = new byte[len];
+                        Marshal.Copy(dataPtr, buf, 0, len);
+                        try { onLossless444(buf, isFull != 0, w, h, tsMs); } catch { }
+                    };
+                    fnHostSetChroma444(handle, 1, keepLossless444);
+                }
+                finally { rwLock.ExitWriteLock(); }
             }
 
             internal void SetCompositeCursor(bool enable)
@@ -1663,6 +1709,20 @@ namespace DualRemote
                         st.StutterOver50Ms = unchecked((long)pace.StutterOver50Ms);
                         st.PacingMode = pace.PacingMode;
                     }
+                    if (fnClientIsChroma444Active != null)
+                    {
+                        st.Chroma444Active = fnClientIsChroma444Active(handle) != 0;
+                        st.ChromaFormat = st.Chroma444Active ? "RGB 4:4:4 无损" : "NV12 4:2:0";
+                    }
+                    if (fnClientGetFrameIntervalSummary != null)
+                    {
+                        double p50, p95, p99, maxMs;
+                        if (fnClientGetFrameIntervalSummary(handle, out p50, out p95, out p99, out maxMs) != 0)
+                        {
+                            st.FrameIntervalP50Ms = p50;
+                            st.FrameIntervalMaxMs = maxMs;
+                        }
+                    }
                 }
                 finally { rwLock.ExitReadLock(); }
                 return st;
@@ -1675,6 +1735,18 @@ namespace DualRemote
                 {
                     if (handle != IntPtr.Zero && fnClientSetPacingMode != null)
                         fnClientSetPacingMode(handle, pacingMode == 1 ? 1 : 0);
+                }
+                finally { rwLock.ExitReadLock(); }
+            }
+
+            internal int PushLossless444(byte[] data, int length, int srcWidth, int srcHeight)
+            {
+                if (data == null || length <= 0 || fnClientPushLossless444 == null) return PushVideoIgnored;
+                rwLock.EnterReadLock();
+                try
+                {
+                    if (handle == IntPtr.Zero) return PushVideoIgnored;
+                    return fnClientPushLossless444(handle, data, length, srcWidth, srcHeight);
                 }
                 finally { rwLock.ExitReadLock(); }
             }

@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	relayVersion    = "7.8.2"
+	relayVersion    = "8.0.0"
 	stunMagicCookie = uint32(0x2112A442)
 )
 
@@ -42,6 +42,9 @@ type HealthSnapshot struct {
 	Region            string  `json:"region"`
 	UDPPort           int     `json:"udpPort,omitempty"`
 	STUNPort          int     `json:"stunPort,omitempty"`
+	V8Rendezvous      bool    `json:"v8Rendezvous"`
+	RegisteredHosts   int     `json:"registeredHosts"`
+	ActiveRooms       int     `json:"activeRooms"`
 	UptimeSeconds     int64   `json:"uptimeSeconds"`
 	Version           string  `json:"version"`
 }
@@ -93,6 +96,7 @@ type RelayServer struct {
 	connsMu     sync.Mutex
 	connsClosed bool
 	activeConns map[net.Conn]struct{}
+	v8          *v8Registry
 }
 
 func deriveUdpTargetAddr(tcpTarget, explicitUdp string) string {
@@ -123,6 +127,7 @@ func NewRelayServer(cfg RelayConfig) *RelayServer {
 		startedAt:   time.Now(),
 		stopCh:      make(chan struct{}),
 		activeConns: make(map[net.Conn]struct{}),
+		v8:          newV8Registry(),
 	}
 	s.accepting.Store(true)
 	return s
@@ -137,29 +142,31 @@ func (s *RelayServer) Start() error {
 
 	if strings.TrimSpace(s.cfg.UDPListenAddr) != "" {
 		udpTgtStr := deriveUdpTargetAddr(s.cfg.TargetAddr, s.cfg.UDPTargetAddr)
+		var udpTgt *net.UDPAddr
 		if udpTgtStr != "" {
-			udpTgt, uErr := net.ResolveUDPAddr("udp", udpTgtStr)
+			var uErr error
+			udpTgt, uErr = net.ResolveUDPAddr("udp", udpTgtStr)
 			if uErr != nil {
 				_ = ln.Close()
 				return uErr
 			}
-			uAddr, uErr := net.ResolveUDPAddr("udp", s.cfg.UDPListenAddr)
-			if uErr != nil {
-				_ = ln.Close()
-				return uErr
-			}
-			uc, uErr := net.ListenUDP("udp", uAddr)
-			if uErr != nil {
-				_ = ln.Close()
-				return uErr
-			}
-			s.udpConn = uc
-			s.udpPort = uc.LocalAddr().(*net.UDPAddr).Port
-			maxUdpClients := s.resolvedMaxUdpClients()
-			s.udpMaxSessions.Store(int64(maxUdpClients))
-			s.wg.Add(1)
-			go s.serveUdpRelay(uc, udpTgt, maxUdpClients)
 		}
+		uAddr, uErr := net.ResolveUDPAddr("udp", s.cfg.UDPListenAddr)
+		if uErr != nil {
+			_ = ln.Close()
+			return uErr
+		}
+		uc, uErr := net.ListenUDP("udp", uAddr)
+		if uErr != nil {
+			_ = ln.Close()
+			return uErr
+		}
+		s.udpConn = uc
+		s.udpPort = uc.LocalAddr().(*net.UDPAddr).Port
+		maxUdpClients := s.resolvedMaxUdpClients()
+		s.udpMaxSessions.Store(int64(maxUdpClients))
+		s.wg.Add(1)
+		go s.serveUdpRelay(uc, udpTgt, maxUdpClients)
 	}
 
 	if strings.TrimSpace(s.cfg.STUNListenAddr) != "" {
@@ -201,6 +208,10 @@ func (s *RelayServer) Start() error {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/bobo-relay/health", s.handleHealth)
 		mux.HandleFunc("/health", s.handleHealth)
+		mux.HandleFunc("/v8/register", s.handleV8Register)
+		mux.HandleFunc("/v8/resolve", s.handleV8Resolve)
+		mux.HandleFunc("/v8/pair-session", s.handleV8PairSession)
+		mux.HandleFunc("/v8/poll", s.handleV8Poll)
 		s.httpSrv = &http.Server{Handler: mux}
 		s.wg.Add(1)
 		go func() {
@@ -456,6 +467,7 @@ func (s *RelayServer) Snapshot() HealthSnapshot {
 	acceptingNow := s.accepting.Load() &&
 		(s.cfg.MaxSessions <= 0 || active < int64(s.cfg.MaxSessions)) &&
 		(maxUdp <= 0 || udpActive < int64(maxUdp))
+	regHosts, actRooms := s.v8.counts()
 	return HealthSnapshot{
 		OK:                true,
 		Accepting:         acceptingNow,
@@ -472,6 +484,9 @@ func (s *RelayServer) Snapshot() HealthSnapshot {
 		Region:            s.cfg.Region,
 		UDPPort:           s.udpPort,
 		STUNPort:          s.stunPort,
+		V8Rendezvous:      true,
+		RegisteredHosts:   regHosts,
+		ActiveRooms:       actRooms,
 		UptimeSeconds:     int64(time.Since(s.startedAt).Seconds()),
 		Version:           relayVersion,
 	}
@@ -522,6 +537,10 @@ func (s *RelayServer) acceptLoop() {
 }
 
 func (s *RelayServer) relayConn(client net.Conn) {
+	if strings.TrimSpace(s.cfg.TargetAddr) == "" {
+		s.serveV8TcpRoom(client)
+		return
+	}
 	defer client.Close()
 	if !s.trackConn(client) {
 		return
@@ -647,6 +666,12 @@ func (s *RelayServer) serveUdpRelay(uc *net.UDPConn, target *net.UDPAddr, maxUdp
 			}
 		}
 		if n <= 0 || clientAddr == nil {
+			continue
+		}
+		if s.handleV8UdpRoomPacket(uc, clientAddr, buf[:n]) {
+			continue
+		}
+		if target == nil {
 			continue
 		}
 		s.bytesThisWindow.Add(int64(n))
@@ -778,13 +803,13 @@ func (s *RelayServer) serveStun(sc *net.UDPConn) {
 }
 
 func main() {
-	listenAddr := flag.String("listen", ":49810", "TCP listen address forwarded to -target")
-	targetAddr := flag.String("target", "", "upstream BoBo host address host:port (required)")
-	udpListenAddr := flag.String("udp-listen", ":49811", "UDP blind relay listen address (empty to disable)")
-	udpTargetAddr := flag.String("udp-target", "", "upstream BoBo UDP host:port (default derived as target port+1)")
+	listenAddr := flag.String("listen", ":49810", "TCP listen address (multi-tenant V8 room broker if -target is empty)")
+	targetAddr := flag.String("target", "", "optional legacy single-host upstream BoBo host address host:port (leave empty for V8 multi-tenant mode)")
+	udpListenAddr := flag.String("udp-listen", ":49811", "UDP relay listen address (BOP8 multi-tenant + optional legacy forward)")
+	udpTargetAddr := flag.String("udp-target", "", "optional legacy upstream BoBo UDP host:port (default derived as target port+1)")
 	stunListenAddr := flag.String("stun-listen", ":49812", "built-in RFC 5389 STUN UDP listen address (empty to disable)")
-	healthAddr := flag.String("health-listen", ":49811", "HTTP load/health listen address (empty to disable)")
-	maxSessions := flag.Int("max-sessions", 64, "maximum concurrent relayed sessions (<=0 unlimited)")
+	healthAddr := flag.String("health-listen", ":49811", "HTTP load/health & V8 signaling listen address (empty to disable)")
+	maxSessions := flag.Int("max-sessions", 128, "maximum concurrent relayed sessions (<=0 unlimited)")
 	maxBwMbps := flag.Float64("max-bandwidth-mbps", 200.0, "reference relay bandwidth capacity in Mbps")
 	region := flag.String("region", "", "optional region label reported in /bobo-relay/health")
 	drainTimeout := flag.Duration("drain-timeout", 10*time.Second, "max wait for active TCP relay sessions during graceful shutdown")
@@ -795,14 +820,15 @@ func main() {
 		fmt.Println("bobo-relay " + relayVersion)
 		return
 	}
-	if strings.TrimSpace(*targetAddr) == "" {
-		_, _ = fmt.Fprintln(os.Stderr, "error: -target <host:port> is required")
-		os.Exit(2)
+	targetTrim := strings.TrimSpace(*targetAddr)
+	modeLabel := "v8-multi-tenant"
+	if targetTrim != "" {
+		modeLabel = "legacy->" + targetTrim
 	}
 
 	srv := NewRelayServer(RelayConfig{
 		ListenAddr:       *listenAddr,
-		TargetAddr:       strings.TrimSpace(*targetAddr),
+		TargetAddr:       targetTrim,
 		UDPListenAddr:    strings.TrimSpace(*udpListenAddr),
 		UDPTargetAddr:    strings.TrimSpace(*udpTargetAddr),
 		STUNListenAddr:   strings.TrimSpace(*stunListenAddr),
@@ -815,8 +841,8 @@ func main() {
 	if err := srv.Start(); err != nil {
 		log.Fatalf("start bobo-relay failed: %v", err)
 	}
-	log.Printf("bobo-relay %s tcp=%s udp=%s stun=%s -> target=%s health=%s max_sessions=%d max_bw=%.0fMbps",
-		relayVersion, srv.RelayAddr(), srv.UdpAddr(), srv.StunAddr(), strings.TrimSpace(*targetAddr), srv.HealthAddr(), *maxSessions, *maxBwMbps)
+	log.Printf("bobo-relay %s mode=%s tcp=%s udp=%s stun=%s health=%s max_sessions=%d max_bw=%.0fMbps",
+		relayVersion, modeLabel, srv.RelayAddr(), srv.UdpAddr(), srv.StunAddr(), srv.HealthAddr(), *maxSessions, *maxBwMbps)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)

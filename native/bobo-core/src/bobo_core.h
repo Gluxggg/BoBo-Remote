@@ -114,6 +114,7 @@ BOBO_API int32_t __stdcall BoBoCore_IsAacAudioSupported(void);
 
 static constexpr int32_t kVideoCodecH264 = 0;
 static constexpr int32_t kVideoCodecHevc = 1;
+static constexpr int32_t kVideoCodecLossless444 = 2;
 
 BOBO_API int32_t __stdcall BoBoCore_IsHevcEncodeSupported(void);
 BOBO_API int32_t __stdcall BoBoCore_IsHevcDecodeSupported(void);
@@ -192,6 +193,7 @@ BOBO_API int32_t __stdcall BoBoHost_SetBitrate(void* handle, int32_t bitrateKbps
 BOBO_API int32_t __stdcall BoBoHost_SetFps(void* handle, int32_t fps);
 BOBO_API int32_t __stdcall BoBoHost_SetTransportBacklogMs(void* handle, int32_t backlogMs);
 BOBO_API void __stdcall BoBoHost_SetPreferHevc(void* handle, int32_t preferHevc);
+BOBO_API void __stdcall BoBoHost_SetChroma444(void* handle, int32_t enable, BoBoVideoFrameCallback onLossless444);
 BOBO_API int32_t __stdcall BoBoHost_GetMonitorRefreshHz(int32_t monitorIndex);
 BOBO_API void __stdcall BoBoHost_SetCompositeCursor(void* handle, int32_t enable);
 BOBO_API int32_t __stdcall BoBoHost_GetCursorShape(int32_t monitorIndex);
@@ -303,6 +305,9 @@ BOBO_API void __stdcall BoBoClient_GetStatsEx(void* handle, BoBoClientStatsEx* o
 BOBO_API void __stdcall BoBoClient_GetPresentationStats(void* handle, BoBoClientPresentationStats* outStats);
 BOBO_API void __stdcall BoBoClient_GetPacingStats(void* handle, BoBoClientPacingStats* outStats);
 BOBO_API void __stdcall BoBoClient_SetPacingMode(void* handle, int32_t pacingMode);
+BOBO_API int32_t __stdcall BoBoClient_PushLossless444(void* handle, const uint8_t* data, int32_t length, int32_t srcWidth, int32_t srcHeight);
+BOBO_API int32_t __stdcall BoBoClient_IsChroma444Active(void* handle);
+BOBO_API int32_t __stdcall BoBoClient_GetFrameIntervalSummary(void* handle, double* outP50, double* outP95, double* outP99, double* outMax);
 BOBO_API int32_t __stdcall BoBoClient_CaptureFrameBgra(void* handle, uint8_t* outBuf, int32_t bufBytes, int32_t* outWidth, int32_t* outHeight);
 BOBO_API void __stdcall BoBoClient_Destroy(void* handle);
 

@@ -20,7 +20,8 @@ namespace DualRemote
         FileChunk = 0x05,
         CursorShape = 0x06,
         AudioAac = 0x07,
-        VideoHevc = 0x08
+        VideoHevc = 0x08,
+        VideoLossless444 = 0x09
     }
 
     internal sealed class BoBoMonitorDescriptor

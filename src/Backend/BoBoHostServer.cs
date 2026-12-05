@@ -1419,6 +1419,9 @@ namespace DualRemote
             int appliedWireBps = 0;
             int lastReportedCapKbps = -1;
             bool clientAcceptsHevc = false;
+            bool clientAcceptsChroma444 = false;
+            bool useChroma444 = false;
+            int lossless444InFlight = 0;
             bool useHevc = false;
             var display = new SessionDisplay();
             int lastRecoveryKeyTick = 0;
@@ -1996,6 +1999,9 @@ namespace DualRemote
                             bool clientFreeMouse = BoBoProtocol.GetBool(msg, "freeMouse", true);
                             bool reqAutoBitrate = BoBoProtocol.GetBool(msg, "autoBitrate", true);
                             bool reqPreferHevc = BoBoProtocol.GetBool(msg, "preferHevc", false);
+                            bool reqChroma444 = BoBoProtocol.GetBool(msg, "chroma444", false);
+                            clientAcceptsChroma444 = reqChroma444 || BoBoProtocol.GetBool(msg, "supportsChroma444", false);
+                            useChroma444 = reqChroma444 && clientAcceptsChroma444;
                             List<string> reqVideoCodecs = BoBoProtocol.ParseStringList(msg, "videoCodecs");
                             clientAcceptsHevc = false;
                             for (int vc = 0; vc < reqVideoCodecs.Count; vc++)
@@ -2365,6 +2371,24 @@ namespace DualRemote
                                 break;
                             }
                             nativeHost.SetRestoreAudioOnStop(restoreHostAudioOnDisconnect);
+                            Action<byte[], bool, int, int, uint> sendLossless444 = delegate(byte[] b444, bool isFull444, int w444, int h444, uint ts444)
+                            {
+                                if (ct.IsCancellationRequested || b444 == null || b444.Length == 0) return;
+                                if (Interlocked.Increment(ref lossless444InFlight) > 1)
+                                {
+                                    Interlocked.Decrement(ref lossless444InFlight);
+                                    return;
+                                }
+                                byte[] p444 = BoBoProtocol.BuildVideoPayload(w444, h444, isFull444, b444);
+                                conn.SendFrameFireAndForget(BoBoPacketType.VideoLossless444, ts444, p444, false, delegate
+                                {
+                                    Interlocked.Decrement(ref lossless444InFlight);
+                                });
+                            };
+                            if (useChroma444)
+                            {
+                                nativeHost.SetChroma444(true, sendLossless444);
+                            }
 
                             // Sync cursor shape and dimensions. Refresh UDP state periodically in case both copies are lost.
                             if (clientNativeCursor)
@@ -2699,6 +2723,26 @@ namespace DualRemote
                                         appliedWireBps = reqBps;
                                         lastReportedCapKbps = effEncBps;
                                         if (targetHevc.HasValue) useHevc = targetHevc.Value;
+                                        if (msg.ContainsKey("chroma444"))
+                                        {
+                                            bool want444 = BoBoProtocol.GetBool(msg, "chroma444", useChroma444);
+                                            useChroma444 = want444 && clientAcceptsChroma444;
+                                            Action<byte[], bool, int, int, uint> send444Re = delegate(byte[] b444, bool isFull444, int w444, int h444, uint ts444)
+                                            {
+                                                if (ct.IsCancellationRequested || b444 == null || b444.Length == 0) return;
+                                                if (Interlocked.Increment(ref lossless444InFlight) > 1)
+                                                {
+                                                    Interlocked.Decrement(ref lossless444InFlight);
+                                                    return;
+                                                }
+                                                byte[] p444 = BoBoProtocol.BuildVideoPayload(w444, h444, isFull444, b444);
+                                                conn.SendFrameFireAndForget(BoBoPacketType.VideoLossless444, ts444, p444, false, delegate
+                                                {
+                                                    Interlocked.Decrement(ref lossless444InFlight);
+                                                });
+                                            };
+                                            nativeHost.SetChroma444(useChroma444, useChroma444 ? send444Re : null);
+                                        }
                                         ackCfg["ok"] = true;
                                         if (!string.IsNullOrEmpty(noticeText)) ackCfg["notice"] = noticeText;
                                     }
@@ -2746,6 +2790,7 @@ namespace DualRemote
                                 int actualEnc = nativeHost.ActualBitrateKbps;
                                 ackCfg["encoderBitrateKbps"] = actualEnc > 0 ? actualEnc : lastReportedCapKbps;
                                 ackCfg["videoCodec"] = (nativeHost.VideoCodec == BoBoCoreInterop.VideoCodecHevc) ? "hevc" : "h264";
+                                ackCfg["chroma444"] = useChroma444;
                                 ackCfg["superDisplayActive"] = display.Active;
                                 ackCfg["superDisplayNativeMatch"] = display.NativeMatch;
                                 if (display.NativeDesktopWidth > 0 && display.NativeDesktopHeight > 0)

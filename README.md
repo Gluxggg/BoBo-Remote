@@ -26,7 +26,12 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v7.8.2`）
+### 核心速览（`v8.0.0`）
+
+- **真 RGB 4:4:4 像素级无损文字精修引擎、Waitable SwapChain（`MaxLatency=1`）、多租户 9 位码无账号信令/动态中转房间与 PresentMon 级帧间隔体检导出（`v8.0.0`）**：
+  - **64×64 脏块差分 + `XPRESS_HUFF` 真 RGB 4:4:4 无损引擎（动静分离零拖累）**：新增 [lossless_444.h](native/bobo-core/src/lossless_444.h)，升级 [screen_capture.cpp](native/bobo-core/src/screen_capture.cpp)、[d3d11_renderer.cpp](native/bobo-stream-player/src/d3d11_renderer.cpp) 与 [bobo_core.cpp](native/bobo-core/src/bobo_core.cpp)；动态高刷（120–240Hz）期间零额外开销，画面静止满 `140ms` 且传输积压 `<35ms` 后自动捕获增量脏块通过新帧型 `VideoLossless444 (0x09)` 经独立 HLSL BGRA 4:4:4 着色器直出，彻底消除 4:2:0 色度亚采样对 VS Code / Excel / CAD 红蓝 1px 细字的色晕（640×360 深色 IDE 全屏无损压缩比达 **123× / 5.6 KB**，局部编辑仅 **162 字节**，运动来袭立刻让路，HUD 与顶栏据实切换 `RGB 4:4:4 无损` 与 `NV12 4:2:0`）。
+  - **Waitable SwapChain（`MaxFrameLatency=1`）+ P50/P95/P99/Max 24 列帧间隔体检报告**：[d3d11_renderer.cpp](native/bobo-stream-player/src/d3d11_renderer.cpp) 启用 `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` 并在「动作流畅」模式下执行 `WaitForFrameLatencySlot` 柔和对齐降低 DWM 替换帧；[StreamControlCenter.cs](src/StreamControlCenter.cs) 新增「真4:4:4」独立开关（「文字清晰」预设自动开启）与「导出帧间隔体检报告（`Ctrl+Alt+Shift+D`）」，一键导出含 DXGI 出画 FPS、P50/P95/P99/Max 帧间隔、三路丢帧、色度状态及当前 POP 浮层开关标记的 24 列 CSV。
+  - **V8 多租户零账号 9 位码信令与动态 TCP/UDP 房间**：升级 [v8_signaling.go](tools/bobo-relay/v8_signaling.go) / [main.go](tools/bobo-relay/main.go)（`-target` 改为可选，单节点即可服务最多 4096 台零账号设备，含防劫持 `409`/鉴权 `403`、`BOBOR8\r\n` TCP 动态拼房与 `BOP8` UDP 房间路由）并新增零外部依赖客户端 [BoBoSignalingClient.cs](src/Backend/BoBoSignalingClient.cs)，通过原生 `V8.0`、纯 Go `8/8` 与 C# `V8.0` 全链路自检。
 
 - **DXGI 真实出画帧率与 P99 帧间隔归因、切档确认态同步、场景预设、弱网零冗余重绘与小窗收折排布（`v7.8.2`）**：
   - **DXGI 真实出画统计、静止省流显式标注与 P99 / 三路丢帧归因**：[d3d11_renderer.cpp](native/bobo-stream-player/src/d3d11_renderer.cpp) 与 [bobo_core.cpp](native/bobo-core/src/bobo_core.cpp) 新增 `IDXGISwapChain::GetFrameStatistics` 与 56 字节 `BoBoClientPacingStats` 导出接口，分别计量 DXGI 实际出画 FPS、动态画面帧间隔 `P95 / P99`、`>50ms` 卡顿计数，并将网络残帧、解码丢帧、解码后主动跳帧与 DWM 替换帧分流归因；顶栏与 HUD 严禁在静态桌面回填目标帧率，明确标示 `静止省流` 及 `目标 / 被控确认 / 本机刷新率` 与真实编码色度 `NV12 4:2:0`。
@@ -222,7 +227,7 @@
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v7.8.2`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v8.0.0`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转（含时间窗丢包监测）** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端、高速传文件常设会员付费墙 | 缺少防窥、双向文件浏览器或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2.8K/4K @ 240 Hz（最高 200 Mbps + GPU CAS 锐化）**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、**会内双向文件浏览/多选拖拽/跨重启断点续传 (2 GiB)** 全部开放 |
@@ -270,7 +275,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v7.8.2` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v8.0.0` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航、iOS 观看与双向文件浏览器 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（240 Hz / 200M + `GPU CAS` + `CABAC`/静止精修 + 原子防抖双击 + `Per-Monitor v2`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + 会内双向/批量断点续传 + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、统一 `RECONFIGURED` 回滚、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -283,11 +288,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v7.8.2`）
+### 当前已落地架构（`BoBo6.2` · `v8.0.0`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v7.8.2)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v8.0.0)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]
@@ -387,10 +392,10 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**`v7.8.2` 已验证测试矩阵**：
+**`v8.0.0` 已验证测试矩阵**：
 - **本地 Windows 与纯 Go 全量回归**：
-  - 原生 `BoBoCore.dll` 自检 **`31/31`** 通过（涵盖 `v7.7.9` WASAPI 无爆音微淡入/平滑延迟收敛与 8000Hz 游戏鼠标原生合并屏障、`v7.7.8` 实时 RCAS 锐化缓存重绘与 WASAPI 输出设备热切、`v7.7.7` 192kbps AAC-LC 与零黑屏重绘，MSVC `/W4 /WX` 零警告）
-  - 纯 Go `native/bobo-tsnet` **`12/12`** 单测（含 `TestShouldUseSystemProxySplitHorizon` 分流代理绕过校验 + `/udp-bridge` `128` 槽突发回归）+ `--self-test` 通过；纯 Go `tools/bobo-relay` **`7/7`** 单测通过
+  - 原生 `BoBoCore.dll` 自检 **`33/33`**（解锁桌面 CI 全通过；涵盖 **`v8.0.0`** 真 RGB 4:4:4 脏块无损编解码/畸形包防崩/HLSL BGRA 4:4:4 渲染/Waitable SwapChain `MaxLatency=1` 与 P50–Max 统计、**`v7.8.2`** DXGI 56B 出画与 P99 归因、`v7.7.9` WASAPI 无爆音微淡入与 8000Hz 原生合并，MSVC `/W4 /WX` 零警告）
+  - 纯 Go `native/bobo-tsnet` **`12/12`** 单测 + `--self-test` 通过；纯 Go `tools/bobo-relay` **`8/8`** 单测通过（新增 V8 多租户 9 位码注册/防劫持 `409`/解析/配对/鉴权轮询 `403` + `BOBOR8` TCP 拼房 + `BOP8` UDP 房间端到端自检）
   - 托管核心 `BoBo远程.exe --self-test` & `--smoke-check` 全量通过（新增 **`v7.6.25`** 54 秒周期 `480 ms` 尖峰回放抗降档、系统 Tailscale `KindTailscale` UDP 收包过滤、`160 帧 / 24 MiB` 重传缓存高刷留存与静态桌面高 RTT 防 2M 误判自检，叠加 `v7.6.24`–`BoBo6.2` 全回归，零 `/warn:4` 警告）
   - 安装器 `BoBoRemote-Setup-x64.exe --self-test` 与仓内全部 PowerShell 脚本 AST 校验全数通过
 - **GitHub Actions 四端 CI / Release 流水线**：自动跑通 Windows x64（含 CI `--self-test` 失败日志直出）、Android（`testDebugUnitTest` + 固定密钥 `v2+v3` 签名校验 `assembleRelease`）、Apple `BoBoAppleCore` Swift XCTest 与 macOS DMG / iOS IPA 构建并发布 `SHA256SUMS.txt`。（注：上述为本地 AMD/软件模拟与 CI 自动化自检；同条件双 Windows 真机与移动双端在局域网/手机热点/中转下的 P95 延迟、调档实观与锁屏/声音实测对比仍待多机物理环境验证。）

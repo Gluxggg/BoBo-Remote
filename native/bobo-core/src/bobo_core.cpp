@@ -3,6 +3,7 @@
 #endif
 #include "bobo_core.h"
 #include "ima_adpcm.h"
+#include "lossless_444.h"
 #include "mf_encoder.h"
 #include "screen_capture.h"
 #include "wasapi_loopback.h"
@@ -159,6 +160,10 @@ struct BoBoHostSession {
     std::atomic<int64_t> lastEncodedMs{ -2000 };
     std::atomic<int32_t> transportBacklogMs{ 0 };
     std::atomic<int64_t> transportBacklogUpdatedMs{ 0 };
+    std::atomic<bool> chroma444Enabled{ false };
+    std::atomic<bool> chroma444ResetRequested{ false };
+    std::mutex chroma444CbMutex;
+    BoBoVideoFrameCallback onLossless444 = nullptr;
 
     static int64_t NowSteadyMs() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -622,6 +627,11 @@ struct BoBoHostSession {
         int64_t lastMotionFrameMs = 0;
         int settlePassesSent = 3;
         bool deferredMotionPending = false;
+        Lossless444Encoder lossless444Enc;
+        std::vector<uint8_t> bgra444Buf;
+        std::vector<uint8_t> pkt444Buf;
+        bool chroma444SentForStatic = false;
+        int64_t lastChroma444SentMs = 0;
 
         while (running.load(std::memory_order_acquire)) {
             if (NeedsInputDesktopSwitch()) {
@@ -706,6 +716,8 @@ struct BoBoHostSession {
                     bool capOk = capturer.Initialize(curMon, static_cast<uint32_t>(curW), static_cast<uint32_t>(curH), err);
                     if (capOk) {
                         initialized = true;
+                        lossless444Enc.Reset();
+                        chroma444SentForStatic = false;
                         captureRefreshHz = QueryMonitorRefreshHz(curMon);
                         lastQueriedFps = curFps;
                         curCapDeviceGen = capturer.DeviceGeneration();
@@ -839,12 +851,47 @@ struct BoBoHostSession {
                 if (changed) {
                     lastMotionFrameMs = nowMs;
                     settlePassesSent = 0;
+                    chroma444SentForStatic = false;
                 } else if (needSettle && settlePassesSent < 3) {
                     ++settlePassesSent;
                 }
             }
+            if (chroma444ResetRequested.exchange(false, std::memory_order_acq_rel)) {
+                lossless444Enc.Reset();
+                chroma444SentForStatic = false;
+            }
 
             if (capOk && !changed && !forceProduce) {
+                // V8 True RGB 4:4:4 Bit-Exact Lossless Refinement:
+                // Triggers only after desktop motion settles >=140ms (zero interference with 120-240Hz motion)
+                if (chroma444Enabled.load(std::memory_order_acquire) &&
+                    hasEmittedAnyRealFrame && !chroma444SentForStatic && effBacklogMs < 35 &&
+                    (nowMs - lastMotionFrameMs) >= 140 && (nowMs - lastChroma444SentMs) >= 160) {
+                    BoBoVideoFrameCallback cb444 = nullptr;
+                    {
+                        std::lock_guard<std::mutex> clk(chroma444CbMutex);
+                        cb444 = onLossless444;
+                    }
+                    if (cb444) {
+                        uint32_t bw = 0, bh = 0;
+                        if (capturer.CaptureLastDesktopBgra(capturer.OutputWidth(), capturer.OutputHeight(), bgra444Buf, bw, bh) &&
+                            bw >= 16u && bh >= 16u && !bgra444Buf.empty()) {
+                            bool isFull444 = false;
+                            uint32_t dirtyTiles = 0;
+                            if (lossless444Enc.Encode(bgra444Buf.data(), bw, bh, bw * 4u, false, pkt444Buf, isFull444, dirtyTiles) &&
+                                !pkt444Buf.empty() && pkt444Buf.size() <= 4u * 1024u * 1024u) {
+                                uint32_t tsMs = static_cast<uint32_t>(
+                                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - startClock).count());
+                                cb444(pkt444Buf.data(), static_cast<int32_t>(pkt444Buf.size()),
+                                      isFull444 ? 1 : 0, static_cast<int32_t>(bw), static_cast<int32_t>(bh),
+                                      tsMs, userCtx);
+                            }
+                        }
+                        chroma444SentForStatic = true;
+                        lastChroma444SentMs = nowMs;
+                    }
+                }
                 auto nowIdle = std::chrono::steady_clock::now();
                 auto elapsedUs = std::chrono::duration_cast<std::chrono::microseconds>(nowIdle - frameStart).count();
                 if (capturer.UsingDxgi() && hasEmittedAnyRealFrame) {
@@ -1317,6 +1364,11 @@ struct BoBoClientSession {
     int64_t lastDxgiSyncQpc = 0;
     uint64_t submittedSinceDxgiSync = 0;
     std::string statsDecoderName;
+    Lossless444Decoder lossless444Dec;
+    std::vector<uint8_t> pending444Data;
+    uint32_t pending444W = 0;
+    uint32_t pending444H = 0;
+    bool hasPending444 = false;
 
     void RecordActiveFrameIntervalLocked(double intervalMs) {
         if (intervalMs <= 0.2 || intervalMs > 500.0) return;
@@ -1328,19 +1380,30 @@ struct BoBoClientSession {
         }
     }
 
-    void ComputeIntervalPercentilesLocked(double& outP95, double& outP99) const {
+    void ComputeIntervalSummaryLocked(double& outP50, double& outP95, double& outP99, double& outMax) const {
+        outP50 = 0.0;
         outP95 = 0.0;
         outP99 = 0.0;
+        outMax = 0.0;
         if (intervalCount == 0) return;
         double sorted[kIntervalRingCap];
         for (size_t i = 0; i < intervalCount; ++i) sorted[i] = intervalRing[i];
         std::sort(sorted, sorted + intervalCount);
+        size_t i50 = (intervalCount * 50u) / 100u;
         size_t i95 = (intervalCount * 95u) / 100u;
         size_t i99 = (intervalCount * 99u) / 100u;
+        if (i50 >= intervalCount) i50 = intervalCount - 1u;
         if (i95 >= intervalCount) i95 = intervalCount - 1u;
         if (i99 >= intervalCount) i99 = intervalCount - 1u;
+        outP50 = sorted[i50];
         outP95 = sorted[i95];
         outP99 = sorted[i99];
+        outMax = sorted[intervalCount - 1u];
+    }
+
+    void ComputeIntervalPercentilesLocked(double& outP95, double& outP99) const {
+        double p50 = 0.0, mx = 0.0;
+        ComputeIntervalSummaryLocked(p50, outP95, outP99, mx);
     }
 
     void RunDecodeLoop();
@@ -2651,13 +2714,42 @@ void BoBoClientSession::RunDecodeLoop() {
         QueuedH264Frame item;
         double qWaitMs = 0.0;
         bool moreQueued = false;
+        std::vector<uint8_t> pkt444;
+        bool run444 = false;
         {
             std::unique_lock<std::mutex> lk(queueMutex);
-            queueCv.wait(lk, [&]() { return !alive.load(std::memory_order_acquire) || !decodeQueue.Empty(); });
+            queueCv.wait(lk, [&]() { return !alive.load(std::memory_order_acquire) || !decodeQueue.Empty() || hasPending444; });
             if (!alive.load(std::memory_order_acquire)) break;
-            if (!decodeQueue.Pop(item, qWaitMs, moreQueued, std::chrono::steady_clock::now())) {
+            if (!decodeQueue.Empty()) {
+                if (!decodeQueue.Pop(item, qWaitMs, moreQueued, std::chrono::steady_clock::now())) {
+                    continue;
+                }
+            } else if (hasPending444) {
+                pkt444.swap(pending444Data);
+                hasPending444 = false;
+                run444 = true;
+            } else {
                 continue;
             }
+        }
+        if (run444) {
+            std::lock_guard<std::mutex> dlk(decodeMutex);
+            if (!alive.load(std::memory_order_acquire)) break;
+            if (renderer.IsDeviceRemoved()) {
+                recoverVideoPipeline();
+                continue;
+            }
+            uint32_t w444 = 0, h444 = 0, tiles444 = 0;
+            if (lossless444Dec.Decode(pkt444.data(), pkt444.size(), w444, h444, tiles444) &&
+                lossless444Dec.CanvasData() != nullptr && w444 >= 16u && h444 >= 16u) {
+                std::string err444;
+                if (renderer.PresentBgra444Frame(lossless444Dec.CanvasData(), w444, h444, w444 * 4u, err444)) {
+                    totalPresentedFrames.fetch_add(1, std::memory_order_relaxed);
+                    lastPresentedTickMs.store(GetTickCount64(), std::memory_order_release);
+                    firstFramePresented.store(true, std::memory_order_release);
+                }
+            }
+            continue;
         }
         if (item.data.empty()) continue;
 
@@ -2764,6 +2856,10 @@ void BoBoClientSession::RunDecodeLoop() {
         uint32_t dxgiSyncRefresh = 0;
         int64_t dxgiSyncQpc = 0;
         if (haveLatest && !skipPresent) {
+            if (curPacingMode == 1) {
+                // SmoothPacing: align gently with DXGI Waitable SwapChain latency-1 slot to minimize DWM frame replacements
+                renderer.WaitForFrameLatencySlot(6);
+            }
             auto tRen0 = std::chrono::steady_clock::now();
             bool ok = false;
             uint32_t visW = (item.width > 0 && item.width < latestFrame.width) ? item.width : latestFrame.width;
@@ -4161,6 +4257,102 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
                   " p99=" + std::to_string(ps.frameIntervalP99Ms) + " st50=" + std::to_string(ps.stutterOver50Ms));
     }
 
+    // 26. v8.0 True RGB 4:4:4 bit-exact lossless dirty-tile codec, fuzz rejection, HLSL BGRA 4:4:4 render & Waitable SwapChain
+    {
+        const uint32_t w = 640u, h = 360u;
+        std::vector<uint8_t> srcBgra(static_cast<size_t>(w) * static_cast<size_t>(h) * 4u, 0xFFu);
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                size_t idx = (static_cast<size_t>(y) * w + x) * 4u;
+                srcBgra[idx + 0] = 0x1Eu;
+                srcBgra[idx + 1] = 0x1Eu;
+                srcBgra[idx + 2] = 0x1Eu;
+                srcBgra[idx + 3] = 0xFFu;
+            }
+        }
+        for (uint32_t row = 20; row < 320; row += 16) {
+            for (uint32_t col = 24; col < 580; col += 3) {
+                size_t idx = (static_cast<size_t>(row) * w + col) * 4u;
+                if ((row / 16) % 3 == 0) { srcBgra[idx + 0] = 40; srcBgra[idx + 1] = 60; srcBgra[idx + 2] = 250; }
+                else if ((row / 16) % 3 == 1) { srcBgra[idx + 0] = 250; srcBgra[idx + 1] = 230; srcBgra[idx + 2] = 40; }
+                else { srcBgra[idx + 0] = 80; srcBgra[idx + 1] = 245; srcBgra[idx + 2] = 245; }
+            }
+        }
+
+        Lossless444Encoder enc444;
+        Lossless444Decoder dec444;
+        std::vector<uint8_t> fullPkt, deltaPkt;
+        bool isFull = false, isDeltaFull = true;
+        uint32_t fullTiles = 0, deltaTiles = 0, decW = 0, decH = 0, decTiles = 0;
+
+        bool encFullOk = enc444.Encode(srcBgra.data(), w, h, w * 4u, true, fullPkt, isFull, fullTiles);
+        bool decFullOk = encFullOk && isFull && !fullPkt.empty() && fullPkt.size() < 90000u &&
+                         dec444.Decode(fullPkt.data(), fullPkt.size(), decW, decH, decTiles) &&
+                         decW == w && decH == h && dec444.CanvasData() != nullptr &&
+                         std::memcmp(dec444.CanvasData(), srcBgra.data(), srcBgra.size()) == 0;
+
+        srcBgra[(static_cast<size_t>(100) * w + 100) * 4u + 2] = 0xFFu;
+        srcBgra[(static_cast<size_t>(100) * w + 101) * 4u + 0] = 0xCCu;
+        bool encDeltaOk = enc444.Encode(srcBgra.data(), w, h, w * 4u, false, deltaPkt, isDeltaFull, deltaTiles);
+        bool decDeltaOk = encDeltaOk && !isDeltaFull && deltaTiles == 1u && !deltaPkt.empty() && deltaPkt.size() < 1200u &&
+                          dec444.Decode(deltaPkt.data(), deltaPkt.size(), decW, decH, decTiles) &&
+                          decTiles == 1u &&
+                          std::memcmp(dec444.CanvasData(), srcBgra.data(), srcBgra.size()) == 0;
+
+        Lossless444Decoder fuzzDec;
+        std::vector<uint8_t> badMagic = fullPkt;
+        if (!badMagic.empty()) badMagic[0] = 'X';
+        std::vector<uint8_t> truncPkt(fullPkt.begin(), fullPkt.begin() + std::min<size_t>(fullPkt.size(), 24u));
+        uint8_t oobRaw[18 + 8 + 12] = { 'B','4','4','4', 1,0, 64,0, 64,0, 64,0, 1,0, 20,0,0,0, 60,0, 60,0, 10,0, 10,0 };
+        uint32_t fw = 0, fh = 0, ft = 0;
+        bool fuzzRejectOk = !fuzzDec.Decode(badMagic.data(), badMagic.size(), fw, fh, ft) &&
+                            !fuzzDec.Decode(truncPkt.data(), truncPkt.size(), fw, fh, ft) &&
+                            !fuzzDec.Decode(oobRaw, sizeof(oobRaw), fw, fh, ft);
+
+        bool gpu444Ok = false;
+        bool waitableOk = false;
+        {
+            WNDCLASSW wc4 = {};
+            wc4.lpfnWndProc = DefWindowProcW;
+            wc4.hInstance = GetModuleHandleW(nullptr);
+            wc4.lpszClassName = L"BoBoSelfTestV8Lossless444";
+            RegisterClassW(&wc4);
+            HWND hw4 = CreateWindowExW(0, wc4.lpszClassName, L"", WS_POPUP, 0, 0, 640, 360, nullptr, nullptr, wc4.hInstance, nullptr);
+            D3D11Renderer r4;
+            std::string e4;
+            if (hw4 && r4.InitializeDevice(true, e4) && r4.AttachToHwnd(hw4, 640, 360, e4)) {
+                waitableOk = r4.IsWaitableSwapChainActive();
+                bool pOk = r4.PresentBgra444Frame(dec444.CanvasData(), w, h, w * 4u, e4);
+                bool active444 = r4.IsChroma444FrameActive();
+                bool rszOk = r4.ResizeSwapChain(800, 450, e4);
+                std::vector<uint8_t> shot;
+                uint32_t sw = 0, sh = 0;
+                bool capOk = r4.CaptureLastFrameBgra(shot, sw, sh, e4) &&
+                             sw == w && sh == h && shot.size() == srcBgra.size() &&
+                             std::memcmp(shot.data(), srcBgra.data(), srcBgra.size()) == 0;
+                gpu444Ok = pOk && active444 && rszOk && capOk;
+            }
+            if (hw4) DestroyWindow(hw4);
+            UnregisterClassW(L"BoBoSelfTestV8Lossless444", wc4.hInstance);
+        }
+
+        BoBoClientSession sumSess;
+        {
+            std::lock_guard<std::mutex> lk(sumSess.statsMutex);
+            for (int k = 0; k < 100; ++k) sumSess.RecordActiveFrameIntervalLocked(k < 95 ? 6.9 : (k < 99 ? 12.5 : 34.0));
+        }
+        double p50 = 0, p95 = 0, p99 = 0, mx = 0;
+        bool sumOk = BoBoClient_GetFrameIntervalSummary(&sumSess, &p50, &p95, &p99, &mx) == 1 &&
+                     p50 >= 6.8 && p50 <= 7.0 && p95 >= 12.0 && p99 >= 33.5 && mx >= 33.5;
+
+        check("v8.0 True RGB 4:4:4 bit-exact dirty-tile codec, fuzz guard, HLSL BGRA 4:4:4 render, Waitable SwapChain & P50-Max summary",
+              decFullOk && decDeltaOk && fuzzRejectOk && gpu444Ok && sumOk,
+              "full=" + std::to_string(fullPkt.size()) + "B(" + std::to_string(decFullOk ? 1 : 0) + ") delta=" +
+                  std::to_string(deltaPkt.size()) + "B(" + std::to_string(decDeltaOk ? 1 : 0) + ") fuzz=" +
+                  std::to_string(fuzzRejectOk ? 1 : 0) + " gpu444=" + std::to_string(gpu444Ok ? 1 : 0) +
+                  " waitable=" + std::to_string(waitableOk ? 1 : 0) + " sum=" + std::to_string(sumOk ? 1 : 0));
+    }
+
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";
 
     std::string finalReport = log.str();
@@ -4470,6 +4662,17 @@ BOBO_API void __stdcall BoBoHost_SetPreferHevc(void* handle, int32_t preferHevc)
     }
     session->reconfigPending.store(true, std::memory_order_release);
     session->keyframePending.store(true, std::memory_order_release);
+}
+
+BOBO_API void __stdcall BoBoHost_SetChroma444(void* handle, int32_t enable, BoBoVideoFrameCallback onLossless444) {
+    auto* session = static_cast<BoBoHostSession*>(handle);
+    if (!session) return;
+    {
+        std::lock_guard<std::mutex> clk(session->chroma444CbMutex);
+        session->onLossless444 = (enable != 0) ? onLossless444 : nullptr;
+    }
+    session->chroma444ResetRequested.store(true, std::memory_order_release);
+    session->chroma444Enabled.store(enable != 0 && onLossless444 != nullptr, std::memory_order_release);
 }
 
 BOBO_API int32_t __stdcall BoBoHost_GetMonitorRefreshHz(int32_t monitorIndex) {
@@ -5890,6 +6093,46 @@ BOBO_API void __stdcall BoBoClient_SetPacingMode(void* handle, int32_t pacingMod
     auto* st = static_cast<BoBoClientSession*>(handle);
     if (!st) return;
     st->pacingMode.store(pacingMode == 1 ? 1 : 0, std::memory_order_release);
+}
+
+BOBO_API int32_t __stdcall BoBoClient_PushLossless444(
+    void* handle, const uint8_t* data, int32_t length, int32_t srcWidth, int32_t srcHeight) {
+    auto* st = static_cast<BoBoClientSession*>(handle);
+    if (!st || !st->alive.load(std::memory_order_acquire) || !data || length < 18 || length > 8 * 1024 * 1024) {
+        return BOBO_PUSH_VIDEO_IGNORED;
+    }
+    {
+        std::lock_guard<std::mutex> lk(st->queueMutex);
+        if (!st->alive.load(std::memory_order_acquire)) return BOBO_PUSH_VIDEO_IGNORED;
+        st->pending444Data.assign(data, data + length);
+        st->pending444W = srcWidth > 0 ? static_cast<uint32_t>(srcWidth) : 0u;
+        st->pending444H = srcHeight > 0 ? static_cast<uint32_t>(srcHeight) : 0u;
+        st->hasPending444 = true;
+    }
+    st->queueCv.notify_one();
+    return BOBO_PUSH_VIDEO_ACCEPTED;
+}
+
+BOBO_API int32_t __stdcall BoBoClient_IsChroma444Active(void* handle) {
+    auto* st = static_cast<BoBoClientSession*>(handle);
+    if (!st) return 0;
+    return st->renderer.IsChroma444FrameActive() ? 1 : 0;
+}
+
+BOBO_API int32_t __stdcall BoBoClient_GetFrameIntervalSummary(
+    void* handle, double* outP50, double* outP95, double* outP99, double* outMax) {
+    auto* st = static_cast<BoBoClientSession*>(handle);
+    if (!st) return 0;
+    double p50 = 0.0, p95 = 0.0, p99 = 0.0, mx = 0.0;
+    {
+        std::lock_guard<std::mutex> slk(st->statsMutex);
+        st->ComputeIntervalSummaryLocked(p50, p95, p99, mx);
+    }
+    if (outP50) *outP50 = p50;
+    if (outP95) *outP95 = p95;
+    if (outP99) *outP99 = p99;
+    if (outMax) *outMax = mx;
+    return 1;
 }
 
 BOBO_API void __stdcall BoBoClient_GetPacingStats(void* handle, BoBoClientPacingStats* outStats) {

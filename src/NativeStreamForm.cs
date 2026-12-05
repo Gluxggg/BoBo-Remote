@@ -186,10 +186,16 @@ namespace DualRemote
         private int localDisplayHz = 60;
         private int pacingMode = 0; // 0=低延迟直出, 1=平滑出画
         private int qualityScenario = 0; // 0=自动/自定义, 1=文字清晰, 2=动作流畅
+        private bool chroma444Enabled = true; // V8 默认开启静帧真 RGB 4:4:4 无损文字精修（高刷动态期间零开销）
+        private bool lastChroma444Active;
         private double lastDisplayedFps;
         private bool lastHasDxgiDisplayStats;
+        private double lastFrameIntervalP50Ms;
         private double lastFrameIntervalP95Ms;
         private double lastFrameIntervalP99Ms;
+        private double lastFrameIntervalMaxMs;
+        private long lastDecodeDroppedFrames;
+        private long lastNetIncompleteDrops;
         private long lastPacingSkippedFrames;
         private long lastDwmReplacedFrames;
         private long lastStutterOver50Ms;
@@ -709,6 +715,11 @@ namespace DualRemote
                     e.Handled = true;
                     CycleSharpnessPreset();
                 }
+                else if (e.Control && e.Alt && e.Shift && e.KeyCode == Keys.D)
+                {
+                    e.Handled = true;
+                    ExportFramePacingBenchmarkReport();
+                }
                 else
                 {
                     FocusChildViewport();
@@ -811,7 +822,9 @@ namespace DualRemote
                 HasDxgiDisplayStats = lastHasDxgiDisplayStats,
                 FrameIntervalP99Ms = lastFrameIntervalP99Ms,
                 LiveRttMs = lastRttMs,
-                ChromaFormat = "NV12 4:2:0",
+                ChromaFormat = lastChroma444Active ? "RGB 4:4:4 无损" : "NV12 4:2:0",
+                Chroma444Enabled = chroma444Enabled,
+                Chroma444Active = lastChroma444Active,
                 PacingMode = pacingMode,
                 QualityScenario = qualityScenario,
                 CurrentWidth = actualStreamSize.Width > 0 ? actualStreamSize.Width : currentWidth,
@@ -1132,7 +1145,8 @@ namespace DualRemote
                         : (hostNativeHeight > 0 ? hostNativeHeight : (actualStreamSize.Height > 0 ? actualStreamSize.Height : currentHeight));
                     if (qualityScenario == 1)
                     {
-                        // 文字清晰（办公 / 代码 / CAD）：低延迟直出 + RCAS 46% + 原画细节优先
+                        // 文字清晰（办公 / 代码 / CAD）：真 RGB 4:4:4 无损文字精修 + 低延迟直出 + RCAS 46% + 原画细节优先
+                        chroma444Enabled = true;
                         pacingMode = 0;
                         if (nativeClient != null) nativeClient.SetPacingMode(0);
                         sharpnessOverridePct = 46;
@@ -1147,12 +1161,13 @@ namespace DualRemote
                         int reqFps = Math.Max(60, Math.Min(120, currentFps > 0 ? currentFps : 60));
                         int targetBps = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.Original, origSz.Width, origSz.Height, reqFps);
                         SyncRendererSharpness(targetBps);
-                        ShowToastHint("正在应用「文字清晰」：低延迟直出 · RCAS 46% · 原生像素 " + origSz.Width + "×" + origSz.Height + "…");
+                        ShowToastHint("正在应用「文字清晰」：真 RGB 4:4:4 无损精修 · 低延迟直出 · RCAS 46%…");
                         await SwitchQualityAsync(origSz.Width, origSz.Height, reqFps, targetBps, origSz.Height + "p" + reqFps + " · 文字清晰");
                     }
                     else if (qualityScenario == 2)
                     {
-                        // 动作流畅（游戏 / 滚动 / 拖窗）：平滑出画 + 零锐化 + 优先高刷新率
+                        // 动作流畅（游戏 / 滚动 / 拖窗）：纯高刷运动流 + 平滑出画 + 零锐化 + 优先高刷新率
+                        chroma444Enabled = false;
                         pacingMode = 1;
                         if (nativeClient != null) nativeClient.SetPacingMode(1);
                         sharpnessOverridePct = 0;
@@ -1180,8 +1195,27 @@ namespace DualRemote
                     if (nativeClient != null) nativeClient.SetPacingMode(pacingMode);
                     RefreshOpenControlCenter();
                     ShowToastHint(pacingMode == 1
-                        ? "出画节拍已设为「平滑出画」（减少解码后主动跳帧，压低高刷帧间隔抖动）"
+                        ? "出画节拍已设为「平滑出画」（对齐 Waitable SwapChain 稳帧，压低高刷帧间隔抖动）"
                         : "出画节拍已设为「低延迟直出」（最新帧优先，鼠标与输入响应更跟手）");
+                },
+                OnToggleChroma444 = delegate(bool on)
+                {
+                    chroma444Enabled = on;
+                    BoBoStreamClient sc444 = streamClient;
+                    if (remoteSessionConnected && sc444 != null && sc444.IsConnected)
+                    {
+                        int reqId = ++latestReconfigureRequestId;
+                        sc444.SendReconfigure(activeMonitorIndex, currentWidth, currentHeight, currentFps, currentBitrateKbps,
+                            autoBitrate, preferHevc, preserveNativeResolution, reqId, preserveTierResolution, null, chroma444Enabled);
+                    }
+                    RefreshOpenControlCenter();
+                    ShowToastHint(on
+                        ? "已开启「真 RGB 4:4:4 无损精修」：静止 140ms 自动以字节级无损 RGB 消除红蓝细字串色"
+                        : "已关闭真 RGB 4:4:4 无损精修（全程 NV12 4:2:0 硬件视频流）");
+                },
+                OnExportPacingBenchmark = delegate
+                {
+                    ExportFramePacingBenchmarkReport();
                 },
                 OnToggleAutoClipboardSync = delegate(bool on)
                 {
@@ -1973,7 +2007,7 @@ namespace DualRemote
                 sc.SendReconfigure(
                     activeMonitorIndex, currentWidth, currentHeight, currentFps, currentBitrateKbps,
                     autoBitrate, preferHevc, preserveNativeResolution, reqId,
-                    preserveTierResolution, superDisplayOverride);
+                    preserveTierResolution, superDisplayOverride, chroma444Enabled);
                 return;
             }
             Text = BuildWindowTitle();
@@ -2633,6 +2667,7 @@ namespace DualRemote
                 RestoreHostAudio = restoreHostAudioOnDisconnect,
                 PreferCompressedAudio = preferCompressedAudio,
                 PreferHevc = preferHevc,
+                Chroma444 = chroma444Enabled,
                 RequestPrivacy = autoRemotePrivacyOnConnect,
                 ClipboardSync = autoClipboardSync,
                 PreserveNativeResolution = preserveNativeResolution,
@@ -2764,7 +2799,7 @@ namespace DualRemote
                 stats.TargetFps = currentFps;
                 stats.ConfirmedHostFps = lastConfirmedFps > 0 ? lastConfirmedFps : currentFps;
                 stats.LocalDisplayHz = localDisplayHz;
-                stats.ChromaFormat = "NV12 4:2:0";
+                if (string.IsNullOrEmpty(stats.ChromaFormat)) stats.ChromaFormat = stats.Chroma444Active ? "RGB 4:4:4 无损" : "NV12 4:2:0";
                 lastTargetBitrateKbps = stats.TargetBitrateKbps;
                 lastEncoderBitrateKbps = stats.EncoderBitrateKbps;
                 lastMeasuredSendKbps = stats.MeasuredSendKbps;
@@ -2773,8 +2808,13 @@ namespace DualRemote
                 lastPresentedFps = stats.Fps;
                 lastDisplayedFps = stats.DisplayedFps;
                 lastHasDxgiDisplayStats = stats.HasDxgiDisplayStats;
+                lastChroma444Active = stats.Chroma444Active;
+                lastFrameIntervalP50Ms = stats.FrameIntervalP50Ms;
                 lastFrameIntervalP95Ms = stats.FrameIntervalP95Ms;
                 lastFrameIntervalP99Ms = stats.FrameIntervalP99Ms;
+                lastFrameIntervalMaxMs = stats.FrameIntervalMaxMs;
+                lastDecodeDroppedFrames = stats.DecodeDroppedFrames;
+                lastNetIncompleteDrops = stats.DroppedIncompleteFrames;
                 lastPacingSkippedFrames = stats.PacingSkippedFrames;
                 lastDwmReplacedFrames = stats.DwmReplacedFrames;
                 lastStutterOver50Ms = stats.StutterOver50Ms;
@@ -4472,8 +4512,9 @@ namespace DualRemote
                         string rttPart = lastRttMs > 0.1
                             ? (" · " + Math.Round(lastRttMs).ToString(CultureInfo.InvariantCulture) + "ms")
                             : "";
+                        string chromaBadge = lastChroma444Active ? " · 4:4:4无损" : "";
                         string switchTail = reconfigurePending ? " · 切换中…" : "";
-                        pillText = fpsPart + rttPart + " · " + tierTag + " · " + codecTag + switchTail;
+                        pillText = fpsPart + rttPart + " · " + tierTag + " · " + codecTag + chromaBadge + switchTail;
                         dotState = (reconfigurePending || lastRttMs >= 160.0) ? 2 : 1;
                     }
                     else
@@ -4593,6 +4634,73 @@ namespace DualRemote
                 : (sharpnessOverridePct <= 24 ? "柔和 (24%)"
                 : (sharpnessOverridePct <= 46 ? "清晰 (46%)" : "极锐 (70%)")));
             ShowToastHint("RCAS 画面锐化：" + label + "（Ctrl+Alt+Shift+R 切换）");
+        }
+
+        internal static string FormatPacingBenchmarkCsvRow(
+            DateTime utcNow, string hostName, string route, int width, int height,
+            int targetFps, int confirmedFps, int localHz, double displayedFps, double submittedFps,
+            double p50Ms, double p95Ms, double p99Ms, double maxMs,
+            long stutter50, long netDrops, long decDrops, long paceSkips, long dwmReplaced,
+            double rttMs, bool chroma444Active, int pacingMode,
+            bool ccOpen, bool fileCardOpen, bool weakNetOpen)
+        {
+            return string.Format(CultureInfo.InvariantCulture,
+                "{0:yyyy-MM-ddTHH:mm:ssZ},{1},{2},{3}x{4},{5},{6},{7},{8:F1},{9:F1},{10:F2},{11:F2},{12:F2},{13:F2},{14},{15},{16},{17},{18},{19:F1},{20},{21},{22},{23},{24}",
+                utcNow,
+                (hostName ?? "").Replace(',', ' '),
+                (route ?? "").Replace(',', ' '),
+                width, height, targetFps, confirmedFps, localHz,
+                displayedFps, submittedFps, p50Ms, p95Ms, p99Ms, maxMs,
+                stutter50, netDrops, decDrops, paceSkips, dwmReplaced, rttMs,
+                chroma444Active ? "RGB444_LOSSLESS" : "NV12_420",
+                pacingMode == 1 ? "SmoothPacing" : "LowLatencyDirect",
+                ccOpen ? 1 : 0, fileCardOpen ? 1 : 0, weakNetOpen ? 1 : 0);
+        }
+
+        internal string ExportFramePacingBenchmarkReport(string overrideDir = null)
+        {
+            try
+            {
+                string dir = !string.IsNullOrWhiteSpace(overrideDir)
+                    ? overrideDir
+                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "BoBoRemote", "benchmarks");
+                Directory.CreateDirectory(dir);
+                DateTime nowUtc = DateTime.UtcNow;
+                string csvPath = Path.Combine(dir, "bobo-v8-pacing-benchmark.csv");
+                bool needHeader = !File.Exists(csvPath);
+                bool ccOpen = topBarMenuSession != null && topBarMenuSession.IsOpen;
+                bool fileOpen = fileTransferCard != null && !fileTransferCard.IsDisposed && fileTransferCard.Visible;
+                bool weakOpen = (weakNetBanner != null && !weakNetBanner.IsDisposed && weakNetBanner.Visible) || compactWeakNetActive;
+                int w = actualStreamSize.Width > 0 ? actualStreamSize.Width : currentWidth;
+                int h = actualStreamSize.Height > 0 ? actualStreamSize.Height : currentHeight;
+                string route = GetConnectionPath(streamClient);
+                string row = FormatPacingBenchmarkCsvRow(
+                    nowUtc, hostDisplayName, route, w, h,
+                    currentFps, lastConfirmedFps > 0 ? lastConfirmedFps : currentFps, localDisplayHz,
+                    lastDisplayedFps, lastPresentedFps,
+                    lastFrameIntervalP50Ms, lastFrameIntervalP95Ms, lastFrameIntervalP99Ms, lastFrameIntervalMaxMs,
+                    lastStutterOver50Ms, lastNetIncompleteDrops, lastDecodeDroppedFrames, lastPacingSkippedFrames, lastDwmReplacedFrames,
+                    lastRttMs, lastChroma444Active, pacingMode, ccOpen, fileOpen, weakOpen);
+                var sb = new StringBuilder();
+                if (needHeader)
+                {
+                    sb.AppendLine("timestamp_utc,host,route,resolution,target_hz,confirmed_hz,local_hz,dxgi_displayed_fps,submitted_fps,p50_ms,p95_ms,p99_ms,max_ms,stutter_over_50ms,net_drops,dec_drops,pacing_skips,dwm_replaced,rtt_ms,chroma,pacing_mode,control_center_open,file_card_open,weak_banner_open");
+                }
+                sb.AppendLine(row);
+                File.AppendAllText(csvPath, sb.ToString(), new UTF8Encoding(false));
+                if (string.IsNullOrWhiteSpace(overrideDir))
+                {
+                    ShowToastHint("已记录 V8 帧间隔体检（P99 " + lastFrameIntervalP99Ms.ToString("F1", CultureInfo.InvariantCulture)
+                        + "ms · " + (lastChroma444Active ? "RGB 4:4:4 无损" : "NV12 4:2:0") + "）→ " + Path.GetFileName(csvPath));
+                }
+                return csvPath;
+            }
+            catch (Exception ex)
+            {
+                if (string.IsNullOrWhiteSpace(overrideDir))
+                    ShowToastHint("导出帧间隔体检报告失败：" + ex.Message);
+                return "";
+            }
         }
 
         private void CancelActiveFileTransfer()

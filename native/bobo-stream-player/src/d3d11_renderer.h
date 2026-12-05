@@ -41,6 +41,10 @@ public:
     bool PresentNv12CpuBuffer(const uint8_t* nv12Data, uint32_t width, uint32_t height, uint32_t stride, std::string& outError);
     bool PresentNv12CpuBuffer(const uint8_t* nv12Data, uint32_t width, uint32_t height, uint32_t stride,
                               uint32_t surfaceHeight, std::string& outError);
+    bool PresentBgra444Frame(const uint8_t* bgraData, uint32_t width, uint32_t height, uint32_t stride, std::string& outError);
+    bool WaitForFrameLatencySlot(uint32_t timeoutMs);
+    bool IsWaitableSwapChainActive() const { return frameLatencyWaitable_ != nullptr; }
+    bool IsChroma444FrameActive() const { return lastFrameWasBgra444_.load(std::memory_order_acquire); }
     bool PresentClearFrame(float r, float g, float b, std::string& outError);
     bool IsDeviceRemoved() const;
     bool RecoverDevice(std::string& outError);
@@ -89,12 +93,18 @@ private:
                                  const D3D11_TEXTURE2D_DESC& srcDesc,
                                  const RECT& srcRect, const RECT& dstRect,
                                  ID3D11Texture2D* backBuffer, int sharpPct);
+    bool EnsureBgra444PipelineLocked(uint32_t w, uint32_t h);
+    void ResetBgra444SurfaceLocked();
+    bool PresentBgra444FrameLocked(const uint8_t* bgraData, uint32_t width, uint32_t height, uint32_t stride, std::string& outError);
     void RepaintLastFrameLocked();
 
     mutable std::mutex mutex_;
     bool allowWarpFallback_ = true;
     bool hwVpFailedFallback_ = false;
     bool allowTearing_ = false;
+    UINT swapChainFlags_ = 0;
+    HANDLE frameLatencyWaitable_ = nullptr;
+    std::atomic<bool> lastFrameWasBgra444_{ false };
     HWND attachedHwnd_ = nullptr;
     std::atomic<LONG> cachedVpLeft_{ 0 };
     std::atomic<LONG> cachedVpTop_{ 0 };
@@ -183,6 +193,13 @@ private:
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> shaderNv12UvSrv_;
     uint32_t shaderNv12W_ = 0;
     uint32_t shaderNv12H_ = 0;
+    bool bgra444ShaderCompileAttempted_ = false;
+    bool bgra444ShaderDisabledFallback_ = false;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> bgra444Ps_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> bgra444Tex_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> bgra444Srv_;
+    uint32_t bgra444TexW_ = 0;
+    uint32_t bgra444TexH_ = 0;
     uint64_t lastPresentTickMs_ = 0;
     uint64_t lastSnapshotTickMs_ = 0;
     std::atomic<bool> screenshotRequested_{ false };

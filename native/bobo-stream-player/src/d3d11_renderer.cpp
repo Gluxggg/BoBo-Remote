@@ -298,6 +298,126 @@ float4 PSMain(VSOut i) : SV_Target {
     return float4(saturate(float3(r, g, b)), 1.0f);
 }
 )";
+
+// Direct HLSL BGRA 4:4:4 Bit-Exact Pass-Through / Anti-Ringing Catmull-Rom / Lanczos-2 Shader (V8 Lossless 4:4:4)
+static const char* kBgra444PsHlsl = R"(
+Texture2D<float4> bgraTex : register(t0);
+SamplerState linClamp : register(s0);
+
+cbuffer Nv12Cb : register(b0) {
+    float4 srcRect;
+    float4 dstRect;
+    float4 texDims;
+    float4 modeParams;
+    float4 srcClamp;
+};
+
+struct VSOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+
+float4 CatmullRomWeights(float f) {
+    float f2 = f * f;
+    float f3 = f2 * f;
+    return float4(
+        -0.5f * f + f2 - 0.5f * f3,
+         1.0f - 2.5f * f2 + 1.5f * f3,
+         0.5f * f + 2.0f * f2 - 1.5f * f3,
+        -0.5f * f2 + 0.5f * f3);
+}
+
+float Lanczos2Weight(float x) {
+    float ax = abs(x);
+    if (ax < 1e-4f) return 1.0f;
+    if (ax >= 2.0f) return 0.0f;
+    const float kPi = 3.14159265f;
+    float px = kPi * ax;
+    return (sin(px) / px) * (sin(px * 0.5f) / (px * 0.5f));
+}
+
+float3 LoadBgraClamped(int2 c, int2 lo, int2 hi) {
+    return bgraTex.Load(int3(clamp(c, lo, hi), 0)).rgb;
+}
+
+float3 SampleBgraCatmullRom(float2 sPos, int2 lo, int2 hi) {
+    float2 tc = sPos - 0.5f;
+    int2 base = int2(floor(tc));
+    float2 f = tc - float2(base);
+    float4 wx = CatmullRomWeights(f.x);
+    float4 wy = CatmullRomWeights(f.y);
+    float3 p11 = LoadBgraClamped(base + int2(0, 0), lo, hi);
+    float3 p21 = LoadBgraClamped(base + int2(1, 0), lo, hi);
+    float3 p12 = LoadBgraClamped(base + int2(0, 1), lo, hi);
+    float3 p22 = LoadBgraClamped(base + int2(1, 1), lo, hi);
+    float3 mn = min(min(p11, p21), min(p12, p22));
+    float3 mx = max(max(p11, p21), max(p12, p22));
+    float3 sum = float3(0.0f, 0.0f, 0.0f);
+    [unroll]
+    for (int j = -1; j <= 2; ++j) {
+        float3 rowSum =
+            LoadBgraClamped(base + int2(-1, j), lo, hi) * wx.x +
+            LoadBgraClamped(base + int2( 0, j), lo, hi) * wx.y +
+            LoadBgraClamped(base + int2( 1, j), lo, hi) * wx.z +
+            LoadBgraClamped(base + int2( 2, j), lo, hi) * wx.w;
+        float wyj = (j == -1) ? wy.x : ((j == 0) ? wy.y : ((j == 1) ? wy.z : wy.w));
+        sum += rowSum * wyj;
+    }
+    return clamp(sum, mn, mx);
+}
+
+float3 SampleBgraLanczosDown(float2 sPos, float2 scaleRatio) {
+    float2 stepPx = clamp(scaleRatio * 0.55f, 1.0f, 2.25f);
+    float2 minUv = (srcClamp.xy + 0.5f) / texDims.xy;
+    float2 maxUv = (srcClamp.zw + 0.5f) / texDims.xy;
+    float2 tc = sPos - 0.5f;
+    float2 f = frac(tc);
+    float2 centerBase = floor(tc) + 0.5f;
+    float4 wx = float4(
+        Lanczos2Weight(-1.0f - f.x / stepPx.x),
+        Lanczos2Weight( 0.0f - f.x / stepPx.x),
+        Lanczos2Weight( 1.0f - f.x / stepPx.x),
+        Lanczos2Weight( 2.0f - f.x / stepPx.x));
+    float4 wy = float4(
+        Lanczos2Weight(-1.0f - f.y / stepPx.y),
+        Lanczos2Weight( 0.0f - f.y / stepPx.y),
+        Lanczos2Weight( 1.0f - f.y / stepPx.y),
+        Lanczos2Weight( 2.0f - f.y / stepPx.y));
+    wx /= max(dot(wx, float4(1.0f, 1.0f, 1.0f, 1.0f)), 1e-4f);
+    wy /= max(dot(wy, float4(1.0f, 1.0f, 1.0f, 1.0f)), 1e-4f);
+    float3 sum = float3(0.0f, 0.0f, 0.0f);
+    [unroll]
+    for (int j = -1; j <= 2; ++j) {
+        float yCoord = centerBase.y + (float)j * stepPx.y;
+        float wyj = (j == -1) ? wy.x : ((j == 0) ? wy.y : ((j == 1) ? wy.z : wy.w));
+        float3 rowSum =
+            bgraTex.SampleLevel(linClamp, clamp(float2(centerBase.x - 1.0f * stepPx.x, yCoord) / texDims.xy, minUv, maxUv), 0).rgb * wx.x +
+            bgraTex.SampleLevel(linClamp, clamp(float2(centerBase.x + 0.0f * stepPx.x, yCoord) / texDims.xy, minUv, maxUv), 0).rgb * wx.y +
+            bgraTex.SampleLevel(linClamp, clamp(float2(centerBase.x + 1.0f * stepPx.x, yCoord) / texDims.xy, minUv, maxUv), 0).rgb * wx.z +
+            bgraTex.SampleLevel(linClamp, clamp(float2(centerBase.x + 2.0f * stepPx.x, yCoord) / texDims.xy, minUv, maxUv), 0).rgb * wx.w;
+        sum += rowSum * wyj;
+    }
+    return saturate(sum);
+}
+
+float4 PSMain(VSOut i) : SV_Target {
+    float2 p = i.pos.xy;
+    if (p.x < dstRect.x || p.y < dstRect.y ||
+        p.x >= dstRect.x + dstRect.z || p.y >= dstRect.y + dstRect.w) {
+        return float4(0.0706f, 0.0706f, 0.0667f, 1.0f);
+    }
+    float2 norm = (p - dstRect.xy) / max(dstRect.zw, float2(1.0f, 1.0f));
+    float2 sPos = srcRect.xy + norm * srcRect.zw;
+    int2 lo = int2((int)srcClamp.x, (int)srcClamp.y);
+    int2 hi = int2((int)srcClamp.z, (int)srcClamp.w);
+    if (modeParams.x < 0.5f) {
+        return float4(LoadBgraClamped(int2(sPos), lo, hi), 1.0f);
+    } else if (modeParams.x < 1.5f) {
+        return float4(SampleBgraCatmullRom(sPos, lo, hi), 1.0f);
+    }
+    return float4(SampleBgraLanczosDown(sPos, modeParams.yz), 1.0f);
+}
+)";
 } // namespace
 
 void D3D11Renderer::ResetCasSurfaceResourcesLocked() {
@@ -319,6 +439,13 @@ void D3D11Renderer::ResetNv12ShaderSurfaceLocked() {
     shaderNv12H_ = 0;
 }
 
+void D3D11Renderer::ResetBgra444SurfaceLocked() {
+    bgra444Srv_.Reset();
+    bgra444Tex_.Reset();
+    bgra444TexW_ = 0;
+    bgra444TexH_ = 0;
+}
+
 D3D11Renderer::~D3D11Renderer() {
     std::lock_guard<std::mutex> lock(mutex_);
     ResetResourcesLocked();
@@ -333,6 +460,16 @@ void D3D11Renderer::ResetResourcesLocked() {
     gpuCopyInViewVpEnum_ = nullptr;
     ResetCasSurfaceResourcesLocked();
     ResetNv12ShaderSurfaceLocked();
+    ResetBgra444SurfaceLocked();
+    bgra444Ps_.Reset();
+    bgra444ShaderCompileAttempted_ = false;
+    bgra444ShaderDisabledFallback_ = false;
+    lastFrameWasBgra444_.store(false, std::memory_order_release);
+    if (frameLatencyWaitable_) {
+        CloseHandle(frameLatencyWaitable_);
+        frameLatencyWaitable_ = nullptr;
+    }
+    swapChainFlags_ = 0;
     nv12Rs_.Reset();
     nv12LinearSampler_.Reset();
     nv12Cb_.Reset();
@@ -628,12 +765,22 @@ bool D3D11Renderer::AttachToHwndLocked(HWND targetHwnd, uint32_t width, uint32_t
     scDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     scDesc.Scaling = DXGI_SCALING_STRETCH;
     scDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    scDesc.Flags = tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+    scDesc.Flags = (tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u) |
+                   DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
     allowTearing_ = false;
+    swapChainFlags_ = 0;
+    if (frameLatencyWaitable_) {
+        CloseHandle(frameLatencyWaitable_);
+        frameLatencyWaitable_ = nullptr;
+    }
     cachedOutViews_.clear();
     cachedOutViewsVpEnum_ = nullptr;
     hr = factory->CreateSwapChainForHwnd(device_.Get(), targetHwnd, &scDesc, nullptr, nullptr, swapChain_.ReleaseAndGetAddressOf());
+    if (FAILED(hr) && (scDesc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0u) {
+        scDesc.Flags &= ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        hr = factory->CreateSwapChainForHwnd(device_.Get(), targetHwnd, &scDesc, nullptr, nullptr, swapChain_.ReleaseAndGetAddressOf());
+    }
     if (FAILED(hr) && scDesc.Flags != 0u) {
         scDesc.Flags = 0u;
         hr = factory->CreateSwapChainForHwnd(device_.Get(), targetHwnd, &scDesc, nullptr, nullptr, swapChain_.ReleaseAndGetAddressOf());
@@ -644,8 +791,18 @@ bool D3D11Renderer::AttachToHwndLocked(HWND targetHwnd, uint32_t width, uint32_t
         scDesc.Scaling = DXGI_SCALING_NONE;
         scDesc.Flags = 0u;
         hr = factory->CreateSwapChainForHwnd(device_.Get(), targetHwnd, &scDesc, nullptr, nullptr, swapChain_.ReleaseAndGetAddressOf());
-    } else if (scDesc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD && (scDesc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0u) {
-        allowTearing_ = true;
+    } else if (scDesc.SwapEffect == DXGI_SWAP_EFFECT_FLIP_DISCARD) {
+        swapChainFlags_ = scDesc.Flags;
+        if ((scDesc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0u) {
+            allowTearing_ = true;
+        }
+        if ((scDesc.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0u) {
+            Microsoft::WRL::ComPtr<IDXGISwapChain2> sc2;
+            if (SUCCEEDED(swapChain_.As(&sc2)) && sc2) {
+                sc2->SetMaximumFrameLatency(1);
+                frameLatencyWaitable_ = sc2->GetFrameLatencyWaitableObject();
+            }
+        }
     }
     if (FAILED(hr)) {
         outError = FormatHr("CreateSwapChainForHwnd failed", hr);
@@ -677,11 +834,14 @@ bool D3D11Renderer::ResizeSwapChain(uint32_t width, uint32_t height, std::string
     if (hadCachedViews) {
         context_->Flush();
     }
-    UINT flags = allowTearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+    UINT flags = swapChainFlags_;
+    if (!allowTearing_) flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
     HRESULT hr = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, flags);
     if (FAILED(hr) && allowTearing_) {
         allowTearing_ = false;
-        hr = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
+        flags &= ~DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        swapChainFlags_ = flags;
+        hr = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, flags);
     }
     if (FAILED(hr)) {
         outError = FormatHr("ResizeBuffers failed", hr);
@@ -697,11 +857,255 @@ bool D3D11Renderer::ResizeSwapChain(uint32_t width, uint32_t height, std::string
 void D3D11Renderer::RepaintLastFrameLocked() {
     if (!swapChain_ || !device_ || !context_ || !hasLastFrame_ || swapW_ == 0u || swapH_ == 0u) return;
     std::string ignoredErr;
-    if (shaderNv12Tex_ && hlslNv12Active_.load(std::memory_order_acquire) && videoW_ > 0u && videoH_ > 0u) {
+    if (lastFrameWasBgra444_.load(std::memory_order_acquire) &&
+        !lastFrameCpuBgra_.empty() && lastFrameVisW_ > 0u && lastFrameVisH_ > 0u &&
+        lastFrameCpuBgra_.size() == static_cast<size_t>(lastFrameVisW_) * static_cast<size_t>(lastFrameVisH_) * 4u) {
+        PresentBgra444FrameLocked(lastFrameCpuBgra_.data(), lastFrameVisW_, lastFrameVisH_, lastFrameVisW_ * 4u, ignoredErr);
+    } else if (shaderNv12Tex_ && hlslNv12Active_.load(std::memory_order_acquire) && videoW_ > 0u && videoH_ > 0u) {
         PresentNv12TextureLocked(shaderNv12Tex_.Get(), 0u, videoW_, videoH_, ignoredErr);
     } else if (lastFrameNv12_ && lastFrameVisW_ > 0u && lastFrameVisH_ > 0u) {
         PresentNv12TextureLocked(lastFrameNv12_.Get(), 0u, lastFrameVisW_, lastFrameVisH_, ignoredErr);
     }
+}
+
+bool D3D11Renderer::WaitForFrameLatencySlot(uint32_t timeoutMs) {
+    HANDLE h = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        h = frameLatencyWaitable_;
+    }
+    if (!h) return true;
+    DWORD wr = WaitForSingleObjectEx(h, timeoutMs, TRUE);
+    return wr == WAIT_OBJECT_0;
+}
+
+bool D3D11Renderer::EnsureBgra444PipelineLocked(uint32_t w, uint32_t h) {
+    if (bgra444ShaderDisabledFallback_ || !device_ || w == 0u || h == 0u) return false;
+    if (!nv12Vs_ || !nv12Cb_ || !nv12LinearSampler_ || !nv12Rs_) {
+        // Ensure shared VS/CB/sampler/RS compiled via EnsureNv12ShaderPipelineLocked
+        if (!EnsureNv12ShaderPipelineLocked(std::max<uint32_t>(2u, (w + 1u) & ~1u), std::max<uint32_t>(2u, (h + 1u) & ~1u))) {
+            bgra444ShaderDisabledFallback_ = true;
+            return false;
+        }
+    }
+    if (!bgra444ShaderCompileAttempted_) {
+        bgra444ShaderCompileAttempted_ = true;
+        FnD3DCompile compileProc = LoadD3DCompileProc();
+        if (!compileProc) {
+            bgra444ShaderDisabledFallback_ = true;
+            return false;
+        }
+        Microsoft::WRL::ComPtr<ID3DBlob> psBlob;
+        Microsoft::WRL::ComPtr<ID3DBlob> errBlob;
+        HRESULT hrPs = compileProc(kBgra444PsHlsl, std::strlen(kBgra444PsHlsl), "bgra444_render.hlsl", nullptr, nullptr, "PSMain", "ps_4_0", 1u << 15, 0, psBlob.GetAddressOf(), errBlob.ReleaseAndGetAddressOf());
+        if (FAILED(hrPs) || !psBlob ||
+            FAILED(device_->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, bgra444Ps_.ReleaseAndGetAddressOf()))) {
+            bgra444ShaderDisabledFallback_ = true;
+            return false;
+        }
+    }
+    if (!bgra444Ps_) return false;
+    if (!bgra444Tex_ || !bgra444Srv_ || bgra444TexW_ != w || bgra444TexH_ != h) {
+        ResetBgra444SurfaceLocked();
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = w;
+        td.Height = h;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(device_->CreateTexture2D(&td, nullptr, bgra444Tex_.GetAddressOf())) || !bgra444Tex_ ||
+            FAILED(device_->CreateShaderResourceView(bgra444Tex_.Get(), nullptr, bgra444Srv_.GetAddressOf())) || !bgra444Srv_) {
+            ResetBgra444SurfaceLocked();
+            bgra444ShaderDisabledFallback_ = true;
+            return false;
+        }
+        bgra444TexW_ = w;
+        bgra444TexH_ = h;
+    }
+    return true;
+}
+
+bool D3D11Renderer::PresentBgra444Frame(const uint8_t* bgraData, uint32_t width, uint32_t height, uint32_t stride, std::string& outError) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return PresentBgra444FrameLocked(bgraData, width, height, stride, outError);
+}
+
+bool D3D11Renderer::PresentBgra444FrameLocked(const uint8_t* bgraData, uint32_t width, uint32_t height, uint32_t stride, std::string& outError) {
+    if (!swapChain_ || !device_ || !context_ || !bgraData || width < 16u || height < 16u || stride < width * 4u) {
+        outError = "Renderer not ready for BGRA 4:4:4 presentation";
+        return false;
+    }
+    if (videoW_ != width || videoH_ != height) {
+        videoW_ = width;
+        videoH_ = height;
+        UpdateCachedViewportRectLocked();
+    }
+
+    RECT srcRect = { 0, 0, static_cast<LONG>(width), static_cast<LONG>(height) };
+    RECT dstRect = {};
+    if (scaleMode_ == 2) {
+        dstRect = { 0, 0, static_cast<LONG>(swapW_), static_cast<LONG>(swapH_) };
+    } else if (scaleMode_ == 1) {
+        dstRect = ComputeAspectFitRect(width, height, swapW_, swapH_);
+    } else {
+        LONG drawW = static_cast<LONG>(width < swapW_ ? width : swapW_);
+        LONG drawH = static_cast<LONG>(height < swapH_ ? height : swapH_);
+        LONG srcX = (static_cast<LONG>(width) - drawW) / 2;
+        LONG srcY = (static_cast<LONG>(height) - drawH) / 2;
+        LONG dstX = (static_cast<LONG>(swapW_) - drawW) / 2;
+        LONG dstY = (static_cast<LONG>(swapH_) - drawH) / 2;
+        srcRect = { srcX, srcY, srcX + drawW, srcY + drawH };
+        dstRect = { dstX, dstY, dstX + drawW, dstY + drawH };
+    }
+
+    // Cache lossless BGRA frame for instant zero-flash resize/ScaleMode repaints & bit-exact screenshots
+    const size_t needBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    if (bgraData != lastFrameCpuBgra_.data()) {
+        lastFrameCpuBgra_.resize(needBytes);
+        if (stride == width * 4u) {
+            std::memcpy(lastFrameCpuBgra_.data(), bgraData, needBytes);
+        } else {
+            const size_t rowB = static_cast<size_t>(width) * 4u;
+            for (uint32_t y = 0; y < height; ++y) {
+                std::memcpy(lastFrameCpuBgra_.data() + static_cast<size_t>(y) * rowB,
+                            bgraData + static_cast<size_t>(y) * stride, rowB);
+            }
+        }
+    }
+    lastFrameVisW_ = width;
+    lastFrameVisH_ = height;
+    hasLastFrame_ = true;
+    lastFrameWasBgra444_.store(true, std::memory_order_release);
+
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
+    HRESULT hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf()));
+    if (FAILED(hr)) { outError = FormatHr("GetBuffer failed", hr); return false; }
+
+    bool drawn = false;
+    if (EnsureBgra444PipelineLocked(width, height)) {
+        ID3D11RenderTargetView* bbRtvPtr = nullptr;
+        for (size_t ri = 0; ri < cachedBackBufferRtvs_.size(); ++ri) {
+            if (cachedBackBufferRtvs_[ri].backBufferRaw == backBuffer.Get()) {
+                bbRtvPtr = cachedBackBufferRtvs_[ri].rtv.Get();
+                break;
+            }
+        }
+        if (!bbRtvPtr) {
+            Microsoft::WRL::ComPtr<ID3D11RenderTargetView> createdRtv;
+            if (SUCCEEDED(device_->CreateRenderTargetView(backBuffer.Get(), nullptr, createdRtv.GetAddressOf())) && createdRtv) {
+                if (cachedBackBufferRtvs_.size() >= 8) cachedBackBufferRtvs_.clear();
+                cachedBackBufferRtvs_.push_back(CachedBackBufferRtv{ backBuffer.Get(), createdRtv });
+                bbRtvPtr = createdRtv.Get();
+            }
+        }
+        if (bbRtvPtr) {
+            ID3D11ShaderResourceView* nullSrv = nullptr;
+            context_->PSSetShaderResources(0, 1, &nullSrv);
+            context_->UpdateSubresource(bgra444Tex_.Get(), 0, nullptr, bgraData, stride, 0);
+
+            const LONG srcDrawW = std::max<LONG>(1, srcRect.right - srcRect.left);
+            const LONG srcDrawH = std::max<LONG>(1, srcRect.bottom - srcRect.top);
+            const LONG dstDrawW = std::max<LONG>(1, dstRect.right - dstRect.left);
+            const LONG dstDrawH = std::max<LONG>(1, dstRect.bottom - dstRect.top);
+            const bool oneToOne = (dstDrawW == srcDrawW) && (dstDrawH == srcDrawH);
+            const bool downscaling = (dstDrawW < srcDrawW) || (dstDrawH < srcDrawH);
+
+            Nv12RenderConstantBuffer cb = {};
+            cb.srcRect[0] = static_cast<float>(srcRect.left);
+            cb.srcRect[1] = static_cast<float>(srcRect.top);
+            cb.srcRect[2] = static_cast<float>(srcDrawW);
+            cb.srcRect[3] = static_cast<float>(srcDrawH);
+            cb.dstRect[0] = static_cast<float>(dstRect.left);
+            cb.dstRect[1] = static_cast<float>(dstRect.top);
+            cb.dstRect[2] = static_cast<float>(dstDrawW);
+            cb.dstRect[3] = static_cast<float>(dstDrawH);
+            cb.texDims[0] = static_cast<float>(width);
+            cb.texDims[1] = static_cast<float>(height);
+            cb.texDims[2] = static_cast<float>(width);
+            cb.texDims[3] = static_cast<float>(height);
+            cb.modeParams[0] = oneToOne ? 0.0f : (downscaling ? 2.0f : 1.0f);
+            cb.modeParams[1] = static_cast<float>(srcDrawW) / static_cast<float>(dstDrawW);
+            cb.modeParams[2] = static_cast<float>(srcDrawH) / static_cast<float>(dstDrawH);
+            cb.modeParams[3] = 0.0f;
+            cb.srcClamp[0] = static_cast<float>(srcRect.left);
+            cb.srcClamp[1] = static_cast<float>(srcRect.top);
+            cb.srcClamp[2] = static_cast<float>(std::max<LONG>(srcRect.left, srcRect.right - 1));
+            cb.srcClamp[3] = static_cast<float>(std::max<LONG>(srcRect.top, srcRect.bottom - 1));
+            context_->UpdateSubresource(nv12Cb_.Get(), 0, nullptr, &cb, 0, 0);
+
+            D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast<float>(swapW_), static_cast<float>(swapH_), 0.0f, 1.0f };
+            context_->IASetInputLayout(nullptr);
+            context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context_->RSSetState(nv12Rs_.Get());
+            context_->RSSetViewports(1, &vp);
+            context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+            context_->OMSetDepthStencilState(nullptr, 0);
+            context_->OMSetRenderTargets(1, &bbRtvPtr, nullptr);
+            context_->VSSetShader(nv12Vs_.Get(), nullptr, 0);
+            context_->PSSetShader(bgra444Ps_.Get(), nullptr, 0);
+            ID3D11Buffer* cbRaw = nv12Cb_.Get();
+            context_->PSSetConstantBuffers(0, 1, &cbRaw);
+            ID3D11SamplerState* sampRaw = nv12LinearSampler_.Get();
+            context_->PSSetSamplers(0, 1, &sampRaw);
+            ID3D11ShaderResourceView* srvRaw = bgra444Srv_.Get();
+            context_->PSSetShaderResources(0, 1, &srvRaw);
+            context_->Draw(3, 0);
+            ID3D11RenderTargetView* nullRtv = nullptr;
+            context_->OMSetRenderTargets(1, &nullRtv, nullptr);
+            context_->PSSetShaderResources(0, 1, &nullSrv);
+            drawn = true;
+        }
+    }
+
+    if (!drawn) {
+        // Software staging copy fallback if HLSL unavailable
+        if (!swBgraTex_ || swBgraW_ != swapW_ || swBgraH_ != swapH_) {
+            swBgraTex_.Reset();
+            D3D11_TEXTURE2D_DESC sd = {};
+            sd.Width = swapW_;
+            sd.Height = swapH_;
+            sd.MipLevels = 1;
+            sd.ArraySize = 1;
+            sd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            sd.SampleDesc.Count = 1;
+            sd.Usage = D3D11_USAGE_STAGING;
+            sd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (FAILED(device_->CreateTexture2D(&sd, nullptr, swBgraTex_.GetAddressOf())) || !swBgraTex_) {
+                outError = "BGRA 4:4:4 fallback staging texture failed";
+                return false;
+            }
+            swBgraW_ = swapW_;
+            swBgraH_ = swapH_;
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (FAILED(context_->Map(swBgraTex_.Get(), 0, D3D11_MAP_WRITE, 0, &mapped))) return false;
+        uint8_t* dstBase = static_cast<uint8_t*>(mapped.pData);
+        const uint32_t copyW = std::min(width, swapW_);
+        const uint32_t copyH = std::min(height, swapH_);
+        for (uint32_t y = 0; y < copyH; ++y) {
+            std::memcpy(dstBase + static_cast<size_t>(y) * mapped.RowPitch,
+                        lastFrameCpuBgra_.data() + static_cast<size_t>(y) * width * 4u,
+                        static_cast<size_t>(copyW) * 4u);
+        }
+        context_->Unmap(swBgraTex_.Get(), 0);
+        context_->CopyResource(backBuffer.Get(), swBgraTex_.Get());
+    }
+
+    UINT presentFlags = allowTearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0u;
+    hr = swapChain_->Present(0, presentFlags);
+    if (hr == DXGI_ERROR_INVALID_CALL && allowTearing_) {
+        allowTearing_ = false;
+        hr = swapChain_->Present(0, 0);
+    }
+    if (FAILED(hr)) {
+        outError = FormatHr("BGRA 4:4:4 Present failed", hr);
+        return false;
+    }
+    lastPresentTickMs_ = GetTickCount64();
+    return true;
 }
 
 bool D3D11Renderer::EnsureVideoProcessor(uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH, std::string& outError) {
@@ -1236,6 +1640,7 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
         outError = "Renderer not ready for NV12 presentation";
         return false;
     }
+    lastFrameWasBgra444_.store(false, std::memory_order_release);
 
     D3D11_TEXTURE2D_DESC srcDesc = {};
     nv12Tex->GetDesc(&srcDesc);
@@ -1648,7 +2053,7 @@ bool D3D11Renderer::CaptureLastFrameBgra(std::vector<uint8_t>& outBgra, uint32_t
 
     const uint32_t w = lastFrameVisW_;
     const uint32_t h = lastFrameVisH_;
-    if (!lastFrameNv12_) {
+    if (lastFrameWasBgra444_.load(std::memory_order_acquire) || !lastFrameNv12_) {
         if (lastFrameCpuBgra_.size() == static_cast<size_t>(w) * static_cast<size_t>(h) * 4u) {
             outBgra = lastFrameCpuBgra_;
             outW = w;

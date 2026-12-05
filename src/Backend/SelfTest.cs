@@ -3,7 +3,11 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace DualRemote
 {
@@ -675,6 +679,7 @@ namespace DualRemote
             RunV780CowCat3DAndUiPolishSelfTests();
             RunV781PopTrustAndAccessibilitySelfTests();
             RunV782PacingReconfigAndCompactPopSelfTests();
+            RunV800Lossless444SignalingAndBenchmarkSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -6950,6 +6955,237 @@ namespace DualRemote
             Check("V7.8.2 P1/P2 切档真实确认态与降档回滚 + 场景预设/平滑出画 + 弱网零冗余重绘 + 520x240 零重叠与真实HUD指标",
                 pendingFpsOk && clampSyncOk && pendingTierRollbackOk && scenarioPacingOk && pop782Ok,
                 reconfigDetail + " | " + pop782Detail);
+        }
+
+        private static void RunV800Lossless444SignalingAndBenchmarkSelfTests()
+        {
+            Log("");
+            Log("—— v8.0.0 真 RGB 4:4:4 无损文字精修 + 多租户 9 位码信令与动态房间 + 帧间隔体检报告自检 ——");
+
+            // 1. VideoLossless444 (0x09) binary wire round-trip + CodexStreamCommandForm 真4:4:4 pill & HUD truthful 4:4:4 badge
+            bool wire444Ok = false;
+            bool ui444Ok = false;
+            string detail444 = "";
+            try
+            {
+                byte[] sampleB444 = new byte[] { (byte)'B', (byte)'4', (byte)'4', (byte)'4', 3, 0, 128, 0, 64, 0, 64, 0, 1, 0, 12, 0, 0, 0, 1, 2, 3, 4 };
+                byte[] vPay = BoBoProtocol.BuildVideoPayload(2560, 1440, true, sampleB444);
+                using (var ms = new MemoryStream())
+                {
+                    BoBoProtocol.WriteFrameAsync(ms, BoBoPacketType.VideoLossless444, 12345u, vPay, 0, vPay.Length, CancellationToken.None).GetAwaiter().GetResult();
+                    ms.Position = 0;
+                    BoBoFrame? parsed = BoBoProtocol.ReadOneFrameAsync(ms, CancellationToken.None).GetAwaiter().GetResult();
+                    int pw, ph;
+                    bool pFull;
+                    byte[] pData;
+                    wire444Ok = parsed.HasValue
+                        && parsed.Value.Type == BoBoPacketType.VideoLossless444
+                        && parsed.Value.FlagsOrTimestamp == 12345u
+                        && BoBoProtocol.ParseVideoPayload(parsed.Value.Payload, out pw, out ph, out pFull, out pData)
+                        && pw == 2560 && ph == 1440 && pFull && pData.Length == sampleB444.Length && pData[0] == (byte)'B';
+                }
+
+                bool toggled444 = false;
+                bool last444Val = false;
+                var m8 = new StreamControlCenterModel
+                {
+                    HostDisplayName = "V8Host",
+                    Chroma444Enabled = false,
+                    Chroma444Active = false,
+                    OnToggleChroma444 = delegate(bool on) { toggled444 = true; last444Val = on; }
+                };
+                using (var cf8 = new CodexStreamCommandForm(null, m8, 1.5f, new System.Drawing.Rectangle(0, 0, 1280, 720)))
+                {
+                    string lmsg;
+                    bool lOk = cf8.ValidateLayoutAndHitTest(out lmsg);
+                    cf8.TriggerHotspotForTest("scen_444");
+                    bool a444, p444;
+                    string lbl444;
+                    cf8.GetHotspotStateForTest("scen_444", out a444, out p444, out lbl444);
+                    m8.Chroma444Active = true;
+                    cf8.RefreshFromModel();
+                    cf8.GetHotspotStateForTest("scen_444", out a444, out p444, out lbl444);
+                    bool textAuto444 = cf8.TriggerHotspotForTest("scen_text") && m8.Chroma444Enabled;
+                    bool motionOff444 = cf8.TriggerHotspotForTest("scen_motion") && !m8.Chroma444Enabled;
+                    string hdr444 = NativeStreamForm.FormatHudHeaderLine(new NativeStreamStats
+                    {
+                        Fps = 0.0, DisplayedFps = 0.0, HasDxgiDisplayStats = true,
+                        Chroma444Active = true, ChromaFormat = "RGB 4:4:4 无损",
+                        Width = 2560, Height = 1440, Codec = "H.265", Transport = "UDP", Decoder = "D3D11VA"
+                    });
+                    ui444Ok = lOk && toggled444 && last444Val && a444 && lbl444.Contains("4:4:4")
+                        && textAuto444 && motionOff444 && hdr444.Contains("RGB 4:4:4 无损") && cf8.Height <= 720;
+                    detail444 = "wire=" + wire444Ok + " ui444=" + ui444Ok + " h=" + cf8.Height;
+                }
+            }
+            catch (Exception ex) { detail444 = "ex=" + ex.Message; }
+
+            // 2. BoBoSignalingClient V8 multi-tenant HTTP signaling + BOBOR8 TCP room splice + BOP8 UDP packet format
+            bool sigOk = false;
+            string sigDetail = "";
+            TcpListener httpLn = null;
+            TcpListener roomLn = null;
+            try
+            {
+                string tokHex = "0123456789abcdef0123456789abcdef";
+                string hostFp = new string('A', 64);
+                httpLn = new TcpListener(IPAddress.Loopback, 0);
+                httpLn.Start();
+                int httpPort = ((IPEndPoint)httpLn.LocalEndpoint).Port;
+
+                roomLn = new TcpListener(IPAddress.Loopback, 0);
+                roomLn.Start();
+                int roomPort = ((IPEndPoint)roomLn.LocalEndpoint).Port;
+
+                using (var srvCts = new CancellationTokenSource(TimeSpan.FromSeconds(8)))
+                {
+                    CancellationToken sct = srvCts.Token;
+                    Task _httpTask = Task.Run(async delegate
+                    {
+                        while (!sct.IsCancellationRequested)
+                        {
+                            TcpClient c = null;
+                            try { c = await httpLn.AcceptTcpClientAsync().ConfigureAwait(false); } catch { break; }
+                            using (c)
+                            using (NetworkStream ns = c.GetStream())
+                            {
+                                var reqBuf = new MemoryStream();
+                                byte[] tmp = new byte[4096];
+                                int headerEnd = -1;
+                                int contentLen = 0;
+                                while (headerEnd < 0 && reqBuf.Length < 16384)
+                                {
+                                    int n = await ns.ReadAsync(tmp, 0, tmp.Length, sct).ConfigureAwait(false);
+                                    if (n <= 0) break;
+                                    reqBuf.Write(tmp, 0, n);
+                                    string cur = Encoding.ASCII.GetString(reqBuf.GetBuffer(), 0, (int)reqBuf.Length);
+                                    headerEnd = cur.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                                    if (headerEnd >= 0)
+                                    {
+                                        foreach (string hl in cur.Substring(0, headerEnd).Split(new[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries))
+                                        {
+                                            if (hl.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                                                int.TryParse(hl.Substring("Content-Length:".Length).Trim(), out contentLen);
+                                        }
+                                    }
+                                }
+                                if (headerEnd >= 0 && contentLen > 0)
+                                {
+                                    int targetLen = headerEnd + 4 + contentLen;
+                                    while (reqBuf.Length < targetLen)
+                                    {
+                                        int n = await ns.ReadAsync(tmp, 0, tmp.Length, sct).ConfigureAwait(false);
+                                        if (n <= 0) break;
+                                        reqBuf.Write(tmp, 0, n);
+                                    }
+                                }
+                                string req = Encoding.UTF8.GetString(reqBuf.GetBuffer(), 0, (int)reqBuf.Length);
+                                string respJson = "{\"ok\":false}";
+                                if (req.StartsWith("POST /v8/register", StringComparison.Ordinal))
+                                    respJson = "{\"ok\":true,\"ttlSec\":90,\"observedIp\":\"127.0.0.1\"}";
+                                else if (req.StartsWith("GET /v8/resolve", StringComparison.Ordinal))
+                                    respJson = "{\"ok\":true,\"deviceCode\":\"888123456\",\"nodeId\":\"host-v8\",\"certThumbprint\":\"" + hostFp + "\",\"deviceName\":\"V8PC\",\"platform\":\"windows\",\"endpoints\":[\"127.0.0.1:49810\"],\"stunEndpoints\":[\"203.0.113.1:50001\"],\"observedIp\":\"127.0.0.1\",\"hostPort\":49810,\"relayTcpPort\":" + roomPort + ",\"relayUdpPort\":49811,\"stunPort\":49812}";
+                                else if (req.StartsWith("POST /v8/pair-session", StringComparison.Ordinal))
+                                    respJson = "{\"ok\":true,\"sessionToken\":\"" + tokHex + "\",\"relayTcpPort\":" + roomPort + ",\"relayUdpPort\":49811,\"stunPort\":49812}";
+                                else if (req.StartsWith("GET /v8/poll", StringComparison.Ordinal))
+                                    respJson = "{\"ok\":true,\"pendingSessions\":[{\"sessionToken\":\"" + tokHex + "\",\"controllerNodeId\":\"ctrl-v8\",\"controllerEndpoints\":[\"198.51.100.2:55555\"],\"createdUnix\":1}]}";
+                                byte[] body = Encoding.UTF8.GetBytes(respJson);
+                                string hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + body.Length + "\r\nConnection: close\r\n\r\n";
+                                byte[] hdrB = Encoding.ASCII.GetBytes(hdr);
+                                await ns.WriteAsync(hdrB, 0, hdrB.Length, sct).ConfigureAwait(false);
+                                await ns.WriteAsync(body, 0, body.Length, sct).ConfigureAwait(false);
+                                await ns.FlushAsync(sct).ConfigureAwait(false);
+                            }
+                        }
+                    });
+
+                    Task _roomTask = Task.Run(async delegate
+                    {
+                        TcpClient c1 = await roomLn.AcceptTcpClientAsync().ConfigureAwait(false);
+                        TcpClient c2 = await roomLn.AcceptTcpClientAsync().ConfigureAwait(false);
+                        using (c1)
+                        using (c2)
+                        {
+                            NetworkStream s1 = c1.GetStream();
+                            NetworkStream s2 = c2.GetStream();
+                            byte[] b1 = new byte[512];
+                            byte[] b2 = new byte[512];
+                            string s1Txt = "";
+                            string s2Txt = "";
+                            while (s1Txt.IndexOf('\n') < 0 || s1Txt.IndexOf('\n', s1Txt.IndexOf('\n') + 1) < 0)
+                            {
+                                int n1 = await s1.ReadAsync(b1, 0, b1.Length, sct).ConfigureAwait(false);
+                                if (n1 <= 0) break;
+                                s1Txt += Encoding.UTF8.GetString(b1, 0, n1);
+                            }
+                            while (s2Txt.IndexOf('\n') < 0 || s2Txt.IndexOf('\n', s2Txt.IndexOf('\n') + 1) < 0)
+                            {
+                                int n2 = await s2.ReadAsync(b2, 0, b2.Length, sct).ConfigureAwait(false);
+                                if (n2 <= 0) break;
+                                s2Txt += Encoding.UTF8.GetString(b2, 0, n2);
+                            }
+                            bool h1Ok = s1Txt.StartsWith("BOBOR8\r\n", StringComparison.Ordinal) && s1Txt.Contains(tokHex);
+                            bool h2Ok = s2Txt.StartsWith("BOBOR8\r\n", StringComparison.Ordinal) && s2Txt.Contains(tokHex);
+                            byte[] okB = Encoding.ASCII.GetBytes((h1Ok && h2Ok) ? "OK\n" : "ERR\n");
+                            await s1.WriteAsync(okB, 0, okB.Length, sct).ConfigureAwait(false);
+                            await s2.WriteAsync(okB, 0, okB.Length, sct).ConfigureAwait(false);
+                            // Relay one round-trip frame from client to host
+                            byte[] xbuf = new byte[64];
+                            int xn = await s2.ReadAsync(xbuf, 0, xbuf.Length, sct).ConfigureAwait(false);
+                            if (xn > 0) await s1.WriteAsync(xbuf, 0, xn, sct).ConfigureAwait(false);
+                        }
+                    });
+
+                    string baseUrl = "http://127.0.0.1:" + httpPort;
+                    var reg = BoBoSignalingClient.RegisterHostAsync(baseUrl, "888123456", "host-v8", hostFp, "V8PC",
+                        new List<string> { "127.0.0.1:49810" }, new List<string> { "203.0.113.1:50001" }, 49810, sct).GetAwaiter().GetResult();
+                    BoBoV8ResolvedPeer resolved = BoBoSignalingClient.ResolveByCodeAsync(baseUrl, "888123456", sct).GetAwaiter().GetResult();
+                    BoBoV8PairTicket ticket = BoBoSignalingClient.RequestPairSessionAsync(baseUrl, "888123456", "ctrl-v8",
+                        new List<string> { "198.51.100.2:55555" }, sct).GetAwaiter().GetResult();
+                    List<BoBoV8PendingInvite> invites = BoBoSignalingClient.PollPendingSessionsAsync(baseUrl, "888123456", "host-v8", hostFp, 0, sct).GetAwaiter().GetResult();
+
+                    Task<TcpClient> tHost = BoBoSignalingClient.ConnectTcpRoomAsync("127.0.0.1", roomPort, ticket.SessionToken, true, sct);
+                    Task<TcpClient> tCtrl = BoBoSignalingClient.ConnectTcpRoomAsync("127.0.0.1", roomPort, ticket.SessionToken, false, sct);
+                    Task.WaitAll(new Task[] { tHost, tCtrl }, 4000);
+                    bool tcpSpliceOk = false;
+                    using (TcpClient hc = tHost.Result)
+                    using (TcpClient cc = tCtrl.Result)
+                    {
+                        byte[] ping = Encoding.ASCII.GetBytes("V8-ROOM-OK");
+                        cc.GetStream().Write(ping, 0, ping.Length);
+                        byte[] rx = new byte[ping.Length];
+                        int got = hc.GetStream().Read(rx, 0, rx.Length);
+                        tcpSpliceOk = got == ping.Length && Encoding.ASCII.GetString(rx) == "V8-ROOM-OK";
+                    }
+                    byte[] bop8 = BoBoSignalingClient.BuildBop8UdpPacket(tokHex, true, Encoding.ASCII.GetBytes("HI"));
+                    bool bop8Ok = bop8.Length == 23 && bop8[0] == (byte)'B' && bop8[1] == (byte)'O' && bop8[2] == (byte)'P' && bop8[3] == (byte)'8'
+                        && bop8[4] == 0x01 && bop8[19] == 0xEF && bop8[20] == 1 && bop8[21] == (byte)'H' && bop8[22] == (byte)'I';
+                    sigOk = reg.Item1 && resolved.Ok && resolved.NodeId == "host-v8" && resolved.CertThumbprint == hostFp
+                        && ticket.Ok && ticket.SessionToken == tokHex && invites.Count == 1
+                        && tcpSpliceOk && bop8Ok;
+                    sigDetail = "reg=" + reg.Item1 + " res=" + resolved.Ok + " pair=" + ticket.Ok
+                        + " poll=" + invites.Count + " tcp=" + tcpSpliceOk + " bop8=" + bop8Ok;
+                }
+            }
+            catch (Exception ex) { sigDetail = "ex=" + ex.Message; }
+            finally
+            {
+                try { if (httpLn != null) httpLn.Stop(); } catch { }
+                try { if (roomLn != null) roomLn.Stop(); } catch { }
+            }
+
+            // 3. V8 Frame-Pacing Benchmark CSV row schema (24 columns: DXGI FPS, P50/P95/P99/Max, 3-way drops, chroma, POP open flags)
+            string csvRow = NativeStreamForm.FormatPacingBenchmarkCsvRow(
+                new DateTime(2026, 12, 5, 12, 0, 0, DateTimeKind.Utc),
+                "RX6750GRE", "UDP直连", 2560, 1440, 144, 144, 165, 143.2, 144.0,
+                6.94, 7.12, 10.85, 18.40, 0, 0, 0, 1, 0, 4.2, true, 1, true, false, false);
+            string[] cols = csvRow.Split(',');
+            bool benchOk = cols.Length == 24 && csvRow.Contains("RGB444_LOSSLESS") && csvRow.Contains("SmoothPacing")
+                && cols[21] == "1" && cols[22] == "0" && cols[23] == "0";
+
+            Check("V8.0 真 RGB 4:4:4 无损协议与界面 + 多租户 9 位码信令/动态 TCP·UDP 房间 + 24 列帧间隔体检报告",
+                wire444Ok && ui444Ok && sigOk && benchOk,
+                detail444 + " | " + sigDetail + " | benchCols=" + cols.Length + "(" + benchOk + ")");
         }
 
         private static bool IcmpUsable()

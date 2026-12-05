@@ -61,6 +61,7 @@ namespace DualRemote
         internal bool MuteHostAudio = false;
         internal bool PreferCompressedAudio = true;
         internal bool PreferHevc = true;
+        internal bool Chroma444 = false;
         internal bool RequestPrivacy = false;
         internal bool LockOnDisconnect = false;
         internal bool RestoreHostAudio = true;
@@ -95,6 +96,7 @@ namespace DualRemote
         internal int HostDisplayHz;
         internal int DisplayScalePercent;
         internal string VideoCodec;
+        internal bool Chroma444;
         internal string Error;
         internal string Notice;
     }
@@ -277,6 +279,7 @@ namespace DualRemote
         internal event Action<BoBoReconfigureResult> ReconfigureCompleted;
         internal event Action<bool, int, string> DisplayScaleStateChanged;
         internal event Action<byte[], bool, int, int> RawVideoFrameReceived;
+        internal event Action<byte[], bool, int, int> Lossless444FrameReceived;
         internal event Action<string> RemoteClipboardTextReceived;
         internal event Action<byte[]> RemoteClipboardImageReceived;
 
@@ -2375,6 +2378,8 @@ namespace DualRemote
                     bool canHevcDec = options.PreferHevc && BoBoCoreInterop.IsHevcDecodeSupported();
                     startReq["preferHevc"] = canHevcDec;
                     startReq["videoCodecs"] = canHevcDec ? new string[] { "hevc", "h264" } : new string[] { "h264" };
+                    startReq["supportsChroma444"] = true;
+                    startReq["chroma444"] = options.Chroma444;
                     if (!string.IsNullOrWhiteSpace(options.CustomStunHost) && options.CustomStunPort > 0 && options.CustomStunPort <= 65535)
                     {
                         startReq["stunHost"] = options.CustomStunHost.Trim();
@@ -2468,6 +2473,23 @@ namespace DualRemote
                     if (!frameOpt.HasValue) break;
                     Interlocked.Exchange(ref lastRxTicks, Stopwatch.GetTimestamp());
                     BoBoFrame frame = frameOpt.Value;
+
+                    if (frame.Type == BoBoPacketType.VideoLossless444)
+                    {
+                        Interlocked.Add(ref clientMediaBytesAccum, (frame.Payload != null ? frame.Payload.Length : 0) + BoBoProtocol.HeaderBytes);
+                        int w444, h444;
+                        bool isFull444;
+                        byte[] b444;
+                        if (BoBoProtocol.ParseVideoPayload(frame.Payload, out w444, out h444, out isFull444, out b444))
+                        {
+                            Interlocked.Increment(ref videoFramesReceived);
+                            BoBoCoreInterop.BoBoClientNativeHandle nc = nativeClient;
+                            if (nc != null) nc.PushLossless444(b444, b444.Length, w444, h444);
+                            Action<byte[], bool, int, int> ev444 = Lossless444FrameReceived;
+                            if (ev444 != null) { try { ev444(b444, isFull444, w444, h444); } catch { } }
+                        }
+                        continue;
+                    }
 
                     if (frame.Type == BoBoPacketType.VideoH264 || frame.Type == BoBoPacketType.VideoHevc)
                     {
@@ -2630,6 +2652,7 @@ namespace DualRemote
                                     HostDisplayHz = BoBoProtocol.GetInt(msg, "hostDisplayHz", 0),
                                     DisplayScalePercent = BoBoProtocol.GetInt(msg, "displayScalePercent", 0),
                                     VideoCodec = vCodecStr,
+                                    Chroma444 = BoBoProtocol.GetBool(msg, "chroma444", false),
                                     Error = BoBoProtocol.GetStr(msg, "error", ""),
                                     Notice = BoBoProtocol.GetStr(msg, "notice", "")
                                 };
@@ -4202,7 +4225,8 @@ namespace DualRemote
             bool preserveNativeResolution = false,
             int requestId = 0,
             bool preserveTierResolution = false,
-            bool? superDisplayOverride = null)
+            bool? superDisplayOverride = null,
+            bool? chroma444 = null)
         {
             activeBitrateKbps = bitrateKbps;
             var cmd = new Dictionary<string, object>();
@@ -4220,6 +4244,10 @@ namespace DualRemote
             if (preferHevc.HasValue)
             {
                 cmd["preferHevc"] = preferHevc.Value && BoBoCoreInterop.IsHevcDecodeSupported();
+            }
+            if (chroma444.HasValue)
+            {
+                cmd["chroma444"] = chroma444.Value;
             }
             SendJsonFireAndForget(cmd);
         }

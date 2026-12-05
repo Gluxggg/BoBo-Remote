@@ -26,7 +26,12 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v7.8.2`)
+### At a Glance (`v8.0.0`)
+
+- **True RGB 4:4:4 Bit-Exact Lossless Text Clarity Engine, Waitable SwapChain (`MaxLatency=1`), V8 Multi-Tenant 9-Digit Zero-Account Signaling / Dynamic Relay & PresentMon-Style Benchmark Export (`v8.0.0`)**:
+  - **64×64 Dirty-Tile + `XPRESS_HUFF` True RGB 4:4:4 Lossless Engine (Zero Motion Overhead)**: New [lossless_444.h](native/bobo-core/src/lossless_444.h) plus upgrades to [screen_capture.cpp](native/bobo-core/src/screen_capture.cpp), [d3d11_renderer.cpp](native/bobo-stream-player/src/d3d11_renderer.cpp), and [bobo_core.cpp](native/bobo-core/src/bobo_core.cpp) keep 120–240 Hz motion completely unencumbered and automatically send incremental 4:4:4 dirty tiles (`VideoLossless444 = 0x09`) through a dedicated Direct HLSL BGRA 4:4:4 shader once desktop motion settles (`>=140ms`) with low backlog (`<35ms`). Eliminates 4:2:0 chroma bleeding on 1px red/blue/cyan code, spreadsheet, and CAD glyphs (640×360 dark IDE full screen compresses **123× to 5.6 KB**, 2px local edit to **162 bytes**, yields immediately to motion, and truthfully toggles HUD/TopBar between `RGB 4:4:4 无损` and `NV12 4:2:0`).
+  - **Waitable SwapChain (`MaxFrameLatency=1`) & 24-Column `Ctrl+Alt+Shift+D` Frame-Pacing CSV Report**: [d3d11_renderer.cpp](native/bobo-stream-player/src/d3d11_renderer.cpp) enables `DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT` with gentle `WaitForFrameLatencySlot` pacing in Smooth Motion mode to suppress DWM-replaced frames; [StreamControlCenter.cs](src/StreamControlCenter.cs) adds a dedicated **True 4:4:4** pill (auto-enabled in **Text Clarity**) and 1-click **Export Frame-Pacing Report** writing 24-column CSV telemetry (DXGI displayed FPS, P50/P95/P99/Max intervals, 3-way drops, chroma mode, and live POP overlay flags).
+  - **V8 Multi-Tenant Zero-Account 9-Digit Signaling & Dynamic TCP/UDP Rooms**: Upgrades [v8_signaling.go](tools/bobo-relay/v8_signaling.go) / [main.go](tools/bobo-relay/main.go) (making `-target` optional so one relay serves up to 4,096 zero-account peers with `409` anti-hijack, `403` authenticated polling, `BOBOR8\r\n` dynamic TCP room splice, and `BOP8` UDP room forwarding) alongside zero-dependency C# client [BoBoSignalingClient.cs](src/Backend/BoBoSignalingClient.cs), verified across native `V8.0`, pure-Go `8/8`, and C# `V8.0` self-tests.
 
 - **Truthful DXGI Displayed FPS & P99 / 3-Way Drop Attribution, Confirmed Reconfigure Sync, Scenario Presets, Zero-Redraw Weak-Net Banner & `520×240` Compact Overlays (`v7.8.2`)**:
   - **DXGI Frame-Statistics Telemetry, Explicit Static Power-Save & Active P99 / 3-Way Drop Attribution**: [d3d11_renderer.cpp](native/bobo-stream-player/src/d3d11_renderer.cpp) and [bobo_core.cpp](native/bobo-core/src/bobo_core.cpp) add `IDXGISwapChain::GetFrameStatistics` polling and a 56-byte `BoBoClientPacingStats` export measuring DXGI displayed FPS, active-motion frame-interval `P95 / P99`, `>50ms` stutters, and separate network / decode / pacing-skip / DWM-replaced frame drops. The top bar and HUD never backfill target Hz on idle desktops, explicitly labeling `Static Power-Save` alongside Target / Host-Confirmed / Local Display Hz and honest `NV12 4:2:0` chroma.
@@ -219,7 +224,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.8.2`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v8.0.0`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -261,7 +266,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v7.8.2` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v8.0.0` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -274,11 +279,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v7.8.2`)
+### Shipped Architecture (`BoBo6.2` · `v8.0.0`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.8.2)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v8.0.0)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]
@@ -378,10 +383,10 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**Verified Test Coverage (`v7.8.2`)**
+**Verified Test Coverage (`v8.0.0`)**
 - **Local Windows & Pure-Go suite**:
-  - **`31/31`** native `BoBoCore.dll` self-tests (`MSVC /W4 /WX` zero warnings, including `v7.7.9` WASAPI anti-click fade-in/drift compression & 8000Hz Raw-Input coalescing barrier, `v7.7.8` live RCAS cached repaint & client WASAPI endpoint hot-switch, `v7.7.7` 192kbps AAC-LC & zero-flash Resize/ScaleMode repaint)
-  - **`12/12`** pure-Go `native/bobo-tsnet` unit tests (including `TestShouldUseSystemProxySplitHorizon` + `/udp-bridge` `128`-slot burst stall-drop regression) + `--self-test`, and **`7/7`** pure-Go `tools/bobo-relay` unit tests
+  - **`33/33`** native `BoBoCore.dll` self-tests (on unlocked Windows CI; `MSVC /W4 /WX` zero warnings, covering **`v8.0.0`** true RGB 4:4:4 dirty-tile lossless codec/fuzz guard/HLSL BGRA 4:4:4 render/Waitable SwapChain `MaxLatency=1` & P50–Max summary, **`v7.8.2`** DXGI 56B pacing & P99 drop attribution, and `v7.7.9` WASAPI anti-click/drift compression & 8000Hz coalescing)
+  - **`12/12`** pure-Go `native/bobo-tsnet` unit tests + `--self-test`, and **`8/8`** pure-Go `tools/bobo-relay` unit tests (including V8 multi-tenant 9-digit register/`409` anti-hijack/resolve/pair/`403` auth poll + `BOBOR8` TCP room splice + `BOP8` UDP room relay)
   - Full managed `BoBo远程.exe --self-test` & `--smoke-check` pass (adding **`v7.6.25`** 54s repeated-`480 ms`-spike immunity replay, `KindTailscale` vs `KindTsNet` path filter, `160-frame / 24 MiB` RTX retention across 140 frames, and static high-RTT no-fake-2M banner checks on top of `v7.6.24`–`BoBo6.2` regressions; 0 `/warn:4` warnings)
   - GUI installer `--self-test` (`EXIT=0`) and repository PowerShell AST syntax checks (`Errors=0`)
 - **GitHub Actions Four-Platform Pipeline**: Automated CI (with explicit Windows `--self-test` failure log surfacing) & Release workflows test Go crates, build Windows x64, Android (`testDebugUnitTest` incl. encrypted backup migration + persistent `v2+v3` signed `assembleRelease`), macOS (`swift test` + Universal 2 DMG), and iOS (unsigned IPA), publishing all artifacts alongside `SHA256SUMS.txt`. (Live two-machine and desktop-to-mobile streaming, post-logon `Win+L` / UAC unlock, same-condition P95 latency/reconnect/quality comparisons, and campus/hotspot validation still require physical endpoint testing.)

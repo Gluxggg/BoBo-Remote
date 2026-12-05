@@ -1,0 +1,668 @@
+package main
+
+import (
+	"bufio"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	v8HostTTL         = 90 * time.Second
+	v8RoomIdleTTL     = 90 * time.Second
+	v8MaxHosts        = 4096
+	v8MaxRooms        = 1024
+	v8MaxInvitesHost  = 16
+	v8TcpMagic        = "BOBOR8\r\n"
+	v8UdpMagic        = "BOP8"
+	v8UdpHeaderBytes  = 21 // 4B magic + 16B token + 1B role (1=host, 2=client)
+)
+
+type v8HostRecord struct {
+	DeviceCode     string
+	NodeId         string
+	CertThumbprint string
+	DeviceName     string
+	Platform       string
+	Endpoints      []string
+	StunEndpoints  []string
+	ObservedIp     string
+	HostPort       int
+	UpdatedAt      time.Time
+	ExpiresAt      time.Time
+	Invites        []v8PendingInvite
+	NotifyCh       chan struct{}
+}
+
+type v8PendingInvite struct {
+	SessionToken        string   `json:"sessionToken"`
+	ControllerNodeId    string   `json:"controllerNodeId,omitempty"`
+	ControllerEndpoints []string `json:"controllerEndpoints,omitempty"`
+	CreatedUnix         int64    `json:"createdUnix"`
+}
+
+type v8RelayRoom struct {
+	Token      string
+	TokenBytes [16]byte
+	DeviceCode string
+	CreatedAt  time.Time
+	LastUnix   atomic.Int64
+
+	mu         sync.Mutex
+	hostConn   net.Conn
+	clientConn net.Conn
+	paired     bool
+	pairedCh   chan struct{}
+	doneCh     chan struct{}
+	doneOnce   sync.Once
+	closed     bool
+
+	udpMu     sync.Mutex
+	hostUdp   *net.UDPAddr
+	clientUdp *net.UDPAddr
+}
+
+type v8Registry struct {
+	mu          sync.Mutex
+	hosts       map[string]*v8HostRecord
+	roomsByHex  map[string]*v8RelayRoom
+	roomsByBin  map[[16]byte]*v8RelayRoom
+}
+
+func newV8Registry() *v8Registry {
+	return &v8Registry{
+		hosts:      make(map[string]*v8HostRecord),
+		roomsByHex: make(map[string]*v8RelayRoom),
+		roomsByBin: make(map[[16]byte]*v8RelayRoom),
+	}
+}
+
+func isValidDeviceCode(code string) bool {
+	if len(code) != 9 {
+		return false
+	}
+	for i := 0; i < 9; i++ {
+		if code[i] < '0' || code[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidThumbprint(fp string) bool {
+	if len(fp) != 64 {
+		return false
+	}
+	for i := 0; i < 64; i++ {
+		c := fp[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func sanitizeEndpoints(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]struct{}, len(in))
+	for _, raw := range in {
+		ep := strings.TrimSpace(raw)
+		if ep == "" || len(ep) > 96 {
+			continue
+		}
+		if _, dup := seen[ep]; dup {
+			continue
+		}
+		seen[ep] = struct{}{}
+		out = append(out, ep)
+		if len(out) >= 12 {
+			break
+		}
+	}
+	return out
+}
+
+func (reg *v8Registry) pruneLocked(now time.Time) {
+	for code, rec := range reg.hosts {
+		if now.After(rec.ExpiresAt) {
+			delete(reg.hosts, code)
+		}
+	}
+	cutoffUnix := now.Add(-v8RoomIdleTTL).Unix()
+	for tok, rm := range reg.roomsByHex {
+		if rm.LastUnix.Load() < cutoffUnix {
+			delete(reg.roomsByHex, tok)
+			delete(reg.roomsByBin, rm.TokenBytes)
+		}
+	}
+}
+
+func (reg *v8Registry) counts() (int, int) {
+	now := time.Now()
+	reg.mu.Lock()
+	reg.pruneLocked(now)
+	h := len(reg.hosts)
+	r := len(reg.roomsByHex)
+	reg.mu.Unlock()
+	return h, r
+}
+
+func writeJson(w http.ResponseWriter, status int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func extractRemoteIp(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+func (s *RelayServer) tcpListenPort() int {
+	if s.ln == nil {
+		return 0
+	}
+	if ta, ok := s.ln.Addr().(*net.TCPAddr); ok {
+		return ta.Port
+	}
+	return 0
+}
+
+func (s *RelayServer) handleV8Register(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	var req struct {
+		DeviceCode     string   `json:"deviceCode"`
+		NodeId         string   `json:"nodeId"`
+		CertThumbprint string   `json:"certThumbprint"`
+		DeviceName     string   `json:"deviceName"`
+		Platform       string   `json:"platform"`
+		Endpoints      []string `json:"endpoints"`
+		StunEndpoints  []string `json:"stunEndpoints"`
+		HostPort       int      `json:"hostPort"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
+		writeJson(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "invalid json"})
+		return
+	}
+	code := strings.ReplaceAll(strings.TrimSpace(req.DeviceCode), " ", "")
+	nodeId := strings.TrimSpace(req.NodeId)
+	fp := strings.ToUpper(strings.TrimSpace(req.CertThumbprint))
+	if !isValidDeviceCode(code) || nodeId == "" || len(nodeId) > 80 || !isValidThumbprint(fp) {
+		writeJson(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "invalid deviceCode, nodeId, or certThumbprint"})
+		return
+	}
+	obsIp := extractRemoteIp(r)
+	now := time.Now()
+
+	s.v8.mu.Lock()
+	s.v8.pruneLocked(now)
+	existing := s.v8.hosts[code]
+	if existing != nil && now.Before(existing.ExpiresAt) {
+		if existing.NodeId != nodeId || existing.CertThumbprint != fp {
+			s.v8.mu.Unlock()
+			writeJson(w, http.StatusConflict, map[string]interface{}{"ok": false, "error": "deviceCode already bound to another host identity"})
+			return
+		}
+	} else if existing == nil && len(s.v8.hosts) >= v8MaxHosts {
+		s.v8.mu.Unlock()
+		writeJson(w, http.StatusServiceUnavailable, map[string]interface{}{"ok": false, "error": "registry full"})
+		return
+	}
+	if existing == nil {
+		existing = &v8HostRecord{
+			DeviceCode:     code,
+			NodeId:         nodeId,
+			CertThumbprint: fp,
+			NotifyCh:       make(chan struct{}),
+		}
+		s.v8.hosts[code] = existing
+	}
+	existing.DeviceName = strings.TrimSpace(req.DeviceName)
+	if len(existing.DeviceName) > 64 {
+		existing.DeviceName = existing.DeviceName[:64]
+	}
+	existing.Platform = strings.TrimSpace(req.Platform)
+	if existing.Platform == "" {
+		existing.Platform = "windows"
+	}
+	existing.Endpoints = sanitizeEndpoints(req.Endpoints)
+	existing.StunEndpoints = sanitizeEndpoints(req.StunEndpoints)
+	existing.ObservedIp = obsIp
+	if req.HostPort > 0 && req.HostPort <= 65535 {
+		existing.HostPort = req.HostPort
+	}
+	existing.UpdatedAt = now
+	existing.ExpiresAt = now.Add(v8HostTTL)
+	s.v8.mu.Unlock()
+
+	writeJson(w, http.StatusOK, map[string]interface{}{
+		"ok":           true,
+		"ttlSec":       int(v8HostTTL.Seconds()),
+		"observedIp":   obsIp,
+		"relayTcpPort": s.tcpListenPort(),
+		"relayUdpPort": s.udpPort,
+		"stunPort":     s.stunPort,
+	})
+}
+
+func (s *RelayServer) handleV8Resolve(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	code := strings.ReplaceAll(strings.TrimSpace(r.URL.Query().Get("code")), " ", "")
+	if !isValidDeviceCode(code) {
+		writeJson(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "invalid device code"})
+		return
+	}
+	now := time.Now()
+	s.v8.mu.Lock()
+	s.v8.pruneLocked(now)
+	rec := s.v8.hosts[code]
+	if rec == nil || now.After(rec.ExpiresAt) {
+		s.v8.mu.Unlock()
+		writeJson(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": "host offline or not registered"})
+		return
+	}
+	resp := map[string]interface{}{
+		"ok":             true,
+		"deviceCode":     rec.DeviceCode,
+		"nodeId":         rec.NodeId,
+		"certThumbprint": rec.CertThumbprint,
+		"deviceName":     rec.DeviceName,
+		"platform":       rec.Platform,
+		"endpoints":      append([]string(nil), rec.Endpoints...),
+		"stunEndpoints":  append([]string(nil), rec.StunEndpoints...),
+		"observedIp":     rec.ObservedIp,
+		"hostPort":       rec.HostPort,
+		"relayTcpPort":   s.tcpListenPort(),
+		"relayUdpPort":   s.udpPort,
+		"stunPort":       s.stunPort,
+	}
+	s.v8.mu.Unlock()
+	writeJson(w, http.StatusOK, resp)
+}
+
+func (s *RelayServer) handleV8PairSession(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.accepting.Load() {
+		writeJson(w, http.StatusServiceUnavailable, map[string]interface{}{"ok": false, "error": "relay draining"})
+		return
+	}
+	var req struct {
+		DeviceCode          string   `json:"deviceCode"`
+		ControllerNodeId    string   `json:"controllerNodeId"`
+		ControllerEndpoints []string `json:"controllerEndpoints"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		writeJson(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "invalid json"})
+		return
+	}
+	code := strings.ReplaceAll(strings.TrimSpace(req.DeviceCode), " ", "")
+	if !isValidDeviceCode(code) {
+		writeJson(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "invalid deviceCode"})
+		return
+	}
+
+	var tokenBin [16]byte
+	if _, err := rand.Read(tokenBin[:]); err != nil {
+		writeJson(w, http.StatusInternalServerError, map[string]interface{}{"ok": false, "error": "entropy failure"})
+		return
+	}
+	tokenHex := hex.EncodeToString(tokenBin[:])
+	now := time.Now()
+
+	s.v8.mu.Lock()
+	s.v8.pruneLocked(now)
+	rec := s.v8.hosts[code]
+	if rec == nil || now.After(rec.ExpiresAt) {
+		s.v8.mu.Unlock()
+		writeJson(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": "host offline"})
+		return
+	}
+	if len(s.v8.roomsByHex) >= v8MaxRooms {
+		s.v8.mu.Unlock()
+		writeJson(w, http.StatusServiceUnavailable, map[string]interface{}{"ok": false, "error": "relay rooms full"})
+		return
+	}
+	room := &v8RelayRoom{
+		Token:      tokenHex,
+		TokenBytes: tokenBin,
+		DeviceCode: code,
+		CreatedAt:  now,
+		pairedCh:   make(chan struct{}),
+		doneCh:     make(chan struct{}),
+	}
+	room.LastUnix.Store(now.Unix())
+	s.v8.roomsByHex[tokenHex] = room
+	s.v8.roomsByBin[tokenBin] = room
+
+	if len(rec.Invites) >= v8MaxInvitesHost {
+		rec.Invites = rec.Invites[1:]
+	}
+	rec.Invites = append(rec.Invites, v8PendingInvite{
+		SessionToken:        tokenHex,
+		ControllerNodeId:    strings.TrimSpace(req.ControllerNodeId),
+		ControllerEndpoints: sanitizeEndpoints(req.ControllerEndpoints),
+		CreatedUnix:         now.Unix(),
+	})
+	// Wake any long-polling host immediately
+	close(rec.NotifyCh)
+	rec.NotifyCh = make(chan struct{})
+	s.v8.mu.Unlock()
+
+	writeJson(w, http.StatusOK, map[string]interface{}{
+		"ok":           true,
+		"sessionToken": tokenHex,
+		"relayTcpPort": s.tcpListenPort(),
+		"relayUdpPort": s.udpPort,
+		"stunPort":     s.stunPort,
+	})
+}
+
+func (s *RelayServer) handleV8Poll(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	q := r.URL.Query()
+	code := strings.ReplaceAll(strings.TrimSpace(q.Get("code")), " ", "")
+	nodeId := strings.TrimSpace(q.Get("nodeId"))
+	fp := strings.ToUpper(strings.TrimSpace(q.Get("thumbprint")))
+	waitMs, _ := strconv.Atoi(strings.TrimSpace(q.Get("waitMs")))
+	if waitMs < 0 {
+		waitMs = 0
+	}
+	if waitMs > 2500 {
+		waitMs = 2500
+	}
+	if !isValidDeviceCode(code) || nodeId == "" || !isValidThumbprint(fp) {
+		writeJson(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "invalid credentials"})
+		return
+	}
+
+	drainInvites := func() (invites []v8PendingInvite, notifyCh chan struct{}, status int) {
+		now := time.Now()
+		s.v8.mu.Lock()
+		defer s.v8.mu.Unlock()
+		rec := s.v8.hosts[code]
+		if rec == nil || now.After(rec.ExpiresAt) {
+			return nil, nil, http.StatusNotFound
+		}
+		if rec.NodeId != nodeId || rec.CertThumbprint != fp {
+			return nil, nil, http.StatusForbidden
+		}
+		// Refresh host TTL gently on authenticated poll
+		rec.ExpiresAt = now.Add(v8HostTTL)
+		if len(rec.Invites) > 0 {
+			invites = rec.Invites
+			rec.Invites = nil
+			return invites, nil, http.StatusOK
+		}
+		return nil, rec.NotifyCh, http.StatusOK
+	}
+
+	invites, notifyCh, st := drainInvites()
+	if st != http.StatusOK {
+		writeJson(w, st, map[string]interface{}{"ok": false, "error": "host unauthorized or expired"})
+		return
+	}
+	if len(invites) == 0 && waitMs > 0 && notifyCh != nil {
+		timer := time.NewTimer(time.Duration(waitMs) * time.Millisecond)
+		select {
+		case <-notifyCh:
+			timer.Stop()
+			invites, _, st = drainInvites()
+		case <-timer.C:
+		case <-r.Context().Done():
+			timer.Stop()
+			return
+		case <-s.stopCh:
+			timer.Stop()
+			return
+		}
+	}
+	if invites == nil {
+		invites = []v8PendingInvite{}
+	}
+	writeJson(w, http.StatusOK, map[string]interface{}{
+		"ok":              true,
+		"pendingSessions": invites,
+	})
+}
+
+func (s *RelayServer) serveV8TcpRoom(conn net.Conn) {
+	defer conn.Close()
+	if !s.trackConn(conn) {
+		return
+	}
+	defer s.untrackConn(conn)
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+	}
+
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	br := bufio.NewReaderSize(conn, 1024)
+	magic := make([]byte, len(v8TcpMagic))
+	if _, err := io.ReadFull(br, magic); err != nil || string(magic) != v8TcpMagic {
+		return
+	}
+	line, err := br.ReadSlice('\n')
+	if err != nil || len(line) > 512 {
+		_, _ = conn.Write([]byte("ERR\n"))
+		return
+	}
+	_ = conn.SetReadDeadline(time.Time{})
+
+	var hs struct {
+		Token string `json:"token"`
+		Role  string `json:"role"`
+	}
+	if err := json.Unmarshal(line, &hs); err != nil {
+		_, _ = conn.Write([]byte("ERR\n"))
+		return
+	}
+	tok := strings.ToLower(strings.TrimSpace(hs.Token))
+	role := strings.ToLower(strings.TrimSpace(hs.Role))
+	if len(tok) != 32 || (role != "host" && role != "client") {
+		_, _ = conn.Write([]byte("ERR\n"))
+		return
+	}
+
+	s.v8.mu.Lock()
+	room := s.v8.roomsByHex[tok]
+	s.v8.mu.Unlock()
+	if room == nil {
+		_, _ = conn.Write([]byte("ERR\n"))
+		return
+	}
+	room.LastUnix.Store(time.Now().Unix())
+
+	var peer net.Conn
+	var isSecond bool
+	room.mu.Lock()
+	if room.closed || room.paired {
+		room.mu.Unlock()
+		_, _ = conn.Write([]byte("ERR\n"))
+		return
+	}
+	if role == "host" {
+		if room.hostConn != nil {
+			room.mu.Unlock()
+			_, _ = conn.Write([]byte("ERR\n"))
+			return
+		}
+		room.hostConn = conn
+		if room.clientConn != nil {
+			peer = room.clientConn
+			room.paired = true
+			isSecond = true
+			close(room.pairedCh)
+		}
+	} else {
+		if room.clientConn != nil {
+			room.mu.Unlock()
+			_, _ = conn.Write([]byte("ERR\n"))
+			return
+		}
+		room.clientConn = conn
+		if room.hostConn != nil {
+			peer = room.hostConn
+			room.paired = true
+			isSecond = true
+			close(room.pairedCh)
+		}
+	}
+	pairedCh := room.pairedCh
+	room.mu.Unlock()
+
+	if !isSecond {
+		// Wait up to 15s for the matching opposite peer to join the room; then stay alive until spliced
+		timer := time.NewTimer(15 * time.Second)
+		select {
+		case <-pairedCh:
+			timer.Stop()
+			// Second peer owns the bidirectional splice; hold conn open until closed by splice
+			select {
+			case <-room.doneCh:
+			case <-s.stopCh:
+			}
+			return
+		case <-timer.C:
+			room.mu.Lock()
+			if !room.paired {
+				room.closed = true
+			}
+			room.mu.Unlock()
+			_, _ = conn.Write([]byte("ERR\n"))
+			return
+		case <-s.stopCh:
+			timer.Stop()
+			return
+		}
+	}
+
+	// Second peer owns the splice and wakes the first goroutine when complete
+	defer func() {
+		room.mu.Lock()
+		room.closed = true
+		room.mu.Unlock()
+		room.doneOnce.Do(func() { close(room.doneCh) })
+		_ = peer.Close()
+		s.v8.mu.Lock()
+		delete(s.v8.roomsByHex, tok)
+		delete(s.v8.roomsByBin, room.TokenBytes)
+		s.v8.mu.Unlock()
+	}()
+
+	if _, err := conn.Write([]byte("OK\n")); err != nil {
+		return
+	}
+	if _, err := peer.Write([]byte("OK\n")); err != nil {
+		return
+	}
+
+	// Drain any buffered bytes already read into br from the second connection
+	if br.Buffered() > 0 {
+		extra := make([]byte, br.Buffered())
+		if n, _ := br.Read(extra); n > 0 {
+			if _, wErr := peer.Write(extra[:n]); wErr != nil {
+				return
+			}
+			s.bytesThisWindow.Add(int64(n))
+		}
+	}
+
+	var pipeWg sync.WaitGroup
+	pipeWg.Add(2)
+	copyDir := func(dst, src net.Conn) {
+		defer pipeWg.Done()
+		buf := make([]byte, 32*1024)
+		for {
+			n, rErr := src.Read(buf)
+			if n > 0 {
+				s.bytesThisWindow.Add(int64(n))
+				room.LastUnix.Store(time.Now().Unix())
+				written := 0
+				for written < n {
+					w, wErr := dst.Write(buf[written:n])
+					if wErr != nil {
+						return
+					}
+					written += w
+				}
+			}
+			if rErr != nil {
+				break
+			}
+		}
+		if tc, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = tc.CloseWrite()
+		}
+	}
+	go copyDir(peer, conn)
+	go copyDir(conn, peer)
+	pipeWg.Wait()
+}
+
+// handleV8UdpRoomPacket handles "BOP8" (4B) + token(16B) + role(1B: 1=host,2=client) + payload
+func (s *RelayServer) handleV8UdpRoomPacket(uc *net.UDPConn, sender *net.UDPAddr, pkt []byte) bool {
+	if len(pkt) < v8UdpHeaderBytes || string(pkt[0:4]) != v8UdpMagic {
+		return false
+	}
+	var tokBin [16]byte
+	copy(tokBin[:], pkt[4:20])
+	role := pkt[20]
+	if role != 1 && role != 2 {
+		return true
+	}
+
+	s.v8.mu.Lock()
+	room := s.v8.roomsByBin[tokBin]
+	s.v8.mu.Unlock()
+	if room == nil {
+		s.udpDroppedPackets.Add(1)
+		return true
+	}
+	room.LastUnix.Store(time.Now().Unix())
+
+	var dst *net.UDPAddr
+	room.udpMu.Lock()
+	if role == 1 {
+		room.hostUdp = sender
+		dst = room.clientUdp
+	} else {
+		room.clientUdp = sender
+		dst = room.hostUdp
+	}
+	room.udpMu.Unlock()
+
+	payload := pkt[v8UdpHeaderBytes:]
+	if len(payload) > 0 && dst != nil {
+		if _, err := uc.WriteToUDP(payload, dst); err != nil {
+			s.udpDroppedPackets.Add(1)
+		} else {
+			s.bytesThisWindow.Add(int64(len(payload)))
+			s.udpBytesThisWindow.Add(int64(len(payload)))
+		}
+	}
+	return true
+}

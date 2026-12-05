@@ -1,11 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 )
@@ -405,4 +408,203 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func TestV8MultiTenantSignalingAndDynamicTcpUdpRelay(t *testing.T) {
+	srv := NewRelayServer(RelayConfig{
+		ListenAddr:       "127.0.0.1:0",
+		UDPListenAddr:    "127.0.0.1:0",
+		STUNListenAddr:   "127.0.0.1:0",
+		HealthListenAddr: "127.0.0.1:0",
+		MaxSessions:      16,
+		Region:           "v8-multi",
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	baseURL := "http://" + srv.HealthAddr()
+	fpHost := strings.Repeat("A", 64)
+	fpRogue := strings.Repeat("B", 64)
+
+	// 1. Host registers 9-digit BoBo device code without any vendor account
+	regBody := `{"deviceCode":"888123456","nodeId":"node-host-1","certThumbprint":"` + fpHost + `","deviceName":"OfficePC","platform":"windows","endpoints":["192.168.1.50:49810"],"stunEndpoints":["203.0.113.9:51234"],"hostPort":49810}`
+	resp, err := http.Post(baseURL+"/v8/register", "application/json", bytes.NewBufferString(regBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("register failed: status=%d", resp.StatusCode)
+	}
+
+	// 2. Hijack attempt on active deviceCode with different nodeId/thumbprint MUST fail with 409 Conflict
+	hijackBody := `{"deviceCode":"888123456","nodeId":"rogue-node","certThumbprint":"` + fpRogue + `","deviceName":"FakePC"}`
+	respHijack, err := http.Post(baseURL+"/v8/register", "application/json", bytes.NewBufferString(hijackBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	respHijack.Body.Close()
+	if respHijack.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on deviceCode hijack, got %d", respHijack.StatusCode)
+	}
+
+	// 3. Controller resolves 9-digit code -> receives pinned identity + STUN endpoints + relay ports
+	respRes, err := http.Get(baseURL + "/v8/resolve?code=888123456")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resolved struct {
+		OK             bool     `json:"ok"`
+		NodeId         string   `json:"nodeId"`
+		CertThumbprint string   `json:"certThumbprint"`
+		StunEndpoints  []string `json:"stunEndpoints"`
+		RelayTcpPort   int      `json:"relayTcpPort"`
+		RelayUdpPort   int      `json:"relayUdpPort"`
+	}
+	if err := json.NewDecoder(respRes.Body).Decode(&resolved); err != nil {
+		t.Fatal(err)
+	}
+	respRes.Body.Close()
+	if !resolved.OK || resolved.NodeId != "node-host-1" || resolved.CertThumbprint != fpHost || len(resolved.StunEndpoints) != 1 || resolved.RelayTcpPort <= 0 {
+		t.Fatalf("unexpected resolve payload: %+v", resolved)
+	}
+
+	// 4. Controller requests dynamic V8 room token; Host polls and receives invite immediately
+	pairBody := `{"deviceCode":"888123456","controllerNodeId":"node-ctrl-1","controllerEndpoints":["198.51.100.8:60001"]}`
+	respPair, err := http.Post(baseURL+"/v8/pair-session", "application/json", bytes.NewBufferString(pairBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pairRes struct {
+		OK           bool   `json:"ok"`
+		SessionToken string `json:"sessionToken"`
+	}
+	if err := json.NewDecoder(respPair.Body).Decode(&pairRes); err != nil {
+		t.Fatal(err)
+	}
+	respPair.Body.Close()
+	if !pairRes.OK || len(pairRes.SessionToken) != 32 {
+		t.Fatalf("unexpected pair-session response: %+v", pairRes)
+	}
+
+	// Wrong thumbprint on /v8/poll MUST return 403 Forbidden
+	respBadPoll, err := http.Get(baseURL + "/v8/poll?code=888123456&nodeId=node-host-1&thumbprint=" + fpRogue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBadPoll.Body.Close()
+	if respBadPoll.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on wrong poll thumbprint, got %d", respBadPoll.StatusCode)
+	}
+
+	respPoll, err := http.Get(baseURL + "/v8/poll?code=888123456&nodeId=node-host-1&thumbprint=" + fpHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pollRes struct {
+		OK              bool              `json:"ok"`
+		PendingSessions []v8PendingInvite `json:"pendingSessions"`
+	}
+	if err := json.NewDecoder(respPoll.Body).Decode(&pollRes); err != nil {
+		t.Fatal(err)
+	}
+	respPoll.Body.Close()
+	if !pollRes.OK || len(pollRes.PendingSessions) != 1 || pollRes.PendingSessions[0].SessionToken != pairRes.SessionToken {
+		t.Fatalf("unexpected poll result: %+v", pollRes)
+	}
+
+	// 5. Dynamic Multi-Tenant UDP BOP8 room forwarding (Host <-> Relay <-> Client)
+	tokBytes, _ := hex.DecodeString(pairRes.SessionToken)
+	udpSrvAddr, _ := net.ResolveUDPAddr("udp", srv.UdpAddr())
+	hostUdp, err := net.DialUDP("udp", nil, udpSrvAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostUdp.Close()
+	ctrlUdp, err := net.DialUDP("udp", nil, udpSrvAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlUdp.Close()
+
+	makeBop8 := func(role byte, body string) []byte {
+		p := make([]byte, 21+len(body))
+		copy(p[0:4], "BOP8")
+		copy(p[4:20], tokBytes)
+		p[20] = role
+		copy(p[21:], body)
+		return p
+	}
+	// Host announces UDP room binding, then Client sends payload -> Host receives exact payload
+	if _, err := hostUdp.Write(makeBop8(1, "")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	if _, err := ctrlUdp.Write(makeBop8(2, "V8-UDP-PING")); err != nil {
+		t.Fatal(err)
+	}
+	_ = hostUdp.SetReadDeadline(time.Now().Add(2 * time.Second))
+	uBuf := make([]byte, 64)
+	un, err := hostUdp.Read(uBuf)
+	if err != nil || string(uBuf[:un]) != "V8-UDP-PING" {
+		t.Fatalf("UDP BOP8 client->host failed: n=%d err=%v got=%q", un, err, string(uBuf[:un]))
+	}
+	if _, err := hostUdp.Write(makeBop8(1, "V8-UDP-PONG")); err != nil {
+		t.Fatal(err)
+	}
+	_ = ctrlUdp.SetReadDeadline(time.Now().Add(2 * time.Second))
+	un, err = ctrlUdp.Read(uBuf)
+	if err != nil || string(uBuf[:un]) != "V8-UDP-PONG" {
+		t.Fatalf("UDP BOP8 host->client failed: n=%d err=%v got=%q", un, err, string(uBuf[:un]))
+	}
+
+	// 6. Dynamic Multi-Tenant TCP BOBOR8 room pairing & bidirectional zero-copy splice
+	dialRoom := func(role string) (net.Conn, error) {
+		c, dErr := net.DialTimeout("tcp", srv.RelayAddr(), 2*time.Second)
+		if dErr != nil {
+			return nil, dErr
+		}
+		hs := v8TcpMagic + `{"token":"` + pairRes.SessionToken + `","role":"` + role + `"}` + "\n"
+		if _, wErr := c.Write([]byte(hs)); wErr != nil {
+			_ = c.Close()
+			return nil, wErr
+		}
+		return c, nil
+	}
+	hostTcp, err := dialRoom("host")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostTcp.Close()
+	ctrlTcp, err := dialRoom("client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ctrlTcp.Close()
+
+	ackH := make([]byte, 3)
+	ackC := make([]byte, 3)
+	_ = hostTcp.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = ctrlTcp.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(hostTcp, ackH); err != nil || string(ackH) != "OK\n" {
+		t.Fatalf("host TCP room ack failed: %q err=%v", string(ackH), err)
+	}
+	if _, err := io.ReadFull(ctrlTcp, ackC); err != nil || string(ackC) != "OK\n" {
+		t.Fatalf("client TCP room ack failed: %q err=%v", string(ackC), err)
+	}
+
+	if _, err := ctrlTcp.Write([]byte("BOBO-V8-E2EE-TLS")); err != nil {
+		t.Fatal(err)
+	}
+	recvH := make([]byte, 16)
+	if _, err := io.ReadFull(hostTcp, recvH); err != nil || string(recvH) != "BOBO-V8-E2EE-TLS" {
+		t.Fatalf("TCP room relay mismatch: %q err=%v", string(recvH), err)
+	}
+
+	snap := fetchHealth(t, srv.HealthAddr())
+	if !snap.V8Rendezvous || snap.RegisteredHosts < 1 {
+		t.Fatalf("expected V8 health telemetry, got %+v", snap)
+	}
 }
