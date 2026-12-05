@@ -1484,18 +1484,12 @@ namespace DualRemote
 
         private void ShowAboutDialog()
         {
-            using (var dlg = new Form())
+            float dpi = CurrentDpiScale();
+            using (var dlg = Theme.CreateUnifiedDialog("关于 BoBo远程", (int)Math.Round(560f * dpi), (int)Math.Round(332f * dpi), false, appIcon ?? Icon, dpi))
             {
                 dlg.SuspendLayout();
-                dlg.Text = "关于 BoBo远程";
-                dlg.AutoScaleMode = AutoScaleMode.Dpi;
-                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
-                dlg.MaximizeBox = false;
-                dlg.MinimizeBox = false;
                 dlg.StartPosition = FormStartPosition.CenterParent;
-                dlg.BackColor = Theme.Workspace;
-                dlg.ClientSize = new Size(548, 322);
-                dlg.Icon = appIcon ?? Icon;
+                dlg.BodyHost.BackColor = Theme.Workspace;
 
                 var root = Theme.Grid(1);
                 Theme.FillColumn(root);
@@ -1553,11 +1547,9 @@ namespace DualRemote
 
                 Theme.Row(footer, 36, null, checkUpdBtn, null, tourBtn, null, okBtn);
                 Theme.Row(root, 36, footer);
-                dlg.Controls.Add(root);
+                dlg.BodyHost.Controls.Add(root);
 
-                dlg.AutoScaleDimensions = new SizeF(96f, 96f);
                 dlg.ResumeLayout(false);
-                dlg.PerformAutoScale();
                 dlg.PerformLayout();
 
                 DialogResult res = dlg.ShowDialog(this);

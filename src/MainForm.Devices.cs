@@ -23,6 +23,7 @@ namespace DualRemote
         private Theme.SlimScrollViewport devicesViewport;
         private int devicesGuideRow = -1;
         private int devicesGuideSpacerRow = -1;
+        private CrossNetPerchSlot devicesGuideSlot;
         private Theme.Card devicesGuideCard;
         private CrossNetGuideHost devicesGuideHost;
         private CrossNetVisualStage devicesGuideStage;
@@ -201,7 +202,8 @@ namespace DualRemote
                     ? Math.Max(260, devicesDesk.ClientSize.Width - devicesDesk.Padding.Horizontal - devicesGuideCard.Padding.Horizontal)
                     : (int)Math.Round(720f * scale));
             int h = devicesGuideHost.ComputeDesiredHeight(availW, scale) + devicesGuideCard.Padding.Vertical;
-            return Math.Max((int)Math.Round(68f * scale), h);
+            int topPerch = devicesGuideSlot != null ? devicesGuideSlot.ComputeTopHeadroom(scale) : 0;
+            return Math.Max((int)Math.Round(68f * scale), h) + topPerch;
         }
 
         private void SyncDevicesGuideRowHeight()
@@ -286,15 +288,22 @@ namespace DualRemote
                 devicesGuideActionsHost,
                 devicesGuideCloseBtn);
 
+            card.Dock = DockStyle.None;
             card.Controls.Add(devicesGuideHost);
             card.Controls.Add(devicesGuideTitleLabel);
+            devicesGuideSlot = new CrossNetPerchSlot(this, card);
             ApplyEmbeddedTailnetUi(BoBoEmbeddedTailnet.Default.LatestSnapshot);
-            return card;
+            return devicesGuideSlot;
         }
 
         private void DismissDevicesGuideCard()
         {
             devicesGuideDismissed = true;
+            if (devicesGuideSlot != null)
+            {
+                devicesGuideSlot.SetSleepingActive(false);
+                devicesGuideSlot.Visible = false;
+            }
             if (devicesGuideCard != null) devicesGuideCard.Visible = false;
             if (devicesDesk != null)
             {
@@ -302,6 +311,209 @@ namespace DualRemote
                 if (devicesGuideSpacerRow >= 0) devicesDesk.RowStyles[devicesGuideSpacerRow].Height = 0;
                 RecalculateDevicesDeskHeight();
                 if (devicesViewport != null) devicesViewport.RefreshLayout();
+            }
+        }
+
+        /// <summary>
+        /// 登录栏顶部栖息容器（借鉴 yetone/magpie 喜鹊落位 UI 栏边缘思路）：
+        /// 登录完成（mode == 2）后，在登录栏卡片上方留出 25px 暖纸呼吸区，让 1:1 复刻图标的奶牛猫直接趴在登录栏顶沿睡觉，
+        /// 并将一只白描边前爪与纯黑长尾自然垂过登录栏顶边线（悬停时轻竖耳、半睁白杏仁眼偷看）。
+        /// </summary>
+        private sealed class CrossNetPerchSlot : Panel
+        {
+            private readonly MainForm owner;
+            private readonly Theme.Card card;
+            private readonly Timer sleepTimer;
+            private readonly System.Diagnostics.Stopwatch sleepClock = System.Diagnostics.Stopwatch.StartNew();
+            private bool sleepingActive;
+            private bool catHovered;
+            private float wakeAmount;
+            private float frozenSec;
+
+            internal CrossNetPerchSlot(MainForm owner, Theme.Card card)
+            {
+                this.owner = owner;
+                this.card = card;
+                Dock = DockStyle.Fill;
+                Margin = Padding.Empty;
+                Padding = Padding.Empty;
+                BackColor = Theme.Workspace;
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+
+                Controls.Add(card);
+                card.Paint += OnCardRimPaint;
+                card.MouseMove += OnCardMouseMove;
+                card.MouseLeave += delegate { SetCatHovered(false); };
+
+                sleepTimer = new Timer { Interval = 33 };
+                sleepTimer.Tick += delegate
+                {
+                    if (IsDisposed || !Visible || !sleepingActive || !UiTransition.AreAnimationsEnabled())
+                    {
+                        sleepTimer.Stop();
+                        return;
+                    }
+                    float targetWake = catHovered ? 1f : 0f;
+                    float step = catHovered ? 0.16f : 0.08f;
+                    if (Math.Abs(wakeAmount - targetWake) > 0.005f)
+                        wakeAmount = wakeAmount + (targetWake - wakeAmount) * step;
+                    else
+                        wakeAmount = targetWake;
+
+                    float scale = owner.initialScaleApplied ? owner.CurrentDpiScale() : 1f;
+                    int topPad = ComputeTopHeadroom(scale);
+                    Invalidate(new Rectangle(0, 0, Width, topPad + 3));
+                    if (card != null && !card.IsDisposed)
+                        card.Invalidate(new Rectangle(0, 0, card.Width, (int)Math.Ceiling(12f * scale)));
+                };
+            }
+
+            internal int ComputeTopHeadroom(float scale)
+            {
+                return sleepingActive ? (int)Math.Round(25f * scale) : 0;
+            }
+
+            internal void SetSleepingActive(bool active)
+            {
+                if (sleepingActive != active)
+                {
+                    sleepingActive = active;
+                    if (!active)
+                    {
+                        catHovered = false;
+                        wakeAmount = 0f;
+                    }
+                    PerformLayout();
+                    Invalidate(true);
+                }
+                SyncTimer();
+            }
+
+            private void SyncTimer()
+            {
+                if (IsDisposed) return;
+                bool shouldRun = Visible && IsHandleCreated && sleepingActive && UiTransition.AreAnimationsEnabled();
+                if (shouldRun && !sleepTimer.Enabled) sleepTimer.Start();
+                else if (!shouldRun && sleepTimer.Enabled)
+                {
+                    frozenSec = (float)sleepClock.Elapsed.TotalSeconds;
+                    sleepTimer.Stop();
+                }
+            }
+
+            private float ComputeCatAnchorX(int width, float scale)
+            {
+                // Place perched sleeping cat gracefully in the airy center-right clear zone between headline badges and right action buttons
+                float minX = 96f * scale;
+                float maxX = Math.Max(minX, width - 140f * scale);
+                return Math.Max(minX, Math.Min(maxX, width * 0.56f));
+            }
+
+            private void SetCatHovered(bool next)
+            {
+                if (catHovered == next) return;
+                catHovered = next;
+                if (!UiTransition.AreAnimationsEnabled())
+                {
+                    wakeAmount = next ? 1f : 0f;
+                    Invalidate(true);
+                }
+            }
+
+            private void OnCardMouseMove(object sender, MouseEventArgs e)
+            {
+                if (!sleepingActive) return;
+                float scale = owner.initialScaleApplied ? owner.CurrentDpiScale() : 1f;
+                float cx = ComputeCatAnchorX(Width, scale);
+                bool hit = e.Y <= (int)Math.Round(14f * scale) && Math.Abs(e.X - cx) <= 42f * scale;
+                SetCatHovered(hit);
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                if (!sleepingActive) return;
+                float scale = owner.initialScaleApplied ? owner.CurrentDpiScale() : 1f;
+                float cx = ComputeCatAnchorX(Width, scale);
+                int topPad = ComputeTopHeadroom(scale);
+                bool hit = e.Y <= topPad + 4 && Math.Abs(e.X - cx) <= 44f * scale;
+                SetCatHovered(hit);
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                base.OnMouseLeave(e);
+                if (sleepingActive)
+                {
+                    Point p = PointToClient(Cursor.Position);
+                    float scale = owner.initialScaleApplied ? owner.CurrentDpiScale() : 1f;
+                    float cx = ComputeCatAnchorX(Width, scale);
+                    int topPad = ComputeTopHeadroom(scale);
+                    if (p.Y < 0 || p.Y > topPad + (int)Math.Round(12f * scale) || Math.Abs(p.X - cx) > 44f * scale)
+                        SetCatHovered(false);
+                }
+            }
+
+            protected override void OnVisibleChanged(EventArgs e)
+            {
+                base.OnVisibleChanged(e);
+                if (!Visible) sleepTimer.Stop();
+                else SyncTimer();
+            }
+
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                SyncTimer();
+            }
+
+            protected override void OnLayout(LayoutEventArgs levent)
+            {
+                base.OnLayout(levent);
+                if (card == null || card.IsDisposed || ClientSize.Width < 16 || ClientSize.Height < 16) return;
+                float scale = owner.initialScaleApplied ? owner.CurrentDpiScale() : 1f;
+                int topPad = ComputeTopHeadroom(scale);
+                int cardH = Math.Max(24, ClientSize.Height - topPad);
+                var nextBounds = new Rectangle(0, topPad, ClientSize.Width, cardH);
+                if (card.Bounds != nextBounds) card.Bounds = nextBounds;
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                Color bg = Theme.ResolveSurface(Parent, Theme.Workspace);
+                g.Clear(bg);
+                if (!sleepingActive || Width < 40) return;
+
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                float scale = Math.Max(1f, g.DpiX / 96f);
+                int topPad = ComputeTopHeadroom(scale);
+                float catX = ComputeCatAnchorX(Width, scale);
+                float tSec = UiTransition.AreAnimationsEnabled() ? (float)sleepClock.Elapsed.TotalSeconds : frozenSec;
+                CowCat3DAnimator.DrawSleepingOnBarCatUpper(g, new PointF(catX, topPad + 0.5f), scale, tSec, wakeAmount, 1f);
+            }
+
+            private void OnCardRimPaint(object sender, PaintEventArgs e)
+            {
+                if (!sleepingActive || card == null || card.IsDisposed || card.Width < 40) return;
+                Graphics g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                float scale = Math.Max(1f, g.DpiX / 96f);
+                float catX = ComputeCatAnchorX(Width, scale);
+                float tSec = UiTransition.AreAnimationsEnabled() ? (float)sleepClock.Elapsed.TotalSeconds : frozenSec;
+                CowCat3DAnimator.DrawSleepingOnBarCatRimOverlap(g, new PointF(catX, 0.5f), scale, tSec, wakeAmount, 1f);
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    try { sleepTimer.Stop(); sleepTimer.Dispose(); } catch { }
+                }
+                base.Dispose(disposing);
             }
         }
 
@@ -529,13 +741,12 @@ namespace DualRemote
                     float side = Math.Min(Width - 2f * scale, Height - 2f * scale);
                     var podRect = new RectangleF((Width - side) * 0.5f, (Height - side) * 0.5f, side, side);
                     Theme.Surface(g, podRect, 10f * scale, Theme.SurfaceSubtle, Theme.Stroke, 1f);
-                    CowCat3DAnimator.DrawSittingIdleCowCat(
+                    CowCat3DAnimator.DrawIconStandingCowCat(
                         g,
-                        new PointF(Width * 0.5f, podRect.Bottom - 5f * scale),
-                        Math.Max(14f, side * 0.44f),
+                        new PointF(Width * 0.5f, podRect.Bottom - 4.5f * scale),
+                        Math.Max(16f, side * 0.72f),
                         tSec,
                         false,
-                        -5f,
                         1f);
                     return;
                 }
@@ -969,9 +1180,11 @@ namespace DualRemote
                     : ("跨网通道已在线（发现 " + count + " 台设备），本机被控端口初始化中");
                 if (actions != null) actions.SetMode(2, embeddedTsBusy, false);
                 if (devicesGuideHost != null) devicesGuideHost.SetMode(2);
+                if (devicesGuideSlot != null) devicesGuideSlot.SetSleepingActive(true);
             }
             else if (isWaiting || embeddedTsBusy)
             {
+                if (devicesGuideSlot != null) devicesGuideSlot.SetSleepingActive(false);
                 devicesGuideTitleLabel.Text = hasUrl ? "请在浏览器完成 Tailscale 授权" : "奶牛猫正在爬上跨网猫爬架…";
                 if (devicesGuideStage != null) devicesGuideStage.SetState(1, hasUrl);
                 if (devicesGuideHeadline != null)
@@ -1010,9 +1223,11 @@ namespace DualRemote
                 }
                 if (actions != null) actions.SetMode(0, embeddedTsBusy, false);
                 if (devicesGuideHost != null) devicesGuideHost.SetMode(0);
+                if (devicesGuideSlot != null) devicesGuideSlot.SetSleepingActive(false);
             }
             SyncDevicesGuideRowHeight();
             devicesGuideCard.Invalidate(true);
+            if (devicesGuideSlot != null) devicesGuideSlot.Invalidate(true);
         }
 
         private async Task HandleCrossNetCardClickAsync()
@@ -2334,20 +2549,15 @@ namespace DualRemote
 
         private void ShowAddDeviceDialog()
         {
-            using (var dlg = new Form())
+            float dpi = CurrentDpiScale();
+            using (var dlg = Theme.CreateUnifiedDialog("添加设备", (int)Math.Round(440f * dpi), (int)Math.Round(286f * dpi), false, appIcon, dpi))
             {
                 dlg.SuspendLayout();
-                dlg.Text = "添加设备";
-                dlg.AutoScaleMode = AutoScaleMode.Dpi;
-                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
                 dlg.StartPosition = FormStartPosition.CenterParent;
-                dlg.MinimizeBox = false;
-                dlg.MaximizeBox = false;
-                dlg.ClientSize = new Size(440, 286);
-                dlg.BackColor = Theme.Workspace;
-                if (appIcon != null) dlg.Icon = appIcon;
+                dlg.BodyHost.BackColor = Theme.Workspace;
 
                 var root = Theme.Grid(1);
+                root.BackColor = Theme.Workspace;
                 Theme.FillColumn(root);
                 root.Padding = new Padding(22, 18, 22, 18);
 
@@ -2405,12 +2615,10 @@ namespace DualRemote
                 Theme.Row(btnRow, 36, null, cancelBtn, null, okBtn);
                 Theme.Row(root, 36, btnRow);
 
-                dlg.Controls.Add(root);
+                dlg.BodyHost.Controls.Add(root);
                 dlg.AcceptButton = okBtn;
                 dlg.CancelButton = cancelBtn;
-                dlg.AutoScaleDimensions = new SizeF(96f, 96f);
                 dlg.ResumeLayout(false);
-                dlg.PerformAutoScale();
                 dlg.PerformLayout();
 
                 if (dlg.ShowDialog(this) == DialogResult.OK)
@@ -2423,20 +2631,15 @@ namespace DualRemote
 
         private void ShowRenameDeviceDialog(TsPeer peer, string currentName)
         {
-            using (var dlg = new Form())
+            float dpi = CurrentDpiScale();
+            using (var dlg = Theme.CreateUnifiedDialog("修改设备备注", (int)Math.Round(392f * dpi), (int)Math.Round(176f * dpi), false, appIcon, dpi))
             {
                 dlg.SuspendLayout();
-                dlg.Text = "修改设备备注";
-                dlg.AutoScaleMode = AutoScaleMode.Dpi;
-                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
                 dlg.StartPosition = FormStartPosition.CenterParent;
-                dlg.MinimizeBox = false;
-                dlg.MaximizeBox = false;
-                dlg.ClientSize = new Size(380, 174);
-                dlg.BackColor = Theme.Workspace;
-                if (appIcon != null) dlg.Icon = appIcon;
+                dlg.BodyHost.BackColor = Theme.Workspace;
 
                 var root = Theme.Grid(1);
+                root.BackColor = Theme.Workspace;
                 Theme.FillColumn(root);
                 root.Padding = new Padding(22, 18, 22, 16);
                 Theme.Row(root, 22, Theme.Text("为 " + peer.Ip + " 设置备注（留空恢复默认）", Theme.TextSize.Small, Theme.Muted));
@@ -2466,12 +2669,10 @@ namespace DualRemote
                 Theme.Row(btnRow, 36, null, cancelBtn, null, saveBtn);
                 Theme.Row(root, 36, btnRow);
 
-                dlg.Controls.Add(root);
+                dlg.BodyHost.Controls.Add(root);
                 dlg.AcceptButton = saveBtn;
                 dlg.CancelButton = cancelBtn;
-                dlg.AutoScaleDimensions = new SizeF(96f, 96f);
                 dlg.ResumeLayout(false);
-                dlg.PerformAutoScale();
                 dlg.PerformLayout();
 
                 if (dlg.ShowDialog(this) == DialogResult.OK)

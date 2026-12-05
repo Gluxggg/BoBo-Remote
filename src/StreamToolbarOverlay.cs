@@ -135,6 +135,12 @@ namespace DualRemote
         private double animStartOpacity = 1.0;
         private double animTargetOpacity = 1.0;
 
+        internal const int ConnectAutoDockDelayMs = 450;
+        internal const int IdleAutoDockDelayMs = 650;
+        internal const int DragSnapAutoDockDelayMs = 450;
+        internal const int HotkeyAutoDockDelayMs = 1800;
+        internal const int DockAnimDurationMs = 115;
+
         private StreamControlCenterSession activeMenuSession;
         private readonly ContextMenuStrip quickRightMenu = new ContextMenuStrip();
         private readonly Timer edgeHideTimer = new Timer();
@@ -180,11 +186,11 @@ namespace DualRemote
             Cursor = Cursors.Hand;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
 
-            edgeHideTimer.Interval = 1800;
+            edgeHideTimer.Interval = IdleAutoDockDelayMs;
             edgeHideTimer.Tick += delegate
             {
                 edgeHideTimer.Stop();
-                edgeHideTimer.Interval = 1800;
+                edgeHideTimer.Interval = IdleAutoDockDelayMs;
                 if (sessionConnected && !menuOpen && !dragging && !Bounds.Contains(Cursor.Position))
                 {
                     SetEdgeHidden(true);
@@ -219,15 +225,15 @@ namespace DualRemote
             freeMouseTimer.Interval = 180;
             freeMouseTimer.Tick += delegate { EnforceFreeMouseIfNeeded(); };
 
-            proximityTimer.Interval = 50;
+            proximityTimer.Interval = 30;
             proximityTimer.Tick += delegate
             {
                 if (IsDisposed || !Visible || userHiddenBySetting || dragging || menuOpen) return;
                 Point cur = Cursor.Position;
+                float s = Theme.GetDpiScale(this);
                 if (hiddenAtEdge)
                 {
-                    float s = Theme.GetDpiScale(this);
-                    Rectangle wakeRect = Rectangle.Inflate(Bounds, (int)Math.Round(18 * s), (int)Math.Round(12 * s));
+                    Rectangle wakeRect = Rectangle.Inflate(Bounds, (int)Math.Round(16 * s), (int)Math.Round(10 * s));
                     if (wakeRect.Contains(cur))
                     {
                         Engines.ReleaseCursorClip();
@@ -235,9 +241,13 @@ namespace DualRemote
                         edgeHideTimer.Stop();
                     }
                 }
-                else if (sessionConnected && !Bounds.Contains(cur) && !edgeHideTimer.Enabled)
+                else if (sessionConnected && !edgeHideTimer.Enabled)
                 {
-                    edgeHideTimer.Start();
+                    Rectangle hoverGuard = Rectangle.Inflate(Bounds, (int)Math.Round(6 * s), (int)Math.Round(6 * s));
+                    if (!hoverGuard.Contains(cur))
+                    {
+                        ScheduleEdgeHide(IdleAutoDockDelayMs);
+                    }
                 }
             };
 
@@ -324,6 +334,14 @@ namespace DualRemote
             customSessionAlive = isAlive;
         }
 
+        private void ScheduleEdgeHide(int delayMs)
+        {
+            if (IsDisposed || !sessionConnected || hiddenAtEdge || menuOpen || dragging) return;
+            edgeHideTimer.Stop();
+            edgeHideTimer.Interval = Math.Max(120, delayMs);
+            edgeHideTimer.Start();
+        }
+
         internal void StartWatching()
         {
             if (IsDisposed) return;
@@ -338,7 +356,7 @@ namespace DualRemote
             }
             if (Visible) EnsureTopMostNoActivate();
             edgeHideTimer.Stop();
-            if (sessionConnected) edgeHideTimer.Start();
+            if (sessionConnected) ScheduleEdgeHide(ConnectAutoDockDelayMs);
             processWatchTimer.Start();
             freeMouseTimer.Start();
             proximityTimer.Start();
@@ -349,8 +367,6 @@ namespace DualRemote
             sessionConnected = true;
             if (IsDisposed) return;
             freeMouseGuardEnabled = getFreeMouseActive == null || getFreeMouseActive();
-            hiddenAtEdge = false;
-            ApplyDockedGeometry(false);
             if (!Visible && !userHiddenBySetting)
             {
                 if (ownerStreamForm != null && !ownerStreamForm.IsDisposed && ownerStreamForm.IsHandleCreated)
@@ -358,14 +374,20 @@ namespace DualRemote
                 else
                     Show();
             }
+            if (!hiddenAtEdge)
+            {
+                ApplyDockedGeometry(false);
+            }
             if (Visible)
             {
                 EnsureTopMostNoActivate();
                 Invalidate();
             }
-            edgeHideTimer.Stop();
-            edgeHideTimer.Interval = 3200;
-            edgeHideTimer.Start();
+            // Brief 450ms arrival beat so user sees where the toolbar lives, then swiftly glides into the slim vertical side strip.
+            if (!hiddenAtEdge && !menuOpen && !dragging)
+            {
+                ScheduleEdgeHide(ConnectAutoDockDelayMs);
+            }
             proximityTimer.Start();
         }
 
@@ -404,6 +426,10 @@ namespace DualRemote
                 }
                 EnsureTopMostNoActivate();
                 Invalidate();
+                if (sessionConnected && !hiddenAtEdge && !menuOpen && !dragging && !Bounds.Contains(Cursor.Position))
+                {
+                    ScheduleEdgeHide(ConnectAutoDockDelayMs);
+                }
             }
             else
             {
@@ -432,8 +458,7 @@ namespace DualRemote
             }
             SetEdgeHidden(false);
             EnsureTopMostNoActivate();
-            edgeHideTimer.Stop();
-            edgeHideTimer.Start();
+            ScheduleEdgeHide(HotkeyAutoDockDelayMs);
             Invalidate();
         }
 
@@ -678,9 +703,12 @@ namespace DualRemote
                 animTargetBounds = r;
                 animStartOpacity = Opacity;
                 animTargetOpacity = nextOpacity;
-                dockAnim.RestartFrom(0f, 1f, 115, UiEase.EaseOutQuint);
+                dockAnim.RestartFrom(0f, 1f, DockAnimDurationMs, UiEase.EaseOutQuint);
                 return;
             }
+            // Do not abort an active smooth collapse/expand glide targeting the same rect (e.g. from UpdateSession/BoundsMoved).
+            if (!animate && dockAnim.IsRunning && animTargetBounds == r)
+                return;
             dockAnim.SnapTo(1f);
             if (Bounds == r && Math.Abs(Opacity - nextOpacity) < 0.01) return;
             if (Bounds != r) Bounds = r;
@@ -783,8 +811,7 @@ namespace DualRemote
                 Invalidate();
                 if (!Bounds.Contains(Cursor.Position))
                 {
-                    edgeHideTimer.Stop();
-                    edgeHideTimer.Start();
+                    ScheduleEdgeHide(IdleAutoDockDelayMs);
                 }
             });
 
@@ -878,8 +905,7 @@ namespace DualRemote
             Invalidate();
             if (!menuOpen && !dragging)
             {
-                edgeHideTimer.Stop();
-                edgeHideTimer.Start();
+                ScheduleEdgeHide(IdleAutoDockDelayMs);
             }
         }
 
@@ -968,8 +994,7 @@ namespace DualRemote
                 if (nx != Left || ny != Top)
                     SetWindowPos(Handle, IntPtr.Zero, nx, ny, 0, 0, SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpNoCopyBits | SwpNoOwnerZOrder);
                 SnapToNearestEdge(new Point(Left + Width / 2, Top + Height / 2));
-                edgeHideTimer.Stop();
-                edgeHideTimer.Start();
+                ScheduleEdgeHide(DragSnapAutoDockDelayMs);
             }
             else
             {
@@ -991,8 +1016,7 @@ namespace DualRemote
                 dragging = false;
                 dragMoved = false;
                 wasEdgeHiddenOnMouseDown = false;
-                edgeHideTimer.Stop();
-                edgeHideTimer.Start();
+                ScheduleEdgeHide(IdleAutoDockDelayMs);
             }
         }
 
@@ -1008,7 +1032,9 @@ namespace DualRemote
             float press = pressTransition.Value;
             float menuT = menuTransition.Value;
 
-            if (hiddenAtEdge && !menuOpen && !dragging && !dockAnim.IsRunning)
+            bool drawAsSlimStrip = hiddenAtEdge && !menuOpen && !dragging
+                && (!dockAnim.IsRunning || Width <= (int)Math.Round(24 * s) || Height <= (int)Math.Round(24 * s));
+            if (drawAsSlimStrip)
             {
                 g.Clear(Theme.SurfaceSubtle);
                 var edgeRect = new RectangleF(0.5f, 0.5f, Math.Max(3f, Width - 1.5f), Math.Max(3f, Height - 1.5f));

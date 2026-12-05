@@ -681,6 +681,7 @@ namespace DualRemote
             RunV782PacingReconfigAndCompactPopSelfTests();
             RunV800Lossless444SignalingAndBenchmarkSelfTests();
             RunV810LiveEndToEndWiringSelfTests();
+            RunV820FastEdgeStripWeakNetAndIconCatSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -4441,30 +4442,30 @@ namespace DualRemote
                 && cleanWanEmit && cleanWanGroup == 5
                 && maxAhead110 >= 16 && BoBoUdpRetransmitCache.MaxCachedFrames >= 64;
 
-            // 2. WeakNetworkAdvisoryEvaluator state machine (trigger on 12 severe bad ticks, auto-hide on 6 healthy ticks, 180s dismiss cooldown, smart target)
+            // 2. WeakNetworkAdvisoryEvaluator state machine (trigger on 30 sustained severe ticks >=14s, auto-hide on 8 healthy ticks, 300s dismiss cooldown, smart target)
             var eval = new NativeStreamForm.WeakNetworkAdvisoryEvaluator();
             long et0 = Stopwatch.GetTimestamp();
             string reason = "";
             bool earlyShow = false;
-            for (int i = 0; i < 11; i++)
+            for (int i = 0; i < 29; i++)
             {
-                var stBad = new NativeStreamStats { RttMs = 280.0, PacketLossPct = 8.5, JitterMs = 40.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 3200, BandwidthLimited = true };
+                var stBad = new NativeStreamStats { RttMs = 340.0, PacketLossPct = 9.5, JitterMs = 45.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 3200, BandwidthLimited = true };
                 if (eval.EvaluateSample(stBad, et0 + (long)(i * 0.5 * Stopwatch.Frequency), out reason)) earlyShow = true;
             }
-            var stBad12 = new NativeStreamStats { RttMs = 280.0, PacketLossPct = 8.5, JitterMs = 40.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 3200, BandwidthLimited = true };
-            bool shownOn12 = eval.EvaluateSample(stBad12, et0 + (long)(5.5 * Stopwatch.Frequency), out reason) && !string.IsNullOrEmpty(reason);
-            for (int i = 0; i < 6; i++)
+            var stBad30 = new NativeStreamStats { RttMs = 340.0, PacketLossPct = 9.5, JitterMs = 45.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 3200, BandwidthLimited = true };
+            bool shownOn30 = eval.EvaluateSample(stBad30, et0 + (long)(14.5 * Stopwatch.Frequency), out reason) && !string.IsNullOrEmpty(reason);
+            for (int i = 0; i < 8; i++)
             {
                 var stOk = new NativeStreamStats { RttMs = 28.0, PacketLossPct = 0.0, JitterMs = 3.0, TargetBitrateKbps = 12000, MeasuredRecvKbps = 11500 };
-                eval.EvaluateSample(stOk, et0 + (long)((6.5 + i * 0.5) * Stopwatch.Frequency), out reason);
+                eval.EvaluateSample(stOk, et0 + (long)((15.5 + i * 0.5) * Stopwatch.Frequency), out reason);
             }
             bool autoHidOk = !eval.BannerVisible;
-            eval.MarkDismissed(et0 + Stopwatch.Frequency * 12L);
-            bool suppressedDuringCooldown = !eval.EvaluateSample(stBad12, et0 + Stopwatch.Frequency * 120L, out reason);
+            eval.MarkDismissed(et0 + Stopwatch.Frequency * 20L);
+            bool suppressedDuringCooldown = !eval.EvaluateSample(stBad30, et0 + Stopwatch.Frequency * 200L, out reason);
             bool downTo1080, downTo720;
             NativeStreamForm.WeakNetworkAdvisoryEvaluator.ComputeDowngradeTarget(ControlQualityTier.Original, 1440, 6200, out downTo1080);
             NativeStreamForm.WeakNetworkAdvisoryEvaluator.ComputeDowngradeTarget(ControlQualityTier.Original, 1440, 2800, out downTo720);
-            bool bannerOk = !earlyShow && shownOn12 && autoHidOk && suppressedDuringCooldown && downTo1080 && !downTo720;
+            bool bannerOk = !earlyShow && shownOn30 && autoHidOk && suppressedDuringCooldown && downTo1080 && !downTo720;
 
             // 3. Host BackgroundIncomingBlocked rejects probes/connections when UI closed/hidden without unattended opt-in
             bool bgGateOk = false;
@@ -4661,12 +4662,12 @@ namespace DualRemote
                 staticEval.EvaluateSample(st120, se0 + (long)(i * 0.5 * Stopwatch.Frequency), out sReason120);
             }
             bool silentAt120Ok = !staticEval.BannerVisible;
-            string sReason280 = "";
-            for (int i = 0; i < 14; i++)
+            string sReason360 = "";
+            for (int i = 0; i < 34; i++)
             {
-                var st280 = new NativeStreamStats
+                var st360 = new NativeStreamStats
                 {
-                    RttMs = 280.0,
+                    RttMs = 360.0,
                     PacketLossPct = 0.5,
                     JitterMs = 12.0,
                     TargetBitrateKbps = 45000,
@@ -4675,15 +4676,15 @@ namespace DualRemote
                     MeasuredRecvKbps = 2000,
                     BandwidthLimited = false
                 };
-                staticEval.EvaluateSample(st280, se0 + Stopwatch.Frequency * 10L + (long)(i * 0.5 * Stopwatch.Frequency), out sReason280);
+                staticEval.EvaluateSample(st360, se0 + Stopwatch.Frequency * 10L + (long)(i * 0.5 * Stopwatch.Frequency), out sReason360);
             }
-            bool noFakeBwAt280Ok = staticEval.BannerVisible && sReason280.IndexOf("带宽受限", StringComparison.Ordinal) < 0;
+            bool noFakeBwAt280Ok = staticEval.BannerVisible && sReason360.IndexOf("带宽受限", StringComparison.Ordinal) < 0;
 
             Check("V7.6.25 54s重复480ms尖峰抗降档 + 系统Tailscale收包过滤 + 160帧NACK缓存 + 静态高RTT防2M误判",
                 replay54sOk && sysTsFilterOk && rtx140Ok && silentAt120Ok && noFakeBwAt280Ok,
                 "replay=" + replayAbr.CurrentBitrateKbps + "@" + replayAbr.CurrentFps +
                 " sysTs=" + sysTsFilterOk + " rtx140=" + rtx140Ok +
-                " silent120=" + silentAt120Ok + " r280=" + sReason280);
+                " silent120=" + silentAt120Ok + " r360=" + sReason360);
         }
 
         private static void RunV7626AuditFixesSelfTests()
@@ -6320,13 +6321,13 @@ namespace DualRemote
                 if (steadyEval.EvaluateSample(st, t0 + (long)(i * 0.5 * Stopwatch.Frequency), out why)) falseSteadyAlert = true;
             }
 
-            // 3. Post-connect / post-reconfigure 8s grace suppresses startup transients
+            // 3. Post-connect / post-reconfigure 15s grace suppresses startup transients
             var graceEval = new NativeStreamForm.WeakNetworkAdvisoryEvaluator();
             graceEval.MarkStreamStarted(t0);
             bool falseGraceAlert = false;
-            for (int i = 0; i < 15; i++)
+            for (int i = 0; i < 29; i++)
             {
-                var st = new NativeStreamStats { RttMs = 320.0, PacketLossPct = 10.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 2000, BandwidthLimited = true };
+                var st = new NativeStreamStats { RttMs = 380.0, PacketLossPct = 14.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 2000, BandwidthLimited = true };
                 if (graceEval.EvaluateSample(st, t0 + (long)(i * 0.5 * Stopwatch.Frequency), out why)) falseGraceAlert = true;
             }
 
@@ -6902,15 +6903,16 @@ namespace DualRemote
                 {
                     string layoutMsg;
                     bool layoutOk = cf.ValidateLayoutAndHitTest(out layoutMsg);
-                    // Click 144Hz: confirmed model.Fps MUST stay 60 while fps_144 enters Pending state ("144…")
+                    // Click 144Hz: black active selection box MUST follow immediately to 144Hz (full label "144Hz"),
+                    // while ReconfigurePending tracks the in-flight switch so Host clamping to 120Hz snaps cleanly back!
                     cf.TriggerHotspotForTest("fps_144");
                     bool a60, p60, a144, p144;
                     string l60, l144;
                     cf.GetHotspotStateForTest("fps_60", out a60, out p60, out l60);
                     cf.GetHotspotStateForTest("fps_144", out a144, out p144, out l144);
-                    pendingFpsOk = layoutOk && reqFps == 144 && m.Fps == 60 && a60 && !p60 && !a144 && p144 && l144.Contains("144");
+                    pendingFpsOk = layoutOk && reqFps == 144 && m.Fps == 144 && !a60 && a144 && p144 && l144 == "144Hz";
 
-                    // Host ack clamps FPS to 120Hz -> RefreshFromModel must sync confirmed selection to 120Hz and clear Pending
+                    // Host ack clamps FPS to 120Hz -> RefreshFromModel must sync active highlight to 120Hz and clear Pending
                     m.ReconfigurePending = false;
                     m.Fps = 120;
                     m.ConfirmedFps = 120;
@@ -6921,25 +6923,27 @@ namespace DualRemote
                     cf.GetHotspotStateForTest("fps_144", out a144, out p144, out l144);
                     clampSyncOk = a120 && !p120 && !a144 && !p144;
 
-                    // Click Original tier -> StandardHd remains Active, Original shows Pending; rollback clears Pending cleanly
+                    // Click Original tier -> black selection immediately moves from StandardHd to Original ("原画"); rollback snaps cleanly back!
                     cf.TriggerHotspotForTest("tier_Original");
                     bool aStd, pStd, aOrig, pOrig;
                     string lStd, lOrig;
                     cf.GetHotspotStateForTest("tier_StandardHd", out aStd, out pStd, out lStd);
                     cf.GetHotspotStateForTest("tier_Original", out aOrig, out pOrig, out lOrig);
-                    bool duringTierPend = m.QualityTier == ControlQualityTier.StandardHd && aStd && !aOrig && pOrig;
+                    bool duringTierPend = m.QualityTier == ControlQualityTier.Original && !aStd && aOrig && pOrig && lOrig == "原画";
                     m.ReconfigurePending = false;
+                    m.QualityTier = ControlQualityTier.StandardHd;
                     cf.RefreshFromModel();
                     cf.GetHotspotStateForTest("tier_Original", out aOrig, out pOrig, out lOrig);
-                    pendingTierRollbackOk = duringTierPend && !aOrig && !pOrig;
+                    cf.GetHotspotStateForTest("tier_StandardHd", out aStd, out pStd, out lStd);
+                    pendingTierRollbackOk = duringTierPend && aStd && !aOrig && !pOrig;
 
-                    // Scenario presets (文字清晰 / 动作流畅) & Pacing mode toggle
+                    // Scenario presets (文字清晰 -> PacingMode=0 / 动作流畅 -> PacingMode=1) & Pacing toggle (1 -> 0)
                     cf.TriggerHotspotForTest("scen_text");
-                    bool textOk = reqScenario == 1;
+                    bool textOk = reqScenario == 1 && m.PacingMode == 0;
                     cf.TriggerHotspotForTest("scen_motion");
-                    bool motionOk = reqScenario == 2;
+                    bool motionOk = reqScenario == 2 && m.PacingMode == 1;
                     cf.TriggerHotspotForTest("scen_pacing");
-                    bool paceOk = reqPacing == 1;
+                    bool paceOk = reqPacing == 0 && m.PacingMode == 0;
                     cf.CreateControl();
                     using (var bmp = new System.Drawing.Bitmap(cf.Width, cf.Height))
                         cf.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, cf.Width, cf.Height));
@@ -7497,6 +7501,159 @@ namespace DualRemote
             catch (System.Net.NetworkInformation.PingException) { return false; }
             catch (System.Net.Sockets.SocketException) { return false; }
             catch (System.PlatformNotSupportedException) { return false; }
+        }
+
+        private static void RunV820FastEdgeStripWeakNetAndIconCatSelfTests()
+        {
+            Log("");
+            Log("—— v8.2.0 悬浮球极速贴边小竖条 + 1:1 图标奶牛猫与登录栏趴睡 + 持续长时高延迟弱网判定自检 ——");
+
+            // 1. Floating ball connects & idles briskly into slim vertical edge strip (no multi-second hang)
+            bool fastDockTimingOk = StreamToolbarOverlay.ConnectAutoDockDelayMs <= 500
+                && StreamToolbarOverlay.ConnectAutoDockDelayMs >= 250
+                && StreamToolbarOverlay.IdleAutoDockDelayMs <= 800
+                && StreamToolbarOverlay.DragSnapAutoDockDelayMs <= 500;
+            Check("V8.2.0 悬浮球连接后 450ms 快速收起为侧边小竖条与空闲 650ms 极速回弹参数校验",
+                fastDockTimingOk,
+                "connectMs=" + StreamToolbarOverlay.ConnectAutoDockDelayMs
+                + " idleMs=" + StreamToolbarOverlay.IdleAutoDockDelayMs
+                + " dragMs=" + StreamToolbarOverlay.DragSnapAutoDockDelayMs);
+
+            // 2. WeakNetworkAdvisoryEvaluator: ignores 10s spike, ignores repeated 5s spikes, ignores steady 210ms WAN; triggers ONLY after >=15s sustained severe lag
+            long t0 = Stopwatch.GetTimestamp();
+            string reason = "";
+
+            // 2a. 10-second burst of 360ms RTT must NOT trigger downgrade banner
+            var burstEval = new NativeStreamForm.WeakNetworkAdvisoryEvaluator();
+            bool burstFalseAlarm = false;
+            for (int i = 0; i < 20; i++)
+            {
+                var st = new NativeStreamStats { RttMs = 360.0, JitterMs = 40.0, PacketLossPct = 2.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 12000 };
+                if (burstEval.EvaluateSample(st, t0 + (long)(i * 0.5 * Stopwatch.Frequency), out reason)) burstFalseAlarm = true;
+            }
+
+            // 2b. Repeated intermittent 5s spikes separated by 3s healthy recovery must NEVER accumulate into false trigger
+            var interEval = new NativeStreamForm.WeakNetworkAdvisoryEvaluator();
+            bool interFalseAlarm = false;
+            for (int cycle = 0; cycle < 4; cycle++)
+            {
+                long baseT = t0 + (long)(cycle * 8.0 * Stopwatch.Frequency);
+                for (int i = 0; i < 10; i++)
+                {
+                    var stBad = new NativeStreamStats { RttMs = 380.0, PacketLossPct = 10.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 3500 };
+                    if (interEval.EvaluateSample(stBad, baseT + (long)(i * 0.5 * Stopwatch.Frequency), out reason)) interFalseAlarm = true;
+                }
+                for (int i = 0; i < 6; i++)
+                {
+                    var stGood = new NativeStreamStats { RttMs = 42.0, PacketLossPct = 0.2, TargetBitrateKbps = 45000, MeasuredRecvKbps = 28000 };
+                    if (interEval.EvaluateSample(stGood, baseT + (long)((5.0 + i * 0.5) * Stopwatch.Frequency), out reason)) interFalseAlarm = true;
+                }
+            }
+
+            // 2c. Steady 210ms cross-region WAN must NEVER trigger
+            var wanEval = new NativeStreamForm.WeakNetworkAdvisoryEvaluator();
+            bool wanFalseAlarm = false;
+            for (int i = 0; i < 40; i++)
+            {
+                var stWan = new NativeStreamStats { RttMs = 210.0, JitterMs = 24.0, PacketLossPct = 1.5, TargetBitrateKbps = 32000, MeasuredRecvKbps = 18000 };
+                if (wanEval.EvaluateSample(stWan, t0 + (long)(i * 0.5 * Stopwatch.Frequency), out reason)) wanFalseAlarm = true;
+            }
+
+            // 2d. Sustained 15s+ continuous >= 350ms high RTT MUST trigger with sustained-duration diagnostic copy
+            var sustainEval = new NativeStreamForm.WeakNetworkAdvisoryEvaluator();
+            string sustainReason = "";
+            bool triggeredTooEarly = false;
+            for (int i = 0; i < 28; i++)
+            {
+                var st = new NativeStreamStats { RttMs = 365.0, JitterMs = 45.0, PacketLossPct = 2.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 14000 };
+                if (sustainEval.EvaluateSample(st, t0 + (long)(i * 0.5 * Stopwatch.Frequency), out sustainReason)) triggeredTooEarly = true;
+            }
+            bool triggeredSustained = false;
+            for (int i = 28; i < 34; i++)
+            {
+                var st = new NativeStreamStats { RttMs = 365.0, JitterMs = 45.0, PacketLossPct = 2.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 14000 };
+                if (sustainEval.EvaluateSample(st, t0 + (long)(i * 0.5 * Stopwatch.Frequency), out sustainReason)) triggeredSustained = true;
+            }
+            bool reasonHasDuration = !string.IsNullOrEmpty(sustainReason) && sustainReason.IndexOf("持续高延迟", StringComparison.Ordinal) >= 0 && sustainReason.IndexOf("s", StringComparison.Ordinal) >= 0;
+
+            Check("V8.2.0 弱网画质降质提醒严格防误报(10s尖峰/间歇抖动/210ms跨区静默，连续15s重度高延迟精准提示)",
+                !burstFalseAlarm && !interFalseAlarm && !wanFalseAlarm && !triggeredTooEarly && triggeredSustained && reasonHasDuration,
+                "burst=" + burstFalseAlarm + " inter=" + interFalseAlarm + " wan=" + wanFalseAlarm
+                + " early=" + triggeredTooEarly + " ok=" + triggeredSustained + " reason=" + sustainReason);
+
+            // 3. 1:1 ICO Cow-Cat Standing + Sleeping-on-Login-Bar renderer verification (breath + hover-wake pixel delta)
+            bool iconCatOk = false;
+            int standNonBg = 0, sleepNonBg = 0, sleepWakeDiff = 0;
+            using (var bStand = new System.Drawing.Bitmap(160, 140, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using (var bSleep0 = new System.Drawing.Bitmap(180, 96, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using (var bSleep1 = new System.Drawing.Bitmap(180, 96, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                System.Drawing.Color paperBg = System.Drawing.Color.FromArgb(243, 239, 230);
+                using (var g = System.Drawing.Graphics.FromImage(bStand))
+                {
+                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    g.Clear(paperBg);
+                    CowCat3DAnimator.DrawIconStandingCowCat(g, new System.Drawing.PointF(80f, 128f), 112f, 0.25f, false, 1f);
+                }
+                using (var g = System.Drawing.Graphics.FromImage(bSleep0))
+                {
+                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    g.Clear(paperBg);
+                    CowCat3DAnimator.DrawSleepingOnBarCowCat(g, new System.Drawing.PointF(90f, 56f), 1.5f, 0.4f, 0f, 1f);
+                }
+                using (var g = System.Drawing.Graphics.FromImage(bSleep1))
+                {
+                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    g.Clear(paperBg);
+                    CowCat3DAnimator.DrawSleepingOnBarCowCat(g, new System.Drawing.PointF(90f, 56f), 1.5f, 2.2f, 1f, 1f);
+                }
+                for (int y = 0; y < 140; y++)
+                    for (int x = 0; x < 160; x++)
+                    {
+                        var c = bStand.GetPixel(x, y);
+                        if (Math.Abs(c.R - paperBg.R) + Math.Abs(c.G - paperBg.G) + Math.Abs(c.B - paperBg.B) > 25) standNonBg++;
+                    }
+                for (int y = 0; y < 96; y++)
+                    for (int x = 0; x < 180; x++)
+                    {
+                        var c0 = bSleep0.GetPixel(x, y);
+                        var c1 = bSleep1.GetPixel(x, y);
+                        if (Math.Abs(c0.R - paperBg.R) + Math.Abs(c0.G - paperBg.G) + Math.Abs(c0.B - paperBg.B) > 25) sleepNonBg++;
+                        if (Math.Abs(c0.R - c1.R) + Math.Abs(c0.G - c1.G) + Math.Abs(c0.B - c1.B) > 25) sleepWakeDiff++;
+                    }
+                iconCatOk = standNonBg > 1200 && sleepNonBg > 900 && sleepWakeDiff > 140;
+            }
+            Check("V8.2.0 1:1 图标奶牛猫站立与登录栏趴睡/悬停睁眼动画像素渲染与动态差异校验",
+                iconCatOk,
+                "standPx=" + standNonBg + " sleepPx=" + sleepNonBg + " sleepWakeDiff=" + sleepWakeDiff);
+
+            // 4. Unified Dot Screen shortcuts dialog DPI measurement (zero truncation across 100%-200% DPI) + Control Center immediate black-box follow
+            int d100, k100, r100, d200, k200, r200;
+            System.Drawing.Size sz100 = StreamControlCenterSession.MeasureShortcutsDialogSize(1.0f, out d100, out k100, out r100);
+            System.Drawing.Size sz200 = StreamControlCenterSession.MeasureShortcutsDialogSize(2.0f, out d200, out k200, out r200);
+            bool shortcutsDpiOk = sz100.Width >= 460 && sz200.Width > sz100.Width && d200 > d100 && k200 > k100 && r200 >= r100;
+
+            bool ccFollowOk = false;
+            var ccM = new StreamControlCenterModel { HostDisplayName = "V820Test", QualityTier = ControlQualityTier.Original, QualityScenario = 1, AutoBitrate = false, Fps = 120, Chroma444Enabled = true };
+            using (var cf820 = new CodexStreamCommandForm(null, ccM, 1.5f, new System.Drawing.Rectangle(0, 0, 1280, 720)))
+            {
+                cf820.TriggerHotspotForTest("tier_UltraHd");
+                bool aOrig, pOrig, aUltra, pUltra, aText, pText;
+                string lOrig, lUltra, lText;
+                cf820.GetHotspotStateForTest("tier_Original", out aOrig, out pOrig, out lOrig);
+                cf820.GetHotspotStateForTest("tier_UltraHd", out aUltra, out pUltra, out lUltra);
+                cf820.GetHotspotStateForTest("scen_text", out aText, out pText, out lText);
+                bool tierFollow = !aOrig && aUltra && lUltra == "超清" && !aText;
+
+                cf820.TriggerHotspotForTest("scen_motion");
+                bool aMot, pMot; string lMot;
+                cf820.GetHotspotStateForTest("scen_motion", out aMot, out pMot, out lMot);
+                cf820.GetHotspotStateForTest("tier_UltraHd", out aUltra, out pUltra, out lUltra);
+                ccFollowOk = tierFollow && aMot && aUltra;
+            }
+            Check("V8.2.0 统一二级弹窗多DPI零截断度量 + 控制中心画质/场景黑框立即联动跟随校验",
+                shortcutsDpiOk && ccFollowOk,
+                "dlg100=" + sz100 + " dlg200=" + sz200 + " ccFollow=" + ccFollowOk);
         }
 
         private static void Check(string name, bool passed, string detail)

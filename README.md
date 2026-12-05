@@ -26,7 +26,12 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v8.1.2`）
+### 核心速览（`v8.2.0`）
+
+- **1:1 图标奶牛猫关节建模与登录栏趴睡、单栏合并玻璃砂质顶栏、悬浮球极速贴边小竖条、控制中心黑框即时跟随与持续长时高延迟弱网判定（`v8.2.0`）**：
+  - **1:1 图标奶牛猫重构 + 登录后趴在登录栏顶沿睡觉**：借鉴 `yetone/magpie` 品牌轮廓关节拆层驱动架构，按 [bobo-logo.png](assets/bobo-logo.png) 256×256 像素蓝图 1:1 重写 [CowCat3DAnimator.cs](src/CowCat3DAnimator.cs)（高挑 J 形黑尾、双耳白发丝线、白杏仁负空间眼缝、S 波浪黑白分界、纯白描边前双腿与纯黑后双腿）；在 [MainForm.Devices.cs](src/MainForm.Devices.cs) 新增 `CrossNetPerchSlot`，跨网登录完成后小猫趴在登录栏顶边线慢呼吸并垂下白爪与黑尾，鼠标悬停会抬头竖耳睁眼偷看。
+  - **单栏合并串流顶栏 + 无黑角玻璃砂质遥测胶囊 + 全套二级弹窗统一暖纸设计**：[NativeStreamForm.cs](src/NativeStreamForm.cs) 通过 `WM_NCCALCSIZE` + `DwmExtendFrameIntoClientArea` 把系统标题栏与串流控制栏合二为一并内置统一三键，根治 `TopBarTelemetryPill` 四角纯黑并重绘为带 `GetFrostedNoiseBitmap` 砂粒质感与双 Fresnel 边缘的磨砂玻璃胶囊；[RemoteTheme.cs](src/RemoteTheme.cs) 新增统一 `Dot Screen` 无系统白框二级弹窗外壳 `CreateUnifiedDialog`，重写快捷键说明及全部设置/授权弹窗并按多 DPI 动态度量彻底消除截断。
+  - **悬浮球连接后 450ms 极速贴边成侧边小竖条 + 控制中心全项黑框即时跟随 + 持续 15 秒高延迟才触发降质提醒**：[StreamToolbarOverlay.cs](src/StreamToolbarOverlay.cs) 将连接自动贴边从 `3200ms` 提速至 `450ms`（空闲回收 `650ms`、防刷新打断过渡动画）；[StreamControlCenter.cs](src/StreamControlCenter.cs) 拓宽面板消除 `P9…` / `超清…` 截断，点击画质/帧率/编码/场景/码率/锐化时黑色选中框立即联动跟随（被控端降档或回滚时仍准确同步）；[NativeStreamForm.cs](src/NativeStreamForm.cs) `WeakNetworkAdvisoryEvaluator` 提升至连续 30 采样（约 15 秒）且真实经过 ≥ 14 秒重度劣化 + EMA RTT 平滑 + 15 秒冷启动保护，杜绝短时抖动误报。
 
 - **全端「暖纸墨韵（Dot Screen）」视觉色系重构与细节精修（`v8.1.2`）**：
   - **四端 + 安装向导 + 串流全浮层统一暖纸墨韵色板**：以 `#F3EFE6` 暖纸画布、`#E8E2D4` 暖砂壳层、`#FAF7F0` 柔象牙浮卡与 `#3A3A3A / #2B2B2B / #1A1A1A` 阶梯炭墨全面重构 [RemoteTheme.cs](src/RemoteTheme.cs)（双模式「暖纸墨韵 · 极简画布」与「暖砂深炭 · 经典分组卡」）、[MainForm.Pages.cs](src/MainForm.Pages.cs)、[MainForm.Devices.cs](src/MainForm.Devices.cs)、[MainForm.Display.cs](src/MainForm.Display.cs)、[OnboardingTour.cs](src/OnboardingTour.cs)、[BoBoSetup.cs](installer/BoBoSetup.cs) 以及 Android / macOS / iOS 前端。
@@ -236,7 +241,7 @@
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v8.1.2`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v8.2.0`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转（含时间窗丢包监测）** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端、高速传文件常设会员付费墙 | 缺少防窥、双向文件浏览器或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2.8K/4K @ 240 Hz（最高 200 Mbps + GPU CAS 锐化）**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、**会内双向文件浏览/多选拖拽/跨重启断点续传 (2 GiB)** 全部开放 |
@@ -284,7 +289,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v8.1.2` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v8.2.0` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航、iOS 观看与双向文件浏览器 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（240 Hz / 200M + `GPU CAS` + `CABAC`/静止精修 + 原子防抖双击 + `Per-Monitor v2`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + 会内双向/批量断点续传 + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、统一 `RECONFIGURED` 回滚、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -297,11 +302,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v8.1.2`）
+### 当前已落地架构（`BoBo6.2` · `v8.2.0`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v8.1.2)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v8.2.0)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]
@@ -401,7 +406,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**`v8.1.2` 已验证测试矩阵**：
+**`v8.2.0` 已验证测试矩阵**：
 - **本地 Windows 与纯 Go 全量回归**：
   - 原生 `BoBoCore.dll` 自检 **`33/33`**（解锁桌面 CI 全通过；涵盖 **`v8.0.0`** 真 RGB 4:4:4 脏块无损编解码/畸形包防崩/HLSL BGRA 4:4:4 渲染/Waitable SwapChain `MaxLatency=1` 与 P50–Max 统计、**`v7.8.2`** DXGI 56B 出画与 P99 归因、`v7.7.9` WASAPI 无爆音微淡入与 8000Hz 原生合并，MSVC `/W4 /WX` 零警告）
   - 纯 Go `native/bobo-tsnet` **`12/12`** 单测 + `--self-test` 通过；纯 Go `tools/bobo-relay` **`8/8`** 单测通过（新增 V8 多租户 9 位码注册/防劫持 `409`/解析/配对/鉴权轮询 `403` + `BOBOR8` TCP 拼房 + `BOP8` UDP 房间端到端自检）

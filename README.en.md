@@ -26,7 +26,12 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v8.1.2`)
+### At a Glance (`v8.2.0`)
+
+- **1:1 Icon-Faithful Articulated Cow-Cat & Sleeping-on-Login-Bar Perch, Unified Single Stream Chrome Bar with Frosted Sand-Glass Telemetry Pill, Snappy 450ms Edge-Strip Floating Ball, Immediate Control Center Selection & Sustained 15s Weak-Net Advisory (`v8.2.0`)**:
+  - **1:1 `bobo-logo.png` Articulated Cow-Cat + Sleeping on Login Bar**: Inspired by `yetone/magpie`'s brand-silhouette joint articulation, [CowCat3DAnimator.cs](src/CowCat3DAnimator.cs) is rebuilt 1:1 from [bobo-logo.png](assets/bobo-logo.png) (sleek tuxedo silhouette, tall J-hook tail, staggered black ears with crisp white negative-space hairline, white almond eye slit, S-wave saddle, ink-outlined white front legs & solid black hind legs); [MainForm.Devices.cs](src/MainForm.Devices.cs) adds `CrossNetPerchSlot` so the logged-in cow-cat curls asleep right atop the cross-net login bar rim with a dangling white paw, gently swaying black tail, and hover-to-peek wake reaction.
+  - **Merged Single Stream Header Bar + Frosted Sand-Glass Pill + Unified DPI-Safe Secondary Dialogs**: [NativeStreamForm.cs](src/NativeStreamForm.cs) merges the OS caption bar and stream toolbar via `WM_NCCALCSIZE` + `DwmExtendFrameIntoClientArea` with unified min/max/close controls, eliminates the black corners on `TopBarTelemetryPill`, and renders a frosted sandblasted quartz glass capsule (`GetFrostedNoiseBitmap` + dual Fresnel rim); [RemoteTheme.cs](src/RemoteTheme.cs) introduces `CreateUnifiedDialog` across Shortcuts, Device Management, About, and Consent dialogs with DPI-measured zero-truncation layout.
+  - **450ms Edge-Strip Docking, Immediate Control Center Highlight & Sustained ≥15s Weak-Net Advisory**: [StreamToolbarOverlay.cs](src/StreamToolbarOverlay.cs) collapses smoothly to the side vertical strip in `450ms` after stream connect (`650ms` idle) without mid-animation aborts; [StreamControlCenter.cs](src/StreamControlCenter.cs) immediately moves the solid charcoal active highlight across Quality Tier / FPS / Codec / Scenario / Bitrate / Sharpness with zero header truncation; [NativeStreamForm.cs](src/NativeStreamForm.cs) `WeakNetworkAdvisoryEvaluator` now requires `30` consecutive severe samples (`>=14-15s` sustained real duration) with EMA RTT smoothing and `15s` startup grace before suggesting quality downgrade.
 
 - **Cross-Platform "Dot Screen" Warm Paper & Archival Ink Design System Overhaul (`v8.1.2`)**:
   - **Unified Warm Paper & Charcoal Palette Across All 4 Platforms + Installer + In-Stream Overlays**: Rebuilds [RemoteTheme.cs](src/RemoteTheme.cs) (both Warm Paper Inset and Warm Sand Grouped-Card modes), [MainForm.Pages.cs](src/MainForm.Pages.cs), [MainForm.Devices.cs](src/MainForm.Devices.cs), [MainForm.Display.cs](src/MainForm.Display.cs), [OnboardingTour.cs](src/OnboardingTour.cs), [BoBoSetup.cs](installer/BoBoSetup.cs), and Android / macOS / iOS views around `#F3EFE6` archival cream canvas, `#E8E2D4` warm sand chrome, `#FAF7F0` lifted ivory cards, and `#3A3A3A / #2B2B2B / #1A1A1A` charcoal-to-obsidian ink with harmonized mineral status pigments.
@@ -233,7 +238,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v8.1.2`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v8.2.0`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -275,7 +280,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v8.1.2` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v8.2.0` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -288,11 +293,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v8.1.2`)
+### Shipped Architecture (`BoBo6.2` · `v8.2.0`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v8.1.2)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v8.2.0)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]
@@ -392,7 +397,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**Verified Test Coverage (`v8.1.2`)**
+**Verified Test Coverage (`v8.2.0`)**
 - **Local Windows & Pure-Go suite**:
   - **`33/33`** native `BoBoCore.dll` self-tests (on unlocked Windows CI; `MSVC /W4 /WX` zero warnings, covering **`v8.0.0`** true RGB 4:4:4 dirty-tile lossless codec/fuzz guard/HLSL BGRA 4:4:4 render/Waitable SwapChain `MaxLatency=1` & P50–Max summary, **`v7.8.2`** DXGI 56B pacing & P99 drop attribution, and `v7.7.9` WASAPI anti-click/drift compression & 8000Hz coalescing)
   - **`12/12`** pure-Go `native/bobo-tsnet` unit tests + `--self-test`, and **`8/8`** pure-Go `tools/bobo-relay` unit tests (including V8 multi-tenant 9-digit register/`409` anti-hijack/resolve/pair/`403` auth poll + `BOBOR8` TCP room splice + `BOP8` UDP room relay)

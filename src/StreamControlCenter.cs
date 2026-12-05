@@ -1536,93 +1536,170 @@ namespace DualRemote
             return items;
         }
 
-        internal static void ShowShortcutsHelpDialog()
+        internal static Size MeasureShortcutsDialogSize(float dpiScale, out int descColW, out int keyColW, out int rowH)
         {
-            using (var dlg = new Form())
+            float s = Math.Max(1f, Math.Min(2.5f, dpiScale));
+            Font descFont = Theme.GetFont(Theme.TextSize.Body);
+            Font keyFont = new Font("Consolas", 9.0f, FontStyle.Bold);
+            try
             {
-                dlg.Text = "BoBo远程 · 远控快捷键说明";
-                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
-                dlg.MaximizeBox = false;
-                dlg.MinimizeBox = false;
-                dlg.StartPosition = FormStartPosition.CenterScreen;
-                dlg.TopMost = true;
-                dlg.BackColor = Theme.Paper;
-                dlg.ClientSize = new Size(496, 474);
-                dlg.Font = new Font("Microsoft YaHei UI", 9.5f);
-
-                var layout = new TableLayoutPanel
-                {
-                    Dock = DockStyle.Fill,
-                    Padding = new Padding(22, 18, 22, 18),
-                    ColumnCount = 2,
-                    RowCount = 14
-                };
-                layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55f));
-                layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45f));
-
-                var title = new Label
-                {
-                    Text = "内置远控快捷键（锁鼠模式下同样始终本地生效）",
-                    Font = new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold),
-                    ForeColor = Theme.Ink,
-                    AutoSize = true,
-                    Margin = new Padding(0, 0, 0, 12)
-                };
-                layout.Controls.Add(title, 0, 0);
-                layout.SetColumnSpan(title, 2);
-
-                string[,] rows = new string[,]
-                {
-                    { "锁鼠模式临时释放鼠标并唤出浮窗", "轻按 Ctrl + Alt" },
-                    { "切换自由指针 / 锁鼠游戏模式", "Ctrl + Alt + M" },
-                    { "切换全屏 / 窗口模式", "Ctrl + Alt + F" },
-                    { "切换小窗置顶模式", "Ctrl + Alt + U" },
-                    { "全屏状态隐藏 / 显示悬浮球", "Ctrl + Alt + G" },
-                    { "切换下一个远程屏幕", "Ctrl + Alt + →" },
-                    { "开关三行性能监测浮层 (OSD)", "Ctrl + Alt + Shift + S" },
-                    { "强制释放鼠标并展开控制中心", "Ctrl + Alt + Shift + B" },
-                    { "立即断开并退出远控", "Ctrl + Alt + Shift + Q" },
-                    { "转发远端截屏与系统热键", "Win+Shift+S / PrtScn / Ctrl+Alt+A" },
-                    { "保存当前无损高清截屏至本机", "Ctrl + Alt + S" },
-                    { "实时循环切换 RCAS 画面锐化", "Ctrl + Alt + Shift + R" },
-                    { "开启 / 退出本机防窥壁纸", "Ctrl + Alt + Shift + P" }
-                };
-
+                const TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+                int maxDesc = (int)Math.Round(220f * s);
+                int maxKey = (int)Math.Round(180f * s);
+                int maxLineH = (int)Math.Round(18f * s);
+                string[,] rows = GetShortcutsHelpRows();
                 for (int i = 0; i < rows.GetLength(0); i++)
                 {
-                    var lblDesc = new Label
-                    {
-                        Text = rows[i, 0],
-                        ForeColor = Theme.BodyInk,
-                        Dock = DockStyle.Fill,
-                        TextAlign = ContentAlignment.MiddleLeft,
-                        Height = 28
-                    };
-                    var lblKey = new Label
-                    {
-                        Text = rows[i, 1],
-                        Font = new Font("Consolas", 9.5f, FontStyle.Bold),
-                        ForeColor = Theme.Accent,
-                        Dock = DockStyle.Fill,
-                        TextAlign = ContentAlignment.MiddleRight,
-                        Height = 28
-                    };
-                    layout.Controls.Add(lblDesc, 0, i + 1);
-                    layout.Controls.Add(lblKey, 1, i + 1);
+                    Size ds = TextRenderer.MeasureText(rows[i, 0], descFont, new Size(int.MaxValue, 64), flags);
+                    Size ks = TextRenderer.MeasureText(rows[i, 1], keyFont, new Size(int.MaxValue, 64), flags);
+                    if (ds.Width > maxDesc) maxDesc = ds.Width;
+                    if (ks.Width > maxKey) maxKey = ks.Width;
+                    if (ds.Height > maxLineH) maxLineH = ds.Height;
+                    if (ks.Height > maxLineH) maxLineH = ks.Height;
                 }
+                descColW = maxDesc + (int)Math.Round(24f * s);
+                keyColW = maxKey + (int)Math.Round(26f * s);
+                rowH = Math.Max((int)Math.Round(30f * s), maxLineH + (int)Math.Round(12f * s));
+                int padX = (int)Math.Round(22f * s);
+                int colGap = (int)Math.Round(16f * s);
+                int totalW = padX * 2 + descColW + colGap + keyColW;
+                int headerBlockH = (int)Math.Round(44f * s);
+                int footerH = (int)Math.Round(56f * s);
+                int totalH = headerBlockH + rows.GetLength(0) * rowH + footerH + (int)Math.Round(18f * s);
+                return new Size(totalW, totalH);
+            }
+            finally
+            {
+                keyFont.Dispose();
+            }
+        }
 
+        private static string[,] GetShortcutsHelpRows()
+        {
+            return new string[,]
+            {
+                { "锁鼠模式临时释放鼠标并唤出浮窗", "轻按 Ctrl + Alt" },
+                { "切换自由指针 / 锁鼠游戏模式", "Ctrl + Alt + M" },
+                { "切换全屏 / 窗口模式", "Ctrl + Alt + F" },
+                { "切换小窗置顶模式", "Ctrl + Alt + U" },
+                { "全屏状态隐藏 / 显示悬浮球", "Ctrl + Alt + G" },
+                { "切换下一个远程屏幕", "Ctrl + Alt + →" },
+                { "开关三行性能监测浮层 (OSD)", "Ctrl + Alt + Shift + S" },
+                { "强制释放鼠标并展开控制中心", "Ctrl + Alt + Shift + B" },
+                { "立即断开并退出远控", "Ctrl + Alt + Shift + Q" },
+                { "转发远端截屏与系统热键", "Win+Shift+S / PrtScn / Ctrl+Alt+A" },
+                { "保存当前无损高清截屏至本机", "Ctrl + Alt + S" },
+                { "实时循环切换 RCAS 画面锐化", "Ctrl + Alt + Shift + R" },
+                { "开启 / 退出本机防窥壁纸", "Ctrl + Alt + Shift + P" }
+            };
+        }
+
+        internal static void ShowShortcutsHelpDialog()
+        {
+            Screen scr = Screen.FromPoint(Cursor.Position) ?? Screen.PrimaryScreen;
+            Rectangle wa = scr != null ? scr.WorkingArea : new Rectangle(0, 0, 1280, 720);
+            float dpi = Theme.GetDpiScale(null);
+            int descColW, keyColW, rowH;
+            Size idealBody = MeasureShortcutsDialogSize(dpi, out descColW, out keyColW, out rowH);
+            int hdrH = Math.Max(36, (int)Math.Round(40f * dpi));
+            int bodyW = Math.Min(Math.Max(360, wa.Width - 48), idealBody.Width);
+            int bodyH = Math.Min(Math.Max(260, wa.Height - hdrH - 48), idealBody.Height);
+
+            using (var dlg = Theme.CreateUnifiedDialog("BoBo远程 · 远控快捷键说明", bodyW, bodyH, true, null, dpi))
+            using (var keyFont = new Font("Consolas", 9.0f, FontStyle.Bold))
+            {
+                dlg.StartPosition = FormStartPosition.Manual;
+                dlg.Location = new Point(
+                    wa.Left + Math.Max(16, (wa.Width - dlg.Width) / 2),
+                    wa.Top + Math.Max(16, (wa.Height - dlg.Height) / 2));
+
+                int padX = (int)Math.Round(22f * dpi);
+                int padTop = (int)Math.Round(14f * dpi);
+                int footerH = (int)Math.Round(54f * dpi);
+                string[,] rows = GetShortcutsHelpRows();
+
+                var intro = new Label
+                {
+                    Text = "内置远控快捷键（锁鼠模式下同样始终本地生效）",
+                    Font = Theme.GetFont(Theme.TextSize.LabelBold),
+                    ForeColor = Theme.Ink,
+                    BackColor = Theme.Paper,
+                    Dock = DockStyle.Top,
+                    Height = (int)Math.Round(34f * dpi),
+                    Padding = new Padding(padX, (int)Math.Round(8f * dpi), padX, 0),
+                    TextAlign = ContentAlignment.MiddleLeft
+                };
+
+                var scrollHost = new Panel
+                {
+                    Dock = DockStyle.Fill,
+                    BackColor = Theme.Paper,
+                    AutoScroll = true,
+                    Padding = new Padding(padX, (int)Math.Round(6f * dpi), padX, (int)Math.Round(6f * dpi))
+                };
+
+                var listPanel = new Panel
+                {
+                    Location = new Point(padX, (int)Math.Round(4f * dpi)),
+                    Size = new Size(Math.Max(300, bodyW - padX * 2 - (idealBody.Height > bodyH ? SystemInformation.VerticalScrollBarWidth + 4 : 0)), rows.GetLength(0) * rowH + (int)Math.Round(4f * dpi)),
+                    BackColor = Theme.Paper
+                };
+                listPanel.Paint += delegate(object s, PaintEventArgs pe)
+                {
+                    Graphics g = pe.Graphics;
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                    const TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter;
+                    Font descFont = Theme.GetFont(Theme.TextSize.Body);
+                    int w = listPanel.ClientSize.Width;
+                    int pillPadX = (int)Math.Round(10f * dpi);
+                    int pillH = Math.Max((int)Math.Round(22f * dpi), rowH - (int)Math.Round(8f * dpi));
+
+                    for (int i = 0; i < rows.GetLength(0); i++)
+                    {
+                        int ry = i * rowH;
+                        Color rowBg = (i % 2 == 0) ? Theme.Paper : Theme.Workspace;
+                        if (i % 2 == 1)
+                            Theme.Surface(g, new RectangleF(0f, ry + 1f, w, rowH - 2f), 6f * dpi, rowBg, Color.Transparent);
+
+                        Size ks = TextRenderer.MeasureText(g, rows[i, 1], keyFont, new Size(w, pillH), flags);
+                        int pillW = Math.Min(w / 2 + (int)Math.Round(40f * dpi), ks.Width + pillPadX * 2);
+                        int pillX = w - pillW - (int)Math.Round(4f * dpi);
+                        int pillY = ry + (rowH - pillH) / 2;
+                        var pillRect = new Rectangle(pillX, pillY, pillW, pillH);
+                        Theme.Surface(g, pillRect, 6f * dpi, Theme.SurfaceSubtle, Theme.Stroke, 1f);
+                        TextRenderer.DrawText(g, rows[i, 1], keyFont, pillRect, Theme.Ink, Theme.SurfaceSubtle, flags | TextFormatFlags.HorizontalCenter);
+
+                        int descW = Math.Max(80, pillX - (int)Math.Round(16f * dpi));
+                        var descRect = new Rectangle((int)Math.Round(8f * dpi), ry, descW, rowH);
+                        TextRenderer.DrawText(g, rows[i, 0], descFont, descRect, Theme.BodyInk, rowBg, flags | TextFormatFlags.EndEllipsis);
+                    }
+                };
+                scrollHost.Controls.Add(listPanel);
+
+                var bottom = new Panel
+                {
+                    Dock = DockStyle.Bottom,
+                    Height = footerH,
+                    BackColor = Theme.Paper,
+                    Padding = new Padding(padX, (int)Math.Round(10f * dpi), padX, (int)Math.Round(10f * dpi))
+                };
+                bottom.Paint += delegate(object s, PaintEventArgs pe)
+                {
+                    using (var pen = new Pen(Theme.Divider, 1f))
+                        pe.Graphics.DrawLine(pen, padX, 0, bottom.Width - padX, 0);
+                };
                 var btnClose = Theme.Action("知道了", Theme.ButtonStyle.Primary);
                 btnClose.DialogResult = DialogResult.OK;
-                btnClose.Dock = DockStyle.None;
-                btnClose.Font = dlg.Font;
-                btnClose.Size = new Size(104, 34);
-                btnClose.Anchor = AnchorStyles.Right;
-                var bottom = new Panel { Dock = DockStyle.Bottom, Height = 52, Padding = new Padding(0, 8, 22, 10) };
-                btnClose.Location = new Point(dlg.ClientSize.Width - 126, 8);
+                btnClose.Dock = DockStyle.Right;
+                btnClose.Width = (int)Math.Round(104f * dpi);
+                btnClose.Click += delegate { dlg.DialogResult = DialogResult.OK; dlg.Close(); };
                 bottom.Controls.Add(btnClose);
 
-                dlg.Controls.Add(layout);
-                dlg.Controls.Add(bottom);
+                dlg.BodyHost.Controls.Add(scrollHost);
+                dlg.BodyHost.Controls.Add(intro);
+                dlg.BodyHost.Controls.Add(bottom);
                 dlg.AcceptButton = btnClose;
                 dlg.ShowDialog();
             }
@@ -2893,7 +2970,7 @@ namespace DualRemote
             int trackMaxW = SystemInformation.MaxWindowTrackSize.Width;
             if (trackMaxW > 200 && trackMaxW - 16 < availW)
                 availW = trackMaxW - 16;
-            float fitScale = Math.Min(Math.Max(320, availW - 16) / 400f, Math.Max(360, availH - 24) / 500f);
+            float fitScale = Math.Min(Math.Max(320, availW - 16) / 428f, Math.Max(360, availH - 24) / 500f);
             float clampedReq = Math.Max(1f, Math.Min(2.5f, explicitScale));
             float minAllowed = fitScale < 1f ? 0.82f : 1f;
             this.dpiScale = Math.Max(minAllowed, Math.Min(clampedReq, fitScale));
@@ -3013,7 +3090,7 @@ namespace DualRemote
         private void BuildLayout()
         {
             hotspots.Clear();
-            int w = S(396);
+            int w = S(424);
             int padX = S(16);
             int innerW = w - padX * 2;
             var divList = new List<Rectangle>();
@@ -3031,19 +3108,20 @@ namespace DualRemote
                 Glyph = Theme.Glyph.Close,
                 CloseOnClick = true
             });
-            int hevcW = S(64);
-            bool codecPending = model.ReconfigurePending && model.PendingTrueColor != model.TrueColor;
+            int hevcW = S(60);
+            bool codecPending = model.ReconfigurePending && model.PendingTrueColor == model.TrueColor;
             hotspots.Add(new CommandHotspot
             {
                 Id = "hdr_codec",
                 Rect = new Rectangle(headerCloseX - S(6) - hevcW, y + S(3), hevcW, S(24)),
-                Label = codecPending ? "切换中…" : (model.TrueColor ? "H.265" : "H.264"),
+                Label = model.TrueColor ? "H.265" : "H.264",
                 Active = model.TrueColor,
-                Pending = codecPending,
+                Pending = false,
                 OnClick = delegate
                 {
                     bool next = !model.TrueColor;
-                    // Do NOT mutate confirmed model.TrueColor before Host ack — mark pending only
+                    // Move selection state immediately so UI follows the click; Host ACK will confirm or roll back if unsupported
+                    model.TrueColor = next;
                     model.ReconfigurePending = true;
                     model.PendingTrueColor = next;
                     model.PendingQualityTier = model.QualityTier;
@@ -3077,6 +3155,10 @@ namespace DualRemote
                 {
                     model.QualityScenario = 1;
                     model.Chroma444Enabled = true;
+                    model.PacingMode = 0;
+                    model.SharpnessPreset = 46;
+                    model.QualityTier = ControlQualityTier.Original;
+                    model.AutoBitrate = false;
                     if (model.OnSelectQualityScenario != null) model.OnSelectQualityScenario(1);
                     BuildLayout();
                     Invalidate();
@@ -3092,6 +3174,10 @@ namespace DualRemote
                 {
                     model.QualityScenario = 2;
                     model.Chroma444Enabled = false;
+                    model.PacingMode = 1;
+                    model.SharpnessPreset = 0;
+                    model.QualityTier = ControlQualityTier.UltraHd;
+                    model.AutoBitrate = false;
                     if (model.OnSelectQualityScenario != null) model.OnSelectQualityScenario(2);
                     BuildLayout();
                     Invalidate();
@@ -3136,14 +3222,15 @@ namespace DualRemote
             for (int i = 0; i < 4; i++)
             {
                 ControlQualityTier tier = TierValues[i];
-                bool sel = model.QualityTier == tier || (model.AutoBitrate && tier == ControlQualityTier.Auto);
-                bool tierPend = model.ReconfigurePending && !sel &&
+                bool sel = (tier == ControlQualityTier.Auto && (model.AutoBitrate || model.QualityTier == ControlQualityTier.Auto))
+                    || (tier != ControlQualityTier.Auto && !model.AutoBitrate && model.QualityTier == tier);
+                bool tierPend = model.ReconfigurePending && sel &&
                     (model.PendingQualityTier == tier || (model.PendingAutoBitrate && tier == ControlQualityTier.Auto));
                 hotspots.Add(new CommandHotspot
                 {
                     Id = "tier_" + tier,
                     Rect = new Rectangle(segLeft + i * (tierW + segGap), y, tierW, S(25)),
-                    Label = tierPend ? (TierLabels[i] + "…") : TierLabels[i],
+                    Label = TierLabels[i],
                     Active = sel,
                     Pending = tierPend,
                     OnClick = delegate
@@ -3156,7 +3243,16 @@ namespace DualRemote
                         int kbps = tier == ControlQualityTier.Auto
                             ? 0
                             : StreamControlCenterModel.ComputeTierBitrateKbps(tier, tierSz.Width, tierSz.Height, model.Fps);
-                        // Keep confirmed model.QualityTier/AutoBitrate/BitrateKbps intact until Host ack!
+                        // Move the black selection box immediately to the clicked tier (clear scenario preset; rollback only if Host rejects/clamps)
+                        model.QualityScenario = 0;
+                        model.QualityTier = tier;
+                        model.AutoBitrate = tier == ControlQualityTier.Auto;
+                        if (kbps > 0)
+                        {
+                            model.BitrateKbps = kbps;
+                            pendingMbps = Math.Max(1, Math.Min(200, (int)Math.Round(kbps / 1000.0)));
+                            bitratePos.MoveTo((pendingMbps - 1) / 199f, 90);
+                        }
                         model.ReconfigurePending = true;
                         model.PendingQualityTier = tier;
                         model.PendingAutoBitrate = tier == ControlQualityTier.Auto;
@@ -3188,17 +3284,18 @@ namespace DualRemote
             {
                 int fpsVal = rowFps[i];
                 bool fpsSel = model.Fps == fpsVal;
-                bool fpsPend = model.ReconfigurePending && !fpsSel && model.PendingFps == fpsVal;
+                bool fpsPend = model.ReconfigurePending && fpsSel && model.PendingFps == fpsVal;
                 hotspots.Add(new CommandHotspot
                 {
                     Id = "fps_" + fpsVal,
                     Rect = new Rectangle(segLeft + i * (fpsW + segGap), y, fpsW, S(24)),
-                    Label = fpsPend ? (fpsVal + "…") : (fpsVal + "Hz"),
+                    Label = fpsVal + "Hz",
                     Active = fpsSel,
                     Pending = fpsPend,
                     OnClick = delegate
                     {
-                        // Keep confirmed model.Fps intact until Host ack — mark pending only
+                        // Move the black selection box immediately to the clicked FPS; Host ACK syncs if clamped (e.g. 144->120Hz)
+                        model.Fps = fpsVal;
                         model.ReconfigurePending = true;
                         model.PendingFps = fpsVal;
                         model.PendingQualityTier = model.QualityTier;
@@ -3326,6 +3423,7 @@ namespace DualRemote
                     Active = model.SharpnessPreset == sharpVal,
                     OnClick = delegate
                     {
+                        model.QualityScenario = 0;
                         model.SharpnessPreset = sharpVal;
                         if (model.OnSelectSharpnessPreset != null) model.OnSelectSharpnessPreset(sharpVal);
                         BuildLayout();
@@ -3863,6 +3961,10 @@ namespace DualRemote
             pendingMbps = Math.Max(1, Math.Min(200, mbps));
             bitratePos.MoveTo((pendingMbps - 1) / 199f, animate ? 120 : 0);
             int kbps = pendingMbps * 1000;
+            model.QualityScenario = 0;
+            model.QualityTier = ControlQualityTier.Custom;
+            model.AutoBitrate = false;
+            model.BitrateKbps = kbps;
             model.ReconfigurePending = true;
             model.PendingQualityTier = ControlQualityTier.Custom;
             model.PendingAutoBitrate = false;
@@ -3914,9 +4016,9 @@ namespace DualRemote
                 }
             }
 
-            // Header: cow-cat badge + host title + live stats
+            // Header: cow-cat badge + host title + complete non-truncated live stats
             Theme.DrawBrandMark(g, headerLogoRect);
-            int maxTitleW = Math.Max(40, headerCloseX - headerTextLeft - S(76));
+            int maxTitleW = Math.Max(80, headerCloseX - S(6) - S(60) - S(8) - headerTextLeft);
             TextRenderer.DrawText(g, model.HostDisplayName ?? "远程桌面", Theme.GetFont(Theme.TextSize.LabelBold),
                 new Rectangle(headerTextLeft, S(10), maxTitleW, S(18)), Theme.Ink, Theme.Paper, SingleText | TextFormatFlags.EndEllipsis);
 
@@ -3931,19 +4033,19 @@ namespace DualRemote
             }
             else
             {
-                fpsStat = "静止省流(确认" + (model.ConfirmedFps > 0 ? model.ConfirmedFps : model.Fps) + "Hz)";
+                fpsStat = "静止省流(" + (model.ConfirmedFps > 0 ? model.ConfirmedFps : model.Fps) + "Hz)";
             }
-            string localHzTail = model.LocalDisplayHz >= 30 ? ("/本机" + model.LocalDisplayHz + "Hz") : "";
+            string localHzTail = model.LocalDisplayHz >= 30 ? ("/" + model.LocalDisplayHz + "Hz") : "";
             string p99Tail = (liveFps >= 1.5 && model.FrameIntervalP99Ms > 0.2)
                 ? (" · P99 " + model.FrameIntervalP99Ms.ToString("F0", System.Globalization.CultureInfo.InvariantCulture) + "ms")
                 : "";
             string rttTail = model.LiveRttMs > 0.1
                 ? (" · " + Math.Round(model.LiveRttMs).ToString(System.Globalization.CultureInfo.InvariantCulture) + "ms")
                 : "";
-            string subStat = (model.CurrentWidth > 0 ? (model.CurrentWidth + "x" + model.CurrentHeight) : "")
+            string subStat = (model.CurrentWidth > 0 ? (model.CurrentWidth + "×" + model.CurrentHeight) : "")
                 + " · " + fpsStat + localHzTail + p99Tail + rttTail;
             TextRenderer.DrawText(g, subStat, Theme.GetFont(Theme.TextSize.Small),
-                new Rectangle(headerTextLeft, S(27), maxTitleW, S(15)), Theme.Muted, Theme.Paper, SingleText | TextFormatFlags.EndEllipsis);
+                new Rectangle(headerTextLeft, S(27), maxTitleW, S(16)), Theme.Muted, Theme.Paper, SingleText | TextFormatFlags.EndEllipsis);
 
             // Row captions aligned cleanly from BuildLayout coordinates
             int padX = S(16);

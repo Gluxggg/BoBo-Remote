@@ -5796,5 +5796,144 @@ namespace DualRemote
             }
             g.Restore(state);
         }
+
+        /// <summary>
+        /// 统一 Dot Screen 无系统白框二级弹窗外壳：暖纸炭墨顶栏（BoBo 小猫徽标 + 粗体标题 + 统一红悬停关闭键）、
+        /// Win11 硬件圆角与微阴影、拖拽移动与 Esc 快捷键退出，供快捷键说明/设备管理/授权确认等全部二级窗体复用。
+        /// </summary>
+        internal sealed class UnifiedDialogForm : Form
+        {
+            private const int CsDropShadow = 0x00020000;
+            private const int WmNcLButtonDown = 0x00A1;
+            private const int HtCaption = 2;
+            private const int DwmwaWindowCornerPreference = 33;
+
+            [DllImport("user32.dll")]
+            private static extern bool ReleaseCapture();
+            [DllImport("user32.dll")]
+            private static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+            [DllImport("dwmapi.dll")]
+            private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+            internal readonly Panel HeaderBar;
+            internal readonly Panel BodyHost;
+            internal readonly Button HeaderCloseBtn;
+            internal readonly float DpiScale;
+
+            internal UnifiedDialogForm(string title, int clientW, int clientH, bool topMost, Icon icon, float explicitScale)
+            {
+                DpiScale = explicitScale > 0.5f ? Math.Max(1f, Math.Min(2.5f, explicitScale)) : GetDpiScale(null);
+                Text = title ?? "BoBo远程";
+                FormBorderStyle = FormBorderStyle.None;
+                MaximizeBox = false;
+                MinimizeBox = false;
+                ShowInTaskbar = false;
+                TopMost = topMost;
+                StartPosition = FormStartPosition.CenterScreen;
+                BackColor = Paper;
+                ForeColor = Ink;
+                KeyPreview = true;
+                DoubleBuffered = true;
+                Padding = new Padding(1);
+                if (icon != null) Icon = icon;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+
+                int hdrH = Math.Max(36, (int)Math.Round(40f * DpiScale));
+                HeaderBar = new Panel
+                {
+                    Dock = DockStyle.Top,
+                    Height = hdrH,
+                    BackColor = ChromeBg,
+                    Margin = Padding.Empty,
+                    Padding = new Padding((int)Math.Round(14f * DpiScale), 0, (int)Math.Round(6f * DpiScale), 0)
+                };
+                HeaderBar.Paint += delegate(object s, PaintEventArgs pe)
+                {
+                    pe.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    pe.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    int logoSz = (int)Math.Round(18f * DpiScale);
+                    int logoX = (int)Math.Round(12f * DpiScale);
+                    int logoY = (HeaderBar.Height - logoSz) / 2;
+                    DrawBrandMark(pe.Graphics, new RectangleF(logoX, logoY, logoSz, logoSz));
+                    int textX = logoX + logoSz + (int)Math.Round(8f * DpiScale);
+                    int textW = Math.Max(40, HeaderBar.Width - textX - (int)Math.Round(46f * DpiScale));
+                    TextRenderer.DrawText(pe.Graphics, Text, GetFont(TextSize.LabelBold),
+                        new Rectangle(textX, 0, textW, HeaderBar.Height), Ink, ChromeBg,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    using (var pen = new Pen(Divider, 1f))
+                        pe.Graphics.DrawLine(pen, 0, HeaderBar.Height - 1, HeaderBar.Width, HeaderBar.Height - 1);
+                };
+                HeaderBar.MouseDown += delegate(object s, MouseEventArgs me)
+                {
+                    if (me.Button != MouseButtons.Left) return;
+                    try { ReleaseCapture(); SendMessage(Handle, WmNcLButtonDown, new IntPtr(HtCaption), IntPtr.Zero); } catch { }
+                };
+
+                HeaderCloseBtn = Action("", ButtonStyle.Close, Glyph.Close);
+                HeaderCloseBtn.Dock = DockStyle.Right;
+                HeaderCloseBtn.Width = Math.Max(34, (int)Math.Round(38f * DpiScale));
+                HeaderCloseBtn.AccessibleName = "关闭窗口";
+                HeaderCloseBtn.TabStop = false;
+                HeaderCloseBtn.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
+                HeaderBar.Controls.Add(HeaderCloseBtn);
+
+                BodyHost = new Panel
+                {
+                    Dock = DockStyle.Fill,
+                    BackColor = Paper,
+                    Margin = Padding.Empty,
+                    Padding = Padding.Empty
+                };
+
+                Controls.Add(BodyHost);
+                Controls.Add(HeaderBar);
+                ClientSize = new Size(Math.Max(260, clientW) + 2, Math.Max(120, clientH) + hdrH + 2);
+            }
+
+            protected override CreateParams CreateParams
+            {
+                get
+                {
+                    CreateParams cp = base.CreateParams;
+                    cp.ClassStyle |= CsDropShadow;
+                    return cp;
+                }
+            }
+
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                try
+                {
+                    int pref = 2; // DWMWCP_ROUND
+                    DwmSetWindowAttribute(Handle, DwmwaWindowCornerPreference, ref pref, sizeof(int));
+                }
+                catch { }
+            }
+
+            protected override void OnKeyDown(KeyEventArgs e)
+            {
+                if (e.KeyCode == Keys.Escape)
+                {
+                    DialogResult = DialogResult.Cancel;
+                    Close();
+                    e.Handled = true;
+                    return;
+                }
+                base.OnKeyDown(e);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                base.OnPaint(e);
+                using (var pen = new Pen(StrokeStrong, 1f))
+                    e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+            }
+        }
+
+        internal static UnifiedDialogForm CreateUnifiedDialog(string title, int clientW, int clientH, bool topMost = false, Icon icon = null, float explicitScale = 0f)
+        {
+            return new UnifiedDialogForm(title, clientW, clientH, topMost, icon, explicitScale);
+        }
     }
 }

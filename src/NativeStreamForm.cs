@@ -115,6 +115,10 @@ namespace DualRemote
         private readonly Button topBarFullscreenBtn;
         private readonly Button topBarControlCenterBtn;
         private readonly Button topBarExitBtn;
+        private readonly Panel topBarWinSep;
+        private readonly Button topBarWinMinBtn;
+        private readonly Button topBarWinMaxBtn;
+        private readonly Button topBarWinCloseBtn;
         private readonly Panel videoHost;
         private readonly ConnectingOverlayCard statusOverlay;
         private readonly NativeHudOverlay hudOverlay;
@@ -531,10 +535,48 @@ namespace DualRemote
             topBarExitBtn = CreateTopBarButton("退出远控", Theme.ButtonStyle.DangerSoft, Theme.Glyph.Exit, dpi);
             topBarExitBtn.Click += delegate { DisconnectAndClose(true); };
 
+            // Unified window caption buttons merged directly into the single stream header bar (eliminating redundant OS titlebar)
+            topBarWinSep = new Panel
+            {
+                Width = 1,
+                Height = Math.Max(14, (int)Math.Round(16 * dpi)),
+                BackColor = Theme.StrokeStrong,
+                Margin = new Padding((int)Math.Round(6 * dpi), (int)Math.Round(7 * dpi), (int)Math.Round(6 * dpi), 0)
+            };
+            int capBtnW = Math.Max(32, (int)Math.Round(34 * dpi));
+            int capBtnH = Math.Max(26, (int)Math.Round(28 * dpi));
+            topBarWinMinBtn = CreateTopBarButton("", Theme.ButtonStyle.Caption, Theme.Glyph.Minus, dpi);
+            topBarWinMinBtn.Width = capBtnW;
+            topBarWinMinBtn.Height = capBtnH;
+            topBarWinMinBtn.Margin = new Padding(0, (int)Math.Round(1 * dpi), 0, 0);
+            topBarWinMinBtn.AccessibleName = "最小化窗口";
+            topBarWinMinBtn.Click += delegate { WindowState = FormWindowState.Minimized; };
+
+            topBarWinMaxBtn = CreateTopBarButton("", Theme.ButtonStyle.Caption, Theme.Glyph.Maximize, dpi);
+            topBarWinMaxBtn.Width = capBtnW;
+            topBarWinMaxBtn.Height = capBtnH;
+            topBarWinMaxBtn.Margin = new Padding(0, (int)Math.Round(1 * dpi), 0, 0);
+            topBarWinMaxBtn.AccessibleName = "最大化窗口";
+            topBarWinMaxBtn.Click += delegate
+            {
+                WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
+            };
+
+            topBarWinCloseBtn = CreateTopBarButton("", Theme.ButtonStyle.Close, Theme.Glyph.Close, dpi);
+            topBarWinCloseBtn.Width = capBtnW;
+            topBarWinCloseBtn.Height = capBtnH;
+            topBarWinCloseBtn.Margin = new Padding(0, (int)Math.Round(1 * dpi), 0, 0);
+            topBarWinCloseBtn.AccessibleName = "关闭并退出远控";
+            topBarWinCloseBtn.Click += delegate { DisconnectAndClose(true); };
+
             topBarActions.Controls.Add(topBarMuteBtn);
             topBarActions.Controls.Add(topBarFullscreenBtn);
             topBarActions.Controls.Add(topBarControlCenterBtn);
             topBarActions.Controls.Add(topBarExitBtn);
+            topBarActions.Controls.Add(topBarWinSep);
+            topBarActions.Controls.Add(topBarWinMinBtn);
+            topBarActions.Controls.Add(topBarWinMaxBtn);
+            topBarActions.Controls.Add(topBarWinCloseBtn);
 
             nativeTopBar.Controls.Add(topBarActions);
             nativeTopBar.Controls.Add(leftFlow);
@@ -800,11 +842,13 @@ namespace DualRemote
                 displayLabel = "显示屏 " + (idx + 1) + " / " + remoteMonitors.Count + " (" + m.Name + ")";
             }
 
-            ControlQualityTier shownTier = reconfigurePending ? lastConfirmedQualityTier : qualityTier;
-            bool shownAutoBitrate = reconfigurePending ? lastConfirmedAutoBitrate : autoBitrate;
-            int shownBitrateKbps = reconfigurePending && lastConfirmedBitrateKbps > 0 ? lastConfirmedBitrateKbps : currentBitrateKbps;
-            int shownFps = reconfigurePending && lastConfirmedFps > 0 ? lastConfirmedFps : currentFps;
-            bool shownTrueColor = reconfigurePending ? lastConfirmedTrueColor : trueColor;
+            // Always expose the active selected target so Control Center highlight follows clicks immediately;
+            // if Host rejects or clamps, RestoreConfirmedReconfigureSnapshot / ACK cleanly syncs the panel back.
+            ControlQualityTier shownTier = qualityTier;
+            bool shownAutoBitrate = autoBitrate;
+            int shownBitrateKbps = currentBitrateKbps;
+            int shownFps = currentFps;
+            bool shownTrueColor = trueColor;
 
             return new StreamControlCenterModel
             {
@@ -960,6 +1004,7 @@ namespace DualRemote
 
                 OnSelectBitrate = async delegate(int kbps, bool isAuto)
                 {
+                    qualityScenario = 0;
                     autoBitrate = isAuto;
                     qualityTier = StreamControlCenterModel.InferQualityTier(isAuto, kbps,
                         actualStreamSize.Width > 0 ? actualStreamSize.Width : currentWidth,
@@ -975,6 +1020,7 @@ namespace DualRemote
                     {
                         SaveConfirmedReconfigureSnapshot();
                     }
+                    qualityScenario = 0;
                     qualityTier = tier;
                     autoBitrate = (tier == ControlQualityTier.Auto);
                     bool keepFollowLocal = (resolutionMode == ControlResolutionMode.FollowLocal && superDisplayMode);
@@ -1596,6 +1642,7 @@ namespace DualRemote
                     ApplyWindowStyle(windowedMode, false);
                 ShowToastHint("已退出小窗模式");
             }
+            SyncUnifiedWindowChrome();
             RefreshTopBarVisuals();
             SyncChildViewportSize();
             UpdateHudPosition();
@@ -2839,7 +2886,7 @@ namespace DualRemote
                         double sinceGuardSec = lastRunawayGuardTicks == 0
                             ? 999.0
                             : ((nowTicks - lastRunawayGuardTicks) / (double)Stopwatch.Frequency);
-                        if (runawayRttStrikes >= 12 && sinceGuardSec >= 10.0)
+                        if (runawayRttStrikes >= 24 && sinceGuardSec >= 15.0)
                         {
                             runawayRttStrikes = 0;
                             lastRunawayGuardTicks = nowTicks;
@@ -3449,6 +3496,65 @@ namespace DualRemote
             }
         }
 
+        private bool UseUnifiedWindowChrome
+        {
+            get { return windowedMode && !miniWindowMode && FormBorderStyle == FormBorderStyle.Sizable; }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct DwmMargins { public int Left, Right, Top, Bottom; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct NcCalcSizeParams
+        {
+            public NativeRect Rgrc0;
+            public NativeRect Rgrc1;
+            public NativeRect Rgrc2;
+            public IntPtr Lppos;
+        }
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref DwmMargins margins);
+        [DllImport("user32.dll")]
+        private static extern int GetSystemMetrics(int nIndex);
+        [DllImport("user32.dll")]
+        private static extern bool IsZoomed(IntPtr hWnd);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        private void SyncUnifiedWindowChrome()
+        {
+            if (IsDisposed || !IsHandleCreated) return;
+            try
+            {
+                bool unified = UseUnifiedWindowChrome;
+                int cornerPref = unified ? 2 : 1; // DWMWCP_ROUND in windowed, DWMWCP_DONOTROUND in fullscreen
+                DwmSetWindowAttribute(Handle, 33, ref cornerPref, sizeof(int));
+                var m = new DwmMargins { Left = 0, Right = 0, Top = unified ? 1 : 0, Bottom = 0 };
+                DwmExtendFrameIntoClientArea(Handle, ref m);
+                const uint SwpFrameChanged = 0x0020;
+                const uint SwpNoMove = 0x0002;
+                const uint SwpNoSize = 0x0001;
+                const uint SwpNoZOrder = 0x0004;
+                const uint SwpNoActivate = 0x0010;
+                SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, SwpFrameChanged | SwpNoMove | SwpNoSize | SwpNoZOrder | SwpNoActivate);
+            }
+            catch { }
+        }
+
+        protected override void OnSizeChanged(EventArgs e)
+        {
+            base.OnSizeChanged(e);
+            if (topBarWinMaxBtn != null && !topBarWinMaxBtn.IsDisposed)
+            {
+                bool maxed = WindowState == FormWindowState.Maximized;
+                Theme.ChangeGlyph(topBarWinMaxBtn, maxed ? Theme.Glyph.Restore : Theme.Glyph.Maximize);
+                topBarWinMaxBtn.AccessibleName = maxed ? "还原窗口" : "最大化窗口";
+            }
+        }
+
         private void ApplyWindowStyle(bool windowed, bool initial)
         {
             Rectangle monBounds, wa;
@@ -3481,6 +3587,7 @@ namespace DualRemote
                 TopMost = false;
                 Bounds = monBounds;
             }
+            SyncUnifiedWindowChrome();
         }
 
         private void SyncChildViewportSize()
@@ -3867,6 +3974,7 @@ namespace DualRemote
         {
             base.OnHandleCreated(e);
             try { clipboardListenerRegistered = AddClipboardFormatListener(Handle); } catch { }
+            SyncUnifiedWindowChrome();
         }
 
         protected override void OnHandleDestroyed(EventArgs e)
@@ -3881,6 +3989,8 @@ namespace DualRemote
 
         protected override void WndProc(ref Message m)
         {
+            const int WmNcCalcSize = 0x0083;
+            const int WmNcHitTest = 0x0084;
             const int WmNcLButtonDown = 0x00A1;
             const int WmNcLButtonDblClk = 0x00A3;
             const int WmDpiChanged = 0x02E0;
@@ -3889,7 +3999,50 @@ namespace DualRemote
             const int WmMouseMoveMsg = 0x0200;
             const int WmLButtonUpMsg = 0x0202;
             const int WmCaptureChangedMsg = 0x0215;
+            const int HtClient = 1;
             const int HtCaption = 2;
+            const int HtTop = 12;
+            const int HtTopLeft = 13;
+            const int HtTopRight = 14;
+
+            // Merge native OS caption bar into single unified nativeTopBar while preserving native Win11 shadows, rounded corners & side/bottom resize!
+            if (m.Msg == WmNcCalcSize && m.WParam != IntPtr.Zero && UseUnifiedWindowChrome)
+            {
+                try
+                {
+                    var ncp = (NcCalcSizeParams)Marshal.PtrToStructure(m.LParam, typeof(NcCalcSizeParams));
+                    int pad = GetSystemMetrics(92); // SM_CXPADDEDBORDER
+                    int frameX = GetSystemMetrics(32) + pad; // SM_CXSIZEFRAME
+                    int frameY = GetSystemMetrics(33) + pad; // SM_CYSIZEFRAME
+                    ncp.Rgrc0.Left += frameX;
+                    ncp.Rgrc0.Right -= frameX;
+                    ncp.Rgrc0.Bottom -= frameY;
+                    if (IsZoomed(Handle))
+                        ncp.Rgrc0.Top += frameY;
+                    Marshal.StructureToPtr(ncp, m.LParam, false);
+                    m.Result = IntPtr.Zero;
+                    return;
+                }
+                catch { }
+            }
+            if (m.Msg == WmNcHitTest && UseUnifiedWindowChrome && WindowState == FormWindowState.Normal)
+            {
+                base.WndProc(ref m);
+                if (m.Result.ToInt32() == HtClient)
+                {
+                    Point screenPt = new Point((short)((long)m.LParam & 0xFFFF), (short)(((long)m.LParam >> 16) & 0xFFFF));
+                    Point pt = PointToClient(screenPt);
+                    int topGrip = Math.Max(4, (int)Math.Round(5f * Theme.GetDpiScale(this)));
+                    if (pt.Y >= 0 && pt.Y < topGrip)
+                    {
+                        int corner = topGrip * 2;
+                        if (pt.X < corner) m.Result = new IntPtr(HtTopLeft);
+                        else if (pt.X >= ClientSize.Width - corner) m.Result = new IntPtr(HtTopRight);
+                        else m.Result = new IntPtr(HtTop);
+                    }
+                }
+                return;
+            }
 
             if (m.Msg == WmClipboardUpdate)
             {
@@ -4491,9 +4644,9 @@ namespace DualRemote
                 }
                 if (topBarTelemetryPill != null && !topBarTelemetryPill.IsDisposed)
                 {
-                    bool showHevc = reconfigurePending ? lastConfirmedTrueColor : preferHevc;
-                    ControlQualityTier showTier = reconfigurePending ? lastConfirmedQualityTier : qualityTier;
-                    int showBps = (reconfigurePending && lastConfirmedBitrateKbps > 0) ? lastConfirmedBitrateKbps : currentBitrateKbps;
+                    bool showHevc = preferHevc;
+                    ControlQualityTier showTier = qualityTier;
+                    int showBps = currentBitrateKbps;
                     int showConfFps = lastConfirmedFps > 0 ? lastConfirmedFps : currentFps;
                     string codecTag = showHevc ? "H.265" : "H.264";
                     string tierTag = FormatQualityTierBadge(showTier, showBps);
@@ -4537,6 +4690,16 @@ namespace DualRemote
                 {
                     topBarFullscreenBtn.Visible = windowedMode && !miniWindowMode;
                 }
+                bool showUnifiedWinBtns = windowedMode && !miniWindowMode;
+                if (topBarWinSep != null && !topBarWinSep.IsDisposed) topBarWinSep.Visible = showUnifiedWinBtns;
+                if (topBarWinMinBtn != null && !topBarWinMinBtn.IsDisposed) topBarWinMinBtn.Visible = showUnifiedWinBtns;
+                if (topBarWinMaxBtn != null && !topBarWinMaxBtn.IsDisposed)
+                {
+                    topBarWinMaxBtn.Visible = showUnifiedWinBtns;
+                    bool maxed = WindowState == FormWindowState.Maximized;
+                    Theme.ChangeGlyph(topBarWinMaxBtn, maxed ? Theme.Glyph.Restore : Theme.Glyph.Maximize);
+                }
+                if (topBarWinCloseBtn != null && !topBarWinCloseBtn.IsDisposed) topBarWinCloseBtn.Visible = showUnifiedWinBtns;
                 if (topBarMuteBtn != null)
                 {
                     bool muted = audioMuted || volumePercent <= 0;
@@ -6453,9 +6616,9 @@ namespace DualRemote
                 DoubleBuffered = true;
                 Cursor = Cursors.Hand;
                 TabStop = false;
-                Height = Math.Max(24, (int)Math.Round(25 * dpi));
-                Width = (int)Math.Round(132 * dpi);
-                Margin = new Padding(0, (int)Math.Round(3 * dpi), (int)Math.Round(8 * dpi), 0);
+                Height = Math.Max(26, (int)Math.Round(27 * dpi));
+                Width = (int)Math.Round(140 * dpi);
+                Margin = new Padding(0, (int)Math.Round(2 * dpi), (int)Math.Round(8 * dpi), 0);
                 AccessibleName = "实时遥测（点击切换性能监测浮层）";
             }
 
@@ -6467,8 +6630,8 @@ namespace DualRemote
                 dotState = state;
                 hudActive = hudOn;
                 Font f = Theme.GetFont(Theme.TextSize.Small);
-                Size sz = TextRenderer.MeasureText(text, f, new Size(480, Height), SingleText);
-                int wantW = Math.Max((int)Math.Round(96 * dpi), Math.Min((int)Math.Round(360 * dpi), sz.Width + (int)Math.Round(28 * dpi)));
+                Size sz = TextRenderer.MeasureText(text, f, new Size(520, Height), SingleText);
+                int wantW = Math.Max((int)Math.Round(102 * dpi), Math.Min((int)Math.Round(390 * dpi), sz.Width + (int)Math.Round(34 * dpi)));
                 if (Width != wantW) Width = wantW;
                 Invalidate();
             }
@@ -6481,26 +6644,80 @@ namespace DualRemote
                 Graphics g = e.Graphics;
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                g.Clear(Parent != null ? Parent.BackColor : Theme.ChromeBg);
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
-                Color bg = hudActive
-                    ? Theme.AccentLight
-                    : (hovered ? Theme.NavHover : Theme.SurfaceSubtle);
-                Color border = hudActive ? Theme.AccentBorder : Theme.Stroke;
-                float r = Math.Min(Height * 0.5f, (float)Math.Round(12 * dpi));
-                Theme.Surface(g, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), r, bg, border, 1f);
+                // Resolve opaque parent chrome color (NEVER clear to Color.Transparent which paints pitch-black corners!)
+                Color hostChrome = Theme.ResolveSurface(this, Theme.ChromeBg);
+                g.Clear(hostChrome);
+
+                var pillRect = new RectangleF(1.0f, 1.0f, Math.Max(8f, Width - 2.2f), Math.Max(8f, Height - 2.6f));
+                float r = pillRect.Height * 0.5f;
+
+                // Subtle warm ambient lift shadow on the unified chrome bar
+                var shRect = new RectangleF(pillRect.X + 0.4f, pillRect.Y + 1.1f * dpi, pillRect.Width - 0.8f, pillRect.Height);
+                using (var shPath = Theme.Round(shRect, r))
+                using (var shBr = new SolidBrush(Color.FromArgb(hovered ? 26 : 16, 36, 32, 26)))
+                    g.FillPath(shBr, shPath);
+
+                // Frosted sandblasted quartz glass body gradient
+                Color topTone = hudActive
+                    ? Color.FromArgb(250, 246, 236)
+                    : (hovered ? Color.FromArgb(253, 251, 246) : Color.FromArgb(249, 246, 238));
+                Color botTone = hudActive
+                    ? Color.FromArgb(236, 229, 214)
+                    : (hovered ? Color.FromArgb(242, 237, 226) : Color.FromArgb(236, 231, 219));
+
+                using (var pillPath = Theme.Round(pillRect, r))
+                {
+                    using (var glassGrad = new LinearGradientBrush(pillRect, topTone, botTone, LinearGradientMode.Vertical))
+                        g.FillPath(glassGrad, pillPath);
+
+                    // Clipped sandblasted glass micro-grain + delicate top translucent quartz sheen
+                    GraphicsState clipSave = g.Save();
+                    g.SetClip(pillPath);
+                    Bitmap noise = Theme.GetFrostedNoiseBitmap();
+                    if (noise != null)
+                    {
+                        using (var tb = new TextureBrush(noise, WrapMode.Tile))
+                            g.FillRectangle(tb, pillRect);
+                    }
+                    var sheenRect = new RectangleF(pillRect.X, pillRect.Y, pillRect.Width, pillRect.Height * 0.46f);
+                    using (var sheenGrad = new LinearGradientBrush(sheenRect, Color.FromArgb(148, 255, 254, 250), Color.FromArgb(0, 255, 254, 250), LinearGradientMode.Vertical))
+                        g.FillRectangle(sheenGrad, sheenRect);
+                    g.Restore(clipSave);
+
+                    // Dual Fresnel sand-glass rim (luminous warm-white upper edge + soft stone lower bevel, zero black edge)
+                    using (var rimBrush = new LinearGradientBrush(pillRect, Color.White, Color.White, 125f))
+                    {
+                        var cb = new ColorBlend(3);
+                        cb.Positions = new[] { 0f, 0.52f, 1f };
+                        cb.Colors = new[]
+                        {
+                            Color.FromArgb(228, 255, 254, 250),
+                            Color.FromArgb(135, 214, 206, 192),
+                            Color.FromArgb(175, hudActive ? 148 : 186, hudActive ? 142 : 178, hudActive ? 130 : 164)
+                        };
+                        rimBrush.InterpolationColors = cb;
+                        using (var rimPen = new Pen(rimBrush, 1.15f))
+                            g.DrawPath(rimPen, pillPath);
+                    }
+                }
 
                 float dotD = (float)Math.Round(6.5f * dpi);
-                float dotX = (float)Math.Round(9 * dpi);
-                float dotY = (Height - dotD) * 0.5f;
+                float dotX = (float)Math.Round(11 * dpi);
+                float dotY = pillRect.Y + (pillRect.Height - dotD) * 0.5f;
                 Color dotCol = dotState == 1 ? Theme.SuccessDot : (dotState == 2 ? Theme.WarningDot : Theme.Muted);
+                using (var haloBr = new SolidBrush(Color.FromArgb(46, dotCol)))
                 using (var dotBrush = new SolidBrush(dotCol))
+                {
+                    g.FillEllipse(haloBr, dotX - 2.2f * dpi, dotY - 2.2f * dpi, dotD + 4.4f * dpi, dotD + 4.4f * dpi);
                     g.FillEllipse(dotBrush, dotX, dotY, dotD, dotD);
+                }
 
-                int textLeft = (int)Math.Round(dotX + dotD + 6 * dpi);
-                Rectangle textRect = new Rectangle(textLeft, 0, Math.Max(8, Width - textLeft - (int)Math.Round(8 * dpi)), Height);
+                int textLeft = (int)Math.Round(dotX + dotD + 7 * dpi);
+                Rectangle textRect = new Rectangle(textLeft, (int)Math.Round(pillRect.Y), Math.Max(8, Width - textLeft - (int)Math.Round(11 * dpi)), (int)Math.Round(pillRect.Height));
                 TextRenderer.DrawText(g, text, Theme.GetFont(Theme.TextSize.Small), textRect,
-                    hudActive ? Theme.Ink : Theme.BodyInk, bg, SingleText | TextFormatFlags.EndEllipsis);
+                    hudActive ? Theme.Ink : Theme.BodyInk, Color.Transparent, SingleText | TextFormatFlags.EndEllipsis);
             }
         }
 
@@ -7120,17 +7337,20 @@ namespace DualRemote
 
         internal sealed class WeakNetworkAdvisoryEvaluator
         {
-            internal const int TriggerBadTicks = 12;      // ~6.0s sustained severe network degradation (at 500ms tick)
-            internal const int RecoverHealthyTicks = 6;   // ~3.0s smooth recovery auto-hide
-            internal const long DismissCooldownSec = 180L;
-            internal const long GracePeriodSec = 8L;
+            internal const int TriggerBadTicks = 30;        // ~15.0s sustained severe network degradation (at 500ms tick)
+            internal const double MinSustainedBadSec = 14.0;// wall-clock floor so rapid bursts can never trip early
+            internal const int RecoverHealthyTicks = 8;     // ~4.0s smooth recovery auto-hide
+            internal const long DismissCooldownSec = 300L;  // 5-minute silence after manual dismiss
+            internal const long GracePeriodSec = 15L;       // 15s post-connect / post-reconfigure warm-up grace
 
             private int badTicks;
             private int healthyTicks;
+            private long sustainedBadStartTicks;
             private long dismissedUntilTicks;
             private long graceUntilTicks;
             private bool bannerVisible;
             private double baselineRttMs = -1.0;
+            private double emaRttMs = -1.0;
             private int prevIncompleteDropped = -1;
             private long prevDecodeDropped = -1;
             private long prevDecodeResets = -1;
@@ -7141,10 +7361,12 @@ namespace DualRemote
             {
                 badTicks = 0;
                 healthyTicks = 0;
+                sustainedBadStartTicks = 0;
                 dismissedUntilTicks = 0;
                 graceUntilTicks = 0;
                 bannerVisible = false;
                 baselineRttMs = -1.0;
+                emaRttMs = -1.0;
                 prevIncompleteDropped = -1;
                 prevDecodeDropped = -1;
                 prevDecodeResets = -1;
@@ -7154,8 +7376,10 @@ namespace DualRemote
             {
                 badTicks = 0;
                 healthyTicks = 0;
+                sustainedBadStartTicks = 0;
                 bannerVisible = false;
                 baselineRttMs = -1.0;
+                emaRttMs = -1.0;
                 graceUntilTicks = nowTicks + Stopwatch.Frequency * GracePeriodSec;
             }
 
@@ -7163,6 +7387,7 @@ namespace DualRemote
             {
                 badTicks = 0;
                 healthyTicks = 0;
+                sustainedBadStartTicks = 0;
                 bannerVisible = false;
                 graceUntilTicks = nowTicks + Stopwatch.Frequency * GracePeriodSec;
             }
@@ -7172,6 +7397,7 @@ namespace DualRemote
                 bannerVisible = false;
                 badTicks = 0;
                 healthyTicks = 0;
+                sustainedBadStartTicks = 0;
                 dismissedUntilTicks = nowTicks + Stopwatch.Frequency * DismissCooldownSec;
             }
 
@@ -7198,6 +7424,11 @@ namespace DualRemote
 
                 if (s.RttMs > 0.5 && s.RttMs < 8000.0)
                 {
+                    if (emaRttMs <= 0.0)
+                        emaRttMs = s.RttMs;
+                    else
+                        emaRttMs = emaRttMs * 0.72 + s.RttMs * 0.28;
+
                     if (baselineRttMs <= 0.0 || s.RttMs < baselineRttMs)
                     {
                         baselineRttMs = s.RttMs;
@@ -7214,6 +7445,7 @@ namespace DualRemote
                     bannerVisible = false;
                     badTicks = 0;
                     healthyTicks = 0;
+                    sustainedBadStartTicks = 0;
                     return false;
                 }
 
@@ -7223,43 +7455,52 @@ namespace DualRemote
                     bannerVisible = false;
                     badTicks = 0;
                     healthyTicks = 0;
+                    sustainedBadStartTicks = 0;
                     return false;
                 }
 
                 double queueBloatMs = (baselineRttMs > 0.5 && s.RttMs > baselineRttMs) ? (s.RttMs - baselineRttMs) : 0.0;
-                bool frameDropActive = s.VideoStalled || deltaIncomplete >= 2 || deltaDecReset >= 1 || deltaDecDrop >= 4;
+                double effectiveEmaRtt = emaRttMs > 0.0 ? emaRttMs : s.RttMs;
+                bool frameDropActive = s.VideoStalled || deltaIncomplete >= 3 || deltaDecReset >= 1 || deltaDecDrop >= 6;
                 bool hostThrottled = s.BandwidthLimited ||
-                    (s.EncoderBitrateKbps > 0 && s.TargetBitrateKbps > 0 && s.EncoderBitrateKbps < s.TargetBitrateKbps * 0.55);
+                    (s.EncoderBitrateKbps > 0 && s.TargetBitrateKbps > 0 && s.EncoderBitrateKbps < s.TargetBitrateKbps * 0.50);
                 bool appQuiet = s.MeasuredSendKbps > 0 && s.TargetBitrateKbps > 0 &&
                     s.MeasuredSendKbps < (s.TargetBitrateKbps * 0.65) &&
                     s.MeasuredRecvKbps >= (s.MeasuredSendKbps * 0.78);
 
-                // Never falsely warn when ABR cleanly settles at a healthy 10-30 Mbps on an 80M Original preset;
-                // only flag bandwidth starvation when real throughput is choked to genuinely low bitrate (<6.5 Mbps).
-                int starveCeilingKbps = s.TargetBitrateKbps > 0 ? Math.Min(6500, (int)(s.TargetBitrateKbps * 0.30)) : 0;
+                // Only warn when link degradation is genuinely severe AND sustained for >= 14-15s (never on brief Wi-Fi/ISP spikes).
+                int starveCeilingKbps = s.TargetBitrateKbps > 0 ? Math.Min(5000, (int)(s.TargetBitrateKbps * 0.25)) : 0;
                 bool starved = s.TargetBitrateKbps >= 14000 &&
                     s.MeasuredRecvKbps >= 300 &&
                     s.MeasuredRecvKbps < starveCeilingKbps &&
                     !appQuiet &&
-                    (hostThrottled || s.RttMs >= 200.0 || s.PacketLossPct >= 5.0 || frameDropActive);
+                    (s.RttMs >= 280.0 || s.PacketLossPct >= 8.0 || (hostThrottled && frameDropActive));
 
-                bool severeRtt = s.RttMs >= 260.0 || (queueBloatMs >= 120.0 && s.RttMs >= 180.0);
-                bool severeLoss = s.PacketLossPct >= 8.0 ||
-                    (s.PacketLossPct >= 5.0 && (s.RttMs >= 165.0 || s.JitterMs >= 70.0 || frameDropActive));
-                bool severeJitter = s.JitterMs >= 95.0 && (s.RttMs >= 150.0 || s.PacketLossPct >= 3.5 || frameDropActive);
-                bool severeStall = s.VideoStalled && (s.RttMs >= 140.0 || s.PacketLossPct >= 3.0 || hostThrottled);
+                bool severeRtt = (s.RttMs >= 320.0 && effectiveEmaRtt >= 280.0) ||
+                    (queueBloatMs >= 180.0 && s.RttMs >= 260.0 && effectiveEmaRtt >= 230.0);
+                bool severeLoss = s.PacketLossPct >= 12.0 ||
+                    (s.PacketLossPct >= 8.0 && (s.RttMs >= 240.0 || s.JitterMs >= 95.0 || frameDropActive));
+                bool severeJitter = s.JitterMs >= 130.0 && (s.RttMs >= 240.0 || s.PacketLossPct >= 6.0 || frameDropActive);
+                bool severeStall = s.VideoStalled && (s.RttMs >= 240.0 || s.PacketLossPct >= 6.0 || hostThrottled);
                 bool poor = severeRtt || severeLoss || severeJitter || starved || severeStall;
 
+                double sustainedSec = 0.0;
                 if (poor)
                 {
+                    if (badTicks == 0 || sustainedBadStartTicks == 0)
+                        sustainedBadStartTicks = nowTicks;
                     healthyTicks = 0;
                     badTicks++;
-                    if (badTicks >= TriggerBadTicks) bannerVisible = true;
+                    sustainedSec = Math.Max(0.0, (nowTicks - sustainedBadStartTicks) / (double)Stopwatch.Frequency);
+                    if (badTicks >= TriggerBadTicks && sustainedSec >= MinSustainedBadSec)
+                        bannerVisible = true;
                 }
                 else
                 {
-                    badTicks = Math.Max(0, badTicks - 2);
-                    bool healthy = s.RttMs < 180.0 && queueBloatMs < 70.0 && s.PacketLossPct < 3.5 && !starved && !frameDropActive;
+                    // Fast anti-accumulation decay so intermittent 3-6s spikes never slowly creep up into a false banner.
+                    badTicks = Math.Max(0, badTicks - 4);
+                    if (badTicks == 0) sustainedBadStartTicks = 0;
+                    bool healthy = s.RttMs < 220.0 && queueBloatMs < 100.0 && s.PacketLossPct < 4.5 && !starved && !frameDropActive;
                     if (healthy)
                     {
                         healthyTicks++;
@@ -7267,6 +7508,7 @@ namespace DualRemote
                         {
                             bannerVisible = false;
                             badTicks = 0;
+                            sustainedBadStartTicks = 0;
                         }
                     }
                     else
@@ -7277,21 +7519,24 @@ namespace DualRemote
 
                 if (bannerVisible)
                 {
+                    if (sustainedBadStartTicks > 0)
+                        sustainedSec = Math.Max(sustainedSec, (nowTicks - sustainedBadStartTicks) / (double)Stopwatch.Frequency);
+                    int durSec = Math.Max((int)Math.Ceiling(MinSustainedBadSec), (int)Math.Round(sustainedSec));
                     if (starved)
                     {
-                        reason = "带宽受限 · 约 " + (s.MeasuredRecvKbps / 1000.0).ToString("F1", CultureInfo.InvariantCulture) + "M";
+                        reason = "持续带宽受限 " + durSec + "s · 约 " + (s.MeasuredRecvKbps / 1000.0).ToString("F1", CultureInfo.InvariantCulture) + "M";
                     }
                     else if (severeLoss)
                     {
-                        reason = "网络丢包 · " + s.PacketLossPct.ToString("F1", CultureInfo.InvariantCulture) + "%";
+                        reason = "持续高丢包 " + durSec + "s · " + s.PacketLossPct.ToString("F1", CultureInfo.InvariantCulture) + "%";
                     }
                     else if (s.VideoStalled)
                     {
-                        reason = "画面传输卡顿 · 建议降质";
+                        reason = "画面持续卡顿 " + durSec + "s · 建议降质";
                     }
                     else
                     {
-                        reason = "网络延迟偏高 · " + Math.Round(s.RttMs, 0) + "ms";
+                        reason = "持续高延迟 " + durSec + "s · " + Math.Round(s.RttMs, 0) + "ms";
                     }
                 }
                 return bannerVisible;

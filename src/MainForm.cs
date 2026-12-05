@@ -2178,30 +2178,27 @@ namespace DualRemote
         private void ShowAuthorizedPeersDialog()
         {
             List<BoBoAuthorizedPeer> list = BoBoIdentityStore.Default.ListAuthorizedPeers();
-            using (var dlg = new Form())
+            float dpi = CurrentDpiScale();
+            using (var dlg = Theme.CreateUnifiedDialog("BoBo远程 · 已授权设备管理", (int)Math.Round(540f * dpi), (int)Math.Round(390f * dpi), false, appIcon, dpi))
             {
-                dlg.Text = "BoBo远程 · 已授权设备管理";
-                dlg.FormBorderStyle = FormBorderStyle.FixedDialog;
                 dlg.StartPosition = FormStartPosition.CenterParent;
-                dlg.MinimizeBox = false;
-                dlg.MaximizeBox = false;
-                dlg.ClientSize = new Size(520, 380);
-                dlg.BackColor = Theme.Workspace;
-                if (appIcon != null) dlg.Icon = appIcon;
+                dlg.BodyHost.BackColor = Theme.Workspace;
 
-                var root = new Panel { Dock = DockStyle.Fill, Padding = new Padding(18) };
+                var root = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Workspace, Padding = new Padding((int)Math.Round(18f * dpi)) };
                 var title = Theme.Text("本机 BoBo 设备码：" + BoBoIdentityStore.Default.FormattedDeviceCode, Theme.TextSize.Section, Theme.Ink);
                 title.Dock = DockStyle.Top;
-                title.Height = 32;
+                title.Height = (int)Math.Round(32f * dpi);
 
                 var sub = Theme.Text("以下设备已完成双向 4 位配对码授权，双方同时打开 BoBo远程 时可直接连控；移除后需重新配对。", Theme.TextSize.Small, Theme.Muted);
                 sub.Dock = DockStyle.Top;
-                sub.Height = 36;
+                sub.Height = (int)Math.Round(38f * dpi);
 
                 var listBox = new ListBox
                 {
                     Dock = DockStyle.Fill,
-                    Font = new Font("Microsoft YaHei UI", 9.5f),
+                    Font = Theme.GetFont(Theme.TextSize.Body),
+                    BackColor = Theme.Paper,
+                    ForeColor = Theme.Ink,
                     BorderStyle = BorderStyle.FixedSingle,
                     IntegralHeight = false
                 };
@@ -2260,7 +2257,7 @@ namespace DualRemote
                 root.Controls.Add(sub);
                 root.Controls.Add(title);
                 root.Controls.Add(btnBar);
-                dlg.Controls.Add(root);
+                dlg.BodyHost.Controls.Add(root);
                 dlg.ShowDialog(this);
             }
         }
@@ -4046,21 +4043,12 @@ namespace DualRemote
             Control anchorOwner = null)
         {
             string displayPeer = string.IsNullOrEmpty(peerName) ? "远端设备" : peerName;
-            var dlg = new Form
-            {
-                Text = "BoBo远程 · 临时会话文件权限确认",
-                FormBorderStyle = FormBorderStyle.FixedDialog,
-                MaximizeBox = false,
-                MinimizeBox = false,
-                ShowInTaskbar = false,
-                TopMost = true,
-                StartPosition = FormStartPosition.Manual,
-                BackColor = Theme.Paper,
-                ForeColor = Theme.Ink,
-                Font = Theme.GetFont(Theme.TextSize.Body),
-                ClientSize = new Size(428, 214),
-                AccessibleName = "临时会话文件权限确认弹窗"
-            };
+            float dpi = anchorOwner != null && !anchorOwner.IsDisposed ? Theme.GetDpiScale(anchorOwner) : Theme.GetDpiScale(null);
+            int bw = (int)Math.Round(452f * dpi);
+            int bh = (int)Math.Round(218f * dpi);
+            var dlg = Theme.CreateUnifiedDialog("BoBo远程 · 临时会话文件权限确认", bw, bh, true, null, dpi);
+            dlg.StartPosition = FormStartPosition.Manual;
+            dlg.AccessibleName = "临时会话文件权限确认弹窗";
 
             Screen scr = anchorOwner != null && !anchorOwner.IsDisposed
                 ? Screen.FromControl(anchorOwner)
@@ -4070,8 +4058,10 @@ namespace DualRemote
                 wa.Left + Math.Max(16, (wa.Width - dlg.Width) / 2),
                 wa.Top + Math.Max(16, (wa.Height - dlg.Height) / 2));
 
+            int pad = (int)Math.Round(22f * dpi);
+            int innerW = bw - pad * 2;
             var titleLbl = Theme.Text("临时协助设备请求文件权限", Theme.TextSize.Section, Theme.Ink);
-            titleLbl.SetBounds(22, 18, 384, 26);
+            titleLbl.SetBounds(pad, (int)Math.Round(16f * dpi), innerW, (int)Math.Round(28f * dpi));
 
             var descLbl = new Label
             {
@@ -4082,21 +4072,25 @@ namespace DualRemote
                 BackColor = Theme.Paper,
                 AutoSize = false
             };
-            descLbl.SetBounds(22, 50, 384, 90);
+            descLbl.SetBounds(pad, (int)Math.Round(50f * dpi), innerW, (int)Math.Round(96f * dpi));
 
             int remainSec = 30;
             var countLbl = Theme.Text("等待确认 · 剩余 30 秒", Theme.TextSize.Small, Theme.Muted);
-            countLbl.SetBounds(22, 162, 160, 22);
+            countLbl.SetBounds(pad, (int)Math.Round(166f * dpi), (int)Math.Round(176f * dpi), (int)Math.Round(24f * dpi));
 
+            int btnH = (int)Math.Round(34f * dpi);
+            int allowW = (int)Math.Round(108f * dpi);
+            int denyW = (int)Math.Round(88f * dpi);
+            int btnY = (int)Math.Round(160f * dpi);
             var denyBtn = Theme.Action("拒绝", Theme.ButtonStyle.Secondary);
             denyBtn.Dock = DockStyle.None;
-            denyBtn.SetBounds(206, 156, 86, 34);
+            denyBtn.SetBounds(bw - pad - allowW - (int)Math.Round(10f * dpi) - denyW, btnY, denyW, btnH);
             denyBtn.AccessibleName = "拒绝文件权限请求";
             denyBtn.TabIndex = 0;
 
             var allowBtn = Theme.Action("允许本次", Theme.ButtonStyle.Primary);
             allowBtn.Dock = DockStyle.None;
-            allowBtn.SetBounds(302, 156, 104, 34);
+            allowBtn.SetBounds(bw - pad - allowW, btnY, allowW, btnH);
             allowBtn.AccessibleName = "允许本次临时协助文件传输";
             allowBtn.TabIndex = 1;
 
@@ -4145,11 +4139,11 @@ namespace DualRemote
                 });
             }
 
-            dlg.Controls.Add(titleLbl);
-            dlg.Controls.Add(descLbl);
-            dlg.Controls.Add(countLbl);
-            dlg.Controls.Add(denyBtn);
-            dlg.Controls.Add(allowBtn);
+            dlg.BodyHost.Controls.Add(titleLbl);
+            dlg.BodyHost.Controls.Add(descLbl);
+            dlg.BodyHost.Controls.Add(countLbl);
+            dlg.BodyHost.Controls.Add(denyBtn);
+            dlg.BodyHost.Controls.Add(allowBtn);
             dlg.CancelButton = denyBtn;
             dlg.AcceptButton = denyBtn; // Safe default: Enter/Esc rejects unless explicitly tabbed to Allow
             dlg.Shown += delegate
