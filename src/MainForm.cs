@@ -1676,10 +1676,10 @@ namespace DualRemote
                         }
                         catch { }
                     };
-                    boboHostServer.ConfirmTemporaryFileAccess = delegate(string peerName, string actionDesc)
+                    boboHostServer.ConfirmTemporaryFileAccessCancellable = delegate(string peerName, string actionDesc, System.Threading.CancellationToken cancelTok)
                     {
-                        var tcs = new TaskCompletionSource<bool>();
-                        if (isHeadlessSelfTest || IsDisposed || !IsHandleCreated)
+                        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        if (isHeadlessSelfTest || IsDisposed || !IsHandleCreated || cancelTok.IsCancellationRequested)
                         {
                             tcs.TrySetResult(false);
                             return tcs.Task;
@@ -1688,28 +1688,20 @@ namespace DualRemote
                         {
                             BeginInvoke(new Action(delegate
                             {
-                                bool approved = false;
-                                try
+                                if (IsDisposed || cancelTok.IsCancellationRequested)
                                 {
-                                    if (!IsDisposed)
-                                    {
-                                        DialogResult dr = MessageBox.Show(
-                                            this,
-                                            "临时协助设备「" + (string.IsNullOrEmpty(peerName) ? "远端设备" : peerName) + "」请求" + actionDesc + "。\r\n\r\n"
-                                            + "当前为「仅允许本次」临时会话，默认已关闭文件权限。\r\n是否允许该设备在本次临时协助期间传输/访问共享文件？",
-                                            "BoBo远程 · 临时会话文件权限确认",
-                                            MessageBoxButtons.YesNo,
-                                            MessageBoxIcon.Question,
-                                            MessageBoxDefaultButton.Button2);
-                                        approved = (dr == DialogResult.Yes);
-                                    }
+                                    tcs.TrySetResult(false);
+                                    return;
                                 }
-                                catch { approved = false; }
-                                tcs.TrySetResult(approved);
+                                ShowAutoDismissFileApprovalDialog(peerName, actionDesc, cancelTok, tcs);
                             }));
                         }
                         catch { tcs.TrySetResult(false); }
                         return tcs.Task;
+                    };
+                    boboHostServer.ConfirmTemporaryFileAccess = delegate(string peerName, string actionDesc)
+                    {
+                        return boboHostServer.ConfirmTemporaryFileAccessCancellable(peerName, actionDesc, System.Threading.CancellationToken.None);
                     };
                     boboHostServer.ClipboardTextReceived += delegate(string text)
                     {
@@ -4037,6 +4029,153 @@ namespace DualRemote
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        internal static Form CreateAutoDismissFileApprovalForm(
+            string peerName,
+            string actionDesc,
+            System.Threading.CancellationToken cancelTok,
+            TaskCompletionSource<bool> tcs,
+            Control anchorOwner = null)
+        {
+            string displayPeer = string.IsNullOrEmpty(peerName) ? "远端设备" : peerName;
+            var dlg = new Form
+            {
+                Text = "BoBo远程 · 临时会话文件权限确认",
+                FormBorderStyle = FormBorderStyle.FixedDialog,
+                MaximizeBox = false,
+                MinimizeBox = false,
+                ShowInTaskbar = false,
+                TopMost = true,
+                StartPosition = FormStartPosition.Manual,
+                BackColor = Theme.Paper,
+                ForeColor = Theme.Ink,
+                Font = Theme.GetFont(Theme.TextSize.Body),
+                ClientSize = new Size(428, 214),
+                AccessibleName = "临时会话文件权限确认弹窗"
+            };
+
+            Screen scr = anchorOwner != null && !anchorOwner.IsDisposed
+                ? Screen.FromControl(anchorOwner)
+                : Screen.PrimaryScreen;
+            Rectangle wa = scr != null ? scr.WorkingArea : new Rectangle(0, 0, 1280, 720);
+            dlg.Location = new Point(
+                wa.Left + Math.Max(16, (wa.Width - dlg.Width) / 2),
+                wa.Top + Math.Max(16, (wa.Height - dlg.Height) / 2));
+
+            var titleLbl = Theme.Text("临时协助设备请求文件权限", Theme.TextSize.Section, Theme.Ink);
+            titleLbl.SetBounds(22, 18, 384, 26);
+
+            var descLbl = new Label
+            {
+                Text = "设备「" + displayPeer + "」请求" + (actionDesc ?? "传输文件") + "。\r\n\r\n"
+                    + "当前为「仅允许本次」临时会话，默认关闭文件与剪贴板权限。确认允许后仅在本次会话有效；若对方取消请求，本弹窗会自动关闭。",
+                Font = Theme.GetFont(Theme.TextSize.Body),
+                ForeColor = Theme.BodyInk,
+                BackColor = Theme.Paper,
+                AutoSize = false
+            };
+            descLbl.SetBounds(22, 50, 384, 90);
+
+            int remainSec = 30;
+            var countLbl = Theme.Text("等待确认 · 剩余 30 秒", Theme.TextSize.Small, Theme.Muted);
+            countLbl.SetBounds(22, 162, 160, 22);
+
+            var denyBtn = Theme.Action("拒绝", Theme.ButtonStyle.Secondary);
+            denyBtn.Dock = DockStyle.None;
+            denyBtn.SetBounds(206, 156, 86, 34);
+            denyBtn.AccessibleName = "拒绝文件权限请求";
+            denyBtn.TabIndex = 0;
+
+            var allowBtn = Theme.Action("允许本次", Theme.ButtonStyle.Primary);
+            allowBtn.Dock = DockStyle.None;
+            allowBtn.SetBounds(302, 156, 104, 34);
+            allowBtn.AccessibleName = "允许本次临时协助文件传输";
+            allowBtn.TabIndex = 1;
+
+            bool decided = false;
+            var cdTimer = new System.Windows.Forms.Timer { Interval = 1000 };
+            System.Threading.CancellationTokenRegistration cancelReg = default(System.Threading.CancellationTokenRegistration);
+
+            Action<bool> finish = delegate(bool approved)
+            {
+                if (decided) return;
+                decided = true;
+                try { cdTimer.Stop(); cdTimer.Dispose(); } catch { }
+                try { cancelReg.Dispose(); } catch { }
+                tcs.TrySetResult(approved);
+                try { if (!dlg.IsDisposed) dlg.Close(); } catch { }
+            };
+
+            denyBtn.Click += delegate { finish(false); };
+            allowBtn.Click += delegate { finish(true); };
+            dlg.FormClosed += delegate { finish(false); };
+
+            cdTimer.Tick += delegate
+            {
+                if (decided || dlg.IsDisposed) { cdTimer.Stop(); return; }
+                remainSec--;
+                if (remainSec <= 0)
+                {
+                    finish(false);
+                    return;
+                }
+                countLbl.Text = "等待确认 · 剩余 " + remainSec + " 秒";
+            };
+
+            if (cancelTok.CanBeCanceled)
+            {
+                cancelReg = cancelTok.Register(delegate
+                {
+                    try
+                    {
+                        if (!dlg.IsDisposed && dlg.IsHandleCreated)
+                            dlg.BeginInvoke(new Action(delegate { finish(false); }));
+                        else
+                            finish(false);
+                    }
+                    catch { finish(false); }
+                });
+            }
+
+            dlg.Controls.Add(titleLbl);
+            dlg.Controls.Add(descLbl);
+            dlg.Controls.Add(countLbl);
+            dlg.Controls.Add(denyBtn);
+            dlg.Controls.Add(allowBtn);
+            dlg.CancelButton = denyBtn;
+            dlg.AcceptButton = denyBtn; // Safe default: Enter/Esc rejects unless explicitly tabbed to Allow
+            dlg.Shown += delegate
+            {
+                if (cancelTok.IsCancellationRequested) { finish(false); return; }
+                cdTimer.Start();
+                denyBtn.Focus();
+            };
+            return dlg;
+        }
+
+        private void ShowAutoDismissFileApprovalDialog(
+            string peerName,
+            string actionDesc,
+            System.Threading.CancellationToken cancelTok,
+            TaskCompletionSource<bool> tcs)
+        {
+            if (IsDisposed || cancelTok.IsCancellationRequested)
+            {
+                tcs.TrySetResult(false);
+                return;
+            }
+            Form dlg = CreateAutoDismissFileApprovalForm(peerName, actionDesc, cancelTok, tcs, this);
+            try
+            {
+                if (Visible && WindowState != FormWindowState.Minimized) dlg.Show(this);
+                else dlg.Show();
+            }
+            catch
+            {
+                tcs.TrySetResult(false);
+                try { dlg.Dispose(); } catch { }
+            }
+        }
 
         private sealed class QualityOption
         {

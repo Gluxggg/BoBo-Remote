@@ -146,6 +146,18 @@ namespace DualRemote
         private CancellationTokenSource reconnectCts;
         private string lastStalledEndpoint = "";
         private readonly System.Windows.Forms.Timer reconfigureAckTimer;
+        private readonly System.Windows.Forms.Timer privacyAckTimer;
+        private readonly System.Windows.Forms.Timer muteHostAckTimer;
+        private readonly System.Windows.Forms.Timer clipboardSyncAckTimer;
+        private bool privacyPending;
+        private bool privacyPendingTarget;
+        private int privacyPendingReqId;
+        private bool muteHostPending;
+        private bool muteHostPendingTarget;
+        private int muteHostPendingReqId;
+        private bool clipboardSyncPending;
+        private bool clipboardSyncPendingTarget;
+        private int clipboardSyncPendingReqId;
         private bool reconfigurePending;
         private int latestReconfigureRequestId;
         private bool inFocusViewport;
@@ -178,7 +190,9 @@ namespace DualRemote
         private Rectangle savedWindowedBounds;
         private string lastErrorMessage = "";
         private bool sessionFileTransferBusy;
+        private bool sessionFileTransferStopping;
         private CancellationTokenSource sessionFileTransferCts;
+        private List<string> lastFailedFilePaths = new List<string>();
         private RemoteFileBrowserDialog remoteFileBrowser;
 
         internal event Action<int> PlayerProcessStarted;
@@ -326,6 +340,33 @@ namespace DualRemote
                 reconfigurePending = false;
                 RestoreConfirmedReconfigureSnapshot();
                 ShowToastHint("远端未确认画质或屏幕切换，已恢复原档位");
+            };
+            privacyAckTimer = new System.Windows.Forms.Timer { Interval = 4000 };
+            privacyAckTimer.Tick += delegate
+            {
+                privacyAckTimer.Stop();
+                if (!privacyPending || IsDisposed || closingIntentionally) return;
+                privacyPending = false;
+                RefreshOpenControlCenter();
+                ShowToastHint("未收到被控端防窥确认回执，当前保持" + (remotePrivacyActive ? "防窥开启" : "未防窥"));
+            };
+            muteHostAckTimer = new System.Windows.Forms.Timer { Interval = 4000 };
+            muteHostAckTimer.Tick += delegate
+            {
+                muteHostAckTimer.Stop();
+                if (!muteHostPending || IsDisposed || closingIntentionally) return;
+                muteHostPending = false;
+                RefreshOpenControlCenter();
+                ShowToastHint("未收到被控端静音确认回执，当前保持" + (!hostAudio ? "被控端静音" : "被控端同步发声"));
+            };
+            clipboardSyncAckTimer = new System.Windows.Forms.Timer { Interval = 4000 };
+            clipboardSyncAckTimer.Tick += delegate
+            {
+                clipboardSyncAckTimer.Stop();
+                if (!clipboardSyncPending || IsDisposed || closingIntentionally) return;
+                clipboardSyncPending = false;
+                RefreshOpenControlCenter();
+                ShowToastHint("未收到被控端剪贴板同步确认回执，当前保持" + (autoClipboardSync ? "双向开启" : "已暂停"));
             };
             SaveConfirmedReconfigureSnapshot();
             superDisplayMode = superDisplay && (initialResolutionMode == ControlResolutionMode.FollowLocal);
@@ -540,7 +581,10 @@ namespace DualRemote
                     weakNetEval.MarkDismissed(Stopwatch.GetTimestamp());
                     SyncWeakNetworkBanner(false, "");
                 });
-            fileTransferCard = new FileTransferOverlayCard(delegate { CancelActiveFileTransfer(); });
+            fileTransferCard = new FileTransferOverlayCard(
+                delegate { CancelActiveFileTransfer(); },
+                delegate { RetryFailedFileTransfer(); },
+                delegate { FocusChildViewport(); });
 
             ApplyWindowStyle(windowedMode, true);
             CenterStatusOverlay();
@@ -674,6 +718,9 @@ namespace DualRemote
             FormClosed += delegate
             {
                 reconfigureAckTimer.Dispose();
+                privacyAckTimer.Dispose();
+                muteHostAckTimer.Dispose();
+                clipboardSyncAckTimer.Dispose();
                 superDisplayResizeTimer.Dispose();
                 Engines.ReleaseCursorClip();
                 if (SessionEnded != null)
@@ -744,6 +791,9 @@ namespace DualRemote
                 HdrEnabled = hdrEnabled,
                 SharpnessPreset = sharpnessOverridePct,
                 AutoClipboardSync = autoClipboardSync,
+                ClipboardSyncPending = clipboardSyncPending,
+                ClipboardSyncPendingTarget = clipboardSyncPendingTarget,
+                IsSessionOnly = streamClient != null && streamClient.IsSessionOnly,
                 AspectFit = scaleMode != 0,
                 ScaleMode = scaleMode,
                 SuperDisplayActive = superDisplayMode,
@@ -756,8 +806,12 @@ namespace DualRemote
                 AudioMuted = audioMuted,
                 LockHostOnDisconnect = lockHostOnDisconnect,
                 MuteHostAudio = !hostAudio,
+                MuteHostPending = muteHostPending,
+                MuteHostPendingTarget = muteHostPendingTarget,
                 RestoreHostAudioOnDisconnect = restoreHostAudioOnDisconnect,
                 RemotePrivacyActive = remotePrivacyActive,
+                PrivacyPending = privacyPending,
+                PrivacyPendingTarget = privacyPendingTarget,
                 AutoRemotePrivacyOnConnect = autoRemotePrivacyOnConnect,
                 LocalPrivacyActive = LocalPrivacyActiveProvider != null && LocalPrivacyActiveProvider(),
                 SendSystemShortcuts = sendSystemShortcuts,
@@ -1014,18 +1068,19 @@ namespace DualRemote
                 },
                 OnToggleAutoClipboardSync = delegate(bool on)
                 {
-                    autoClipboardSync = on;
-                    if (AutoClipboardSyncPreferenceChanged != null)
-                        try { AutoClipboardSyncPreferenceChanged(autoClipboardSync); } catch { }
-                    if (on)
+                    BoBoStreamClient sc = streamClient;
+                    if (sc == null || !sc.IsConnected)
                     {
-                        TryAutoForwardLocalClipboardToRemote();
-                        ShowToastHint("双向剪贴板自动同步已开启（文本 / 截图实时互通）");
+                        ShowToastHint("远控连接尚未建立，暂无法切换双向剪贴板同步");
+                        return;
                     }
-                    else
-                    {
-                        ShowToastHint("已暂停双向自动剪贴板同步");
-                    }
+                    clipboardSyncPending = true;
+                    clipboardSyncPendingTarget = on;
+                    clipboardSyncPendingReqId = sc.SendSetClipboardSync(on);
+                    clipboardSyncAckTimer.Stop();
+                    clipboardSyncAckTimer.Start();
+                    RefreshOpenControlCenter();
+                    ShowToastHint(on ? "正在请求双端开启剪贴板自动同步（等待被控端确认）…" : "正在请求双端暂停剪贴板自动同步（等待被控端确认）…");
                 },
                 OnSelectWeakNetwork = async delegate
                 {
@@ -1079,12 +1134,19 @@ namespace DualRemote
                 },
                 OnToggleMuteHostAudio = delegate(bool muteHost)
                 {
-                    hostAudio = !muteHost;
-                    if (HostAudioPreferenceChanged != null)
-                        try { HostAudioPreferenceChanged(hostAudio); } catch { }
                     BoBoStreamClient sc = streamClient;
-                    if (sc != null && sc.IsConnected) sc.SendSetMuteHost(muteHost);
-                    ShowToastHint(muteHost ? "已实时静音被控端扬声器（仅控制端播放声音）" : "已恢复被控端同步发声");
+                    if (sc == null || !sc.IsConnected)
+                    {
+                        ShowToastHint("远控连接尚未建立，暂无法切换被控端静音状态");
+                        return;
+                    }
+                    muteHostPending = true;
+                    muteHostPendingTarget = muteHost;
+                    muteHostPendingReqId = sc.SendSetMuteHost(muteHost);
+                    muteHostAckTimer.Stop();
+                    muteHostAckTimer.Start();
+                    RefreshOpenControlCenter();
+                    ShowToastHint(muteHost ? "正在请求被控端静音扬声器（等待被控端确认）…" : "正在请求被控端恢复同步发声（等待被控端确认）…");
                 },
                 OnToggleRestoreHostAudio = delegate(bool on)
                 {
@@ -1099,21 +1161,39 @@ namespace DualRemote
                 },
                 OnSetRemotePrivacyNow = delegate(bool enable)
                 {
-                    remotePrivacyActive = enable;
                     BoBoStreamClient sc = streamClient;
-                    if (sc != null && sc.IsConnected) sc.SendSetPrivacy(enable);
-                    ShowToastHint(enable ? "已直连通知被控端立即开启防窥屏" : "已直连通知被控端关闭防窥屏");
+                    if (sc == null || !sc.IsConnected)
+                    {
+                        ShowToastHint("远控连接尚未建立，暂无法切换被控端防窥屏");
+                        return;
+                    }
+                    privacyPending = true;
+                    privacyPendingTarget = enable;
+                    privacyPendingReqId = sc.SendSetPrivacy(enable);
+                    privacyAckTimer.Stop();
+                    privacyAckTimer.Start();
+                    RefreshOpenControlCenter();
+                    ShowToastHint(enable ? "正在开启物理防窥屏（等待被控端确认遮罩）…" : "正在关闭防窥屏（等待被控端确认）…");
                 },
                 OnToggleAutoRemotePrivacy = delegate(bool on)
                 {
                     autoRemotePrivacyOnConnect = on;
                     if (AutoRemotePrivacyPreferenceChanged != null)
                         try { AutoRemotePrivacyPreferenceChanged(on); } catch { }
-                    if (on && remoteSessionConnected)
+                    if (on && remoteSessionConnected && !remotePrivacyActive)
                     {
-                        remotePrivacyActive = true;
                         BoBoStreamClient sc = streamClient;
-                        if (sc != null && sc.IsConnected) sc.SendSetPrivacy(true);
+                        if (sc != null && sc.IsConnected)
+                        {
+                            privacyPending = true;
+                            privacyPendingTarget = true;
+                            privacyPendingReqId = sc.SendSetPrivacy(true);
+                            privacyAckTimer.Stop();
+                            privacyAckTimer.Start();
+                            RefreshOpenControlCenter();
+                            ShowToastHint("已开启连接自动防窥，正在等待被控端确认遮罩…");
+                            return;
+                        }
                     }
                     ShowToastHint(on ? "已开启：连接瞬间由 BoBo 协议直连同步拉起被控端防窥" : "已关闭连接自动防窥");
                 },
@@ -1218,6 +1298,16 @@ namespace DualRemote
                 StreamControlCenterSession s = topBarMenuSession;
                 topBarMenuSession = null;
                 s.CloseAll();
+            }
+        }
+
+        private void RefreshOpenControlCenter()
+        {
+            if (IsDisposed) return;
+            StreamControlCenterSession s = topBarMenuSession;
+            if (s != null && s.IsOpen)
+            {
+                try { s.RefreshLiveModel(BuildControlCenterModel()); } catch { }
             }
         }
 
@@ -1539,12 +1629,12 @@ namespace DualRemote
                     localClipboardGuard.SeedLocal(digest);
                     if (text.Length <= 4000)
                     {
-                        sc.SendClipboardText(text, true);
+                        sc.SendClipboardText(text, true, true);
                         ShowToastHint("已将本机剪贴板文本同步到远端（" + text.Length + " 字）");
                     }
                     else
                     {
-                        sc.SendClipboardText(text, false);
+                        sc.SendClipboardText(text, false, true);
                         ShowToastHint("已将长文本写入远端剪贴板（" + text.Length + " 字，请直接 Ctrl+V）");
                     }
                     return;
@@ -1561,7 +1651,7 @@ namespace DualRemote
                         }
                         string digest = BoBoClipboardSyncHelper.ComputeImageDigest(png);
                         localClipboardGuard.SeedLocal(digest);
-                        sc.SendClipboardImage(png);
+                        sc.SendClipboardImage(png, true);
                         ShowToastHint("已将本机剪贴板图片同步到远端（" + Math.Max(1, png.Length / 1024) + " KB，可直接 Ctrl+V）");
                         return;
                     }
@@ -1651,7 +1741,11 @@ namespace DualRemote
                 Rectangle hostRect = videoHost != null && videoHost.IsHandleCreated
                     ? videoHost.RectangleToScreen(videoHost.ClientRectangle)
                     : Bounds;
-                hintToast.ShowHint(text, hostRect, this);
+                Screen curScr = Screen.FromControl(this);
+                Rectangle clampedHost = curScr != null ? Rectangle.Intersect(hostRect, curScr.Bounds) : hostRect;
+                if (clampedHost.Width < 120 || clampedHost.Height < 80) clampedHost = hostRect;
+                hintToast.ShowHint(text, clampedHost, this, Theme.GetDpiScale(this));
+                UpdateHudPosition();
             });
         }
 
@@ -2006,6 +2100,15 @@ namespace DualRemote
                     SyncChildViewportSize();
                     SendViewportIfChanged();
                     remotePrivacyActive = client.RemotePrivacyActive;
+                    autoClipboardSync = client.InitialClipboardSyncActive;
+                    hostAudio = !client.InitialHostMuted;
+                    privacyPending = false;
+                    muteHostPending = false;
+                    clipboardSyncPending = false;
+                    privacyAckTimer.Stop();
+                    muteHostAckTimer.Stop();
+                    clipboardSyncAckTimer.Stop();
+                    RefreshOpenControlCenter();
                     if (autoRemotePrivacyOnConnect && !remotePrivacyActive)
                     {
                         BoBoStreamClient retryClient = client;
@@ -2074,6 +2177,89 @@ namespace DualRemote
             client.RemotePrivacyStateChanged += delegate(bool active)
             {
                 remotePrivacyActive = active;
+            };
+
+            client.PrivacyAckReceived += delegate(bool ok, bool active, bool requested, int reqId, string reason)
+            {
+                if (gen != sessionGeneration || IsDisposed) return;
+                SafeUiInvoke(delegate
+                {
+                    if (gen != sessionGeneration || IsDisposed) return;
+                    if (privacyPending && reqId > 0 && reqId < privacyPendingReqId) return;
+                    bool hadPending = privacyPending;
+                    privacyPending = false;
+                    privacyAckTimer.Stop();
+                    remotePrivacyActive = active;
+                    RefreshOpenControlCenter();
+                    if (!hadPending && ok && active == requested) return;
+                    if (ok && active == requested)
+                    {
+                        ShowToastHint(active ? "被控端已确认开启物理防窥遮罩" : "被控端已确认关闭防窥屏");
+                    }
+                    else
+                    {
+                        string detail = string.IsNullOrEmpty(reason) ? "被控端未能完成屏幕遮罩" : reason;
+                        ShowToastHint((requested ? "防窥未开启：" : "防窥关闭失败：") + detail + "（当前：" + (active ? "防窥开启" : "未防窥") + "）");
+                    }
+                });
+            };
+
+            client.HostMuteStateChanged += delegate(bool ok, bool muted, bool requested, int reqId, string reason)
+            {
+                if (gen != sessionGeneration || IsDisposed) return;
+                SafeUiInvoke(delegate
+                {
+                    if (gen != sessionGeneration || IsDisposed) return;
+                    if (muteHostPending && reqId > 0 && reqId < muteHostPendingReqId) return;
+                    muteHostPending = false;
+                    muteHostAckTimer.Stop();
+                    hostAudio = !muted;
+                    if (ok && HostAudioPreferenceChanged != null)
+                        try { HostAudioPreferenceChanged(hostAudio); } catch { }
+                    RefreshOpenControlCenter();
+                    if (ok && muted == requested)
+                    {
+                        ShowToastHint(muted ? "被控端已确认静音扬声器（仅控制端播放声音）" : "被控端已确认恢复同步发声");
+                    }
+                    else
+                    {
+                        string detail = string.IsNullOrEmpty(reason) ? "被控端音频通道未能应用更改" : reason;
+                        ShowToastHint("远端静音切换失败：" + detail + "（当前：" + (muted ? "被控端静音" : "同步发声") + "）");
+                    }
+                });
+            };
+
+            client.ClipboardSyncStateChanged += delegate(bool ok, bool enabled, bool requested, int reqId, string reason)
+            {
+                if (gen != sessionGeneration || IsDisposed) return;
+                SafeUiInvoke(delegate
+                {
+                    if (gen != sessionGeneration || IsDisposed) return;
+                    if (clipboardSyncPending && reqId > 0 && reqId < clipboardSyncPendingReqId) return;
+                    clipboardSyncPending = false;
+                    clipboardSyncAckTimer.Stop();
+                    autoClipboardSync = enabled;
+                    if (ok && !client.IsSessionOnly && AutoClipboardSyncPreferenceChanged != null)
+                        try { AutoClipboardSyncPreferenceChanged(autoClipboardSync); } catch { }
+                    RefreshOpenControlCenter();
+                    if (ok && enabled == requested)
+                    {
+                        if (enabled)
+                        {
+                            TryAutoForwardLocalClipboardToRemote();
+                            ShowToastHint("双向剪贴板自动同步已开启（主控与被控端均已确认生效）");
+                        }
+                        else
+                        {
+                            ShowToastHint("双向剪贴板自动同步已暂停（主控与被控端均已停止发送）");
+                        }
+                    }
+                    else
+                    {
+                        string detail = string.IsNullOrEmpty(reason) ? "被控端未能修改剪贴板同步状态" : reason;
+                        ShowToastHint("剪贴板同步切换失败：" + detail + "（当前：" + (enabled ? "双向开启" : "已暂停") + "）");
+                    }
+                });
             };
 
             client.DisplayScaleStateChanged += delegate(bool ok, int scalePct, string scaleErr)
@@ -2300,6 +2486,7 @@ namespace DualRemote
                 PreferCompressedAudio = preferCompressedAudio,
                 PreferHevc = preferHevc,
                 RequestPrivacy = autoRemotePrivacyOnConnect,
+                ClipboardSync = autoClipboardSync,
                 PreserveNativeResolution = preserveNativeResolution,
                 PreserveTierResolution = preserveTierResolution,
                 ExpectedHostNodeId = pinnedHostNodeId,
@@ -3348,8 +3535,19 @@ namespace DualRemote
             bool shift = (keyData & Keys.Shift) != 0;
 
             bool isLocalHotkey =
-                (ctrl && alt && shift && (code == Keys.Q || code == Keys.B || code == Keys.S || code == Keys.Z)) ||
-                (ctrl && alt && !shift && (code == Keys.F || code == Keys.U || code == Keys.G || code == Keys.M || code == Keys.Right));
+                (ctrl && alt && shift && (code == Keys.Q || code == Keys.B || code == Keys.S || code == Keys.Z || code == Keys.R)) ||
+                (ctrl && alt && !shift && (code == Keys.F || code == Keys.U || code == Keys.G || code == Keys.M || code == Keys.Right || code == Keys.S || code == Keys.X));
+
+            if (ctrl && alt && !shift && code == Keys.X && fileTransferCard != null && !fileTransferCard.IsDisposed && fileTransferCard.Visible)
+            {
+                if (sessionFileTransferBusy) CancelActiveFileTransfer();
+                else fileTransferCard.DismissByKeyboard();
+                return true;
+            }
+            if (fileTransferCard != null && !fileTransferCard.IsDisposed && fileTransferCard.Visible && fileTransferCard.HasKeyboardFocus)
+            {
+                if (fileTransferCard.HandleKeyDown(code, shift)) return true;
+            }
 
             if (!isLocalHotkey && remoteSessionConnected && !closingIntentionally &&
                 mouseMode != ControlMouseMode.ViewOnly && (topBarMenuSession == null || !topBarMenuSession.IsOpen))
@@ -3615,39 +3813,130 @@ namespace DualRemote
             return new PointF(x, y);
         }
 
+        internal static void ComputeNonOverlappingOverlayPositions(
+            Rectangle hostScreenRect,
+            Rectangle monitorBounds,
+            float dpiScale,
+            Size hudSize, int hudPad, bool hudVisible,
+            Size weakSize, int weakPad, bool weakVisible,
+            Size fileSize, int filePad, bool fileVisible,
+            Size toastSize, int toastPad, bool toastVisible,
+            out Point hudLoc,
+            out Point weakLoc,
+            out Point fileLoc,
+            out Point toastLoc)
+        {
+            float s = Math.Max(1f, Math.Min(3f, dpiScale));
+            Rectangle area = !monitorBounds.IsEmpty ? Rectangle.Intersect(hostScreenRect, monitorBounds) : hostScreenRect;
+            if (area.Width < 160 || area.Height < 120) area = hostScreenRect;
+            int margin = (int)Math.Round(12 * s);
+            int topOff = (int)Math.Round(10 * s);
+            int gap = (int)Math.Round(8 * s);
+
+            hudLoc = Point.Empty;
+            weakLoc = Point.Empty;
+            fileLoc = Point.Empty;
+            toastLoc = Point.Empty;
+
+            Rectangle hudVisual = Rectangle.Empty;
+            if (hudVisible && hudSize.Width > 0 && hudSize.Height > 0)
+            {
+                int hx = area.Left + Math.Max(0, margin - hudPad);
+                int hy = area.Top + Math.Max(0, topOff - hudPad);
+                hudLoc = new Point(hx, hy);
+                hudVisual = new Rectangle(hx + hudPad, hy + hudPad, Math.Max(1, hudSize.Width - hudPad * 2), Math.Max(1, hudSize.Height - hudPad * 2));
+            }
+
+            Rectangle weakVisual = Rectangle.Empty;
+            if (weakVisible && weakSize.Width > 0 && weakSize.Height > 0)
+            {
+                int wVisW = Math.Max(1, weakSize.Width - weakPad * 2);
+                int wVisH = Math.Max(1, weakSize.Height - weakPad * 2);
+                int wxVis = Math.Max(area.Left + margin, area.Right - margin - wVisW);
+                int wyVis = area.Top + topOff;
+                if (!hudVisual.IsEmpty && wxVis < hudVisual.Right + gap)
+                {
+                    wyVis = hudVisual.Bottom + gap;
+                }
+                weakLoc = new Point(wxVis - weakPad, wyVis - weakPad);
+                weakVisual = new Rectangle(wxVis, wyVis, wVisW, wVisH);
+            }
+
+            Rectangle fileVisual = Rectangle.Empty;
+            if (fileVisible && fileSize.Width > 0 && fileSize.Height > 0)
+            {
+                int fVisW = Math.Max(1, fileSize.Width - filePad * 2);
+                int fVisH = Math.Max(1, fileSize.Height - filePad * 2);
+                int fxVis = Math.Max(area.Left + margin, area.Right - margin - fVisW);
+                int fyVis = Math.Max(area.Top + topOff, area.Bottom - margin - fVisH);
+                if (!weakVisual.IsEmpty && fyVis < weakVisual.Bottom + gap && fxVis < weakVisual.Right + gap && (fxVis + fVisW) > weakVisual.Left)
+                {
+                    int pushedY = weakVisual.Bottom + gap;
+                    if (pushedY + fVisH <= area.Bottom - 4) fyVis = pushedY;
+                }
+                fileLoc = new Point(fxVis - filePad, fyVis - filePad);
+                fileVisual = new Rectangle(fxVis, fyVis, fVisW, fVisH);
+            }
+
+            if (toastVisible && toastSize.Width > 0 && toastSize.Height > 0)
+            {
+                int tVisW = Math.Max(1, toastSize.Width - toastPad * 2);
+                int tVisH = Math.Max(1, toastSize.Height - toastPad * 2);
+                int txVis = area.Left + Math.Max(margin, (area.Width - tVisW) / 2);
+                if (txVis + tVisW > area.Right - margin) txVis = Math.Max(area.Left + 4, area.Right - margin - tVisW);
+                int tyVis = area.Top + topOff;
+                for (int pass = 0; pass < 3; pass++)
+                {
+                    var cand = new Rectangle(txVis, tyVis, tVisW, tVisH);
+                    bool hitH = !hudVisual.IsEmpty && cand.IntersectsWith(Rectangle.Inflate(hudVisual, gap / 2, gap / 2));
+                    bool hitW = !weakVisual.IsEmpty && cand.IntersectsWith(Rectangle.Inflate(weakVisual, gap / 2, gap / 2));
+                    if (!hitH && !hitW) break;
+                    int nextY = tyVis;
+                    if (hitH) nextY = Math.Max(nextY, hudVisual.Bottom + gap);
+                    if (hitW) nextY = Math.Max(nextY, weakVisual.Bottom + gap);
+                    tyVis = nextY;
+                }
+                int maxTopBottom = fileVisual.IsEmpty ? (area.Bottom - margin) : Math.Min(area.Bottom - margin, fileVisual.Top - gap);
+                if (tyVis + tVisH > maxTopBottom)
+                {
+                    // Place cleanly at bottom-center (shifting left if bottom-right file card occupies the bottom band)
+                    tyVis = Math.Max(area.Top + topOff, area.Bottom - margin - tVisH);
+                    var botCand = new Rectangle(txVis, tyVis, tVisW, tVisH);
+                    if (!fileVisual.IsEmpty && botCand.IntersectsWith(Rectangle.Inflate(fileVisual, gap / 2, gap / 2)))
+                    {
+                        txVis = Math.Max(area.Left + margin, fileVisual.Left - gap - tVisW);
+                    }
+                }
+                toastLoc = new Point(txVis - toastPad, tyVis - toastPad);
+            }
+        }
+
         private void UpdateHudPosition()
         {
             if (IsDisposed || videoHost == null || videoHost.IsDisposed || !videoHost.IsHandleCreated) return;
-            if (hudVisible && hudOverlay != null && !hudOverlay.IsDisposed && hudOverlay.Visible)
-            {
-                float sHud = Theme.GetDpiScale(this);
-                int padHud = hudOverlay.ShadowPaddingPx;
-                Point pt = videoHost.PointToScreen(new Point(
-                    Math.Max(0, (int)Math.Round(12 * sHud) - padHud),
-                    Math.Max(0, (int)Math.Round(10 * sHud) - padHud)));
-                if (hudOverlay.Location != pt) hudOverlay.Location = pt;
-            }
-            if (weakNetBanner != null && !weakNetBanner.IsDisposed && weakNetBanner.Visible)
-            {
-                float s = Theme.GetDpiScale(this);
-                int margin = (int)Math.Round(12 * s);
-                int topOff = (int)Math.Round(10 * s);
-                int shadowPad = weakNetBanner.ShadowPaddingPx;
-                Point ptRight = videoHost.PointToScreen(new Point(
-                    Math.Max(0, videoHost.Width - weakNetBanner.Width - margin + shadowPad),
-                    Math.Max(0, topOff - shadowPad)));
-                if (weakNetBanner.Location != ptRight) weakNetBanner.Location = ptRight;
-            }
-            if (fileTransferCard != null && !fileTransferCard.IsDisposed && fileTransferCard.Visible)
-            {
-                float sFt = Theme.GetDpiScale(this);
-                int marginFt = (int)Math.Round(12 * sFt);
-                int shadowFt = fileTransferCard.ShadowPaddingPx;
-                Point ptBr = videoHost.PointToScreen(new Point(
-                    Math.Max(0, videoHost.Width - fileTransferCard.Width - marginFt + shadowFt),
-                    Math.Max(0, videoHost.Height - fileTransferCard.Height - marginFt + shadowFt)));
-                if (fileTransferCard.Location != ptBr) fileTransferCard.Location = ptBr;
-            }
+            Rectangle hostRect = videoHost.RectangleToScreen(videoHost.ClientRectangle);
+            Screen curScr = Screen.FromControl(this);
+            Rectangle monBounds = curScr != null ? curScr.Bounds : Rectangle.Empty;
+            float dpi = Theme.GetDpiScale(this);
+
+            bool hudOn = hudVisible && hudOverlay != null && !hudOverlay.IsDisposed && hudOverlay.Visible;
+            bool weakOn = weakNetBanner != null && !weakNetBanner.IsDisposed && weakNetBanner.Visible;
+            bool fileOn = fileTransferCard != null && !fileTransferCard.IsDisposed && fileTransferCard.Visible;
+            bool toastOn = hintToast != null && !hintToast.IsDisposed && hintToast.Visible;
+
+            Point hudLoc, weakLoc, fileLoc, toastLoc;
+            ComputeNonOverlappingOverlayPositions(
+                hostRect, monBounds, dpi,
+                hudOn ? hudOverlay.Size : Size.Empty, hudOn ? hudOverlay.ShadowPaddingPx : 0, hudOn,
+                weakOn ? weakNetBanner.Size : Size.Empty, weakOn ? weakNetBanner.ShadowPaddingPx : 0, weakOn,
+                fileOn ? fileTransferCard.Size : Size.Empty, fileOn ? fileTransferCard.ShadowPaddingPx : 0, fileOn,
+                toastOn ? hintToast.Size : Size.Empty, toastOn ? hintToast.ShadowPaddingPx : 0, toastOn,
+                out hudLoc, out weakLoc, out fileLoc, out toastLoc);
+
+            if (hudOn && hudOverlay.Location != hudLoc) hudOverlay.Location = hudLoc;
+            if (weakOn && weakNetBanner.Location != weakLoc) weakNetBanner.Location = weakLoc;
+            if (fileOn && fileTransferCard.Location != fileLoc) fileTransferCard.Location = fileLoc;
+            if (toastOn && hintToast.Location != toastLoc) hintToast.Location = toastLoc;
         }
 
         private void SyncWeakNetworkBanner(bool show, string reason)
@@ -3868,13 +4157,23 @@ namespace DualRemote
 
         private void CancelActiveFileTransfer()
         {
+            if (!sessionFileTransferBusy || sessionFileTransferStopping) return;
+            sessionFileTransferStopping = true;
             CancellationTokenSource cts = sessionFileTransferCts;
             if (cts != null)
             {
                 try { cts.Cancel(); } catch { }
             }
             if (fileTransferCard != null && !fileTransferCard.IsDisposed)
-                fileTransferCard.ShowFinished(this, false, "已取消文件传输", UpdateHudPosition);
+                fileTransferCard.ShowStopping(this, "正在停止传输…", "正在通知被控端中止并确认是否已落盘…", UpdateHudPosition);
+            NotifyStatus("正在停止文件传输并确认远端落盘状态…");
+        }
+
+        private void RetryFailedFileTransfer()
+        {
+            if (sessionFileTransferBusy || lastFailedFilePaths == null || lastFailedFilePaths.Count == 0) return;
+            string[] retryList = lastFailedFilePaths.ToArray();
+            var _ = SendFilesInSessionAsync(retryList);
         }
 
         private string BuildWindowTitle()
@@ -3985,6 +4284,8 @@ namespace DualRemote
             }
 
             sessionFileTransferBusy = true;
+            sessionFileTransferStopping = false;
+            lastFailedFilePaths = new List<string>();
             CancellationTokenSource oldCts = sessionFileTransferCts;
             var cts = new CancellationTokenSource();
             sessionFileTransferCts = cts;
@@ -3999,21 +4300,33 @@ namespace DualRemote
                 : ("批量发送 " + filePaths.Length + " 个文件");
             if (fileTransferCard != null && !fileTransferCard.IsDisposed)
             {
-                fileTransferCard.UpdateProgress(this, "正在发送 · " + initName, "正在建立加密文件通道…", 0f, UpdateHudPosition);
+                fileTransferCard.UpdateProgress(this, "正在连接 · " + initName, "正在建立加密文件通道…", 0f, BoBoFileTransferStage.Connecting, UpdateHudPosition);
             }
 
             int okCount = 0;
+            int savedOnCancelCount = 0;
+            int cancelledNotSavedCount = 0;
+            int unconfirmedCancelCount = 0;
             string lastErr = "";
             string lastSaved = "";
+            var outcomes = new List<FileTransferItemOutcome>(filePaths.Length);
             try
             {
                 for (int i = 0; i < filePaths.Length; i++)
                 {
-                    if (IsDisposed || cts.IsCancellationRequested) break;
                     string path = filePaths[i];
+                    string fname = string.IsNullOrEmpty(path) ? "未知文件" : Path.GetFileName(path);
+                    if (IsDisposed || cts.IsCancellationRequested)
+                    {
+                        cancelledNotSavedCount++;
+                        lastFailedFilePaths.Add(path);
+                        outcomes.Add(new FileTransferItemOutcome { FilePath = path, FileName = fname, Ok = false, StatusText = "已取消 · 未发送未落盘" });
+                        continue;
+                    }
                     if (string.IsNullOrEmpty(path) || !File.Exists(path))
                     {
                         lastErr = "本地文件不存在：" + (path ?? "");
+                        outcomes.Add(new FileTransferItemOutcome { FilePath = path, FileName = fname, Ok = false, StatusText = "失败 · 本地文件不存在" });
                         continue;
                     }
                     int idxShown = i + 1;
@@ -4025,6 +4338,7 @@ namespace DualRemote
                     long lastUiTick = 0;
                     long lastSpeedBytes = 0;
                     double smoothBps = 0.0;
+                    BoBoFileTransferStage lastReportedStage = BoBoFileTransferStage.Connecting;
 
                     BoBoFileTransferProgress res = await BoBoStreamClient.SendFileWithFailoverAsync(
                         host,
@@ -4036,30 +4350,65 @@ namespace DualRemote
                         {
                             long nowT = Stopwatch.GetTimestamp();
                             double elapsedMs = lastUiTick > 0 ? ((nowT - lastUiTick) * 1000.0 / Stopwatch.Frequency) : 999.0;
-                            if (elapsedMs < 75.0 && p.BytesTransferred < p.TotalBytes) return;
-                            long deltaB = Math.Max(0L, p.BytesTransferred - lastSpeedBytes);
-                            double instBps = elapsedMs > 5.0 && lastUiTick > 0
-                                ? (deltaB * 1000.0 / elapsedMs)
-                                : (transferSw.Elapsed.TotalSeconds > 0.05 ? (p.BytesTransferred / transferSw.Elapsed.TotalSeconds) : 0.0);
-                            smoothBps = smoothBps <= 1.0 ? instBps : (smoothBps * 0.72 + instBps * 0.28);
-                            lastUiTick = nowT;
-                            lastSpeedBytes = p.BytesTransferred;
+                            bool stageChanged = p.Stage != lastReportedStage;
+                            if (!stageChanged && p.Stage == BoBoFileTransferStage.Sending && elapsedMs < 75.0 && p.BytesTransferred < p.TotalBytes) return;
+                            lastReportedStage = p.Stage;
 
-                            float ratio = p.TotalBytes > 0 ? Math.Max(0f, Math.Min(1f, (float)p.BytesTransferred / p.TotalBytes)) : 1f;
-                            int pct = (int)Math.Round(ratio * 100f);
-                            string titleLine = (p.Resumed ? "续传 " : "发送 ") + prefix + p.FileName;
-                            string speedStr = FormatTransferSpeed(smoothBps);
-                            string sizeStr = FormatByteSize(p.BytesTransferred) + " / " + FormatByteSize(p.TotalBytes);
-                            string etaStr = (smoothBps >= 4096.0 && p.TotalBytes > p.BytesTransferred)
-                                ? (" · 剩余 " + FormatEtaSeconds((p.TotalBytes - p.BytesTransferred) / smoothBps))
-                                : "";
-                            string subLine = speedStr + " · " + sizeStr + etaStr;
-                            string statusMsg = "正在" + (p.Resumed ? "续传" : "发送") + " " + prefix + p.FileName + "（" + pct + "%）";
+                            string titleLine;
+                            string subLine;
+                            float ratio;
+                            if (p.Stage == BoBoFileTransferStage.WaitingApproval)
+                            {
+                                titleLine = "等待对方批准 · " + prefix + p.FileName;
+                                subLine = "已发送传输请求，等待被控端确认权限（最多 30 秒）…";
+                                ratio = 0f;
+                            }
+                            else if (p.Stage == BoBoFileTransferStage.Verifying)
+                            {
+                                titleLine = "对方正在校验 · " + prefix + p.FileName;
+                                subLine = "数据已发完，正在等待被控端完成 SHA-256 校验并落盘…";
+                                ratio = 0.99f;
+                            }
+                            else if (p.Stage == BoBoFileTransferStage.Stopping)
+                            {
+                                titleLine = "正在停止 · " + prefix + p.FileName;
+                                subLine = "正在通知被控端中止并核对文件是否已落盘…";
+                                ratio = p.TotalBytes > 0 ? Math.Min(0.99f, (float)p.BytesTransferred / p.TotalBytes) : 0f;
+                            }
+                            else if (p.Stage == BoBoFileTransferStage.Saved)
+                            {
+                                titleLine = "已校验落盘 · " + prefix + p.FileName;
+                                subLine = "被控端已校验 SHA-256 并写入磁盘";
+                                ratio = 1f;
+                            }
+                            else
+                            {
+                                long deltaB = Math.Max(0L, p.BytesTransferred - lastSpeedBytes);
+                                double instBps = elapsedMs > 5.0 && lastUiTick > 0
+                                    ? (deltaB * 1000.0 / elapsedMs)
+                                    : (transferSw.Elapsed.TotalSeconds > 0.05 ? (p.BytesTransferred / transferSw.Elapsed.TotalSeconds) : 0.0);
+                                smoothBps = smoothBps <= 1.0 ? instBps : (smoothBps * 0.72 + instBps * 0.28);
+                                lastUiTick = nowT;
+                                lastSpeedBytes = p.BytesTransferred;
+
+                                // Clamp visual send ratio strictly to 99% until Host confirms SHA-256 commit!
+                                float rawRatio = p.TotalBytes > 0 ? Math.Max(0f, Math.Min(1f, (float)p.BytesTransferred / p.TotalBytes)) : 0.99f;
+                                ratio = Math.Min(0.99f, rawRatio);
+                                titleLine = (p.Resumed ? "续传中 · " : "发送中 · ") + prefix + p.FileName;
+                                string speedStr = FormatTransferSpeed(smoothBps);
+                                string sizeStr = FormatByteSize(p.BytesTransferred) + " / " + FormatByteSize(p.TotalBytes);
+                                string etaStr = (smoothBps >= 4096.0 && p.TotalBytes > p.BytesTransferred)
+                                    ? (" · 剩余 " + FormatEtaSeconds((p.TotalBytes - p.BytesTransferred) / smoothBps))
+                                    : "";
+                                subLine = speedStr + " · " + sizeStr + etaStr;
+                            }
+
+                            BoBoFileTransferStage snapStage = p.Stage;
                             SafeUiInvoke(delegate
                             {
-                                NotifyStatus(statusMsg);
-                                if (fileTransferCard != null && !fileTransferCard.IsDisposed && !cts.IsCancellationRequested)
-                                    fileTransferCard.UpdateProgress(this, titleLine, subLine, ratio, UpdateHudPosition);
+                                NotifyStatus(titleLine + " — " + subLine);
+                                if (fileTransferCard != null && !fileTransferCard.IsDisposed)
+                                    fileTransferCard.UpdateProgress(this, titleLine, subLine, ratio, snapStage, UpdateHudPosition);
                             });
                         },
                         cts.Token,
@@ -4074,57 +4423,101 @@ namespace DualRemote
                         if (string.IsNullOrEmpty(pinnedHostThumbprint) && !string.IsNullOrEmpty(res.RemoteThumbprint))
                             pinnedHostThumbprint = res.RemoteThumbprint;
                     }
-                    if (res.Completed)
+
+                    if (res.Cancelled)
+                    {
+                        if (res.RemoteSavedOnCancel)
+                        {
+                            okCount++;
+                            savedOnCancelCount++;
+                            lastSaved = res.FileName;
+                            outcomes.Add(new FileTransferItemOutcome { FilePath = path, FileName = fname, Ok = true, StatusText = "取消前已校验落盘" });
+                        }
+                        else if (res.RemoteCancelConfirmed)
+                        {
+                            cancelledNotSavedCount++;
+                            lastFailedFilePaths.Add(path);
+                            outcomes.Add(new FileTransferItemOutcome { FilePath = path, FileName = fname, Ok = false, StatusText = "已取消 · 远端未落盘" });
+                        }
+                        else
+                        {
+                            unconfirmedCancelCount++;
+                            lastFailedFilePaths.Add(path);
+                            outcomes.Add(new FileTransferItemOutcome { FilePath = path, FileName = fname, Ok = false, StatusText = "已停止 · 远端落盘状态待核对" });
+                        }
+                    }
+                    else if (res.Completed)
                     {
                         okCount++;
                         lastSaved = res.FileName;
+                        outcomes.Add(new FileTransferItemOutcome { FilePath = path, FileName = fname, Ok = true, StatusText = "已校验落盘" });
                     }
                     else
                     {
-                        lastErr = string.IsNullOrEmpty(res.Error) ? ("发送 " + Path.GetFileName(path) + " 失败") : res.Error;
+                        lastErr = string.IsNullOrEmpty(res.Error) ? ("发送 " + fname + " 失败") : res.Error;
+                        lastFailedFilePaths.Add(path);
+                        outcomes.Add(new FileTransferItemOutcome { FilePath = path, FileName = fname, Ok = false, StatusText = "失败 · " + lastErr });
                         if (res.IdentityConflict) break;
                     }
                 }
 
                 if (!IsDisposed)
                 {
-                    if (okCount == filePaths.Length)
+                    bool wasCancelled = cts.IsCancellationRequested || sessionFileTransferStopping;
+                    string finalTitle;
+                    string finalSummary;
+                    bool allCleanSuccess = !wasCancelled && okCount == filePaths.Length && lastFailedFilePaths.Count == 0;
+                    if (allCleanSuccess)
                     {
-                        string okMsg = okCount == 1
-                            ? ("已发送：" + lastSaved + " -> 对方 下载\\BoBoRemote")
-                            : ("已批量发送 " + okCount + " 个文件至对方 下载\\BoBoRemote");
-                        if (fileTransferCard != null && !fileTransferCard.IsDisposed)
-                            fileTransferCard.ShowFinished(this, true, okMsg, UpdateHudPosition);
+                        finalTitle = okCount == 1 ? "已校验落盘" : ("全部 " + okCount + " 个文件已落盘");
+                        finalSummary = okCount == 1
+                            ? (lastSaved + " -> 对方 下载\\BoBoRemote（SHA-256 校验通过）")
+                            : ("全部 " + okCount + " 个文件已通过校验并写入对方 下载\\BoBoRemote");
+                    }
+                    else if (wasCancelled)
+                    {
+                        if (savedOnCancelCount > 0 && cancelledNotSavedCount == 0 && unconfirmedCancelCount == 0)
+                        {
+                            finalTitle = "已停止 · 文件取消前已落盘";
+                            finalSummary = "取消请求到达前，" + savedOnCancelCount + " 个文件已通过 SHA-256 校验并保存到对方目录";
+                        }
+                        else if (unconfirmedCancelCount > 0)
+                        {
+                            finalTitle = "已停止 · 远端状态待核对";
+                            finalSummary = "已落盘 " + okCount + " 个；" + unconfirmedCancelCount + " 个因连接中断未能确认远端是否落盘";
+                        }
                         else
-                            ShowToastHint(okMsg);
-                        NotifyStatus(okMsg);
+                        {
+                            finalTitle = "已取消 · 远端未落盘";
+                            finalSummary = okCount > 0
+                                ? ("已落盘 " + okCount + " 个；其余 " + cancelledNotSavedCount + " 个已取消且确认远端未落盘")
+                                : ("对方已确认取消并清理临时数据，文件未写入对方磁盘");
+                        }
                     }
                     else if (okCount > 0)
                     {
-                        string partialMsg = "已发送 " + okCount + "/" + filePaths.Length + " 个文件（部分失败：" + lastErr + "）";
-                        if (fileTransferCard != null && !fileTransferCard.IsDisposed)
-                            fileTransferCard.ShowFinished(this, false, partialMsg, UpdateHudPosition);
-                        else
-                            ShowToastHint(partialMsg);
-                        NotifyStatus(partialMsg);
+                        finalTitle = "部分完成（" + okCount + "/" + filePaths.Length + "）";
+                        finalSummary = "失败 " + lastFailedFilePaths.Count + " 项：" + lastErr;
                     }
-                    else if (!cts.IsCancellationRequested)
+                    else
                     {
-                        string errMsg = "文件发送失败：" + (string.IsNullOrEmpty(lastErr) ? "传输未完成" : lastErr);
-                        if (fileTransferCard != null && !fileTransferCard.IsDisposed)
-                            fileTransferCard.ShowFinished(this, false, errMsg, UpdateHudPosition);
-                        else
-                            ShowToastHint(errMsg);
-                        NotifyStatus(errMsg);
+                        finalTitle = "文件发送失败";
+                        finalSummary = string.IsNullOrEmpty(lastErr) ? "传输未完成，远端未落盘" : lastErr;
                     }
+
+                    if (fileTransferCard != null && !fileTransferCard.IsDisposed)
+                        fileTransferCard.ShowFinished(this, allCleanSuccess, finalTitle, finalSummary, outcomes, lastFailedFilePaths.Count, UpdateHudPosition);
+                    else
+                        ShowToastHint(finalTitle + "：" + finalSummary);
+                    NotifyStatus(finalTitle + "：" + finalSummary);
                 }
             }
             catch (Exception ex)
             {
-                if (!IsDisposed && !cts.IsCancellationRequested)
+                if (!IsDisposed)
                 {
                     if (fileTransferCard != null && !fileTransferCard.IsDisposed)
-                        fileTransferCard.ShowFinished(this, false, "文件发送异常：" + ex.Message, UpdateHudPosition);
+                        fileTransferCard.ShowFinished(this, false, "文件发送异常", ex.Message, outcomes, lastFailedFilePaths.Count, UpdateHudPosition);
                     else
                         ShowToastHint("文件发送异常：" + ex.Message);
                 }
@@ -4133,6 +4526,7 @@ namespace DualRemote
             {
                 if (ReferenceEquals(sessionFileTransferCts, cts)) sessionFileTransferCts = null;
                 try { cts.Dispose(); } catch { }
+                sessionFileTransferStopping = false;
                 sessionFileTransferBusy = false;
             }
         }
@@ -4734,7 +5128,104 @@ namespace DualRemote
             }
         }
 
-        /// <summary>右下角 32 位抗锯齿磨砂玻璃实时文件传输进度卡（显示文件名、实时速率、进度条与一键取消）。</summary>
+        internal static bool TestV781PopOverlaysAndZeroIdleRepaint(out string detail)
+        {
+            // 1. Multi-line long error toast (zero ellipsis truncation) + deduplication + zero idle repaint
+            bool toastMultiOk = false;
+            bool toastZeroIdleOk = false;
+            bool toastDedupOk = false;
+            bool prevAnim = UiTransition.AreAnimationsEnabled();
+            try
+            {
+                // Test static hold path directly (animations off => instant phase 2, fadeTimer STOPPED!)
+                using (var toast = new StreamHintToast())
+                {
+                    var hostRect = new Rectangle(0, 0, 960, 640);
+                    string longErr = "防窥未开启：被控端未能创建物理防窥遮罩（可能处于锁屏、UAC 安全桌面或受限权限状态，请先安装并启动 BoBo 锁屏系统服务后重试）。";
+                    toast.ShowHint(longErr, hostRect, null, 1.0f);
+                    toastMultiOk = toast.IsMultiLine && toast.Height >= 56 && toast.Width <= 580;
+                    // Force hold verification even if animations were on by stepping fadeTimer if needed
+                    int guard = 0;
+                    while (!toast.IsHoldingStatic && guard++ < 20)
+                    {
+                        var tickM = typeof(StreamHintToast).GetMethod("TickFade", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+                        if (tickM != null) tickM.Invoke(toast, null);
+                    }
+                    int countAtHold = toast.LayeredPresentCount;
+                    toastZeroIdleOk = toast.IsHoldingStatic;
+                    // Duplicate message during static hold must NOT trigger redundant layered re-present!
+                    toast.ShowHint(longErr, hostRect, null, 1.0f);
+                    toastDedupOk = toast.LayeredPresentCount == countAtHold && toast.IsHoldingStatic;
+                    toast.Hide();
+                }
+
+                // 2. File transfer card 6-stage + per-file batch outcome + keyboard Retry/Dismiss + zero idle anim timer
+                bool cardStagesOk = false;
+                bool cardKeyboardRetryOk = false;
+                bool cardZeroIdleOk = false;
+                int retryClicks = 0;
+                int dismissClicks = 0;
+                using (var card = new FileTransferOverlayCard(null, delegate { retryClicks++; }, delegate { dismissClicks++; }))
+                {
+                    card.UpdateProgress(null, "等待对方批准 · report.pdf", "已发送传输请求，等待被控端确认…", 0f, BoBoFileTransferStage.WaitingApproval, null);
+                    bool waitTitleOk = card.CurrentTitle.Contains("等待对方批准");
+                    card.UpdateProgress(null, "对方正在校验 · report.pdf", "SHA-256 校验落盘中…", 0.99f, BoBoFileTransferStage.Verifying, null);
+                    bool verTitleOk = card.CurrentTitle.Contains("对方正在校验");
+                    var outcomes = new List<FileTransferItemOutcome>
+                    {
+                        new FileTransferItemOutcome { FileName = "a.pdf", Ok = true, StatusText = "已校验落盘" },
+                        new FileTransferItemOutcome { FileName = "b.zip", Ok = false, StatusText = "已取消 · 远端未落盘" }
+                    };
+                    card.ShowFinished(null, false, "部分完成（1/2）", "失败 1 项", outcomes, 1, null);
+                    cardStagesOk = waitTitleOk && verTitleOk && card.RetryableFailedCount == 1 && card.Height >= 110;
+                    // Keyboard Enter on focused Retry button fires retryClicks; Escape dismisses and restores focus!
+                    card.HandleKeyDown(Keys.Enter, false);
+                    card.HandleKeyDown(Keys.Escape, false);
+                    cardKeyboardRetryOk = retryClicks == 1 && dismissClicks == 1 && !card.Visible;
+                    cardZeroIdleOk = !card.IsAnimTimerRunning;
+                }
+
+                // 3. Unified overlay coordinator: narrow 800x600 window + mixed-DPI 1.25x must produce ZERO overlap!
+                Point hudP, weakP, fileP, toastP;
+                var host800 = new Rectangle(1920, 0, 800, 600); // secondary monitor coordinates!
+                var mon800 = new Rectangle(1920, 0, 1280, 720);
+                ComputeNonOverlappingOverlayPositions(
+                    host800, mon800, 1.25f,
+                    new Size(420, 86), 8, true,
+                    new Size(380, 54), 8, true,
+                    new Size(380, 120), 8, true,
+                    new Size(440, 74), 8, true,
+                    out hudP, out weakP, out fileP, out toastP);
+                var rHud = new Rectangle(hudP.X + 8, hudP.Y + 8, 404, 70);
+                var rWeak = new Rectangle(weakP.X + 8, weakP.Y + 8, 364, 38);
+                var rFile = new Rectangle(fileP.X + 8, fileP.Y + 8, 364, 104);
+                var rToast = new Rectangle(toastP.X + 8, toastP.Y + 8, 424, 58);
+                bool noOverlapOk = !rHud.IntersectsWith(rWeak) && !rHud.IntersectsWith(rToast)
+                    && !rWeak.IntersectsWith(rToast) && !rWeak.IntersectsWith(rFile)
+                    && !rFile.IntersectsWith(rToast)
+                    && rHud.Left >= host800.Left && rWeak.Right <= host800.Right && rFile.Bottom <= host800.Bottom;
+
+                detail = "multi=" + toastMultiOk + " zeroIdle=" + toastZeroIdleOk + " dedup=" + toastDedupOk
+                    + " card=" + cardStagesOk + " kbRetry=" + cardKeyboardRetryOk + " cardIdle=" + cardZeroIdleOk
+                    + " noOverlap=" + noOverlapOk;
+                return toastMultiOk && toastZeroIdleOk && toastDedupOk && cardStagesOk && cardKeyboardRetryOk && cardZeroIdleOk && noOverlapOk;
+            }
+            catch (Exception ex)
+            {
+                detail = "ex=" + ex.Message;
+                return false;
+            }
+        }
+
+        internal sealed class FileTransferItemOutcome
+        {
+            internal string FilePath = "";
+            internal string FileName = "";
+            internal bool Ok;
+            internal string StatusText = "";
+        }
+
+        /// <summary>右下角 32 位抗锯齿磨砂玻璃实时文件传输进度卡（支持等待批准/发送/校验/停止确认六态、逐文件批量结果、重试失败、键盘焦点无障碍与静止零重绘）。</summary>
         private sealed class FileTransferOverlayCard : Form
         {
             private const int WsExToolWindow = 0x00000080;
@@ -4745,31 +5236,74 @@ namespace DualRemote
             private const int MaNoActivate = 3;
 
             private readonly Action onCancel;
+            private readonly Action onRetryFailed;
+            private readonly Action onDismissed;
             private readonly System.Windows.Forms.Timer animTimer = new System.Windows.Forms.Timer { Interval = 16 };
+            private readonly System.Windows.Forms.Timer holdTimer = new System.Windows.Forms.Timer { Interval = 3200 };
             private string titleText = "";
             private string subText = "";
             private float progress;
-            private int finishState; // 0=active, 1=success, -1=failed/canceled
-            private DateTime finishedUtc;
+            private BoBoFileTransferStage stage = BoBoFileTransferStage.Connecting;
+            private int finishState; // 0=active, 1=clean success, -1=failed/canceled/partial
+            private bool stopping;
+            private int retryableCount;
+            private List<FileTransferItemOutcome> batchOutcomes = new List<FileTransferItemOutcome>();
             private float alpha;
             private bool fadingOut;
-            private bool hoverCancel;
-            private bool pressCancel;
+            private int hoverBtn;  // 0=none, 1=cancel/close, 2=retry
+            private int pressBtn;  // 0=none, 1=cancel/close, 2=retry
+            private int focusBtn;  // 0=none, 1=cancel/close, 2=retry
             private RectangleF cardRect;
-            private RectangleF cancelRect;
+            private RectangleF primaryBtnRect; // Cancel (active) or Close (finished)
+            private RectangleF retryBtnRect;   // Retry Failed (finished with failures)
             private int shadowPadPx = 8;
 
             internal int ShadowPaddingPx { get { return shadowPadPx; } }
+            internal bool HasKeyboardFocus { get { return Visible && focusBtn != 0; } }
+            internal int LayeredPresentCount { get; private set; }
+            internal bool IsAnimTimerRunning { get { return animTimer.Enabled; } }
+            internal string CurrentTitle { get { return titleText; } }
+            internal int RetryableFailedCount { get { return retryableCount; } }
 
-            internal FileTransferOverlayCard(Action onCancel)
+            internal FileTransferOverlayCard(Action onCancel, Action onRetryFailed = null, Action onDismissed = null)
             {
                 this.onCancel = onCancel;
+                this.onRetryFailed = onRetryFailed;
+                this.onDismissed = onDismissed;
                 FormBorderStyle = FormBorderStyle.None;
                 ShowInTaskbar = false;
                 StartPosition = FormStartPosition.Manual;
                 DoubleBuffered = true;
+                AccessibleName = "文件传输状态卡片";
+                AccessibleRole = AccessibleRole.Alert;
                 animTimer.Tick += delegate { TickAnim(); };
+                holdTimer.Tick += delegate
+                {
+                    holdTimer.Stop();
+                    if (IsDisposed || !Visible || finishState != 1 || retryableCount > 0) return;
+                    if (!UiTransition.AreAnimationsEnabled())
+                    {
+                        HideAndNotify();
+                        return;
+                    }
+                    fadingOut = true;
+                    animTimer.Start();
+                };
                 RecalcSize();
+            }
+
+            protected override AccessibleObject CreateAccessibilityInstance()
+            {
+                return new FileCardAccessibleObject(this);
+            }
+
+            private sealed class FileCardAccessibleObject : ControlAccessibleObject
+            {
+                private readonly FileTransferOverlayCard owner;
+                internal FileCardAccessibleObject(FileTransferOverlayCard owner) : base(owner) { this.owner = owner; }
+                public override string Name { get { return string.IsNullOrEmpty(owner.titleText) ? "文件传输卡片" : owner.titleText; } }
+                public override string Description { get { return owner.subText ?? ""; } }
+                public override AccessibleRole Role { get { return AccessibleRole.Alert; } }
             }
 
             protected override bool ShowWithoutActivation { get { return true; } }
@@ -4799,39 +5333,138 @@ namespace DualRemote
                 titleText = title ?? "";
                 subText = sub ?? "";
                 progress = Math.Max(0f, Math.Min(1f, ratio));
+                stage = BoBoFileTransferStage.Sending;
                 finishState = 0;
+                stopping = false;
+                retryableCount = 0;
+                batchOutcomes = new List<FileTransferItemOutcome>();
                 alpha = 1f;
                 RecalcSize();
             }
 
-            internal void UpdateProgress(Form owner, string title, string sub, float ratio, Action reposition)
+            internal void UpdateProgress(Form owner, string title, string sub, float ratio, BoBoFileTransferStage curStage, Action reposition)
             {
                 if (IsDisposed) return;
+                holdTimer.Stop();
                 titleText = title ?? "";
                 subText = sub ?? "";
                 progress = Math.Max(0f, Math.Min(1f, ratio));
+                stage = curStage;
+                stopping = (curStage == BoBoFileTransferStage.Stopping);
                 finishState = 0;
+                retryableCount = 0;
+                batchOutcomes = new List<FileTransferItemOutcome>();
                 fadingOut = false;
+                AccessibleDescription = titleText + " " + subText;
                 RecalcSize();
                 EnsureShown(owner, reposition);
                 RenderLayered();
             }
 
-            internal void ShowFinished(Form owner, bool ok, string summary, Action reposition)
+            internal void ShowStopping(Form owner, string title, string sub, Action reposition)
+            {
+                UpdateProgress(owner, title, sub, progress, BoBoFileTransferStage.Stopping, reposition);
+            }
+
+            internal void ShowFinished(Form owner, bool ok, string title, string summary, List<FileTransferItemOutcome> outcomes, int failedRetryCount, Action reposition)
             {
                 if (IsDisposed) return;
-                titleText = ok ? "传输完成" : "传输已结束";
+                holdTimer.Stop();
+                titleText = string.IsNullOrEmpty(title) ? (ok ? "已校验落盘" : "传输已结束") : title;
                 subText = summary ?? "";
                 progress = ok ? 1f : progress;
+                stage = ok ? BoBoFileTransferStage.Saved : BoBoFileTransferStage.Failed;
                 finishState = ok ? 1 : -1;
-                finishedUtc = DateTime.UtcNow;
+                stopping = false;
+                retryableCount = Math.Max(0, failedRetryCount);
+                batchOutcomes = outcomes != null ? new List<FileTransferItemOutcome>(outcomes) : new List<FileTransferItemOutcome>();
                 fadingOut = false;
-                hoverCancel = false;
-                pressCancel = false;
+                hoverBtn = 0;
+                pressBtn = 0;
+                focusBtn = retryableCount > 0 ? 2 : 1;
+                AccessibleDescription = titleText + " " + subText;
                 RecalcSize();
                 EnsureShown(owner, reposition);
                 RenderLayered();
-                animTimer.Start();
+                // Zero idle repaint: clean single/batch success uses a single one-shot hold timer; failures stay pinned until dismissed or retried!
+                if (ok && retryableCount == 0 && batchOutcomes.Count <= 1)
+                {
+                    holdTimer.Interval = 3200;
+                    holdTimer.Start();
+                }
+            }
+
+            internal void DismissByKeyboard()
+            {
+                if (IsDisposed || !Visible) return;
+                holdTimer.Stop();
+                animTimer.Stop();
+                HideAndNotify();
+            }
+
+            internal bool HandleKeyDown(Keys code, bool shift)
+            {
+                if (IsDisposed || !Visible) return false;
+                if (code == Keys.Escape)
+                {
+                    if (finishState == 0)
+                    {
+                        if (!stopping && onCancel != null) onCancel();
+                    }
+                    else
+                    {
+                        DismissByKeyboard();
+                    }
+                    return true;
+                }
+                if (code == Keys.Tab || code == Keys.Left || code == Keys.Right)
+                {
+                    if (finishState != 0 && retryableCount > 0)
+                    {
+                        focusBtn = (focusBtn == 2) ? 1 : 2;
+                    }
+                    else
+                    {
+                        focusBtn = 1;
+                    }
+                    if (IsHandleCreated) RenderLayered();
+                    return true;
+                }
+                if (code == Keys.Enter || code == Keys.Space)
+                {
+                    InvokeButton(focusBtn == 0 ? (finishState != 0 && retryableCount > 0 ? 2 : 1) : focusBtn);
+                    return true;
+                }
+                return false;
+            }
+
+            private void InvokeButton(int which)
+            {
+                if (which == 1)
+                {
+                    if (finishState == 0)
+                    {
+                        if (!stopping && onCancel != null) onCancel();
+                    }
+                    else
+                    {
+                        DismissByKeyboard();
+                    }
+                }
+                else if (which == 2 && finishState != 0 && retryableCount > 0)
+                {
+                    if (onRetryFailed != null) onRetryFailed();
+                }
+            }
+
+            private void HideAndNotify()
+            {
+                fadingOut = false;
+                focusBtn = 0;
+                hoverBtn = 0;
+                pressBtn = 0;
+                Hide();
+                if (onDismissed != null) { try { onDismissed(); } catch { } }
             }
 
             internal void SyncTheme()
@@ -4846,7 +5479,7 @@ namespace DualRemote
                 bool anim = UiTransition.AreAnimationsEnabled();
                 if (!Visible)
                 {
-                    alpha = anim ? 0.08f : 1f;
+                    alpha = anim ? 0.12f : 1f;
                     if (owner != null && !owner.IsDisposed && owner.IsHandleCreated) Show(owner);
                     else Show();
                     if (reposition != null) reposition();
@@ -4863,57 +5496,74 @@ namespace DualRemote
             {
                 float s = Theme.GetDpiScale(this);
                 shadowPadPx = Math.Max(6, (int)Math.Round(8 * s));
-                int cardW = (int)Math.Round(332 * s);
-                int cardH = (int)Math.Round(74 * s);
+                int cardW = (int)Math.Round(364 * s);
+                int visibleRows = (finishState != 0 && batchOutcomes != null && (batchOutcomes.Count > 1 || retryableCount > 0))
+                    ? Math.Min(3, batchOutcomes.Count) + (batchOutcomes.Count > 3 ? 1 : 0)
+                    : 0;
+                int extraRowH = visibleRows > 0 ? (int)Math.Round((visibleRows * 18f + 10f) * s) : 0;
+                int cardH = (int)Math.Round(78 * s) + extraRowH;
                 int totalW = cardW + shadowPadPx * 2;
                 int totalH = cardH + shadowPadPx * 2;
                 cardRect = new RectangleF(shadowPadPx, shadowPadPx, cardW, cardH);
-                float btnW = 46f * s;
+
                 float btnH = 22f * s;
-                cancelRect = new RectangleF(cardRect.Right - 12f * s - btnW, cardRect.Y + 11f * s, btnW, btnH);
+                float closeW = (finishState == 0 && stopping) ? 58f * s : 48f * s;
+                primaryBtnRect = new RectangleF(cardRect.Right - 12f * s - closeW, cardRect.Y + 11f * s, closeW, btnH);
+                if (finishState != 0 && retryableCount > 0)
+                {
+                    float retryW = 76f * s;
+                    retryBtnRect = new RectangleF(primaryBtnRect.Left - 6f * s - retryW, cardRect.Y + 11f * s, retryW, btnH);
+                }
+                else
+                {
+                    retryBtnRect = RectangleF.Empty;
+                }
                 if (Width != totalW || Height != totalH) Size = new Size(totalW, totalH);
             }
 
             private void TickAnim()
             {
                 if (IsDisposed) { animTimer.Stop(); return; }
-                if (finishState != 0 && !fadingOut)
-                {
-                    if ((DateTime.UtcNow - finishedUtc).TotalMilliseconds >= 2300.0)
-                        fadingOut = true;
-                }
                 if (fadingOut)
                 {
-                    alpha = Math.Max(0f, alpha - 0.12f);
+                    alpha = Math.Max(0f, alpha - 0.14f);
                     if (alpha <= 0.01f)
                     {
                         animTimer.Stop();
-                        fadingOut = false;
-                        Hide();
+                        HideAndNotify();
                         return;
                     }
                     if (IsHandleCreated) RenderLayered();
                 }
                 else if (alpha < 1f)
                 {
-                    alpha = Math.Min(1f, alpha + 0.18f);
+                    alpha = Math.Min(1f, alpha + 0.22f);
                     if (IsHandleCreated) RenderLayered();
-                    if (alpha >= 0.999f && finishState == 0) animTimer.Stop();
+                    if (alpha >= 0.999f) animTimer.Stop();
                 }
-                else if (finishState == 0)
+                else
                 {
                     animTimer.Stop();
                 }
             }
 
+            private int HitButton(Point pt)
+            {
+                if (finishState == 0)
+                    return (!stopping && primaryBtnRect.Contains(pt)) ? 1 : 0;
+                if (retryableCount > 0 && retryBtnRect.Contains(pt)) return 2;
+                if (primaryBtnRect.Contains(pt)) return 1;
+                return 0;
+            }
+
             protected override void OnMouseMove(MouseEventArgs e)
             {
                 base.OnMouseMove(e);
-                bool h = finishState == 0 && cancelRect.Contains(e.Location);
-                if (h != hoverCancel)
+                int h = HitButton(e.Location);
+                if (h != hoverBtn)
                 {
-                    hoverCancel = h;
-                    Cursor = h ? Cursors.Hand : Cursors.Default;
+                    hoverBtn = h;
+                    Cursor = h != 0 ? Cursors.Hand : Cursors.Default;
                     if (Visible && IsHandleCreated) RenderLayered();
                 }
             }
@@ -4921,10 +5571,10 @@ namespace DualRemote
             protected override void OnMouseLeave(EventArgs e)
             {
                 base.OnMouseLeave(e);
-                if (hoverCancel || pressCancel)
+                if (hoverBtn != 0 || pressBtn != 0)
                 {
-                    hoverCancel = false;
-                    pressCancel = false;
+                    hoverBtn = 0;
+                    pressBtn = 0;
                     Cursor = Cursors.Default;
                     if (Visible && IsHandleCreated) RenderLayered();
                 }
@@ -4933,9 +5583,13 @@ namespace DualRemote
             protected override void OnMouseDown(MouseEventArgs e)
             {
                 base.OnMouseDown(e);
-                if (e.Button == MouseButtons.Left && finishState == 0 && cancelRect.Contains(e.Location))
+                if (e.Button != MouseButtons.Left) return;
+                int h = HitButton(e.Location);
+                if (h != 0)
                 {
-                    pressCancel = true;
+                    pressBtn = h;
+                    focusBtn = h;
+                    Capture = true;
                     if (Visible && IsHandleCreated) RenderLayered();
                 }
             }
@@ -4943,10 +5597,16 @@ namespace DualRemote
             protected override void OnMouseUp(MouseEventArgs e)
             {
                 base.OnMouseUp(e);
-                bool fire = pressCancel && finishState == 0 && cancelRect.Contains(e.Location);
-                pressCancel = false;
+                if (e.Button != MouseButtons.Left) return;
+                int armed = pressBtn;
+                pressBtn = 0;
+                Capture = false;
+                int hit = HitButton(e.Location);
                 if (Visible && IsHandleCreated) RenderLayered();
-                if (fire && onCancel != null) onCancel();
+                if (armed != 0 && armed == hit)
+                {
+                    InvokeButton(armed);
+                }
             }
 
             private void RenderLayered()
@@ -4966,19 +5626,27 @@ namespace DualRemote
                     float padX = 13f * s;
                     float dotD = 7.5f * s;
                     float dotY = cardRect.Y + 18f * s;
-                    Color dotCol = finishState > 0 ? Theme.SuccessDot : (finishState < 0 ? Theme.WarningDot : Theme.Accent);
+                    Color dotCol = finishState > 0
+                        ? Theme.SuccessDot
+                        : (finishState < 0 || stage == BoBoFileTransferStage.Stopping || stage == BoBoFileTransferStage.WaitingApproval
+                            ? Theme.WarningDot
+                            : Theme.Accent);
                     using (var halo = new SolidBrush(Color.FromArgb(46, dotCol)))
                         g.FillEllipse(halo, cardRect.X + padX - 2.5f * s, dotY - 2.5f * s, dotD + 5f * s, dotD + 5f * s);
                     using (var dotB = new SolidBrush(dotCol))
                         g.FillEllipse(dotB, cardRect.X + padX, dotY, dotD, dotD);
 
                     float titleX = cardRect.X + padX + dotD + 8f * s;
-                    float rightLim = finishState == 0 ? (cancelRect.Left - 8f * s) : (cardRect.Right - padX);
-                    string pctLabel = finishState == 0 ? (" · " + (int)Math.Round(progress * 100f) + "%") : "";
+                    float rightLim = (!retryBtnRect.IsEmpty ? retryBtnRect.Left : primaryBtnRect.Left) - 8f * s;
+                    string pctLabel = (finishState == 0 && stage == BoBoFileTransferStage.Sending)
+                        ? (" · " + Math.Min(99, (int)Math.Round(progress * 100f)) + "%")
+                        : (stage == BoBoFileTransferStage.Verifying ? " · 99%" : "");
                     var titleRect = new RectangleF(titleX, cardRect.Y + 11f * s, Math.Max(40f, rightLim - titleX), 20f * s);
                     using (var sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap, LineAlignment = StringAlignment.Center })
                     using (var titleBrush = new SolidBrush(Theme.Ink))
                     using (var subBrush = new SolidBrush(Theme.Muted))
+                    using (var okBrush = new SolidBrush(Theme.Success))
+                    using (var warnBrush = new SolidBrush(Theme.Warning))
                     {
                         g.DrawString(titleText + pctLabel, Theme.GetFont(Theme.TextSize.LabelBold), titleBrush, titleRect, sf);
 
@@ -4986,31 +5654,68 @@ namespace DualRemote
                         float barH = Math.Max(4f, 4.5f * s);
                         var trackRect = new RectangleF(cardRect.X + padX, barY, cardRect.Width - padX * 2f, barH);
                         Theme.Surface(g, trackRect, barH * 0.5f, Theme.SwitchOffTrack, Color.Transparent);
-                        float fillW = trackRect.Width * Math.Max(0f, Math.Min(1f, progress));
+                        float fillRatio = (stage == BoBoFileTransferStage.WaitingApproval || stage == BoBoFileTransferStage.Connecting)
+                            ? 0.12f
+                            : Math.Max(0f, Math.Min(1f, progress));
+                        float fillW = trackRect.Width * fillRatio;
                         if (fillW > 1f)
                         {
                             var fillRect = new RectangleF(trackRect.X, trackRect.Y, Math.Max(barH, fillW), barH);
-                            Color fillCol = finishState > 0 ? Theme.SuccessDot : (finishState < 0 ? Theme.WarningDot : Theme.Accent);
-                            Theme.Surface(g, fillRect, barH * 0.5f, fillCol, Color.Transparent);
+                            Theme.Surface(g, fillRect, barH * 0.5f, dotCol, Color.Transparent);
                         }
 
-                        var subRect = new RectangleF(cardRect.X + padX, cardRect.Y + 47f * s, cardRect.Width - padX * 2f, 18f * s);
+                        var subRect = new RectangleF(cardRect.X + padX, cardRect.Y + 47f * s, cardRect.Width - padX * 2f, 20f * s);
                         g.DrawString(subText, Theme.GetFont(Theme.TextSize.Small), subBrush, subRect, sf);
+
+                        // Per-file outcome summary list for multi-file or partial/failed transfers
+                        if (finishState != 0 && batchOutcomes != null && (batchOutcomes.Count > 1 || retryableCount > 0))
+                        {
+                            float rowY = cardRect.Y + 72f * s;
+                            int maxShow = Math.Min(3, batchOutcomes.Count);
+                            Font rowFont = Theme.GetFont(Theme.TextSize.Small);
+                            for (int i = 0; i < maxShow; i++)
+                            {
+                                FileTransferItemOutcome item = batchOutcomes[i];
+                                string mark = item.Ok ? "✓ " : "✕ ";
+                                string line = mark + item.FileName + " · " + item.StatusText;
+                                var rr = new RectangleF(cardRect.X + padX, rowY + i * 18f * s, cardRect.Width - padX * 2f, 17f * s);
+                                g.DrawString(line, rowFont, item.Ok ? okBrush : warnBrush, rr, sf);
+                            }
+                            if (batchOutcomes.Count > 3)
+                            {
+                                var moreR = new RectangleF(cardRect.X + padX, rowY + 3 * 18f * s, cardRect.Width - padX * 2f, 17f * s);
+                                g.DrawString("…其余 " + (batchOutcomes.Count - 3) + " 项已记录（可点「重试失败」重发未落盘项）", rowFont, subBrush, moreR, sf);
+                            }
+                        }
                     }
 
-                    if (finishState == 0)
+                    // Primary button: Cancel / Stopping (active) or Close (finished)
+                    string pLabel = finishState == 0 ? (stopping ? "停止中" : "取消") : "关闭";
+                    bool pEnabled = !(finishState == 0 && stopping);
+                    Color pBg = !pEnabled
+                        ? Theme.SurfaceSubtle
+                        : (pressBtn == 1 ? Theme.AlertLight : (hoverBtn == 1 ? Theme.NavHover : Theme.SurfaceSubtle));
+                    Color pBorder = focusBtn == 1 ? Theme.Accent : (hoverBtn == 1 && pEnabled ? Theme.AlertBorder : Theme.Stroke);
+                    Color pFg = !pEnabled ? Theme.Muted : (hoverBtn == 1 && finishState == 0 ? Theme.Alert : Theme.BodyInk);
+                    Theme.Surface(g, primaryBtnRect, primaryBtnRect.Height * 0.5f, pBg, pBorder, focusBtn == 1 ? 1.6f : 1f);
+                    using (var cf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+                    using (var cb = new SolidBrush(pFg))
+                        g.DrawString(pLabel, Theme.GetFont(Theme.TextSize.Small), cb, primaryBtnRect, cf);
+
+                    // Retry Failed button when finished with failed/cancelled items
+                    if (!retryBtnRect.IsEmpty && finishState != 0 && retryableCount > 0)
                     {
-                        Color btnBg = pressCancel ? Theme.AlertLight : (hoverCancel ? Theme.NavHover : Theme.SurfaceSubtle);
-                        Color btnBorder = hoverCancel ? Theme.AlertBorder : Theme.Stroke;
-                        Color btnFg = hoverCancel ? Theme.Alert : Theme.BodyInk;
-                        Theme.Surface(g, cancelRect, cancelRect.Height * 0.5f, btnBg, btnBorder, 1f);
+                        Color rBg = pressBtn == 2 ? Theme.AccentPressed : (hoverBtn == 2 ? Theme.AccentHover : Theme.Accent);
+                        Color rBorder = focusBtn == 2 ? Theme.Ink : Color.Transparent;
+                        Theme.Surface(g, retryBtnRect, retryBtnRect.Height * 0.5f, rBg, rBorder, focusBtn == 2 ? 1.6f : 0f);
                         using (var cf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
-                        using (var cb = new SolidBrush(btnFg))
-                            g.DrawString("取消", Theme.GetFont(Theme.TextSize.Small), cb, cancelRect, cf);
+                        using (var rb = new SolidBrush(Theme.Paper))
+                            g.DrawString("重试失败(" + retryableCount + ")", Theme.GetFont(Theme.TextSize.Small), rb, retryBtnRect, cf);
                     }
 
                     byte a = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(alpha * 255f)));
                     LayeredGlassHost.Present(Handle, bmp, a);
+                    LayeredPresentCount++;
                 }
             }
 
@@ -5019,6 +5724,7 @@ namespace DualRemote
                 if (disposing)
                 {
                     try { animTimer.Stop(); animTimer.Dispose(); } catch { }
+                    try { holdTimer.Stop(); holdTimer.Dispose(); } catch { }
                 }
                 base.Dispose(disposing);
             }
@@ -5209,7 +5915,7 @@ namespace DualRemote
             }
         }
 
-        /// <summary>顶部瞬时状态轻提示条（32 位分层抗锯齿磨砂玻璃胶囊，与 BoBoRemote 视觉完全统一，不抢焦点、点击穿透）。</summary>
+        /// <summary>顶部/底部瞬时状态轻提示条（32 位分层抗锯齿磨砂玻璃，支持长错误自动多行换行不截断、去重合并、静止期严格零重绘）。</summary>
         private sealed class StreamHintToast : Form
         {
             private const int WsExTransparent = 0x00000020;
@@ -5219,10 +5925,19 @@ namespace DualRemote
             private const int WsExLayered = 0x00080000;
 
             private readonly System.Windows.Forms.Timer fadeTimer = new System.Windows.Forms.Timer { Interval = 16 };
-            private DateTime shownUtc;
+            private readonly System.Windows.Forms.Timer holdTimer = new System.Windows.Forms.Timer { Interval = 2600 };
+            private int phase; // 0=idle, 1=fadingIn, 2=holdingStatic(0 repaints!), 3=fadingOut
+            private float curAlpha;
+            private float currentDpi = 1f;
             private string text = "";
+            private bool multiLine;
             private RectangleF pillRect;
             private int shadowPadPx = 8;
+
+            internal int ShadowPaddingPx { get { return shadowPadPx; } }
+            internal int LayeredPresentCount { get; private set; }
+            internal bool IsHoldingStatic { get { return phase == 2 && !fadeTimer.Enabled && holdTimer.Enabled; } }
+            internal bool IsMultiLine { get { return multiLine; } }
 
             internal StreamHintToast()
             {
@@ -5230,7 +5945,22 @@ namespace DualRemote
                 ShowInTaskbar = false;
                 StartPosition = FormStartPosition.Manual;
                 DoubleBuffered = true;
+                AccessibleName = "状态提示条";
+                AccessibleRole = AccessibleRole.Alert;
                 fadeTimer.Tick += delegate { TickFade(); };
+                holdTimer.Tick += delegate
+                {
+                    holdTimer.Stop();
+                    if (IsDisposed || !Visible) return;
+                    if (!UiTransition.AreAnimationsEnabled())
+                    {
+                        phase = 0;
+                        Hide();
+                        return;
+                    }
+                    phase = 3;
+                    fadeTimer.Start();
+                };
             }
 
             protected override bool ShowWithoutActivation { get { return true; } }
@@ -5248,27 +5978,59 @@ namespace DualRemote
             internal void SyncTheme()
             {
                 if (IsDisposed || !Visible || !IsHandleCreated) return;
-                RenderLayered(ComputeAlpha());
+                RenderLayered(curAlpha > 0.01f ? curAlpha : 1f);
             }
 
-            internal void ShowHint(string msg, Rectangle hostScreenRect, Form owner)
+            internal void ShowHint(string msg, Rectangle hostScreenRect, Form owner, float explicitDpi = 0f)
             {
-                text = msg ?? "";
-                if (text.Length == 0 || IsDisposed) return;
+                string next = (msg ?? "").Trim();
+                if (next.Length == 0 || IsDisposed) return;
 
-                float s = Theme.GetDpiScale(this);
+                // Scale hold time cleanly for longer error diagnostics so users can read every word
+                int holdMs = next.Length > 48 ? 5000 : (next.Length > 28 ? 3800 : 2700);
+
+                // Deduplicate identical live message without flicker or redundant layered re-present
+                if (Visible && phase == 2 && string.Equals(text, next, StringComparison.Ordinal))
+                {
+                    holdTimer.Stop();
+                    holdTimer.Interval = holdMs;
+                    holdTimer.Start();
+                    return;
+                }
+
+                text = next;
+                AccessibleDescription = text;
+                float s = explicitDpi > 0.5f ? Math.Max(1f, Math.Min(3f, explicitDpi)) : Theme.GetDpiScale(owner ?? (Control)this);
+                currentDpi = s;
                 shadowPadPx = Math.Max(6, (int)Math.Round(8 * s));
                 int pillW, pillH;
+                int maxBoxW = Math.Max((int)Math.Round(240 * s), Math.Min((int)Math.Round(540 * s), hostScreenRect.Width - (int)Math.Round(36 * s)));
+                int maxTextW = Math.Max((int)Math.Round(180 * s), maxBoxW - (int)Math.Round(32 * s));
                 using (var bmp = new Bitmap(4, 4, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
                 {
                     bmp.SetResolution(96f * s, 96f * s);
                     using (Graphics g = Graphics.FromImage(bmp))
                     {
                         Font f = Theme.GetFont(Theme.TextSize.LabelBold);
-                        SizeF sz = g.MeasureString(text, f, 2000, StringFormat.GenericTypographic);
-                        int maxW = Math.Max((int)Math.Round(240 * s), hostScreenRect.Width - (int)Math.Round(48 * s));
-                        pillW = Math.Min(maxW, Math.Max((int)Math.Round(132 * s), (int)Math.Ceiling(sz.Width + 36 * s)));
-                        pillH = Math.Max(32, (int)Math.Round(36 * s));
+                        SizeF oneLine = g.MeasureString(text, f, 4000, StringFormat.GenericTypographic);
+                        if (oneLine.Width <= maxTextW && text.IndexOf('\n') < 0)
+                        {
+                            multiLine = false;
+                            pillW = Math.Min(maxBoxW, Math.Max((int)Math.Round(132 * s), (int)Math.Ceiling(oneLine.Width + 34 * s)));
+                            pillH = Math.Max(32, (int)Math.Round(36 * s));
+                        }
+                        else
+                        {
+                            multiLine = true;
+                            using (var wrapFmt = new StringFormat(StringFormat.GenericTypographic) { FormatFlags = 0 })
+                            {
+                                SizeF wrapped = g.MeasureString(text, f, new SizeF(maxTextW, 200f * s), wrapFmt);
+                                pillW = Math.Min(maxBoxW, Math.Max((int)Math.Round(200 * s), (int)Math.Ceiling(wrapped.Width + 34 * s)));
+                                int minH = (int)Math.Round(42 * s);
+                                int maxH = (int)Math.Round(124 * s);
+                                pillH = Math.Max(minH, Math.Min(maxH, (int)Math.Ceiling(wrapped.Height + 18 * s)));
+                            }
+                        }
                     }
                 }
 
@@ -5278,49 +6040,71 @@ namespace DualRemote
                 Size = new Size(totalW, totalH);
                 Location = new Point(
                     hostScreenRect.Left + (hostScreenRect.Width - totalW) / 2,
-                    hostScreenRect.Top + Math.Max(0, (int)Math.Round(12 * s) - shadowPadPx));
+                    hostScreenRect.Top + Math.Max(0, (int)Math.Round(10 * s) - shadowPadPx));
 
-                shownUtc = DateTime.UtcNow;
+                holdTimer.Stop();
+                fadeTimer.Stop();
+                holdTimer.Interval = holdMs;
                 if (!Visible)
                 {
                     if (owner != null && !owner.IsDisposed && owner.IsHandleCreated) Show(owner);
                     else Show();
                 }
-                RenderLayered(UiTransition.AreAnimationsEnabled() ? 0.18f : 1.0f);
-                fadeTimer.Stop();
-                fadeTimer.Start();
-            }
 
-            private float ComputeAlpha()
-            {
-                double elapsed = (DateTime.UtcNow - shownUtc).TotalMilliseconds;
-                if (!UiTransition.AreAnimationsEnabled())
+                if (UiTransition.AreAnimationsEnabled())
                 {
-                    return elapsed < 3000.0 ? 1.0f : 0.0f;
+                    curAlpha = 0.20f;
+                    phase = 1;
+                    RenderLayered(curAlpha);
+                    fadeTimer.Start();
                 }
-                if (elapsed < 150.0) return (float)Math.Max(0.12, Math.Min(1.0, elapsed / 150.0));
-                if (elapsed < 2750.0) return 1.0f;
-                if (elapsed >= 3250.0) return 0.0f;
-                return (float)Math.Max(0.0, 1.0 - (elapsed - 2750.0) / 500.0);
+                else
+                {
+                    curAlpha = 1.0f;
+                    phase = 2;
+                    RenderLayered(1.0f);
+                    holdTimer.Start();
+                }
             }
 
             private void TickFade()
             {
                 if (IsDisposed) { fadeTimer.Stop(); return; }
-                float a = ComputeAlpha();
-                if (a <= 0.01f)
+                if (phase == 1)
+                {
+                    curAlpha = Math.Min(1.0f, curAlpha + 0.22f);
+                    RenderLayered(curAlpha);
+                    if (curAlpha >= 0.999f)
+                    {
+                        // Stop 16ms repaint loop completely during static display window!
+                        fadeTimer.Stop();
+                        curAlpha = 1.0f;
+                        phase = 2;
+                        holdTimer.Start();
+                    }
+                }
+                else if (phase == 3)
+                {
+                    curAlpha = Math.Max(0.0f, curAlpha - 0.10f);
+                    if (curAlpha <= 0.01f)
+                    {
+                        fadeTimer.Stop();
+                        phase = 0;
+                        Hide();
+                        return;
+                    }
+                    RenderLayered(curAlpha);
+                }
+                else
                 {
                     fadeTimer.Stop();
-                    Hide();
-                    return;
                 }
-                RenderLayered(a);
             }
 
             private void RenderLayered(float alpha)
             {
                 if (IsDisposed || !IsHandleCreated || Width <= 0 || Height <= 0) return;
-                float s = Theme.GetDpiScale(this);
+                float s = currentDpi > 0.5f ? currentDpi : Theme.GetDpiScale(this);
                 using (var bmp = new Bitmap(Width, Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
                 {
                     bmp.SetResolution(96f * s, 96f * s);
@@ -5332,18 +6116,22 @@ namespace DualRemote
                         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
                         g.Clear(Color.Transparent);
 
-                        LayeredGlassHost.PaintFrostedPanel(g, pillRect, pillRect.Height * 0.5f, s);
+                        float radius = multiLine ? Math.Min(14f * s, pillRect.Height * 0.32f) : pillRect.Height * 0.5f;
+                        LayeredGlassHost.PaintFrostedPanel(g, pillRect, radius, s);
 
                         RectangleF textBounds = new RectangleF(
-                            pillRect.X + 14f * s, pillRect.Y, Math.Max(20f, pillRect.Width - 28f * s), pillRect.Height);
+                            pillRect.X + 14f * s,
+                            pillRect.Y + (multiLine ? 6f * s : 0f),
+                            Math.Max(20f, pillRect.Width - 28f * s),
+                            Math.Max(18f, pillRect.Height - (multiLine ? 12f * s : 0f)));
                         Font f = Theme.GetFont(Theme.TextSize.LabelBold);
                         using (var b = new SolidBrush(Theme.Ink))
                         using (var sf = new StringFormat
                         {
                             Alignment = StringAlignment.Center,
                             LineAlignment = StringAlignment.Center,
-                            Trimming = StringTrimming.EllipsisCharacter,
-                            FormatFlags = StringFormatFlags.NoWrap
+                            Trimming = multiLine ? StringTrimming.Word : StringTrimming.EllipsisCharacter,
+                            FormatFlags = multiLine ? (StringFormatFlags)0 : StringFormatFlags.NoWrap
                         })
                         {
                             g.DrawString(text, f, b, textBounds, sf);
@@ -5351,6 +6139,7 @@ namespace DualRemote
                     }
                     byte byteAlpha = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(alpha * 255f)));
                     LayeredGlassHost.Present(Handle, bmp, byteAlpha);
+                    LayeredPresentCount++;
                 }
             }
 
@@ -5359,6 +6148,7 @@ namespace DualRemote
                 if (disposing)
                 {
                     try { fadeTimer.Stop(); fadeTimer.Dispose(); } catch { }
+                    try { holdTimer.Stop(); holdTimer.Dispose(); } catch { }
                 }
                 base.Dispose(disposing);
             }

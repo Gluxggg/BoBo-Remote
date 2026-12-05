@@ -158,6 +158,7 @@ namespace DualRemote
             new ConcurrentDictionary<string, EphemeralPeerGrant>(StringComparer.OrdinalIgnoreCase);
 
         internal Func<string, string, Task<bool>> ConfirmTemporaryFileAccess;
+        internal Func<string, string, CancellationToken, Task<bool>> ConfirmTemporaryFileAccessCancellable;
 
         private readonly ConcurrentDictionary<string, BoBoDiscoveredPeer> lanPeers =
             new ConcurrentDictionary<string, BoBoDiscoveredPeer>(StringComparer.OrdinalIgnoreCase);
@@ -755,7 +756,8 @@ namespace DualRemote
             bool isWrite,
             string peerDisplayName,
             string actionDesc,
-            CancellationToken ct)
+            CancellationToken ct,
+            TcpClient watchPeerTcp = null)
         {
             if (!isAuthorized)
                 return Tuple.Create(false, "未完成身份认证，拒绝访问文件。");
@@ -789,23 +791,75 @@ namespace DualRemote
 
             if (!alreadyDenied)
             {
+                Func<string, string, CancellationToken, Task<bool>> confirmCancelCb = ConfirmTemporaryFileAccessCancellable;
                 Func<string, string, Task<bool>> confirmCb = ConfirmTemporaryFileAccess;
-                if (confirmCb != null)
+                if (confirmCancelCb != null || confirmCb != null)
                 {
                     bool approved = false;
+                    bool peerAborted = false;
                     try
                     {
                         using (var promptCts = CancellationTokenSource.CreateLinkedTokenSource(ct, ephemGrant.GrantCts.Token))
                         {
-                            Task<bool> askTask = confirmCb(peerDisplayName, actionDesc);
+                            promptCts.CancelAfter(30000);
+                            Task<bool> askTask = confirmCancelCb != null
+                                ? confirmCancelCb(peerDisplayName, actionDesc, promptCts.Token)
+                                : confirmCb(peerDisplayName, actionDesc);
                             if (askTask != null)
                             {
-                                Task done = await Task.WhenAny(askTask, Task.Delay(30000, promptCts.Token)).ConfigureAwait(false);
-                                if (done == askTask) approved = await askTask.ConfigureAwait(false);
+                                Task peerAbortTask = null;
+                                if (watchPeerTcp != null)
+                                {
+                                    peerAbortTask = Task.Run(async delegate
+                                    {
+                                        while (!promptCts.IsCancellationRequested && !askTask.IsCompleted)
+                                        {
+                                            try
+                                            {
+                                                Socket sock = watchPeerTcp.Client;
+                                                if (sock == null || !sock.Connected) { peerAborted = true; promptCts.Cancel(); break; }
+                                                if (sock.Poll(0, SelectMode.SelectRead))
+                                                {
+                                                    // Sender either sent FILE_CANCEL or closed TCP before FILE_ACCEPT
+                                                    peerAborted = true;
+                                                    promptCts.Cancel();
+                                                    break;
+                                                }
+                                            }
+                                            catch
+                                            {
+                                                peerAborted = true;
+                                                try { promptCts.Cancel(); } catch { }
+                                                break;
+                                            }
+                                            try { await Task.Delay(120, promptCts.Token).ConfigureAwait(false); }
+                                            catch { break; }
+                                        }
+                                    });
+                                }
+                                Task waitTimeout = Task.Delay(30500, promptCts.Token);
+                                Task done = peerAbortTask != null
+                                    ? await Task.WhenAny(askTask, waitTimeout, peerAbortTask).ConfigureAwait(false)
+                                    : await Task.WhenAny(askTask, waitTimeout).ConfigureAwait(false);
+                                if (done == askTask)
+                                {
+                                    approved = await askTask.ConfigureAwait(false);
+                                    try { promptCts.Cancel(); } catch { }
+                                }
+                                else
+                                {
+                                    try { promptCts.Cancel(); } catch { }
+                                }
                             }
                         }
                     }
                     catch { approved = false; }
+
+                    if (peerAborted)
+                    {
+                        // Sender cancelled while awaiting approval — do not permanently deny future requests!
+                        return Tuple.Create(false, "发送端已取消本次文件请求，审批弹窗已自动关闭。");
+                    }
 
                     lock (ephemGrant.Sync)
                     {
@@ -1386,6 +1440,8 @@ namespace DualRemote
             HostUdpSession activeUdpSession = null;
             CancellationTokenSource cursorPollCts = null;
             CancellationTokenSource hostClipboardCts = null;
+            int hostClipboardSyncEnabled = 0;
+            bool hostMutedActual = false;
             var hostClipboardGuard = new BoBoClipboardLoopGuard();
             CancellationTokenSource activeWriteOpCts = null;
             CancellationTokenRegistration activeWriteOpReg = default(CancellationTokenRegistration);
@@ -1904,6 +1960,13 @@ namespace DualRemote
                             int reqBps = BoBoProtocol.GetInt(msg, "bitrateKbps", 10000);
                             bool muteHost = BoBoProtocol.GetBool(msg, "muteHost", false);
                             bool requestPrivacy = BoBoProtocol.GetBool(msg, "requestPrivacy", false);
+                            // Temporary assist sessions default clipboard auto-sync OFF until explicitly enabled per-session
+                            bool reqClipboardSync = msg.ContainsKey("clipboardSync")
+                                ? BoBoProtocol.GetBool(msg, "clipboardSync", persistentPaired)
+                                : persistentPaired;
+                            bool initialClipboardSync = persistentPaired && reqClipboardSync;
+                            Volatile.Write(ref hostClipboardSyncEnabled, initialClipboardSync ? 1 : 0);
+                            hostMutedActual = muteHost;
                             if (msg.ContainsKey("lockOnDisconnect"))
                                 clientRequestedDisconnectLock = BoBoProtocol.GetBool(msg, "lockOnDisconnect", false);
                             if (msg.ContainsKey("restoreHostAudio"))
@@ -2365,6 +2428,12 @@ namespace DualRemote
                                             if (hcCt.IsCancellationRequested || !hostStarted || !allowIncomingControl ||
                                                 !object.ReferenceEquals(activeStreamConn, conn)) break;
                                             uint seqNow = BoBoClipboardSyncHelper.QueryClipboardSequence();
+                                            if (Volatile.Read(ref hostClipboardSyncEnabled) == 0)
+                                            {
+                                                // Keep sequence synced while paused so items copied during pause never leak on resume
+                                                if (seqNow != 0u) lastSeq = seqNow;
+                                                continue;
+                                            }
                                             if (seqNow == 0u || seqNow == lastSeq) continue;
                                             lastSeq = seqNow;
                                             BoBoClipboardSnapshot snap = await cbSnapQuery().ConfigureAwait(false);
@@ -2421,6 +2490,9 @@ namespace DualRemote
                             started["hostControlMode"] = BoBoProtocol.ControlModeFull;
                             started["hostCursorComposited"] = hostCompositeCursor;
                             started["privacyActive"] = actualPrivacyActive;
+                            started["clipboardSync"] = (Volatile.Read(ref hostClipboardSyncEnabled) != 0);
+                            started["hostMuted"] = hostMutedActual;
+                            started["sessionOnly"] = !persistentPaired;
                             started["videoCodec"] = useHevc ? "hevc" : "h264";
                             started["audioCodec"] = nativeHost.AudioCodec == BoBoCoreInterop.AudioCodecAac ? "aac" : "adpcm";
                             started["lockServiceActive"] = nativeHost.IsUsingSystemHelper;
@@ -2837,17 +2909,78 @@ namespace DualRemote
                             continue;
                         }
 
-                        if (msgType == "SET_MUTE_HOST" && hostStarted)
+                        if (msgType == "SET_MUTE_HOST")
                         {
-                            nativeHost.SetMuteHost(BoBoProtocol.GetBool(msg, "mute", false));
+                            bool reqMute = BoBoProtocol.GetBool(msg, "mute", false);
+                            int reqId = BoBoProtocol.GetInt(msg, "requestId", 0);
+                            bool muteOk = false;
+                            string muteReason = "";
+                            if (authorized && allowIncomingControl && hostStarted && object.ReferenceEquals(activeStreamConn, conn))
+                            {
+                                try
+                                {
+                                    nativeHost.SetMuteHost(reqMute);
+                                    hostMutedActual = reqMute;
+                                    muteOk = true;
+                                }
+                                catch (Exception exMute)
+                                {
+                                    muteOk = false;
+                                    muteReason = "被控端音频通道切换失败：" + exMute.Message;
+                                }
+                            }
+                            else
+                            {
+                                muteReason = !allowIncomingControl
+                                    ? "被控端当前未允许远控操作。"
+                                    : "当前远控音频会话尚未就绪。";
+                            }
+                            var ackM = new Dictionary<string, object>();
+                            ackM["type"] = "MUTE_HOST_STATE";
+                            ackM["ok"] = muteOk;
+                            ackM["muted"] = hostMutedActual;
+                            ackM["requested"] = reqMute;
+                            ackM["requestId"] = reqId;
+                            if (!string.IsNullOrEmpty(muteReason)) ackM["reason"] = muteReason;
+                            await conn.SendJsonSafeAsync(ackM, ct).ConfigureAwait(false);
+                            continue;
+                        }
+
+                        if (msgType == "SET_CLIPBOARD_SYNC")
+                        {
+                            bool reqCb = BoBoProtocol.GetBool(msg, "enabled", false);
+                            int reqId = BoBoProtocol.GetInt(msg, "requestId", 0);
+                            bool cbOk = false;
+                            string cbReason = "";
+                            if (authorized && allowIncomingControl && hostStarted && object.ReferenceEquals(activeStreamConn, conn))
+                            {
+                                Volatile.Write(ref hostClipboardSyncEnabled, reqCb ? 1 : 0);
+                                cbOk = true;
+                            }
+                            else
+                            {
+                                cbReason = !allowIncomingControl
+                                    ? "被控端当前未允许远控操作。"
+                                    : "当前远控会话尚未就绪，无法修改剪贴板同步状态。";
+                            }
+                            var ackCb = new Dictionary<string, object>();
+                            ackCb["type"] = "CLIPBOARD_SYNC_STATE";
+                            ackCb["ok"] = cbOk;
+                            ackCb["enabled"] = (Volatile.Read(ref hostClipboardSyncEnabled) != 0);
+                            ackCb["requested"] = reqCb;
+                            ackCb["requestId"] = reqId;
+                            if (!string.IsNullOrEmpty(cbReason)) ackCb["reason"] = cbReason;
+                            await conn.SendJsonSafeAsync(ackCb, ct).ConfigureAwait(false);
                             continue;
                         }
 
                         if (msgType == "SET_PRIVACY")
                         {
                             bool enable = BoBoProtocol.GetBool(msg, "enable", false);
+                            int reqId = BoBoProtocol.GetInt(msg, "requestId", 0);
                             bool actualActive = false;
                             bool privOk = false;
+                            string privReason = "";
                             if (authorized && allowIncomingControl && hostStarted && object.ReferenceEquals(activeStreamConn, conn))
                             {
                                 Func<bool, Task<bool>> privCtrl = PrivacyStateController;
@@ -2863,20 +2996,47 @@ namespace DualRemote
                                             {
                                                 actualActive = await ctrlTask.ConfigureAwait(false);
                                             }
+                                            else
+                                            {
+                                                if (QueryPrivacyState != null) { try { actualActive = QueryPrivacyState(); } catch { } }
+                                                privReason = "被控端防窥控制器响应超时（可能处于锁屏或 UAC 安全桌面）。";
+                                            }
                                         }
                                     }
-                                    catch
+                                    catch (Exception exPriv)
                                     {
-                                        actualActive = false;
+                                        if (QueryPrivacyState != null) { try { actualActive = QueryPrivacyState(); } catch { actualActive = false; } }
+                                        else actualActive = false;
+                                        privReason = "被控端防窥切换异常：" + exPriv.Message;
                                     }
                                 }
+                                else
+                                {
+                                    if (QueryPrivacyState != null) { try { actualActive = QueryPrivacyState(); } catch { } }
+                                    privReason = "被控端当前未启用图形防窥遮罩模块。";
+                                }
                                 privOk = (actualActive == enable);
+                                if (!privOk && string.IsNullOrEmpty(privReason))
+                                {
+                                    privReason = enable
+                                        ? "被控端未能创建物理防窥遮罩（可能处于锁屏、UAC 或受限桌面）。"
+                                        : "被控端防窥遮罩未能关闭，请稍后重试。";
+                                }
+                            }
+                            else
+                            {
+                                if (QueryPrivacyState != null) { try { actualActive = QueryPrivacyState(); } catch { } }
+                                privReason = !allowIncomingControl
+                                    ? "被控端当前已关闭「允许本机被控」。"
+                                    : "当前远控会话尚未就绪，无法切换防窥屏。";
                             }
                             var ackP = new Dictionary<string, object>();
                             ackP["type"] = "PRIVACY_STATE";
                             ackP["active"] = actualActive;
                             ackP["requested"] = enable;
                             ackP["ok"] = privOk;
+                            ackP["requestId"] = reqId;
+                            if (!string.IsNullOrEmpty(privReason)) ackP["reason"] = privReason;
                             await conn.SendJsonSafeAsync(ackP, ct).ConfigureAwait(false);
                             continue;
                         }
@@ -2968,6 +3128,11 @@ namespace DualRemote
                             }
                             string text = BoBoProtocol.GetStr(msg, "text", "");
                             bool typeText = BoBoProtocol.GetBool(msg, "injectUnicode", true);
+                            bool manualPush = BoBoProtocol.GetBool(msg, "manual", false);
+                            if (!typeText && !manualPush && Volatile.Read(ref hostClipboardSyncEnabled) == 0)
+                            {
+                                continue;
+                            }
                             if (!string.IsNullOrEmpty(text) && text.Length <= BoBoClipboardSyncHelper.MaxClipboardTextChars)
                             {
                                 hostClipboardGuard.RecordRemoteApplied(
@@ -2991,6 +3156,11 @@ namespace DualRemote
                         if (msgType == "CLIPBOARD_IMAGE")
                         {
                             if (!(authorized && allowIncomingControl && hostStarted && object.ReferenceEquals(activeStreamConn, conn)))
+                            {
+                                continue;
+                            }
+                            bool manualImg = BoBoProtocol.GetBool(msg, "manual", false);
+                            if (!manualImg && Volatile.Read(ref hostClipboardSyncEnabled) == 0)
                             {
                                 continue;
                             }
@@ -3039,7 +3209,7 @@ namespace DualRemote
                             string offeredFileName = BoBoProtocol.SanitizeReceivedFileName(BoBoProtocol.GetStr(msg, "fileName", "received.bin"));
                             Tuple<bool, string> fileWriteGate = await CheckFileAccessAsync(
                                 authorized, persistentPaired, clientNodeId, clientThumb, ephemGrant, true, clientName,
-                                "向本机发送文件「" + offeredFileName + "」", ct).ConfigureAwait(false);
+                                "向本机发送文件「" + offeredFileName + "」", ct, !hostStarted ? tcp : null).ConfigureAwait(false);
                             if (!fileWriteGate.Item1)
                             {
                                 await SendErrorAsync(conn, "FILE_REJECTED", fileWriteGate.Item2, ct).ConfigureAwait(false);
@@ -3349,12 +3519,85 @@ namespace DualRemote
                             continue;
                         }
 
+                        if (msgType == "FILE_CANCEL")
+                        {
+                            string cancelTid = BoBoProtocol.GetStr(msg, "transferId", "").Trim();
+                            bool discardPartial = BoBoProtocol.GetBool(msg, "discardPartial", !persistentPaired);
+                            if (!persistentPaired) discardPartial = true;
+                            bool alreadySaved = false;
+                            bool resumableKept = false;
+                            string savedPath = "";
+                            if (activeFileStream != null && (string.IsNullOrEmpty(cancelTid) || string.Equals(cancelTid, activeFileId, StringComparison.Ordinal)))
+                            {
+                                try { activeFileStream.Flush(); activeFileStream.Dispose(); } catch { }
+                                activeFileStream = null;
+                            }
+                            if (activeWriteOpCts != null)
+                            {
+                                byte rmW;
+                                activeFileWriteOps.TryRemove(activeWriteOpCts, out rmW);
+                                try { activeWriteOpReg.Dispose(); } catch { }
+                                activeWriteOpReg = default(CancellationTokenRegistration);
+                                try { activeWriteOpCts.Dispose(); } catch { }
+                                activeWriteOpCts = null;
+                            }
+                            if (discardPartial && !string.IsNullOrEmpty(activeFileTmpPath) && (string.IsNullOrEmpty(cancelTid) || string.Equals(cancelTid, activeFileId, StringComparison.Ordinal)))
+                            {
+                                try { if (File.Exists(activeFileTmpPath)) File.Delete(activeFileTmpPath); } catch { }
+                                activeFileTmpPath = "";
+                            }
+                            if (!string.IsNullOrEmpty(cancelTid))
+                            {
+                                string recKey = (clientNodeId ?? "") + "|" + cancelTid;
+                                FileTransferRecord rec;
+                                if (fileTransferRecords.TryGetValue(recKey, out rec) && rec != null)
+                                {
+                                    lock (rec.Sync)
+                                    {
+                                        alreadySaved = rec.Completed;
+                                        savedPath = rec.SavedPath ?? "";
+                                        if (!rec.Completed)
+                                        {
+                                            if (discardPartial)
+                                            {
+                                                if (!string.IsNullOrEmpty(rec.TempFilePath))
+                                                {
+                                                    try { if (File.Exists(rec.TempFilePath)) File.Delete(rec.TempFilePath); } catch { }
+                                                    rec.TempFilePath = "";
+                                                }
+                                            }
+                                            else if (!string.IsNullOrEmpty(rec.TempFilePath) && File.Exists(rec.TempFilePath))
+                                            {
+                                                resumableKept = true;
+                                            }
+                                        }
+                                    }
+                                    if (!alreadySaved && discardPartial)
+                                    {
+                                        FileTransferRecord rmRec;
+                                        fileTransferRecords.TryRemove(recKey, out rmRec);
+                                    }
+                                }
+                            }
+                            if (activeFileRecord != null && !alreadySaved && discardPartial) activeFileRecord = null;
+                            var cancelAck = new Dictionary<string, object>();
+                            cancelAck["type"] = "FILE_CANCEL_ACK";
+                            cancelAck["transferId"] = cancelTid;
+                            cancelAck["ok"] = true;
+                            cancelAck["alreadySaved"] = alreadySaved;
+                            cancelAck["discarded"] = !alreadySaved && !resumableKept;
+                            cancelAck["resumable"] = resumableKept;
+                            if (!string.IsNullOrEmpty(savedPath)) cancelAck["savedPath"] = savedPath;
+                            await conn.SendJsonSafeAsync(cancelAck, ct).ConfigureAwait(false);
+                            continue;
+                        }
+
                         if (msgType == "FILE_LIST_REQ")
                         {
                             string reqPath = BoBoProtocol.GetStr(msg, "path", "").Trim();
                             Tuple<bool, string> listGate = await CheckFileAccessAsync(
                                 authorized, persistentPaired, clientNodeId, clientThumb, ephemGrant, false, clientName,
-                                "浏览本机共享文件目录", ct).ConfigureAwait(false);
+                                "浏览本机共享文件目录", ct, !hostStarted ? tcp : null).ConfigureAwait(false);
                             Dictionary<string, object> listResp;
                             if (!listGate.Item1)
                             {
@@ -3382,7 +3625,7 @@ namespace DualRemote
                             bool supportsPreparing = BoBoProtocol.GetBool(msg, "supportsPreparing", false);
                             Tuple<bool, string> pullGate = await CheckFileAccessAsync(
                                 authorized, persistentPaired, clientNodeId, clientThumb, ephemGrant, false, clientName,
-                                "读取本机文件「" + Path.GetFileName(reqPath) + "」", ct).ConfigureAwait(false);
+                                "读取本机文件「" + Path.GetFileName(reqPath) + "」", ct, !hostStarted ? tcp : null).ConfigureAwait(false);
                             if (!pullGate.Item1)
                             {
                                 var rejOffer = new Dictionary<string, object>

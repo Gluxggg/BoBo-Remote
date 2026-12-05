@@ -673,6 +673,7 @@ namespace DualRemote
             RunV778BidirectionalClipboardAudioAndUxSelfTests();
             RunV779TransferCardAndPersistenceSelfTests();
             RunV780CowCat3DAndUiPolishSelfTests();
+            RunV781PopTrustAndAccessibilitySelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -6570,6 +6571,286 @@ namespace DualRemote
             Check("V7.8.0 60fps 3D 骨骼奶牛猫(四拍奔跑/五段爬猫爬架/乖坐呼吸眨眼) + ui-moments 紧凑墨滴开关与胶囊标签",
                 gallopAnimOk && climbOk && uiPolishOk,
                 "gallopDiff=" + gallopDiffPixels + " climb=" + climbOk + " ui=" + uiPolishOk);
+        }
+
+        private static void RunV781PopTrustAndAccessibilitySelfTests()
+        {
+            Log("");
+            Log("—— v7.8.1 POP 操作可信度(剪贴板/防窥/静音双端回执 + 文件六态与自动关闭审批弹窗 + 全键盘控制中心 + 防遮挡零重绘)自检 ——");
+
+            // 1. Live TLS loopback test: Temp assist clipboard defaults OFF + SET_CLIPBOARD_SYNC / SET_PRIVACY / SET_MUTE_HOST authoritative acks & failure reasons + FILE_OFFER cancel dismisses host approval!
+            string tmpRoot = Path.Combine(Path.GetTempPath(), "BoBoV781-Pop-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tmpRoot);
+            bool tempClipOffOk = false;
+            bool clipToggleAckOk = false;
+            bool privFailAndOkAck = false;
+            bool muteAckOk = false;
+            bool fileCancelApprovalDismissOk = false;
+            bool fileStagesAndVerifiedOk = false;
+            string p1Detail = "";
+            try
+            {
+                var hId = new BoBoIdentityStore(Path.Combine(tmpRoot, "host"));
+                var cId = new BoBoIdentityStore(Path.Combine(tmpRoot, "client"));
+                hId.EnsureLoaded();
+                cId.EnsureLoaded();
+                string recvDir = Path.Combine(tmpRoot, "recv");
+                Directory.CreateDirectory(recvDir);
+                string srcFile = Path.Combine(tmpRoot, "pop-check.bin");
+                byte[] sampleBytes = new byte[98304];
+                for (int i = 0; i < sampleBytes.Length; i++) sampleBytes[i] = (byte)((i * 31 + 7) & 0xFF);
+                File.WriteAllBytes(srcFile, sampleBytes);
+
+                using (var srv = new BoBoHostServer(hId, 0, false))
+                {
+                    srv.ReceiveDirectoryOverride = recvDir;
+                    srv.AllowIncomingControl = true;
+                    srv.AllowRemoteFileWrite = true;
+                    bool forcePrivFail = true;
+                    srv.PrivacyStateController = delegate(bool en)
+                    {
+                        if (forcePrivFail && en) return System.Threading.Tasks.Task.FromResult(false);
+                        return System.Threading.Tasks.Task.FromResult(en);
+                    };
+
+                    string startErr;
+                    int port = srv.Start(out startErr) ? srv.ListeningPort : 0;
+
+                    if (port > 0)
+                    {
+                        // Temporary assist (PersistTrust=false, AllowFileAccess=false) -> clipboard MUST default OFF!
+                        BoBoLocalPairSession tempSess = srv.BeginPairing(120, false, false);
+                        Tuple<bool, string, string> pairRes = tempSess != null
+                            ? BoBoStreamClient.PairWithPinAsync("127.0.0.1", port, tempSess.Pin, cId, System.Threading.CancellationToken.None).GetAwaiter().GetResult()
+                            : Tuple.Create(false, "", "");
+
+                        if (pairRes.Item1)
+                        {
+                            using (var client = new BoBoStreamClient(cId))
+                            using (var startedEvt = new System.Threading.ManualResetEventSlim(false))
+                            using (var clipAckEvt = new System.Threading.ManualResetEventSlim(false))
+                            using (var privAckEvt = new System.Threading.ManualResetEventSlim(false))
+                            using (var muteAckEvt = new System.Threading.ManualResetEventSlim(false))
+                            {
+                                bool cbAckOk = false, cbAckEnabled = false;
+                                bool privOk = false, privAct = false, privReq = false;
+                                string privReason = "";
+                                bool muteOk = false, muteActual = false;
+
+                                client.StreamStarted += delegate { startedEvt.Set(); };
+                                client.ClipboardSyncStateChanged += delegate(bool ok, bool en, bool req, int rid, string reason)
+                                {
+                                    cbAckOk = ok; cbAckEnabled = en; clipAckEvt.Set();
+                                };
+                                client.PrivacyAckReceived += delegate(bool ok, bool act, bool req, int rid, string reason)
+                                {
+                                    privOk = ok; privAct = act; privReq = req; privReason = reason ?? ""; privAckEvt.Set();
+                                };
+                                client.HostMuteStateChanged += delegate(bool ok, bool muted, bool req, int rid, string reason)
+                                {
+                                    muteOk = ok; muteActual = muted; muteAckEvt.Set();
+                                };
+
+                                var startOpts = new BoBoStreamStartOptions
+                                {
+                                    Host = "127.0.0.1",
+                                    Port = port,
+                                    Width = 640,
+                                    Height = 360,
+                                    Fps = 30,
+                                    BitrateKbps = 2000,
+                                    ClipboardSync = true // Even if controller asks true, temporary assist MUST start OFF!
+                                };
+                                var connRes = client.ConnectAndStartStreamAsync(startOpts, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                                if (connRes.Item1 && startedEvt.Wait(4000))
+                                {
+                                    tempClipOffOk = client.IsSessionOnly && !client.InitialClipboardSyncActive;
+
+                                    // Explicitly enable then pause clipboard sync per-session and confirm both acks
+                                    clipAckEvt.Reset();
+                                    client.SendSetClipboardSync(true);
+                                    bool onAck = clipAckEvt.Wait(3000) && cbAckOk && cbAckEnabled;
+                                    clipAckEvt.Reset();
+                                    client.SendSetClipboardSync(false);
+                                    bool offAck = clipAckEvt.Wait(3000) && cbAckOk && !cbAckEnabled;
+                                    clipToggleAckOk = onAck && offAck;
+
+                                    // Privacy failure must return ok=false + diagnostic reason; then success returns ok=true + active=true
+                                    privAckEvt.Reset();
+                                    forcePrivFail = true;
+                                    client.SendSetPrivacy(true);
+                                    bool gotFail = privAckEvt.Wait(3000) && !privOk && !privAct && privReq && !string.IsNullOrEmpty(privReason);
+
+                                    privAckEvt.Reset();
+                                    forcePrivFail = false;
+                                    client.SendSetPrivacy(true);
+                                    bool gotSucc = privAckEvt.Wait(3000) && privOk && privAct && privReq;
+                                    privFailAndOkAck = gotFail && gotSucc;
+
+                                    // Remote mute must return authoritative MUTE_HOST_STATE ack
+                                    muteAckEvt.Reset();
+                                    client.SendSetMuteHost(true);
+                                    bool gotMuteOn = muteAckEvt.Wait(3000) && muteOk && muteActual;
+                                    muteAckEvt.Reset();
+                                    client.SendSetMuteHost(false);
+                                    bool gotMuteOff = muteAckEvt.Wait(3000) && muteOk && !muteActual;
+                                    muteAckOk = gotMuteOn && gotMuteOff;
+
+                                    // File cancel while Host is waiting for temporary approval MUST immediately cancel Host's cancelTok!
+                                    using (var hostPromptOpened = new System.Threading.ManualResetEventSlim(false))
+                                    using (var hostPromptAutoCancelled = new System.Threading.ManualResetEventSlim(false))
+                                    {
+                                        srv.ConfirmTemporaryFileAccessCancellable = delegate(string peerName, string actionDesc, System.Threading.CancellationToken tok)
+                                        {
+                                            var tcs = new System.Threading.Tasks.TaskCompletionSource<bool>(System.Threading.Tasks.TaskCreationOptions.RunContinuationsAsynchronously);
+                                            hostPromptOpened.Set();
+                                            tok.Register(delegate
+                                            {
+                                                hostPromptAutoCancelled.Set();
+                                                tcs.TrySetResult(false);
+                                            });
+                                            return tcs.Task;
+                                        };
+                                        bool sawWaitingApproval = false;
+                                        using (var sendCts = new System.Threading.CancellationTokenSource())
+                                        {
+                                            var sendTask = BoBoStreamClient.SendFileAsync(
+                                                "127.0.0.1", port, srcFile, cId,
+                                                delegate(BoBoFileTransferProgress p)
+                                                {
+                                                    if (p.Stage == BoBoFileTransferStage.WaitingApproval) sawWaitingApproval = true;
+                                                },
+                                                sendCts.Token, hId.NodeId, hId.CertThumbprint, "v781cancel00001");
+                                            bool opened = hostPromptOpened.Wait(3500);
+                                            sendCts.Cancel();
+                                            bool dismissed = hostPromptAutoCancelled.Wait(2500);
+                                            BoBoFileTransferProgress cancelRes = sendTask.GetAwaiter().GetResult();
+                                            fileCancelApprovalDismissOk = opened && dismissed && sawWaitingApproval
+                                                && cancelRes.Cancelled && !cancelRes.RemoteSavedOnCancel
+                                                && cancelRes.Stage == BoBoFileTransferStage.CancelledNotSaved
+                                                && Directory.GetFiles(recvDir).Length == 0;
+                                        }
+                                    }
+
+                                    // Now approve file send and verify full stage sequence: WaitingApproval -> Sending -> Verifying -> Saved
+                                    srv.ConfirmTemporaryFileAccessCancellable = delegate(string peerName, string actionDesc, System.Threading.CancellationToken tok)
+                                    {
+                                        return System.Threading.Tasks.Task.FromResult(true);
+                                    };
+                                    var observedStages = new HashSet<BoBoFileTransferStage>();
+                                    BoBoFileTransferProgress okRes = BoBoStreamClient.SendFileAsync(
+                                        "127.0.0.1", port, srcFile, cId,
+                                        delegate(BoBoFileTransferProgress p) { observedStages.Add(p.Stage); },
+                                        System.Threading.CancellationToken.None, hId.NodeId, hId.CertThumbprint, "v781fullok00001").GetAwaiter().GetResult();
+                                    fileStagesAndVerifiedOk = okRes.Completed && okRes.Stage == BoBoFileTransferStage.Saved
+                                        && observedStages.Contains(BoBoFileTransferStage.WaitingApproval)
+                                        && observedStages.Contains(BoBoFileTransferStage.Sending)
+                                        && observedStages.Contains(BoBoFileTransferStage.Verifying)
+                                        && observedStages.Contains(BoBoFileTransferStage.Saved)
+                                        && File.Exists(okRes.SavedPath);
+                                }
+                                client.Disconnect();
+                            }
+                        }
+                    }
+                }
+                p1Detail = "tempClipOff=" + tempClipOffOk + " clipAck=" + clipToggleAckOk + " privAck=" + privFailAndOkAck
+                    + " muteAck=" + muteAckOk + " fileCancelDismiss=" + fileCancelApprovalDismissOk + " fileStages=" + fileStagesAndVerifiedOk;
+            }
+            catch (Exception ex) { p1Detail = "ex=" + ex.Message; }
+            finally { try { if (Directory.Exists(tmpRoot)) Directory.Delete(tmpRoot, true); } catch { } }
+
+            Check("V7.8.1 P1 双端协议可信闭环(临时协助剪贴板默认关+双端开关确认+防窥/静音真实回执+文件六态与取消即关审批)",
+                tempClipOffOk && clipToggleAckOk && privFailAndOkAck && muteAckOk && fileCancelApprovalDismissOk && fileStagesAndVerifiedOk,
+                p1Detail);
+
+            // 2. Host auto-dismiss approval form closes cleanly on CancellationToken cancel
+            bool approvalFormDismissOk = false;
+            try
+            {
+                using (var formCts = new System.Threading.CancellationTokenSource())
+                {
+                    var tcs = new System.Threading.Tasks.TaskCompletionSource<bool>();
+                    using (System.Windows.Forms.Form dlg = MainForm.CreateAutoDismissFileApprovalForm("测试主控端", "发送 demo.zip", formCts.Token, tcs))
+                    {
+                        dlg.CreateControl();
+                        formCts.Cancel();
+                        System.Windows.Forms.Application.DoEvents();
+                        approvalFormDismissOk = tcs.Task.IsCompleted && !tcs.Task.Result;
+                    }
+                }
+            }
+            catch { approvalFormDismissOk = false; }
+
+            // 3. StreamControlCenter pure-keyboard navigation, MouseDown->drag-away cancel on Exit, UIA name, and secondary-screen DPI bounds
+            bool ccDragCancelOk = false;
+            bool ccKeyboardFlowOk = false;
+            bool ccClassicKbOk = false;
+            string ccDetail = "";
+            try
+            {
+                int exitCount = 0;
+                int qualityChanges = 0;
+                var ccModel = new StreamControlCenterModel
+                {
+                    HostDisplayName = "PopAuditHost",
+                    Fps = 60,
+                    VolumePercent = 60,
+                    OnDisconnect = delegate { exitCount++; },
+                    OnSelectQualityTier = delegate { qualityChanges++; }
+                };
+                using (var codex = new CodexStreamCommandForm(null, ccModel, 1.5f, new System.Drawing.Rectangle(1920, 0, 1280, 720)))
+                {
+                    codex.CreateControl();
+                    // Press Down on Exit ("ftr_exit"), drag away to "ftr_home" before MouseUp -> MUST NOT disconnect!
+                    codex.SimulateMousePressAndReleaseForTest("ftr_exit", "ftr_home");
+                    bool dragAwaySafe = (exitCount == 0);
+                    // Press Down & Up inside "ftr_exit" -> MUST disconnect!
+                    codex.SimulateMousePressAndReleaseForTest("ftr_exit", "ftr_exit");
+                    ccDragCancelOk = dragAwaySafe && exitCount == 1;
+
+                    // Pure keyboard navigation: Home -> Tab/Down -> Enter changes quality or steps slider, UIA Name populated
+                    codex.HandleKeyDown(System.Windows.Forms.Keys.Home, false);
+                    string firstId = codex.FocusedControlId;
+                    codex.HandleKeyDown(System.Windows.Forms.Keys.Down, false);
+                    string secondId = codex.FocusedControlId;
+                    string a11yName = codex.AccessibilityObject != null ? (codex.AccessibilityObject.Name ?? "") : "";
+                    // Navigate across full Tab ring (40+ items) to tier_UltraHd via keyboard and press Enter
+                    for (int step = 0; step < 64 && codex.FocusedControlId != "tier_UltraHd"; step++)
+                        codex.HandleKeyDown(System.Windows.Forms.Keys.Tab, false);
+                    bool reachedTier = codex.FocusedControlId == "tier_UltraHd";
+                    codex.HandleKeyDown(System.Windows.Forms.Keys.Enter, false);
+                    ccKeyboardFlowOk = !string.IsNullOrEmpty(firstId) && firstId != secondId && !string.IsNullOrEmpty(a11yName)
+                        && reachedTier && qualityChanges >= 1 && codex.Width <= 1280 && codex.Height <= 720;
+                }
+
+                // Classic menu keyboard navigation (Down + Enter on leaf item)
+                int classicLeafInvoked = 0;
+                var classicItems = new List<CcMenuItem>
+                {
+                    new CcMenuItem { IsHeader = true, Text = "分组" },
+                    new CcMenuItem { Text = "切换画面", OnClick = delegate { classicLeafInvoked++; } }
+                };
+                using (var pop = new StreamMenuPopupForm(null, 0, classicItems, false, false, ccModel, 1.25f))
+                {
+                    pop.CreateControl();
+                    pop.HandleKeyDown(System.Windows.Forms.Keys.Down, false);
+                    string popA11y = pop.AccessibilityObject != null ? (pop.AccessibilityObject.Name ?? "") : "";
+                    pop.HandleKeyDown(System.Windows.Forms.Keys.Enter, false);
+                    ccClassicKbOk = classicLeafInvoked == 1 && popA11y.Contains("切换画面");
+                }
+                ccDetail = "approvalClose=" + approvalFormDismissOk + " dragCancel=" + ccDragCancelOk
+                    + " kbCodex=" + ccKeyboardFlowOk + " kbClassic=" + ccClassicKbOk;
+            }
+            catch (Exception ex) { ccDetail = "ex=" + ex.Message; }
+
+            // 4. Unified non-overlapping overlay layout + multi-line full error toast + zero idle repaint + file card keyboard retry
+            string overlayDetail;
+            bool overlaysOk = NativeStreamForm.TestV781PopOverlaysAndZeroIdleRepaint(out overlayDetail);
+
+            Check("V7.8.1 P1/P2 控制中心全键盘+防误触退出+UIA无障碍 + 审批弹窗取消即关 + 多弹层零重叠与静止零重绘",
+                approvalFormDismissOk && ccDragCancelOk && ccKeyboardFlowOk && ccClassicKbOk && overlaysOk,
+                ccDetail + " | " + overlayDetail);
         }
 
         private static bool IcmpUsable()

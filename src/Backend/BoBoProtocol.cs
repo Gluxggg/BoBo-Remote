@@ -71,6 +71,19 @@ namespace DualRemote
         }
     }
 
+    internal enum BoBoFileTransferStage
+    {
+        Connecting = 0,
+        WaitingApproval = 1,
+        Sending = 2,
+        Verifying = 3,
+        Saved = 4,
+        Stopping = 5,
+        CancelledNotSaved = 6,
+        CancelledAlreadySaved = 7,
+        Failed = 8
+    }
+
     internal sealed class BoBoFileTransferProgress
     {
         internal string TransferId = "";
@@ -82,6 +95,10 @@ namespace DualRemote
         internal bool Completed;
         internal bool IdentityConflict;
         internal bool Resumed;
+        internal BoBoFileTransferStage Stage = BoBoFileTransferStage.Connecting;
+        internal bool Cancelled;
+        internal bool RemoteCancelConfirmed;
+        internal bool RemoteSavedOnCancel;
         internal string RemoteNodeId = "";
         internal string RemoteThumbprint = "";
         internal string SavedPath = "";
