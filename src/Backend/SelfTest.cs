@@ -669,6 +669,7 @@ namespace DualRemote
             RunV774AuditSecurityHardeningSelfTests();
             RunV775UiPolishAndPresenceSelfTests();
             RunV776QualityClarityAndWeakNetPolishSelfTests();
+            RunV777ZeroFlashAudioAndOverlaySelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -6338,6 +6339,22 @@ namespace DualRemote
                 "cap=" + falseCapAlert + " steady=" + falseSteadyAlert + " grace=" + falseGraceAlert +
                 " fastAbr=" + fastAbr.CurrentBitrateKbps + "@" + fastAbr.CurrentFps +
                 " tiers=" + hdBps + "/" + ultraBps + "/" + origBps);
+        }
+
+        private static void RunV777ZeroFlashAudioAndOverlaySelfTests()
+        {
+            Log("");
+            Log("—— v7.7.7 磨砂玻璃全套串流浮层 + 667Hz 局域网鼠标步调自检 ——");
+
+            bool overlaysOk = NativeStreamForm.TestFrostedOverlaysSmoke();
+            double lanMv = BoBoStreamClient.ComputeUdpMouseMoveMinIntervalMs(4.0);
+            double fastWanMv = BoBoStreamClient.ComputeUdpMouseMoveMinIntervalMs(22.0);
+            double wideWanMv = BoBoStreamClient.ComputeUdpMouseMoveMinIntervalMs(68.0);
+            bool mouseCadenceOk = Math.Abs(lanMv - 1.5) < 0.01 && Math.Abs(fastWanMv - 2.0) < 0.01 && Math.Abs(wideWanMv - 3.2) < 0.01;
+
+            Check("V7.7.7 全套浅色磨砂玻璃串流浮层(Toast/HUD/降质条)布局与主题同步 + 667Hz局域网高刷鼠标步调",
+                overlaysOk && mouseCadenceOk,
+                "overlays=" + overlaysOk + " mouseMs=" + lanMv + "/" + fastWanMv + "/" + wideWanMv);
         }
 
         private static bool IcmpUsable()

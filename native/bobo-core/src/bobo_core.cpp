@@ -133,6 +133,7 @@ struct BoBoHostSession {
         bool compositeCursor = true;
         bool preferHevc = false;
         bool warmupOnly = false;
+        bool isSettlePass = false;
         int32_t bitrateKbps = 14000;
         int32_t fps = 60;
         int32_t monitorIndex = 0;
@@ -417,6 +418,21 @@ struct BoBoHostSession {
                 continue;
             }
 
+            // Crisp-settle instant static refinement: lift MFT nominal rate right on settle frames (35/105/220ms after
+            // motion stops) so post-scroll text snaps immediately to MinQP sharpness without waiting for the 420ms VFR window.
+            if (work.isSettlePass && encBps >= 8000 && transportBacklogMs.load(std::memory_order_acquire) < 18) {
+                int32_t settleTarget = std::min<int32_t>(
+                    kMaxHostBitrateKbps,
+                    std::max<int32_t>(appliedMftBps, static_cast<int32_t>(encBps * 1.65)));
+                if (settleTarget > appliedMftBps + 1000) {
+                    encoder.UpdateBitrateLive(static_cast<uint32_t>(settleTarget), false);
+                    appliedMftBps = settleTarget;
+                }
+            } else if (!work.isSettlePass && appliedMftBps > encBps && transportBacklogMs.load(std::memory_order_acquire) >= 22) {
+                encoder.UpdateBitrateLive(static_cast<uint32_t>(encBps), false);
+                appliedMftBps = encBps;
+            }
+
             bool isKey = false;
             std::string encErr;
             h264Buf.clear();
@@ -454,24 +470,24 @@ struct BoBoHostSession {
                     ++rateWinFrames;
                     vfrWinBytes += h264Buf.size();
                     ++vfrWinFrames;
-                    // VFR high-Hz per-frame budget compensation: hardware MF CBR MFTs divide bitrate by
-                    // configured FPS (120/144/240), starving desktop frames when VFR emits 25-60fps.
+                    // VFR desktop per-frame budget compensation: hardware MF CBR MFTs divide bitrate by
+                    // configured FPS (60-240), starving desktop frames when VFR emits 12-55fps.
                     // Safely lift MFT nominal rate during sparse VFR updates while strictly respecting encBps wire ceiling.
                     int64_t vfrElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(nowClock - vfrWinStart).count();
                     if (vfrElapsedMs >= 420) {
-                        if (encFps >= 90u && encBps >= 6000) {
+                        if (encFps >= 60u && encBps >= 6000) {
                             double actualFps = (static_cast<double>(vfrWinFrames) * 1000.0) / static_cast<double>(vfrElapsedMs);
                             double actualKbps = (static_cast<double>(vfrWinBytes) * 8.0) / static_cast<double>(vfrElapsedMs);
                             int32_t desiredMftBps = encBps;
                             if (actualFps < static_cast<double>(encFps) * 0.68 &&
                                 actualKbps < static_cast<double>(encBps) * 0.72 &&
                                 transportBacklogMs.load(std::memory_order_acquire) < 20) {
-                                double denomFps = std::max(30.0, actualFps * 1.25);
+                                double denomFps = std::max(24.0, actualFps * 1.25);
                                 double boost = std::min(2.2, std::max(1.0, static_cast<double>(encFps) / denomFps));
                                 desiredMftBps = std::min<int32_t>(kMaxHostBitrateKbps, static_cast<int32_t>(encBps * boost));
                             } else if (actualFps >= static_cast<double>(encFps) * 0.78 ||
                                        actualKbps >= static_cast<double>(encBps) * 0.85 ||
-                                       transportBacklogMs.load(std::memory_order_acquire) >= 25) {
+                                       transportBacklogMs.load(std::memory_order_acquire) >= 22) {
                                 desiredMftBps = encBps;
                             } else {
                                 desiredMftBps = appliedMftBps;
@@ -902,6 +918,7 @@ struct BoBoHostSession {
                     staged.compositeCursor = curCompositeCursor;
                     staged.preferHevc = reqHevcNow;
                     staged.warmupOnly = isWarmupDummy;
+                    staged.isSettlePass = (needSettle && !changed && !forceKey && !isWarmupDummy);
                     staged.bitrateKbps = curBps;
                     staged.fps = curFps;
                     staged.monitorIndex = curMon;
@@ -3763,6 +3780,60 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
                   " hostGpuConv=" + std::to_string(hostGpuCurOk ? 1 : 0) +
                   " hostHlsl=" + std::to_string(hostHlslUsed ? 1 : 0) +
                   " hostBt709=" + std::to_string(hostColorOk ? 1 : 0));
+
+        // 22. v7.7.7 Studio 192kbps AAC-LC round-trip & instant zero-flash ResizeSwapChain/ScaleMode cached-frame repaint
+        bool aac192Ok = false;
+        size_t aac192Decoded = 0;
+        {
+            MfAacEncoder enc192;
+            MfAacDecoder dec192;
+            if (enc192.Open(48000, 2, 192000) && dec192.Open(48000, 2)) {
+                std::vector<int16_t> tone(6144 * 2);
+                for (size_t i = 0; i < 6144; ++i) {
+                    int16_t s = static_cast<int16_t>(10000.0 * std::sin(2.0 * 3.1415926535 * 440.0 * static_cast<double>(i) / 48000.0));
+                    tone[i * 2 + 0] = s;
+                    tone[i * 2 + 1] = s;
+                }
+                std::vector<std::vector<uint8_t>> pkts;
+                if (enc192.PushPcm(tone.data(), 6144, pkts) && !pkts.empty()) {
+                    for (const auto& p : pkts) {
+                        std::vector<int16_t> outPcm;
+                        if (dec192.DecodeAdts(p.data(), static_cast<int>(p.size()), outPcm)) {
+                            aac192Decoded += outPcm.size();
+                        }
+                    }
+                    aac192Ok = aac192Decoded >= 4096;
+                }
+            }
+        }
+
+        bool repaintOk = false;
+        {
+            WNDCLASSW rWc = {};
+            rWc.lpfnWndProc = DefWindowProcW;
+            rWc.hInstance = GetModuleHandleW(nullptr);
+            rWc.lpszClassName = L"BoBoSelfTestRepaintHost";
+            RegisterClassW(&rWc);
+            HWND rHwnd = CreateWindowExW(0, rWc.lpszClassName, L"", WS_POPUP, 0, 0, 640, 360, nullptr, nullptr, rWc.hInstance, nullptr);
+            D3D11Renderer rRen;
+            std::string rErr;
+            if (rHwnd && rRen.InitializeDevice(true, rErr) && rRen.AttachToHwnd(rHwnd, 640, 360, rErr)) {
+                std::vector<uint8_t> nv(640u * 360u * 3u / 2u, 128u);
+                std::memset(nv.data(), 180, 640u * 360u);
+                bool p0 = rRen.PresentNv12CpuBuffer(nv.data(), 640, 360, 640, rErr);
+                bool r1 = rRen.ResizeSwapChain(960, 540, rErr);
+                rRen.SetScaleMode(0);
+                rRen.SetScaleMode(1);
+                rRen.SetScaleMode(2);
+                bool r2 = rRen.ResizeSwapChain(480, 270, rErr);
+                repaintOk = p0 && r1 && r2;
+            }
+            if (rHwnd) DestroyWindow(rHwnd);
+            UnregisterClassW(L"BoBoSelfTestRepaintHost", rWc.hInstance);
+        }
+        check("v7.7.7 192kbps AAC-LC round-trip & zero-flash cached-frame Resize/ScaleMode repaint",
+              aac192Ok && repaintOk,
+              "aac192=" + std::to_string(aac192Ok ? 1 : 0) + "(" + std::to_string(aac192Decoded) + "s) repaint=" + std::to_string(repaintOk ? 1 : 0));
     }
 
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";

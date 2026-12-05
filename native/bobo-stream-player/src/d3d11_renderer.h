@@ -88,6 +88,7 @@ private:
                                  const D3D11_TEXTURE2D_DESC& srcDesc,
                                  const RECT& srcRect, const RECT& dstRect,
                                  ID3D11Texture2D* backBuffer, int sharpPct);
+    void RepaintLastFrameLocked();
 
     mutable std::mutex mutex_;
     bool allowWarpFallback_ = true;

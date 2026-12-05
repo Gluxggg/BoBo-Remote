@@ -3736,6 +3736,13 @@ namespace DualRemote
             });
         }
 
+        internal static double ComputeUdpMouseMoveMinIntervalMs(double rttMs)
+        {
+            if (rttMs > 0.1 && rttMs < 10.0) return 1.5; // ~667Hz on LAN for 144-240Hz esports pointer precision
+            if (rttMs > 0.1 && rttMs < 35.0) return 2.0; // 500Hz on fast fiber/WAN
+            return 3.2; // ~312Hz on wider WAN
+        }
+
         internal void SendInputPacket(BoBoInputPacket pkt)
         {
             if (!connected || ssl == null) return;
@@ -3756,7 +3763,7 @@ namespace DualRemote
                 }
                 if (uc != null && cr != null && codec != null && ep != null)
                 {
-                    double moveMinMs = (latestRttMs > 0.1 && latestRttMs < 35.0) ? 2.0 : 3.5;
+                    double moveMinMs = ComputeUdpMouseMoveMinIntervalMs(latestRttMs);
                     if (pkt.Kind == 1)
                     {
                         bool preClickStage = (pkt.Flags & 1) != 0;

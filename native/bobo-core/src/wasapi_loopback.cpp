@@ -2,10 +2,45 @@
 #include "ima_adpcm.h"
 
 #include <ksmedia.h>
+#include <mmsystem.h>
 #include <algorithm>
 #include <cstring>
 
 namespace bobo {
+
+namespace {
+
+struct ScopedProAudioThread {
+    HANDLE avrtHandle = nullptr;
+    HMODULE avrtMod = nullptr;
+    bool timer1ms = false;
+
+    ScopedProAudioThread() {
+        timer1ms = (timeBeginPeriod(1) == TIMERR_NOERROR);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        avrtMod = LoadLibraryExW(L"avrt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (avrtMod) {
+            using FnAvSetMm = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+            auto fnSet = reinterpret_cast<FnAvSetMm>(GetProcAddress(avrtMod, "AvSetMmThreadCharacteristicsW"));
+            if (fnSet) {
+                DWORD idx = 0;
+                avrtHandle = fnSet(L"Pro Audio", &idx);
+            }
+        }
+    }
+
+    ~ScopedProAudioThread() {
+        if (avrtHandle && avrtMod) {
+            using FnAvRevert = BOOL(WINAPI*)(HANDLE);
+            auto fnRev = reinterpret_cast<FnAvRevert>(GetProcAddress(avrtMod, "AvRevertMmThreadCharacteristics"));
+            if (fnRev) fnRev(avrtHandle);
+        }
+        if (avrtMod) FreeLibrary(avrtMod);
+        if (timer1ms) timeEndPeriod(1);
+    }
+};
+
+} // namespace
 
 static const CLSID kClsidMmDevEnum = __uuidof(MMDeviceEnumerator);
 static const IID kIidMmDevEnum = __uuidof(IMMDeviceEnumerator);
@@ -188,6 +223,7 @@ struct EndpointNotificationRegGuard {
 };
 
 void WasapiLoopbackCapturer::CaptureLoop() {
+    ScopedProAudioThread proAudioGuard;
     HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     std::vector<int16_t> stereoBuf;
     std::vector<uint8_t> adpcmBuf;
@@ -238,8 +274,12 @@ void WasapiLoopbackCapturer::CaptureLoop() {
             if (IsEqualGUID(ext->SubFormat, KSDATAFORMAT_SUBTYPE_IEEE_FLOAT)) isFloat = true;
         }
 
-        REFERENCE_TIME hnsBuf = 400000; // 40ms
+        REFERENCE_TIME hnsBuf = 200000; // 20ms low-latency loopback capture
         HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, hnsBuf, 0, mixFmt, nullptr);
+        if (FAILED(hr)) {
+            hnsBuf = 400000; // fallback 40ms
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, hnsBuf, 0, mixFmt, nullptr);
+        }
         CoTaskMemFree(mixFmt);
         if (FAILED(hr) ||
             FAILED(client->GetService(kIidAudioCaptureClient, reinterpret_cast<void**>(cap.GetAddressOf()))) ||
@@ -251,8 +291,11 @@ void WasapiLoopbackCapturer::CaptureLoop() {
 
         MfAacEncoder aacEnc;
         bool usingAac = false;
-        if (preferAac_.load(std::memory_order_acquire) && aacEnc.Open(srcRate, 2, 96000)) {
-            usingAac = true;
+        if (preferAac_.load(std::memory_order_acquire)) {
+            // Prefer 192 kbps AAC-LC for studio-clear PC-to-PC desktop/game/video audio; fall back to 96 kbps if rejected
+            if (aacEnc.Open(srcRate, 2, 192000) || aacEnc.Open(srcRate, 2, 96000)) {
+                usingAac = true;
+            }
         }
         SignalStartupComplete(usingAac ? kAudioCodecAac : kAudioCodecAdpcm);
 
@@ -295,8 +338,8 @@ void WasapiLoopbackCapturer::CaptureLoop() {
                 break;
             }
             if (packetLen == 0) {
-                Sleep(5);
-                if (++idleProbeTicks >= 160) {
+                Sleep(2);
+                if (++idleProbeTicks >= 400) {
                     idleProbeTicks = 0;
                     if (isDefaultEndpointChanged()) {
                         needRebind = true;
@@ -469,9 +512,13 @@ bool WasapiAdpcmPlayer::InitializeLocked(int sampleRate, int channels) {
     const WAVEFORMATEX* useFmt = (supHr == S_OK) ? &desired : (closest ? closest : mixFmt);
     InspectWaveFormat(useFmt, outputChannels_, outputFloat_, outputBitsPerSample_);
 
-    REFERENCE_TIME hnsDur = 600000; // 60ms bounded latency
+    REFERENCE_TIME hnsDur = 400000; // 40ms low-latency bounded render buffer
     DWORD initFlags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     HRESULT hr = audioClient_->Initialize(AUDCLNT_SHAREMODE_SHARED, initFlags, hnsDur, 0, useFmt, nullptr);
+    if (FAILED(hr)) {
+        hnsDur = 600000;
+        hr = audioClient_->Initialize(AUDCLNT_SHAREMODE_SHARED, initFlags, hnsDur, 0, useFmt, nullptr);
+    }
     if (FAILED(hr)) {
         // Fallback directly to endpoint mixFmt and refresh actual channel/bit/float metadata so we never overrun dst
         InspectWaveFormat(mixFmt, outputChannels_, outputFloat_, outputBitsPerSample_);

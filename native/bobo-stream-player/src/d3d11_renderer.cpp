@@ -198,15 +198,15 @@ float SampleYLanczosDown(float2 sPos, float2 scaleRatio) {
     float2 centerBase = floor(tc) + 0.5f;
 
     float4 wx = float4(
-        Lanczos2Weight((-1.0f - f.x) / stepPx.x),
-        Lanczos2Weight(( 0.0f - f.x) / stepPx.x),
-        Lanczos2Weight(( 1.0f - f.x) / stepPx.x),
-        Lanczos2Weight(( 2.0f - f.x) / stepPx.x));
+        Lanczos2Weight(-1.0f - f.x / stepPx.x),
+        Lanczos2Weight( 0.0f - f.x / stepPx.x),
+        Lanczos2Weight( 1.0f - f.x / stepPx.x),
+        Lanczos2Weight( 2.0f - f.x / stepPx.x));
     float4 wy = float4(
-        Lanczos2Weight((-1.0f - f.y) / stepPx.y),
-        Lanczos2Weight(( 0.0f - f.y) / stepPx.y),
-        Lanczos2Weight(( 1.0f - f.y) / stepPx.y),
-        Lanczos2Weight(( 2.0f - f.y) / stepPx.y));
+        Lanczos2Weight(-1.0f - f.y / stepPx.y),
+        Lanczos2Weight( 0.0f - f.y / stepPx.y),
+        Lanczos2Weight( 1.0f - f.y / stepPx.y),
+        Lanczos2Weight( 2.0f - f.y / stepPx.y));
     wx /= max(dot(wx, float4(1.0f, 1.0f, 1.0f, 1.0f)), 1e-4f);
     wy /= max(dot(wy, float4(1.0f, 1.0f, 1.0f, 1.0f)), 1e-4f);
 
@@ -445,6 +445,7 @@ void D3D11Renderer::SetAspectFit(bool fit) {
     std::lock_guard<std::mutex> lock(mutex_);
     scaleMode_ = fit ? 1 : 0;
     UpdateCachedViewportRectLocked();
+    RepaintLastFrameLocked();
 }
 
 bool D3D11Renderer::IsAspectFit() const {
@@ -456,6 +457,7 @@ void D3D11Renderer::SetScaleMode(int scaleMode) {
     if (scaleMode < 0 || scaleMode > 2) scaleMode = 1;
     scaleMode_ = scaleMode;
     UpdateCachedViewportRectLocked();
+    RepaintLastFrameLocked();
 }
 
 int D3D11Renderer::ScaleMode() const {
@@ -682,7 +684,18 @@ bool D3D11Renderer::ResizeSwapChain(uint32_t width, uint32_t height, std::string
     swapW_ = width;
     swapH_ = height;
     UpdateCachedViewportRectLocked();
+    RepaintLastFrameLocked();
     return true;
+}
+
+void D3D11Renderer::RepaintLastFrameLocked() {
+    if (!swapChain_ || !device_ || !context_ || !hasLastFrame_ || swapW_ == 0u || swapH_ == 0u) return;
+    std::string ignoredErr;
+    if (shaderNv12Tex_ && hlslNv12Active_.load(std::memory_order_acquire) && videoW_ > 0u && videoH_ > 0u) {
+        PresentNv12TextureLocked(shaderNv12Tex_.Get(), 0u, videoW_, videoH_, ignoredErr);
+    } else if (lastFrameNv12_ && lastFrameVisW_ > 0u && lastFrameVisH_ > 0u) {
+        PresentNv12TextureLocked(lastFrameNv12_.Get(), 0u, lastFrameVisW_, lastFrameVisH_, ignoredErr);
+    }
 }
 
 bool D3D11Renderer::EnsureVideoProcessor(uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH, std::string& outError) {
@@ -977,7 +990,9 @@ bool D3D11Renderer::RenderNv12ViaHlslLocked(ID3D11Texture2D* nv12Tex, uint32_t s
     // Fast VRAM-only slice copy into persistent SRV-bound NV12 texture (<0.05ms, works universally on all D3D11VA arrays)
     ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
     context_->PSSetShaderResources(0, 2, nullSrvs);
-    context_->CopySubresourceRegion(shaderNv12Tex_.Get(), 0, 0, 0, 0, nv12Tex, subresourceIndex, nullptr);
+    if (nv12Tex != shaderNv12Tex_.Get() || subresourceIndex != 0u) {
+        context_->CopySubresourceRegion(shaderNv12Tex_.Get(), 0, 0, 0, 0, nv12Tex, subresourceIndex, nullptr);
+    }
 
     const LONG srcDrawW = std::max<LONG>(1, srcRect.right - srcRect.left);
     const LONG srcDrawH = std::max<LONG>(1, srcRect.bottom - srcRect.top);
@@ -1521,7 +1536,9 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
             }
         }
         if (lastFrameNv12_) {
-            context_->CopySubresourceRegion(lastFrameNv12_.Get(), 0, 0, 0, 0, nv12Tex, subresourceIndex, nullptr);
+            if (nv12Tex != lastFrameNv12_.Get() || subresourceIndex != 0u) {
+                context_->CopySubresourceRegion(lastFrameNv12_.Get(), 0, 0, 0, 0, nv12Tex, subresourceIndex, nullptr);
+            }
             lastFrameCpuBgra_.clear();
             lastFrameVisW_ = visW;
             lastFrameVisH_ = visH;

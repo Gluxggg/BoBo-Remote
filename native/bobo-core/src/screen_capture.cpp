@@ -93,15 +93,15 @@ float3 SampleSrcScaledSharp(float2 outPos) {
     float2 centerBase = floor(tc) + 0.5f;
 
     float4 wx = float4(
-        Lanczos2((-1.0f - f.x) / stepPx.x),
-        Lanczos2(( 0.0f - f.x) / stepPx.x),
-        Lanczos2(( 1.0f - f.x) / stepPx.x),
-        Lanczos2(( 2.0f - f.x) / stepPx.x));
+        Lanczos2(-1.0f - f.x / stepPx.x),
+        Lanczos2( 0.0f - f.x / stepPx.x),
+        Lanczos2( 1.0f - f.x / stepPx.x),
+        Lanczos2( 2.0f - f.x / stepPx.x));
     float4 wy = float4(
-        Lanczos2((-1.0f - f.y) / stepPx.y),
-        Lanczos2(( 0.0f - f.y) / stepPx.y),
-        Lanczos2(( 1.0f - f.y) / stepPx.y),
-        Lanczos2(( 2.0f - f.y) / stepPx.y));
+        Lanczos2(-1.0f - f.y / stepPx.y),
+        Lanczos2( 0.0f - f.y / stepPx.y),
+        Lanczos2( 1.0f - f.y / stepPx.y),
+        Lanczos2( 2.0f - f.y / stepPx.y));
     wx /= max(dot(wx, float4(1.0f, 1.0f, 1.0f, 1.0f)), 1e-4f);
     wy /= max(dot(wy, float4(1.0f, 1.0f, 1.0f, 1.0f)), 1e-4f);
 
@@ -144,15 +144,14 @@ float2 PSMainUV(VSOut i) : SV_Target {
         rgb = 0.5f * (0.25f * r0m + 0.50f * r0c + 0.25f * r0p) +
               0.5f * (0.25f * r1m + 0.50f * r1c + 0.25f * r1p);
     } else {
-        float2 p00 = float2((float)x0 + 0.5f, (float)y0 + 0.5f);
-        float2 p10 = float2((float)x0 + 1.5f, (float)y0 + 0.5f);
-        float2 p01 = float2((float)x0 + 0.5f, (float)y0 + 1.5f);
-        float2 p11 = float2((float)x0 + 1.5f, (float)y0 + 1.5f);
-        float3 s00 = ApplyCursor(bgraTex.SampleLevel(linClamp, (p00 * scaleFlags.yz) / dims.xy, 0).rgb, p00);
-        float3 s10 = ApplyCursor(bgraTex.SampleLevel(linClamp, (p10 * scaleFlags.yz) / dims.xy, 0).rgb, p10);
-        float3 s01 = ApplyCursor(bgraTex.SampleLevel(linClamp, (p01 * scaleFlags.yz) / dims.xy, 0).rgb, p01);
-        float3 s11 = ApplyCursor(bgraTex.SampleLevel(linClamp, (p11 * scaleFlags.yz) / dims.xy, 0).rgb, p11);
-        rgb = 0.25f * (s00 + s10 + s01 + s11);
+        // Exact MPEG-2 Type-0 horizontal cosited chroma ([0.25, 0.50, 0.25] centered on x0+0.5, vertical midpoint y0+1.0)
+        float2 pm = float2(max(0.5f, (float)x0 - 0.5f), (float)y0 + 1.0f);
+        float2 pc = float2((float)x0 + 0.5f, (float)y0 + 1.0f);
+        float2 pp = float2(min(dims.z - 0.5f, (float)x0 + 1.5f), (float)y0 + 1.0f);
+        float3 sm = ApplyCursor(bgraTex.SampleLevel(linClamp, (pm * scaleFlags.yz) / dims.xy, 0).rgb, pm);
+        float3 sc = ApplyCursor(bgraTex.SampleLevel(linClamp, (pc * scaleFlags.yz) / dims.xy, 0).rgb, pc);
+        float3 sp = ApplyCursor(bgraTex.SampleLevel(linClamp, (pp * scaleFlags.yz) / dims.xy, 0).rgb, pp);
+        rgb = 0.25f * sm + 0.50f * sc + 0.25f * sp;
     }
     float yL = 0.2126f * rgb.r + 0.7152f * rgb.g + 0.0722f * rgb.b;
     float u = ((rgb.b - yL) / 1.8556f) * (224.0f / 255.0f) + (128.0f / 255.0f);

@@ -5064,9 +5064,9 @@ namespace DualRemote
                             && Volatile.Read(ref recentLossPct) < 0.2
                             && lastCongestionSignal == BoBoCongestionSignal.Normal;
                         int maxBurstBytes = (activePathRank >= 60 && Volatile.Read(ref recentRttMs) < 40.0)
-                            ? (pacingBitrateKbps > 80000 ? 196608 : 65536)
+                            ? (pacingBitrateKbps > 80000 ? 262144 : 131072)
                             : 16384;
-                        int burstAllowanceBytes = Math.Max(4600, Math.Min(maxBurstBytes, (int)(bytesPerSec * (activePathRank >= 60 ? 0.012 : 0.006))));
+                        int burstAllowanceBytes = Math.Max(4600, Math.Min(maxBurstBytes, (int)(bytesPerSec * (activePathRank >= 60 ? 0.016 : 0.006))));
                         long burstTicks = (long)(burstAllowanceBytes * ticksPerByte);
                         long spinThreshold = ticksPerMs * 2L;
                         long totalFrameWireBytes = 0;

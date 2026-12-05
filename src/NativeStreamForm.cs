@@ -3366,7 +3366,11 @@ namespace DualRemote
             if (IsDisposed || videoHost == null || videoHost.IsDisposed || !videoHost.IsHandleCreated) return;
             if (hudVisible && hudOverlay != null && !hudOverlay.IsDisposed && hudOverlay.Visible)
             {
-                Point pt = videoHost.PointToScreen(new Point(14, 14));
+                float sHud = Theme.GetDpiScale(this);
+                int padHud = hudOverlay.ShadowPaddingPx;
+                Point pt = videoHost.PointToScreen(new Point(
+                    Math.Max(0, (int)Math.Round(12 * sHud) - padHud),
+                    Math.Max(0, (int)Math.Round(10 * sHud) - padHud)));
                 if (hudOverlay.Location != pt) hudOverlay.Location = pt;
             }
             if (weakNetBanner != null && !weakNetBanner.IsDisposed && weakNetBanner.Visible)
@@ -3448,6 +3452,8 @@ namespace DualRemote
                 }
                 if (statusOverlay != null && !statusOverlay.IsDisposed) statusOverlay.Invalidate();
                 if (weakNetBanner != null && !weakNetBanner.IsDisposed) weakNetBanner.SyncTheme();
+                if (hintToast != null && !hintToast.IsDisposed) hintToast.SyncTheme();
+                if (hudOverlay != null && !hudOverlay.IsDisposed) hudOverlay.SyncTheme();
             });
         }
 
@@ -4346,24 +4352,179 @@ namespace DualRemote
             }
         }
 
-        /// <summary>顶部瞬时状态轻提示条（锁鼠提示 / 释放鼠标 / 截屏成功等，3.2s 后自动淡出，不抢焦点、点击穿透）。</summary>
+        internal static bool TestFrostedOverlaysSmoke()
+        {
+            using (var toast = new StreamHintToast())
+            using (var hud = new NativeHudOverlay())
+            using (var weak = new WeakNetworkBanner(null, null))
+            {
+                var sample = new NativeStreamStats
+                {
+                    Width = 2560,
+                    Height = 1440,
+                    Fps = 144.0,
+                    DecodedFps = 144.0,
+                    Codec = "H.265",
+                    Transport = "UDP",
+                    Decoder = "D3D11VA",
+                    RttMs = 12.0,
+                    JitterMs = 1.5,
+                    TargetBitrateKbps = 45000,
+                    EncoderBitrateKbps = 45000,
+                    MeasuredRecvKbps = 38500,
+                    QueueWaitMs = 0.4,
+                    DecodeMs = 0.9,
+                    RenderMs = 0.6,
+                    FrameTotalMs = 1.9,
+                    QueueDepth = 1
+                };
+                hud.UpdateStats(sample, "1440p144");
+                hud.SyncTheme();
+                toast.SyncTheme();
+                weak.UpdateAdvisory("网络丢包 8.5% · 建议降质保流畅");
+                weak.SyncTheme();
+                return hud.Width >= 320 && hud.Height >= 60 && weak.Width >= 240 && weak.Height >= 40;
+            }
+        }
+
+        private static class LayeredGlassHost
+        {
+            private const byte AcSrcOver = 0x00;
+            private const byte AcSrcAlpha = 0x01;
+            private const int UlwAlpha = 0x02;
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct Pt { public int X; public int Y; }
+
+            [StructLayout(LayoutKind.Sequential)]
+            private struct Sz { public int Cx; public int Cy; }
+
+            [StructLayout(LayoutKind.Sequential, Pack = 1)]
+            private struct Blend
+            {
+                public byte BlendOp;
+                public byte BlendFlags;
+                public byte SourceConstantAlpha;
+                public byte AlphaFormat;
+            }
+
+            [DllImport("user32.dll", SetLastError = true)]
+            private static extern bool UpdateLayeredWindow(
+                IntPtr hwnd, IntPtr hdcDst, IntPtr pptDst, ref Sz psize,
+                IntPtr hdcSrc, ref Pt pptSrc, int crKey, ref Blend pblend, int dwFlags);
+            [DllImport("user32.dll", SetLastError = true)]
+            private static extern IntPtr GetDC(IntPtr hWnd);
+            [DllImport("user32.dll")]
+            private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+            [DllImport("gdi32.dll", SetLastError = true)]
+            private static extern IntPtr CreateCompatibleDC(IntPtr hDC);
+            [DllImport("gdi32.dll", SetLastError = true)]
+            private static extern bool DeleteDC(IntPtr hdc);
+            [DllImport("gdi32.dll", SetLastError = true)]
+            private static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
+            [DllImport("gdi32.dll", SetLastError = true)]
+            private static extern bool DeleteObject(IntPtr hObject);
+
+            internal static void Present(IntPtr hwnd, Bitmap bmp, byte sourceAlpha)
+            {
+                if (hwnd == IntPtr.Zero || bmp == null) return;
+                IntPtr screenDc = GetDC(IntPtr.Zero);
+                IntPtr memDc = CreateCompatibleDC(screenDc);
+                IntPtr hBmp = IntPtr.Zero;
+                IntPtr oldBmp = IntPtr.Zero;
+                try
+                {
+                    hBmp = bmp.GetHbitmap(Color.FromArgb(0));
+                    oldBmp = SelectObject(memDc, hBmp);
+                    var size = new Sz { Cx = bmp.Width, Cy = bmp.Height };
+                    var srcPt = new Pt { X = 0, Y = 0 };
+                    var blend = new Blend
+                    {
+                        BlendOp = AcSrcOver,
+                        BlendFlags = 0,
+                        SourceConstantAlpha = sourceAlpha,
+                        AlphaFormat = AcSrcAlpha
+                    };
+                    UpdateLayeredWindow(hwnd, screenDc, IntPtr.Zero, ref size, memDc, ref srcPt, 0, ref blend, UlwAlpha);
+                }
+                catch { }
+                finally
+                {
+                    if (oldBmp != IntPtr.Zero) SelectObject(memDc, oldBmp);
+                    if (hBmp != IntPtr.Zero) DeleteObject(hBmp);
+                    if (memDc != IntPtr.Zero) DeleteDC(memDc);
+                    if (screenDc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, screenDc);
+                }
+            }
+
+            internal static void PaintFrostedPanel(Graphics g, RectangleF rect, float radius, float s)
+            {
+                for (int layer = 3; layer >= 1; layer--)
+                {
+                    float spread = layer * 2.2f * s;
+                    float yOff = layer * 1.4f * s;
+                    int alpha = layer == 1 ? 30 : (layer == 2 ? 16 : 8);
+                    RectangleF sr = new RectangleF(rect.X - spread * 0.5f, rect.Y + yOff, rect.Width + spread, rect.Height + spread * 0.4f);
+                    using (var sp = Theme.Round(sr, Math.Min(sr.Height * 0.5f, radius + spread * 0.35f)))
+                    using (var sb = new SolidBrush(Color.FromArgb(alpha, 15, 20, 28)))
+                        g.FillPath(sb, sp);
+                }
+
+                bool codex = Theme.CurrentMode == Theme.UiDesignMode.CodexInset;
+                Color topC = codex ? Color.FromArgb(244, 253, 253, 252) : Color.FromArgb(244, 249, 252, 255);
+                Color botC = codex ? Color.FromArgb(236, 244, 244, 241) : Color.FromArgb(236, 239, 245, 252);
+                using (var path = Theme.Round(rect, radius))
+                {
+                    using (var lg = new LinearGradientBrush(rect, topC, botC, LinearGradientMode.Vertical))
+                        g.FillPath(lg, path);
+
+                    Region prevClip = g.Clip;
+                    g.SetClip(path, CombineMode.Intersect);
+                    Bitmap noise = Theme.GetFrostedNoiseBitmap();
+                    if (noise != null)
+                    {
+                        using (var tb = new TextureBrush(noise, WrapMode.Tile))
+                            g.FillRectangle(tb, rect);
+                    }
+                    using (var sheen = new LinearGradientBrush(
+                        rect, Color.FromArgb(62, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), 32f))
+                    {
+                        g.FillRectangle(sheen, rect);
+                    }
+                    g.Clip = prevClip;
+                    if (prevClip != null) prevClip.Dispose();
+
+                    RectangleF innerRim = new RectangleF(rect.X + 0.8f, rect.Y + 0.8f, rect.Width - 1.6f, rect.Height - 1.6f);
+                    using (var ip = Theme.Round(innerRim, Math.Max(2f, radius - 0.8f)))
+                    using (var innerPen = new Pen(Color.FromArgb(140, 255, 255, 255), 1f))
+                        g.DrawPath(innerPen, ip);
+
+                    using (var borderPen = new Pen(Color.FromArgb(196, Theme.StrokeStrong), 1f))
+                        g.DrawPath(borderPen, path);
+                }
+            }
+        }
+
+        /// <summary>顶部瞬时状态轻提示条（32 位分层抗锯齿磨砂玻璃胶囊，与 BoBoRemote 视觉完全统一，不抢焦点、点击穿透）。</summary>
         private sealed class StreamHintToast : Form
         {
             private const int WsExTransparent = 0x00000020;
             private const int WsExToolWindow = 0x00000080;
             private const int WsExNoActivate = 0x08000000;
             private const int WsExTopMost = 0x00000008;
+            private const int WsExLayered = 0x00080000;
 
-            private readonly System.Windows.Forms.Timer fadeTimer = new System.Windows.Forms.Timer { Interval = 33 };
+            private readonly System.Windows.Forms.Timer fadeTimer = new System.Windows.Forms.Timer { Interval = 16 };
             private DateTime shownUtc;
             private string text = "";
+            private RectangleF pillRect;
+            private int shadowPadPx = 8;
 
             internal StreamHintToast()
             {
                 FormBorderStyle = FormBorderStyle.None;
                 ShowInTaskbar = false;
                 StartPosition = FormStartPosition.Manual;
-                BackColor = Theme.OverlaySurface;
                 DoubleBuffered = true;
                 fadeTimer.Tick += delegate { TickFade(); };
             }
@@ -4375,9 +4536,15 @@ namespace DualRemote
                 get
                 {
                     CreateParams cp = base.CreateParams;
-                    cp.ExStyle |= WsExTransparent | WsExToolWindow | WsExNoActivate | WsExTopMost;
+                    cp.ExStyle |= WsExTransparent | WsExToolWindow | WsExNoActivate | WsExTopMost | WsExLayered;
                     return cp;
                 }
+            }
+
+            internal void SyncTheme()
+            {
+                if (IsDisposed || !Visible || !IsHandleCreated) return;
+                RenderLayered(ComputeAlpha());
             }
 
             internal void ShowHint(string msg, Rectangle hostScreenRect, Form owner)
@@ -4386,59 +4553,101 @@ namespace DualRemote
                 if (text.Length == 0 || IsDisposed) return;
 
                 float s = Theme.GetDpiScale(this);
-                int w, h;
-                using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
-                using (var f = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold))
+                shadowPadPx = Math.Max(6, (int)Math.Round(8 * s));
+                int pillW, pillH;
+                using (var bmp = new Bitmap(4, 4, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
                 {
-                    SizeF sz = g.MeasureString(text, f);
-                    w = Math.Min(Math.Max(220, hostScreenRect.Width - 40), (int)Math.Ceiling(sz.Width + 44 * s));
-                    h = (int)Math.Round(38 * s);
-                }
-
-                Size = new Size(w, h);
-                Location = new Point(
-                    hostScreenRect.Left + (hostScreenRect.Width - w) / 2,
-                    hostScreenRect.Top + (int)Math.Round(16 * s));
-
-                try
-                {
-                    using (var p = Theme.Round(new Rectangle(0, 0, w, h), h / 2))
+                    bmp.SetResolution(96f * s, 96f * s);
+                    using (Graphics g = Graphics.FromImage(bmp))
                     {
-                        Region old = Region;
-                        Region = new Region(p);
-                        if (old != null) old.Dispose();
+                        Font f = Theme.GetFont(Theme.TextSize.LabelBold);
+                        SizeF sz = g.MeasureString(text, f, 2000, StringFormat.GenericTypographic);
+                        int maxW = Math.Max((int)Math.Round(240 * s), hostScreenRect.Width - (int)Math.Round(48 * s));
+                        pillW = Math.Min(maxW, Math.Max((int)Math.Round(132 * s), (int)Math.Ceiling(sz.Width + 36 * s)));
+                        pillH = Math.Max(32, (int)Math.Round(36 * s));
                     }
                 }
-                catch { }
+
+                int totalW = pillW + shadowPadPx * 2;
+                int totalH = pillH + shadowPadPx * 2;
+                pillRect = new RectangleF(shadowPadPx, shadowPadPx, pillW, pillH);
+                Size = new Size(totalW, totalH);
+                Location = new Point(
+                    hostScreenRect.Left + (hostScreenRect.Width - totalW) / 2,
+                    hostScreenRect.Top + Math.Max(0, (int)Math.Round(12 * s) - shadowPadPx));
 
                 shownUtc = DateTime.UtcNow;
-                Opacity = 0.92;
                 if (!Visible)
                 {
                     if (owner != null && !owner.IsDisposed && owner.IsHandleCreated) Show(owner);
                     else Show();
                 }
-                Invalidate();
+                RenderLayered(UiTransition.AreAnimationsEnabled() ? 0.18f : 1.0f);
                 fadeTimer.Stop();
                 fadeTimer.Start();
+            }
+
+            private float ComputeAlpha()
+            {
+                double elapsed = (DateTime.UtcNow - shownUtc).TotalMilliseconds;
+                if (!UiTransition.AreAnimationsEnabled())
+                {
+                    return elapsed < 3000.0 ? 1.0f : 0.0f;
+                }
+                if (elapsed < 150.0) return (float)Math.Max(0.12, Math.Min(1.0, elapsed / 150.0));
+                if (elapsed < 2750.0) return 1.0f;
+                if (elapsed >= 3250.0) return 0.0f;
+                return (float)Math.Max(0.0, 1.0 - (elapsed - 2750.0) / 500.0);
             }
 
             private void TickFade()
             {
                 if (IsDisposed) { fadeTimer.Stop(); return; }
-                double elapsed = (DateTime.UtcNow - shownUtc).TotalMilliseconds;
-                if (elapsed < 2800.0)
-                {
-                    Opacity = 0.92;
-                    return;
-                }
-                if (elapsed >= 3400.0)
+                float a = ComputeAlpha();
+                if (a <= 0.01f)
                 {
                     fadeTimer.Stop();
                     Hide();
                     return;
                 }
-                Opacity = Math.Max(0.0, 0.92 * (1.0 - (elapsed - 2800.0) / 600.0));
+                RenderLayered(a);
+            }
+
+            private void RenderLayered(float alpha)
+            {
+                if (IsDisposed || !IsHandleCreated || Width <= 0 || Height <= 0) return;
+                float s = Theme.GetDpiScale(this);
+                using (var bmp = new Bitmap(Width, Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
+                {
+                    bmp.SetResolution(96f * s, 96f * s);
+                    using (Graphics g = Graphics.FromImage(bmp))
+                    {
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                        g.Clear(Color.Transparent);
+
+                        LayeredGlassHost.PaintFrostedPanel(g, pillRect, pillRect.Height * 0.5f, s);
+
+                        RectangleF textBounds = new RectangleF(
+                            pillRect.X + 14f * s, pillRect.Y, Math.Max(20f, pillRect.Width - 28f * s), pillRect.Height);
+                        Font f = Theme.GetFont(Theme.TextSize.LabelBold);
+                        using (var b = new SolidBrush(Theme.Ink))
+                        using (var sf = new StringFormat
+                        {
+                            Alignment = StringAlignment.Center,
+                            LineAlignment = StringAlignment.Center,
+                            Trimming = StringTrimming.EllipsisCharacter,
+                            FormatFlags = StringFormatFlags.NoWrap
+                        })
+                        {
+                            g.DrawString(text, f, b, textBounds, sf);
+                        }
+                    }
+                    byte byteAlpha = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(alpha * 255f)));
+                    LayeredGlassHost.Present(Handle, bmp, byteAlpha);
+                }
             }
 
             protected override void Dispose(bool disposing)
@@ -4449,45 +4658,33 @@ namespace DualRemote
                 }
                 base.Dispose(disposing);
             }
-
-            protected override void OnPaint(PaintEventArgs e)
-            {
-                Graphics g = e.Graphics;
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-                g.Clear(Theme.OverlaySurface);
-                using (var p = Theme.Round(new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), (Height - 1) / 2f))
-                using (var pen = new Pen(Color.FromArgb(64, Theme.OverlayMuted), 1.1f))
-                    g.DrawPath(pen, p);
-                using (var f = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold))
-                using (var b = new SolidBrush(Theme.OverlayInk))
-                using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
-                    g.DrawString(text, f, b, ClientRectangle, sf);
-            }
         }
 
-        /// <summary>轻量化、不拦截鼠标点击与焦点的性能监控浮层（覆盖于 D3D11 视口左上角）。</summary>
+        /// <summary>轻量化、抗锯齿浅色磨砂玻璃性能监控浮层（覆盖于 D3D11 视口左上角，不抢焦点、点击穿透）。</summary>
         private sealed class NativeHudOverlay : Form
         {
             private const int WsExTransparent = 0x00000020;
             private const int WsExToolWindow = 0x00000080;
             private const int WsExNoActivate = 0x08000000;
             private const int WsExTopMost = 0x00000008;
+            private const int WsExLayered = 0x00080000;
 
             private string line1 = "BoBo V6 · 全内置 D3D11VA 硬解";
             private string line2 = "等待网络指标…";
             private string line3 = "帧管线等待首帧…";
             private bool line3Warn;
+            private RectangleF cardRect;
+            private int shadowPadPx = 8;
+
+            internal int ShadowPaddingPx { get { return shadowPadPx; } }
 
             internal NativeHudOverlay()
             {
                 FormBorderStyle = FormBorderStyle.None;
                 ShowInTaskbar = false;
                 StartPosition = FormStartPosition.Manual;
-                BackColor = Theme.OverlaySurface;
-                Opacity = 0.86;
-                ApplyHudSize();
                 DoubleBuffered = true;
+                ApplyHudSize();
             }
 
             protected override bool ShowWithoutActivation { get { return true; } }
@@ -4497,7 +4694,7 @@ namespace DualRemote
                 get
                 {
                     CreateParams cp = base.CreateParams;
-                    cp.ExStyle |= WsExTransparent | WsExToolWindow | WsExNoActivate | WsExTopMost;
+                    cp.ExStyle |= WsExTransparent | WsExToolWindow | WsExNoActivate | WsExTopMost | WsExLayered;
                     return cp;
                 }
             }
@@ -4506,12 +4703,50 @@ namespace DualRemote
             {
                 base.OnHandleCreated(e);
                 ApplyHudSize();
+                RenderLayered();
+            }
+
+            protected override void OnVisibleChanged(EventArgs e)
+            {
+                base.OnVisibleChanged(e);
+                if (Visible && IsHandleCreated)
+                {
+                    ApplyHudSize();
+                    RenderLayered();
+                }
+            }
+
+            internal void SyncTheme()
+            {
+                if (IsDisposed) return;
+                ApplyHudSize();
+                if (Visible && IsHandleCreated) RenderLayered();
             }
 
             private void ApplyHudSize()
             {
-                float scale = Theme.GetDpiScale(this);
-                Size = new Size((int)Math.Round(572 * scale), (int)Math.Round(76 * scale));
+                float s = Theme.GetDpiScale(this);
+                shadowPadPx = Math.Max(6, (int)Math.Round(8 * s));
+                int cardW = (int)Math.Round(480 * s);
+                using (var bmp = new Bitmap(4, 4, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
+                {
+                    bmp.SetResolution(96f * s, 96f * s);
+                    using (Graphics g = Graphics.FromImage(bmp))
+                    using (Font f1 = new Font("Consolas", 9.0f, FontStyle.Bold))
+                    {
+                        Font f2 = Theme.GetFont(Theme.TextSize.Small);
+                        float w1 = g.MeasureString(line1 ?? "", f1, 1600, StringFormat.GenericTypographic).Width + 18f * s;
+                        float w2 = g.MeasureString(line2 ?? "", f2, 1600, StringFormat.GenericTypographic).Width;
+                        float w3 = g.MeasureString(line3 ?? "", f2, 1600, StringFormat.GenericTypographic).Width;
+                        float maxW = Math.Max(w1, Math.Max(w2, w3));
+                        int desired = (int)Math.Ceiling(maxW + 28f * s);
+                        cardW = Math.Max((int)Math.Round(430 * s), Math.Min((int)Math.Round(660 * s), desired));
+                    }
+                }
+                int cardH = Math.Max(70, (int)Math.Round(74 * s));
+                cardRect = new RectangleF(shadowPadPx, shadowPadPx, cardW, cardH);
+                Size next = new Size(cardW + shadowPadPx * 2, cardH + shadowPadPx * 2);
+                if (Size != next) Size = next;
             }
 
             internal static string FormatHudHeaderLine(NativeStreamStats s)
@@ -4584,34 +4819,62 @@ namespace DualRemote
                 line2 = FormatHudMetricsLine(s);
                 line3 = FormatHudPipelineLine(s);
                 line3Warn = s.VideoStalled || s.WaitingForKeyframe || s.QueueDepth >= 6 || s.MaxQueueWaitMs >= 120.0;
-                Invalidate();
+                ApplyHudSize();
+                if (Visible && IsHandleCreated) RenderLayered();
             }
 
-            protected override void OnPaint(PaintEventArgs e)
+            private void RenderLayered()
             {
-                Graphics g = e.Graphics;
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-                float scale = Theme.GetDpiScale(this);
-                using (var bg = new SolidBrush(Theme.OverlaySurface))
-                    g.FillRectangle(bg, ClientRectangle);
-                using (var pen = new Pen(Color.FromArgb(64, Theme.OverlayMuted), 1f))
-                    g.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
-                int padX = (int)Math.Round(10 * scale);
-                int line1Y = (int)Math.Round(6 * scale);
-                int line2Y = (int)Math.Round(28 * scale);
-                int line3Y = (int)Math.Round(50 * scale);
-                int textW = Math.Max(40, Width - padX * 2);
-                int lineH = (int)Math.Round(20 * scale);
-                const TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
-                    TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
-                Color line3Color = line3Warn ? Color.FromArgb(255, 245, 194, 107) : Theme.OverlayMuted;
-                using (var f1 = new Font("Consolas", 9f, FontStyle.Bold))
-                using (var f2 = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Regular))
+                if (IsDisposed || !IsHandleCreated || Width <= 0 || Height <= 0) return;
+                float s = Theme.GetDpiScale(this);
+                using (var bmp = new Bitmap(Width, Height, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
                 {
-                    TextRenderer.DrawText(g, line1, f1, new Rectangle(padX, line1Y, textW, lineH), Theme.OverlayInk, flags);
-                    TextRenderer.DrawText(g, line2, f2, new Rectangle(padX, line2Y, textW, lineH), Theme.OverlayMuted, flags);
-                    TextRenderer.DrawText(g, line3, f2, new Rectangle(padX, line3Y, textW, lineH), line3Color, flags);
+                    bmp.SetResolution(96f * s, 96f * s);
+                    using (Graphics g = Graphics.FromImage(bmp))
+                    {
+                        g.SmoothingMode = SmoothingMode.AntiAlias;
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                        g.Clear(Color.Transparent);
+
+                        LayeredGlassHost.PaintFrostedPanel(g, cardRect, 12f * s, s);
+
+                        float padX = 12f * s;
+                        float dotD = 6.5f * s;
+                        float line1Y = cardRect.Y + 7f * s;
+                        float line2Y = cardRect.Y + 28f * s;
+                        float line3Y = cardRect.Y + 49f * s;
+                        float lineH = 19f * s;
+                        float textW = Math.Max(40f, cardRect.Width - padX * 2f);
+
+                        Color dotColor = line3Warn ? Theme.WarningDot : Theme.SuccessDot;
+                        float dotX = cardRect.X + padX;
+                        float dotY = line1Y + (lineH - dotD) * 0.5f;
+                        using (var halo = new SolidBrush(Color.FromArgb(42, dotColor)))
+                            g.FillEllipse(halo, dotX - 2.2f * s, dotY - 2.2f * s, dotD + 4.4f * s, dotD + 4.4f * s);
+                        using (var core = new SolidBrush(dotColor))
+                            g.FillEllipse(core, dotX, dotY, dotD, dotD);
+
+                        Font f2 = Theme.GetFont(Theme.TextSize.Small);
+                        using (var sf = new StringFormat
+                        {
+                            Alignment = StringAlignment.Near,
+                            LineAlignment = StringAlignment.Center,
+                            Trimming = StringTrimming.EllipsisCharacter,
+                            FormatFlags = StringFormatFlags.NoWrap
+                        })
+                        using (var f1 = new Font("Consolas", 9.0f, FontStyle.Bold))
+                        using (var b1 = new SolidBrush(Theme.Ink))
+                        using (var b2 = new SolidBrush(Theme.Muted))
+                        using (var b3 = new SolidBrush(line3Warn ? Theme.Warning : Theme.Muted))
+                        {
+                            g.DrawString(line1, f1, b1, new RectangleF(dotX + dotD + 7f * s, line1Y, Math.Max(20f, textW - dotD - 7f * s), lineH), sf);
+                            g.DrawString(line2, f2, b2, new RectangleF(cardRect.X + padX, line2Y, textW, lineH), sf);
+                            g.DrawString(line3, f2, b3, new RectangleF(cardRect.X + padX, line3Y, textW, lineH), sf);
+                        }
+                    }
+                    LayeredGlassHost.Present(Handle, bmp, 246);
                 }
             }
         }
