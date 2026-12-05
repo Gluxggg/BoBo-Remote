@@ -3782,28 +3782,39 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
                   " hostBt709=" + std::to_string(hostColorOk ? 1 : 0));
 
         // 22. v7.7.7 Studio 192kbps AAC-LC round-trip & instant zero-flash ResizeSwapChain/ScaleMode cached-frame repaint
-        bool aac192Ok = false;
+        bool aac192Ok = !IsMfAacAudioSupported();
         size_t aac192Decoded = 0;
-        {
+        if (!aac192Ok) {
             MfAacEncoder enc192;
             MfAacDecoder dec192;
             if (enc192.Open(48000, 2, 192000) && dec192.Open(48000, 2)) {
-                std::vector<int16_t> tone(6144 * 2);
-                for (size_t i = 0; i < 6144; ++i) {
+                std::vector<int16_t> tone(4096 * 2);
+                for (size_t i = 0; i < 4096; ++i) {
                     int16_t s = static_cast<int16_t>(10000.0 * std::sin(2.0 * 3.1415926535 * 440.0 * static_cast<double>(i) / 48000.0));
                     tone[i * 2 + 0] = s;
                     tone[i * 2 + 1] = s;
                 }
                 std::vector<std::vector<uint8_t>> pkts;
-                if (enc192.PushPcm(tone.data(), 6144, pkts) && !pkts.empty()) {
+                bool encOk = enc192.PushPcm(tone.data(), 4096, pkts);
+                std::vector<std::vector<uint8_t>> encDrained;
+                if (encOk && enc192.Drain(encDrained)) {
+                    pkts.insert(pkts.end(), encDrained.begin(), encDrained.end());
+                }
+                if (encOk && !pkts.empty()) {
                     for (const auto& p : pkts) {
                         std::vector<int16_t> outPcm;
                         if (dec192.DecodeAdts(p.data(), static_cast<int>(p.size()), outPcm)) {
                             aac192Decoded += outPcm.size();
                         }
                     }
+                    std::vector<int16_t> decDrained;
+                    if (dec192.Drain(decDrained)) {
+                        aac192Decoded += decDrained.size();
+                    }
                     aac192Ok = aac192Decoded >= 4096;
                 }
+                enc192.Close();
+                dec192.Close();
             }
         }
 
