@@ -2334,7 +2334,7 @@ namespace DualRemote
                                                 if (useUdp) uSess.SendCursorShape(payload);
                                                 else conn.SendFrameFireAndForget(BoBoPacketType.CursorShape, ++seq, payload, true, null);
                                             }
-                                            await Task.Delay(35, cpCt).ConfigureAwait(false);
+                                            await Task.Delay(12, cpCt).ConfigureAwait(false);
                                         }
                                         catch { break; }
                                     }
@@ -5058,7 +5058,7 @@ namespace DualRemote
                         double ticksPerByte = Stopwatch.Frequency / bytesPerSec;
                         bool cleanLanFastBurst = activePathRank >= 60
                             && !frame.IsKey
-                            && frame.H264.Length <= 57344
+                            && frame.H264.Length <= 262144
                             && pacingBitrateKbps >= 16000
                             && Volatile.Read(ref recentRttMs) < 12.0
                             && Volatile.Read(ref recentLossPct) < 0.2

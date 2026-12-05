@@ -54,6 +54,7 @@ public:
     int ScaleMode() const;
     void SetSharpnessPercent(int sharpnessPct);
     int SharpnessPercent() const;
+    bool IsUsingHlslNv12Pipeline() const { return hlslNv12Active_.load(std::memory_order_acquire); }
     RECT GetVideoViewportRect() const;
     bool GetLastFrameSize(uint32_t& outW, uint32_t& outH) const;
     bool CaptureLastFrameBgra(std::vector<uint8_t>& outBgra, uint32_t& outW, uint32_t& outH, std::string& outError);
@@ -81,6 +82,12 @@ private:
                                       uint32_t visW, uint32_t visH, std::string& outError);
     bool EnsureCasResourcesLocked(uint32_t w, uint32_t h);
     void ResetCasSurfaceResourcesLocked();
+    bool EnsureNv12ShaderPipelineLocked(uint32_t texW, uint32_t texH);
+    void ResetNv12ShaderSurfaceLocked();
+    bool RenderNv12ViaHlslLocked(ID3D11Texture2D* nv12Tex, uint32_t subresourceIndex,
+                                 const D3D11_TEXTURE2D_DESC& srcDesc,
+                                 const RECT& srcRect, const RECT& dstRect,
+                                 ID3D11Texture2D* backBuffer, int sharpPct);
 
     mutable std::mutex mutex_;
     bool allowWarpFallback_ = true;
@@ -92,7 +99,8 @@ private:
     std::atomic<LONG> cachedVpRight_{ 0 };
     std::atomic<LONG> cachedVpBottom_{ 0 };
     std::atomic<int> cachedScaleMode_{ 2 };
-    std::atomic<int> sharpnessPct_{ 32 };
+    std::atomic<int> sharpnessPct_{ 38 };
+    std::atomic<bool> hlslNv12Active_{ false };
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<ID3D11VideoDevice> videoDevice_;
@@ -151,6 +159,7 @@ private:
     uint32_t casTexH_ = 0;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> casSceneTex_;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> casSceneSrv_;
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> casSceneRtv_;
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> casSceneOutView_;
     ID3D11VideoProcessorEnumerator* casSceneOutViewVpEnum_ = nullptr;
     Microsoft::WRL::ComPtr<ID3D11VertexShader> casVs_;
@@ -158,6 +167,20 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Buffer> casCb_;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> casRs_;
     std::vector<CachedBackBufferRtv> cachedBackBufferRtvs_;
+
+    // Direct HLSL NV12 -> BGRA high-precision scaler (1:1 exact / Catmull-Rom / Lanczos-2 + BT.709 chroma siting)
+    bool nv12ShaderCompileAttempted_ = false;
+    bool nv12ShaderDisabledFallback_ = false;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> nv12Vs_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> nv12Ps_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> nv12Cb_;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> nv12LinearSampler_;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> nv12Rs_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> shaderNv12Tex_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> shaderNv12YSrv_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> shaderNv12UvSrv_;
+    uint32_t shaderNv12W_ = 0;
+    uint32_t shaderNv12H_ = 0;
     uint64_t lastPresentTickMs_ = 0;
     uint64_t lastSnapshotTickMs_ = 0;
     std::atomic<bool> screenshotRequested_{ false };

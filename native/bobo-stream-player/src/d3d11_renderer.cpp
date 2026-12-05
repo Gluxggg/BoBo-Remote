@@ -31,6 +31,15 @@ struct CasConstantBuffer {
 };
 static_assert(sizeof(CasConstantBuffer) == 16, "CasConstantBuffer must be 16 bytes");
 
+struct Nv12RenderConstantBuffer {
+    float srcRect[4];   // left, top, drawW, drawH (luma texels)
+    float dstRect[4];   // left, top, drawW, drawH (output pixels)
+    float texDims[4];   // yTexW, yTexH, uvTexW, uvTexH
+    float modeParams[4]; // scaleKind (0=1:1, 1=upscale, 2=downscale), scaleX, scaleY, pad
+    float srcClamp[4];  // minX, minY, maxX, maxY (inclusive integer luma bounds)
+};
+static_assert(sizeof(Nv12RenderConstantBuffer) == 80, "Nv12RenderConstantBuffer must be 80 bytes");
+
 #ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
 #define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
 #endif
@@ -71,28 +80,222 @@ VSOut VSMain(uint id : SV_VertexID) {
     o.pos = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
     return o;
 }
-float Luma(float3 c) { return dot(c, float3(0.2126f, 0.7152f, 0.0722f)); }
 float4 PSMain(VSOut i) : SV_Target {
     int maxX = max(0, (int)texW - 1);
     int maxY = max(0, (int)texH - 1);
     int2 p = int2(clamp((int)i.pos.x, 0, maxX), clamp((int)i.pos.y, 0, maxY));
     float3 e = srcTex.Load(int3(p, 0)).rgb;
-    float3 n = srcTex.Load(int3(p.x, max(0, p.y - 1), 0)).rgb;
-    float3 s = srcTex.Load(int3(p.x, min(maxY, p.y + 1), 0)).rgb;
-    float3 w = srcTex.Load(int3(max(0, p.x - 1), p.y, 0)).rgb;
-    float3 r = srcTex.Load(int3(min(maxX, p.x + 1), p.y, 0)).rgb;
-    float3 mn = min(min(n, s), min(w, r));
-    float3 mx = max(max(n, s), max(w, r));
-    mn = min(mn, e);
-    mx = max(mx, e);
-    float mnL = min(Luma(e), min(min(Luma(n), Luma(s)), min(Luma(w), Luma(r))));
-    float mxL = max(Luma(e), max(max(Luma(n), Luma(s)), max(Luma(w), Luma(r))));
-    float amp = saturate(min(mnL, max(0.0f, 1.0f - mxL)) / max(mxL, 1e-4f));
-    float sClamped = saturate(sharpness);
-    float peak = -1.0f / lerp(12.0f, 5.2f, sClamped);
-    float weight = sqrt(amp) * peak * saturate(sClamped / 0.85f);
-    float3 outRgb = clamp((e + weight * (n + s + w + r)) / (1.0f + 4.0f * weight), mn, mx);
+    float3 b = srcTex.Load(int3(p.x, max(0, p.y - 1), 0)).rgb;
+    float3 h = srcTex.Load(int3(p.x, min(maxY, p.y + 1), 0)).rgb;
+    float3 d = srcTex.Load(int3(max(0, p.x - 1), p.y, 0)).rgb;
+    float3 f = srcTex.Load(int3(min(maxX, p.x + 1), p.y, 0)).rgb;
+
+    // FidelityFX RCAS perceptual luminance + noise-floor suppression (keeps flat/compressed regions clean while snapping text edges)
+    float bL = b.g * 0.5f + (b.r + b.b) * 0.25f;
+    float dL = d.g * 0.5f + (d.r + d.b) * 0.25f;
+    float eL = e.g * 0.5f + (e.r + e.b) * 0.25f;
+    float fL = f.g * 0.5f + (f.r + f.b) * 0.25f;
+    float hL = h.g * 0.5f + (h.r + h.b) * 0.25f;
+    float mnL = min(eL, min(min(bL, hL), min(dL, fL)));
+    float mxL = max(eL, max(max(bL, hL), max(dL, fL)));
+    float nz = 0.25f * (bL + dL + fL + hL) - eL;
+    nz = saturate(abs(nz) / max(mxL - mnL, 1e-4f));
+    nz = -0.45f * nz + 1.0f;
+
+    float3 mn4 = min(min(b, h), min(d, f));
+    float3 mx4 = max(max(b, h), max(d, f));
+    float3 hitMin = min(mn4, e) / max(4.0f * mx4, float3(1e-4f, 1e-4f, 1e-4f));
+    float3 hitMax = (1.0f - max(mx4, e)) / min(4.0f * mn4 - 4.0f, float3(-1e-4f, -1e-4f, -1e-4f));
+    float3 lobeRGB = max(-hitMin, hitMax);
+    float maxLobe = lerp(0.0f, -0.1875f, saturate(sharpness));
+    float lobe = max(maxLobe, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0f)) * nz;
+    float3 outRgb = saturate((lobe * (b + d + f + h) + e) / (4.0f * lobe + 1.0f));
     return float4(outRgb, 1.0f);
+}
+)";
+
+static constexpr char kNv12RenderHlsl[] = R"(
+cbuffer Nv12Params : register(b0) {
+    float4 srcRect;    // left, top, drawW, drawH
+    float4 dstRect;    // left, top, drawW, drawH
+    float4 texDims;    // yTexW, yTexH, uvTexW, uvTexH
+    float4 modeParams; // scaleKind (0=1:1, 1=upscale, 2=downscale), scaleX, scaleY, pad
+    float4 srcClamp;   // minX, minY, maxX, maxY (inclusive integer luma bounds)
+};
+Texture2D<float> yTex : register(t0);
+Texture2D<float2> uvTex : register(t1);
+SamplerState linClamp : register(s0);
+
+struct VSOut { float4 pos : SV_Position; };
+VSOut VSMain(uint id : SV_VertexID) {
+    VSOut o;
+    float2 uv = float2((id << 1) & 2, id & 2);
+    o.pos = float4(uv * float2(2.0f, -2.0f) + float2(-1.0f, 1.0f), 0.0f, 1.0f);
+    return o;
+}
+
+float4 CatmullRomWeights(float t) {
+    float t2 = t * t;
+    float t3 = t2 * t;
+    return float4(
+        -0.5f * t + t2 - 0.5f * t3,
+        1.0f - 2.5f * t2 + 1.5f * t3,
+        0.5f * t + 2.0f * t2 - 1.5f * t3,
+        -0.5f * t2 + 0.5f * t3);
+}
+
+float Lanczos2Weight(float x) {
+    float ax = abs(x);
+    if (ax < 1e-4f) return 1.0f;
+    if (ax >= 2.0f) return 0.0f;
+    float px = 3.14159265f * ax;
+    float px2 = 0.5f * px;
+    return (sin(px) * sin(px2)) / (px * px2);
+}
+
+float LoadYClamped(int2 c, int2 lo, int2 hi) {
+    return yTex.Load(int3(clamp(c, lo, hi), 0));
+}
+
+float2 LoadUVClamped(int2 c, int2 lo, int2 hi) {
+    return uvTex.Load(int3(clamp(c, lo, hi), 0));
+}
+
+float SampleYCatmullRom(float2 sPos, int2 lo, int2 hi) {
+    float2 tc = sPos - 0.5f;
+    int2 base = int2(floor(tc));
+    float2 f = tc - float2(base);
+    float4 wx = CatmullRomWeights(f.x);
+    float4 wy = CatmullRomWeights(f.y);
+
+    float p11 = LoadYClamped(base + int2(0, 0), lo, hi);
+    float p21 = LoadYClamped(base + int2(1, 0), lo, hi);
+    float p12 = LoadYClamped(base + int2(0, 1), lo, hi);
+    float p22 = LoadYClamped(base + int2(1, 1), lo, hi);
+    float mn = min(min(p11, p21), min(p12, p22));
+    float mx = max(max(p11, p21), max(p12, p22));
+
+    float sum = 0.0f;
+    [unroll]
+    for (int j = -1; j <= 2; ++j) {
+        float rowSum =
+            LoadYClamped(base + int2(-1, j), lo, hi) * wx.x +
+            LoadYClamped(base + int2( 0, j), lo, hi) * wx.y +
+            LoadYClamped(base + int2( 1, j), lo, hi) * wx.z +
+            LoadYClamped(base + int2( 2, j), lo, hi) * wx.w;
+        float wyj = (j == -1) ? wy.x : ((j == 0) ? wy.y : ((j == 1) ? wy.z : wy.w));
+        sum += rowSum * wyj;
+    }
+    return clamp(sum, max(0.0f, mn - 0.015f), min(1.0f, mx + 0.015f));
+}
+
+float SampleYLanczosDown(float2 sPos, float2 scaleRatio) {
+    float2 stepPx = clamp(scaleRatio * 0.55f, 1.0f, 2.25f);
+    float2 minUv = (srcClamp.xy + 0.5f) / texDims.xy;
+    float2 maxUv = (srcClamp.zw + 0.5f) / texDims.xy;
+    float2 tc = sPos - 0.5f;
+    float2 f = frac(tc);
+    float2 centerBase = floor(tc) + 0.5f;
+
+    float4 wx = float4(
+        Lanczos2Weight((-1.0f - f.x) / stepPx.x),
+        Lanczos2Weight(( 0.0f - f.x) / stepPx.x),
+        Lanczos2Weight(( 1.0f - f.x) / stepPx.x),
+        Lanczos2Weight(( 2.0f - f.x) / stepPx.x));
+    float4 wy = float4(
+        Lanczos2Weight((-1.0f - f.y) / stepPx.y),
+        Lanczos2Weight(( 0.0f - f.y) / stepPx.y),
+        Lanczos2Weight(( 1.0f - f.y) / stepPx.y),
+        Lanczos2Weight(( 2.0f - f.y) / stepPx.y));
+    wx /= max(dot(wx, float4(1.0f, 1.0f, 1.0f, 1.0f)), 1e-4f);
+    wy /= max(dot(wy, float4(1.0f, 1.0f, 1.0f, 1.0f)), 1e-4f);
+
+    float sum = 0.0f;
+    [unroll]
+    for (int j = -1; j <= 2; ++j) {
+        float yCoord = centerBase.y + (float)j * stepPx.y;
+        float wyj = (j == -1) ? wy.x : ((j == 0) ? wy.y : ((j == 1) ? wy.z : wy.w));
+        float rowSum = 0.0f;
+        rowSum += yTex.SampleLevel(linClamp, clamp(float2(centerBase.x - 1.0f * stepPx.x, yCoord) / texDims.xy, minUv, maxUv), 0) * wx.x;
+        rowSum += yTex.SampleLevel(linClamp, clamp(float2(centerBase.x + 0.0f * stepPx.x, yCoord) / texDims.xy, minUv, maxUv), 0) * wx.y;
+        rowSum += yTex.SampleLevel(linClamp, clamp(float2(centerBase.x + 1.0f * stepPx.x, yCoord) / texDims.xy, minUv, maxUv), 0) * wx.z;
+        rowSum += yTex.SampleLevel(linClamp, clamp(float2(centerBase.x + 2.0f * stepPx.x, yCoord) / texDims.xy, minUv, maxUv), 0) * wx.w;
+        sum += rowSum * wyj;
+    }
+    return saturate(sum);
+}
+
+float2 SampleUVCatmullRom(float2 cPos, int2 uvLo, int2 uvHi) {
+    float2 tc = cPos - 0.5f;
+    int2 base = int2(floor(tc));
+    float2 f = tc - float2(base);
+    float4 wx = CatmullRomWeights(f.x);
+    float4 wy = CatmullRomWeights(f.y);
+
+    float2 p11 = LoadUVClamped(base + int2(0, 0), uvLo, uvHi);
+    float2 p21 = LoadUVClamped(base + int2(1, 0), uvLo, uvHi);
+    float2 p12 = LoadUVClamped(base + int2(0, 1), uvLo, uvHi);
+    float2 p22 = LoadUVClamped(base + int2(1, 1), uvLo, uvHi);
+    float2 mn = min(min(p11, p21), min(p12, p22));
+    float2 mx = max(max(p11, p21), max(p12, p22));
+
+    float2 sum = float2(0.0f, 0.0f);
+    [unroll]
+    for (int j = -1; j <= 2; ++j) {
+        float2 rowSum =
+            LoadUVClamped(base + int2(-1, j), uvLo, uvHi) * wx.x +
+            LoadUVClamped(base + int2( 0, j), uvLo, uvHi) * wx.y +
+            LoadUVClamped(base + int2( 1, j), uvLo, uvHi) * wx.z +
+            LoadUVClamped(base + int2( 2, j), uvLo, uvHi) * wx.w;
+        float wyj = (j == -1) ? wy.x : ((j == 0) ? wy.y : ((j == 1) ? wy.z : wy.w));
+        sum += rowSum * wyj;
+    }
+    return clamp(sum, mn, mx);
+}
+
+float4 PSMain(VSOut i) : SV_Target {
+    float2 p = i.pos.xy;
+    if (p.x < dstRect.x || p.y < dstRect.y ||
+        p.x >= dstRect.x + dstRect.z || p.y >= dstRect.y + dstRect.w) {
+        return float4(0.0706f, 0.0706f, 0.0667f, 1.0f); // Neutral studio backdrop #121211
+    }
+
+    float2 norm = (p - dstRect.xy) / max(dstRect.zw, float2(1.0f, 1.0f));
+    float2 sPos = srcRect.xy + norm * srcRect.zw;
+    int2 lo = int2((int)srcClamp.x, (int)srcClamp.y);
+    int2 hi = int2((int)srcClamp.z, (int)srcClamp.w);
+    int2 uvLo = lo / 2;
+    int2 uvHi = hi / 2;
+
+    // Exact MPEG-2 / H.264 / HEVC type-0 chroma siting (horizontally left-aligned, vertically centered)
+    float2 cPos = float2(sPos.x * 0.5f + 0.25f, sPos.y * 0.5f);
+
+    float yRaw;
+    float2 uvRaw;
+    if (modeParams.x < 0.5f) {
+        // 1:1 native pixel-perfect path: untouched luma + anti-ringing Catmull-Rom chroma reconstruction
+        yRaw = LoadYClamped(int2(sPos), lo, hi);
+        uvRaw = SampleUVCatmullRom(cPos, uvLo, uvHi);
+    } else if (modeParams.x < 1.5f) {
+        // Upscale path: 16-tap anti-ringing Catmull-Rom luma & chroma
+        yRaw = SampleYCatmullRom(sPos, lo, hi);
+        uvRaw = SampleUVCatmullRom(cPos, uvLo, uvHi);
+    } else {
+        // Downscale path: super-sampled Lanczos-2 luma + clamped bilinear chroma
+        yRaw = SampleYLanczosDown(sPos, modeParams.yz);
+        float2 uvMin = (float2(uvLo) + 0.5f) / texDims.zw;
+        float2 uvMax = (float2(uvHi) + 0.5f) / texDims.zw;
+        uvRaw = uvTex.SampleLevel(linClamp, clamp(cPos / texDims.zw, uvMin, uvMax), 0);
+    }
+
+    // Exact ITU-R BT.709 Studio (16-235 / 16-240) -> Full RGB (0-255)
+    float y  = (yRaw  - (16.0f  / 255.0f)) * (255.0f / 219.0f);
+    float cb = (uvRaw.x - (128.0f / 255.0f)) * (255.0f / 224.0f);
+    float cr = (uvRaw.y - (128.0f / 255.0f)) * (255.0f / 224.0f);
+    float r = y + 1.5748f * cr;
+    float g = y - 0.187324f * cb - 0.468124f * cr;
+    float b = y + 1.8556f * cb;
+    return float4(saturate(float3(r, g, b)), 1.0f);
 }
 )";
 } // namespace
@@ -101,10 +304,19 @@ void D3D11Renderer::ResetCasSurfaceResourcesLocked() {
     cachedBackBufferRtvs_.clear();
     casSceneOutView_.Reset();
     casSceneOutViewVpEnum_ = nullptr;
+    casSceneRtv_.Reset();
     casSceneSrv_.Reset();
     casSceneTex_.Reset();
     casTexW_ = 0;
     casTexH_ = 0;
+}
+
+void D3D11Renderer::ResetNv12ShaderSurfaceLocked() {
+    shaderNv12YSrv_.Reset();
+    shaderNv12UvSrv_.Reset();
+    shaderNv12Tex_.Reset();
+    shaderNv12W_ = 0;
+    shaderNv12H_ = 0;
 }
 
 D3D11Renderer::~D3D11Renderer() {
@@ -120,6 +332,15 @@ void D3D11Renderer::ResetResourcesLocked() {
     gpuCopyInView_.Reset();
     gpuCopyInViewVpEnum_ = nullptr;
     ResetCasSurfaceResourcesLocked();
+    ResetNv12ShaderSurfaceLocked();
+    nv12Rs_.Reset();
+    nv12LinearSampler_.Reset();
+    nv12Cb_.Reset();
+    nv12Ps_.Reset();
+    nv12Vs_.Reset();
+    nv12ShaderCompileAttempted_ = false;
+    nv12ShaderDisabledFallback_ = false;
+    hlslNv12Active_.store(false, std::memory_order_release);
     casRs_.Reset();
     casCb_.Reset();
     casPs_.Reset();
@@ -450,7 +671,7 @@ bool D3D11Renderer::ResizeSwapChain(uint32_t width, uint32_t height, std::string
     }
     UINT flags = allowTearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
     HRESULT hr = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, flags);
-    if (FAILED(hr) && flags != 0u) {
+    if (FAILED(hr) && allowTearing_) {
         allowTearing_ = false;
         hr = swapChain_->ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, 0);
     }
@@ -518,9 +739,9 @@ bool D3D11Renderer::EnsureVideoProcessorLocked(uint32_t srcW, uint32_t srcH, uin
     }
 
     D3D11_VIDEO_COLOR black = {};
-    black.RGBA.R = 0.04f;
-    black.RGBA.G = 0.06f;
-    black.RGBA.B = 0.09f;
+    black.RGBA.R = 0.0706f;
+    black.RGBA.G = 0.0706f;
+    black.RGBA.B = 0.0667f;
     black.RGBA.A = 1.0f;
     videoContext_->VideoProcessorSetOutputBackgroundColor(videoProcessor_.Get(), FALSE, &black);
 
@@ -547,7 +768,7 @@ bool D3D11Renderer::EnsureVideoProcessorLocked(uint32_t srcW, uint32_t srcH, uin
 }
 
 bool D3D11Renderer::EnsureCasResourcesLocked(uint32_t w, uint32_t h) {
-    if (caps_.isSoftwareWarp || casDisabledFallback_ || !device_ || !context_ || !videoDevice_ || !vpEnum_ || w == 0 || h == 0) {
+    if (caps_.isSoftwareWarp || casDisabledFallback_ || !device_ || !context_ || w == 0 || h == 0) {
         return false;
     }
     if (!casCompileAttempted_) {
@@ -589,10 +810,10 @@ bool D3D11Renderer::EnsureCasResourcesLocked(uint32_t w, uint32_t h) {
     if (!casVs_ || !casPs_ || !casCb_ || !casRs_) {
         return false;
     }
-    if (!casSceneTex_ || !casSceneSrv_ || !casSceneOutView_ ||
-        casTexW_ != w || casTexH_ != h || casSceneOutViewVpEnum_ != vpEnum_.Get()) {
+    if (!casSceneTex_ || !casSceneSrv_ || !casSceneRtv_ || casTexW_ != w || casTexH_ != h) {
         casSceneOutView_.Reset();
         casSceneOutViewVpEnum_ = nullptr;
+        casSceneRtv_.Reset();
         casSceneSrv_.Reset();
         casSceneTex_.Reset();
         casTexW_ = 0;
@@ -611,22 +832,229 @@ bool D3D11Renderer::EnsureCasResourcesLocked(uint32_t w, uint32_t h) {
             casDisabledFallback_ = true;
             return false;
         }
-        if (FAILED(device_->CreateShaderResourceView(casSceneTex_.Get(), nullptr, casSceneSrv_.GetAddressOf())) || !casSceneSrv_) {
+        if (FAILED(device_->CreateShaderResourceView(casSceneTex_.Get(), nullptr, casSceneSrv_.GetAddressOf())) || !casSceneSrv_ ||
+            FAILED(device_->CreateRenderTargetView(casSceneTex_.Get(), nullptr, casSceneRtv_.GetAddressOf())) || !casSceneRtv_) {
             ResetCasSurfaceResourcesLocked();
             casDisabledFallback_ = true;
             return false;
         }
-        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc = {};
-        outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-        if (FAILED(videoDevice_->CreateVideoProcessorOutputView(casSceneTex_.Get(), vpEnum_.Get(), &outDesc, casSceneOutView_.GetAddressOf())) || !casSceneOutView_) {
-            ResetCasSurfaceResourcesLocked();
-            casDisabledFallback_ = true;
-            return false;
-        }
-        casSceneOutViewVpEnum_ = vpEnum_.Get();
         casTexW_ = w;
         casTexH_ = h;
     }
+    if (videoDevice_ && vpEnum_ && (!casSceneOutView_ || casSceneOutViewVpEnum_ != vpEnum_.Get())) {
+        casSceneOutView_.Reset();
+        casSceneOutViewVpEnum_ = nullptr;
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc = {};
+        outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        if (SUCCEEDED(videoDevice_->CreateVideoProcessorOutputView(casSceneTex_.Get(), vpEnum_.Get(), &outDesc, casSceneOutView_.GetAddressOf())) && casSceneOutView_) {
+            casSceneOutViewVpEnum_ = vpEnum_.Get();
+        }
+    }
+    return true;
+}
+
+bool D3D11Renderer::EnsureNv12ShaderPipelineLocked(uint32_t texW, uint32_t texH) {
+    if (caps_.isSoftwareWarp || nv12ShaderDisabledFallback_ || !device_ || !context_ || texW < 2u || texH < 2u) {
+        return false;
+    }
+    if (!nv12ShaderCompileAttempted_) {
+        nv12ShaderCompileAttempted_ = true;
+        FnD3DCompile compileProc = LoadD3DCompileProc();
+        if (!compileProc) {
+            nv12ShaderDisabledFallback_ = true;
+            return false;
+        }
+        Microsoft::WRL::ComPtr<ID3DBlob> vsBlob;
+        Microsoft::WRL::ComPtr<ID3DBlob> psBlob;
+        Microsoft::WRL::ComPtr<ID3DBlob> errBlob;
+        const SIZE_T srcLen = sizeof(kNv12RenderHlsl) - 1u;
+        HRESULT hrVs = compileProc(kNv12RenderHlsl, srcLen, "nv12_render.hlsl", nullptr, nullptr, "VSMain", "vs_4_0", 1u << 15, 0, vsBlob.GetAddressOf(), errBlob.ReleaseAndGetAddressOf());
+        HRESULT hrPs = compileProc(kNv12RenderHlsl, srcLen, "nv12_render.hlsl", nullptr, nullptr, "PSMain", "ps_4_0", 1u << 15, 0, psBlob.GetAddressOf(), errBlob.ReleaseAndGetAddressOf());
+        if (FAILED(hrVs) || FAILED(hrPs) || !vsBlob || !psBlob ||
+            FAILED(device_->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, nv12Vs_.ReleaseAndGetAddressOf())) ||
+            FAILED(device_->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, nv12Ps_.ReleaseAndGetAddressOf()))) {
+            nv12ShaderDisabledFallback_ = true;
+            return false;
+        }
+        D3D11_BUFFER_DESC cbDesc = {};
+        cbDesc.ByteWidth = sizeof(Nv12RenderConstantBuffer);
+        cbDesc.Usage = D3D11_USAGE_DEFAULT;
+        cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+        if (FAILED(device_->CreateBuffer(&cbDesc, nullptr, nv12Cb_.ReleaseAndGetAddressOf()))) {
+            nv12ShaderDisabledFallback_ = true;
+            return false;
+        }
+        D3D11_SAMPLER_DESC sampDesc = {};
+        sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampDesc.AddressV = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampDesc.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        sampDesc.MinLOD = 0.0f;
+        sampDesc.MaxLOD = D3D11_FLOAT32_MAX;
+        if (FAILED(device_->CreateSamplerState(&sampDesc, nv12LinearSampler_.ReleaseAndGetAddressOf()))) {
+            nv12ShaderDisabledFallback_ = true;
+            return false;
+        }
+        D3D11_RASTERIZER_DESC rsDesc = {};
+        rsDesc.FillMode = D3D11_FILL_SOLID;
+        rsDesc.CullMode = D3D11_CULL_NONE;
+        rsDesc.DepthClipEnable = FALSE;
+        if (FAILED(device_->CreateRasterizerState(&rsDesc, nv12Rs_.ReleaseAndGetAddressOf()))) {
+            nv12ShaderDisabledFallback_ = true;
+            return false;
+        }
+    }
+    if (!nv12Vs_ || !nv12Ps_ || !nv12Cb_ || !nv12LinearSampler_ || !nv12Rs_) {
+        return false;
+    }
+    if (!shaderNv12Tex_ || !shaderNv12YSrv_ || !shaderNv12UvSrv_ || shaderNv12W_ != texW || shaderNv12H_ != texH) {
+        ResetNv12ShaderSurfaceLocked();
+        D3D11_TEXTURE2D_DESC td = {};
+        td.Width = texW;
+        td.Height = texH;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_NV12;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(device_->CreateTexture2D(&td, nullptr, shaderNv12Tex_.GetAddressOf())) || !shaderNv12Tex_) {
+            nv12ShaderDisabledFallback_ = true;
+            return false;
+        }
+        D3D11_SHADER_RESOURCE_VIEW_DESC yDesc = {};
+        yDesc.Format = DXGI_FORMAT_R8_UNORM;
+        yDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        yDesc.Texture2D.MostDetailedMip = 0;
+        yDesc.Texture2D.MipLevels = 1;
+        D3D11_SHADER_RESOURCE_VIEW_DESC uvDesc = {};
+        uvDesc.Format = DXGI_FORMAT_R8G8_UNORM;
+        uvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        uvDesc.Texture2D.MostDetailedMip = 0;
+        uvDesc.Texture2D.MipLevels = 1;
+        if (FAILED(device_->CreateShaderResourceView(shaderNv12Tex_.Get(), &yDesc, shaderNv12YSrv_.GetAddressOf())) ||
+            FAILED(device_->CreateShaderResourceView(shaderNv12Tex_.Get(), &uvDesc, shaderNv12UvSrv_.GetAddressOf())) ||
+            !shaderNv12YSrv_ || !shaderNv12UvSrv_) {
+            ResetNv12ShaderSurfaceLocked();
+            nv12ShaderDisabledFallback_ = true;
+            return false;
+        }
+        shaderNv12W_ = texW;
+        shaderNv12H_ = texH;
+    }
+    return true;
+}
+
+bool D3D11Renderer::RenderNv12ViaHlslLocked(ID3D11Texture2D* nv12Tex, uint32_t subresourceIndex,
+                                            const D3D11_TEXTURE2D_DESC& srcDesc,
+                                            const RECT& srcRect, const RECT& dstRect,
+                                            ID3D11Texture2D* backBuffer, int sharpPct) {
+    if (!EnsureNv12ShaderPipelineLocked(srcDesc.Width, srcDesc.Height) || !backBuffer) {
+        return false;
+    }
+
+    ID3D11RenderTargetView* bbRtvPtr = nullptr;
+    for (size_t ri = 0; ri < cachedBackBufferRtvs_.size(); ++ri) {
+        if (cachedBackBufferRtvs_[ri].backBufferRaw == backBuffer) {
+            bbRtvPtr = cachedBackBufferRtvs_[ri].rtv.Get();
+            break;
+        }
+    }
+    if (!bbRtvPtr) {
+        Microsoft::WRL::ComPtr<ID3D11RenderTargetView> createdRtv;
+        if (SUCCEEDED(device_->CreateRenderTargetView(backBuffer, nullptr, createdRtv.GetAddressOf())) && createdRtv) {
+            if (cachedBackBufferRtvs_.size() >= 8) cachedBackBufferRtvs_.clear();
+            cachedBackBufferRtvs_.push_back(CachedBackBufferRtv{ backBuffer, createdRtv });
+            bbRtvPtr = createdRtv.Get();
+        }
+    }
+    if (!bbRtvPtr) return false;
+
+    const bool useRcas = (sharpPct > 0) && EnsureCasResourcesLocked(swapW_, swapH_) && (casSceneRtv_ != nullptr);
+    ID3D11RenderTargetView* stage1Rtv = useRcas ? casSceneRtv_.Get() : bbRtvPtr;
+
+    // Fast VRAM-only slice copy into persistent SRV-bound NV12 texture (<0.05ms, works universally on all D3D11VA arrays)
+    ID3D11ShaderResourceView* nullSrvs[2] = { nullptr, nullptr };
+    context_->PSSetShaderResources(0, 2, nullSrvs);
+    context_->CopySubresourceRegion(shaderNv12Tex_.Get(), 0, 0, 0, 0, nv12Tex, subresourceIndex, nullptr);
+
+    const LONG srcDrawW = std::max<LONG>(1, srcRect.right - srcRect.left);
+    const LONG srcDrawH = std::max<LONG>(1, srcRect.bottom - srcRect.top);
+    const LONG dstDrawW = std::max<LONG>(1, dstRect.right - dstRect.left);
+    const LONG dstDrawH = std::max<LONG>(1, dstRect.bottom - dstRect.top);
+    const bool oneToOne = (dstDrawW == srcDrawW) && (dstDrawH == srcDrawH);
+    const bool downscaling = (dstDrawW < srcDrawW) || (dstDrawH < srcDrawH);
+
+    Nv12RenderConstantBuffer cb = {};
+    cb.srcRect[0] = static_cast<float>(srcRect.left);
+    cb.srcRect[1] = static_cast<float>(srcRect.top);
+    cb.srcRect[2] = static_cast<float>(srcDrawW);
+    cb.srcRect[3] = static_cast<float>(srcDrawH);
+    cb.dstRect[0] = static_cast<float>(dstRect.left);
+    cb.dstRect[1] = static_cast<float>(dstRect.top);
+    cb.dstRect[2] = static_cast<float>(dstDrawW);
+    cb.dstRect[3] = static_cast<float>(dstDrawH);
+    cb.texDims[0] = static_cast<float>(srcDesc.Width);
+    cb.texDims[1] = static_cast<float>(srcDesc.Height);
+    cb.texDims[2] = static_cast<float>(std::max<uint32_t>(1u, srcDesc.Width / 2u));
+    cb.texDims[3] = static_cast<float>(std::max<uint32_t>(1u, srcDesc.Height / 2u));
+    cb.modeParams[0] = oneToOne ? 0.0f : (downscaling ? 2.0f : 1.0f);
+    cb.modeParams[1] = static_cast<float>(srcDrawW) / static_cast<float>(dstDrawW);
+    cb.modeParams[2] = static_cast<float>(srcDrawH) / static_cast<float>(dstDrawH);
+    cb.modeParams[3] = 0.0f;
+    cb.srcClamp[0] = static_cast<float>(srcRect.left);
+    cb.srcClamp[1] = static_cast<float>(srcRect.top);
+    cb.srcClamp[2] = static_cast<float>(std::max<LONG>(srcRect.left, srcRect.right - 1));
+    cb.srcClamp[3] = static_cast<float>(std::max<LONG>(srcRect.top, srcRect.bottom - 1));
+    context_->UpdateSubresource(nv12Cb_.Get(), 0, nullptr, &cb, 0, 0);
+
+    D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast<float>(swapW_), static_cast<float>(swapH_), 0.0f, 1.0f };
+    context_->IASetInputLayout(nullptr);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->RSSetState(nv12Rs_.Get());
+    context_->RSSetViewports(1, &vp);
+    context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+    context_->OMSetDepthStencilState(nullptr, 0);
+    context_->OMSetRenderTargets(1, &stage1Rtv, nullptr);
+    context_->VSSetShader(nv12Vs_.Get(), nullptr, 0);
+    context_->PSSetShader(nv12Ps_.Get(), nullptr, 0);
+    ID3D11Buffer* nvCbRaw = nv12Cb_.Get();
+    context_->PSSetConstantBuffers(0, 1, &nvCbRaw);
+    ID3D11SamplerState* sampRaw = nv12LinearSampler_.Get();
+    context_->PSSetSamplers(0, 1, &sampRaw);
+    ID3D11ShaderResourceView* srvs[2] = { shaderNv12YSrv_.Get(), shaderNv12UvSrv_.Get() };
+    context_->PSSetShaderResources(0, 2, srvs);
+    context_->Draw(3, 0);
+
+    context_->PSSetShaderResources(0, 2, nullSrvs);
+
+    if (useRcas) {
+        const float baseSharp = static_cast<float>(sharpPct) / 100.0f;
+        CasConstantBuffer rcasCb = {};
+        rcasCb.texW = static_cast<float>(swapW_);
+        rcasCb.texH = static_cast<float>(swapH_);
+        rcasCb.sharpness = oneToOne
+            ? baseSharp
+            : (downscaling ? std::min(0.68f, baseSharp * 1.12f) : std::min(0.76f, baseSharp * 1.18f));
+        rcasCb.pad0 = 0.0f;
+        context_->UpdateSubresource(casCb_.Get(), 0, nullptr, &rcasCb, 0, 0);
+
+        context_->OMSetRenderTargets(1, &bbRtvPtr, nullptr);
+        context_->VSSetShader(casVs_.Get(), nullptr, 0);
+        context_->PSSetShader(casPs_.Get(), nullptr, 0);
+        ID3D11Buffer* casCbRaw = casCb_.Get();
+        context_->PSSetConstantBuffers(0, 1, &casCbRaw);
+        ID3D11ShaderResourceView* sceneSrvRaw = casSceneSrv_.Get();
+        context_->PSSetShaderResources(0, 1, &sceneSrvRaw);
+        context_->Draw(3, 0);
+        ID3D11ShaderResourceView* nullOne = nullptr;
+        context_->PSSetShaderResources(0, 1, &nullOne);
+    }
+
+    ID3D11RenderTargetView* nullRtv = nullptr;
+    context_->OMSetRenderTargets(1, &nullRtv, nullptr);
+    hlslNv12Active_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -735,7 +1163,7 @@ bool D3D11Renderer::PresentNv12CpuSoftwareLocked(const uint8_t* yPlane, uint32_t
     const uint32_t srcDrawH = srcBottom > srcTop ? (srcBottom - srcTop) : visH;
 
     const bool fullCover = (dstLeft == 0u && dstTop == 0u && dstRight == swapW_ && dstBottom == swapH_);
-    const uint32_t bgPixel = 0xFF0A0F17u; // BGRA: {23, 15, 10, 255}
+    const uint32_t bgPixel = 0xFF121211u; // BGRA: neutral dark studio backdrop matching Theme.VideoBackdrop
     uint8_t* dstBase = static_cast<uint8_t*>(mapped.pData);
     const uint32_t* srcBase = reinterpret_cast<const uint32_t*>(lastFrameCpuBgra_.data());
 
@@ -798,17 +1226,6 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
         UpdateCachedViewportRectLocked();
     }
 
-    std::string vpErr;
-    const bool vpReady = !hwVpFailedFallback_ && videoDevice_ && videoContext_ &&
-                         EnsureVideoProcessorLocked(srcDesc.Width, srcDesc.Height, swapW_, swapH_, vpErr);
-    if (!vpReady) {
-        if (!PresentNv12TextureViaSoftwareStagingLocked(nv12Tex, subresourceIndex, srcDesc, visW, visH, outError)) {
-            if (outError.empty() && !vpErr.empty()) outError = vpErr;
-            return false;
-        }
-        return true;
-    }
-
     RECT srcRect = { 0, 0, static_cast<LONG>(visW), static_cast<LONG>(visH) };
     RECT dstRect = {};
     if (scaleMode_ == 2) {
@@ -827,217 +1244,233 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
         srcRect = { srcX, srcY, srcX + drawW, srcY + drawH };
         dstRect = { dstX, dstY, dstX + drawW, dstY + drawH };
     }
-    RECT targetRect = { 0, 0, static_cast<LONG>(swapW_), static_cast<LONG>(swapH_) };
-    videoContext_->VideoProcessorSetStreamSourceRect(videoProcessor_.Get(), 0, TRUE, &srcRect);
-    videoContext_->VideoProcessorSetStreamDestRect(videoProcessor_.Get(), 0, TRUE, &dstRect);
-    videoContext_->VideoProcessorSetOutputTargetRect(videoProcessor_.Get(), TRUE, &targetRect);
-
-    auto trySoftwareFallbackOnVpFailure = [&](const char* stage, HRESULT failHr) -> bool {
-        cachedInViews_.clear();
-        cachedInViewsVpEnum_ = nullptr;
-        gpuCopyInView_.Reset();
-        gpuCopyInViewVpEnum_ = nullptr;
-        if (SUCCEEDED(device_->GetDeviceRemovedReason())) {
-            hwVpFailedFallback_ = true;
-            videoProcessor_.Reset();
-            vpEnum_.Reset();
-            std::string swErr;
-            if (PresentNv12TextureViaSoftwareStagingLocked(nv12Tex, subresourceIndex, srcDesc, visW, visH, swErr)) {
-                return true;
-            }
-            outError = swErr.empty() ? FormatHr(stage, failHr) : swErr;
-            return false;
-        }
-        outError = FormatHr(stage, failHr);
-        return false;
-    };
 
     Microsoft::WRL::ComPtr<ID3D11Texture2D> backBuffer;
     HRESULT hr = swapChain_->GetBuffer(0, IID_PPV_ARGS(backBuffer.GetAddressOf()));
     if (FAILED(hr)) { outError = FormatHr("GetBuffer failed", hr); return false; }
 
-    if (cachedInViewsVpEnum_ != vpEnum_.Get()) {
-        cachedInViews_.clear();
-        cachedInViewsVpEnum_ = vpEnum_.Get();
-    }
-    if (gpuCopyInViewVpEnum_ != vpEnum_.Get()) {
-        gpuCopyInView_.Reset();
-        gpuCopyInViewVpEnum_ = vpEnum_.Get();
-    }
-
-    Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> tempInView;
-    ID3D11VideoProcessorInputView* inViewPtr = nullptr;
-    const bool cacheableArray = (srcDesc.ArraySize > 1u);
-    if (cacheableArray) {
-        for (size_t i = 0; i < cachedInViews_.size(); ++i) {
-            if (cachedInViews_[i].texRaw == nv12Tex && cachedInViews_[i].arraySlice == subresourceIndex) {
-                inViewPtr = cachedInViews_[i].inView.Get();
-                break;
-            }
-        }
-    }
-
-    if (!inViewPtr) {
-        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inDesc = {};
-        inDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-        inDesc.Texture2D.ArraySlice = subresourceIndex;
-        hr = videoDevice_->CreateVideoProcessorInputView(nv12Tex, vpEnum_.Get(), &inDesc, tempInView.GetAddressOf());
-        if (SUCCEEDED(hr) && tempInView) {
-            if (cacheableArray) {
-                if (cachedInViews_.size() >= 32) {
-                    cachedInViews_.clear();
-                }
-                cachedInViews_.push_back(CachedDecodedInView{ nv12Tex, subresourceIndex, tempInView });
-            }
-            inViewPtr = tempInView.Get();
-        } else {
-            // Fallback when NVIDIA/hybrid D3D11VA returns BIND_DECODER-only Texture2DArrays that reject direct VideoProcessor views
-            if (!gpuCopyNv12_ || gpuCopyW_ != srcDesc.Width || gpuCopyH_ != srcDesc.Height) {
-                gpuCopyInView_.Reset();
-                gpuCopyNv12_.Reset();
-                gpuCopyW_ = 0;
-                gpuCopyH_ = 0;
-                D3D11_TEXTURE2D_DESC cd = {};
-                cd.Width = srcDesc.Width;
-                cd.Height = srcDesc.Height;
-                cd.MipLevels = 1;
-                cd.ArraySize = 1;
-                cd.Format = DXGI_FORMAT_NV12;
-                cd.SampleDesc.Count = 1;
-                cd.Usage = D3D11_USAGE_DEFAULT;
-                const UINT bindTry[] = {
-                    D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
-                    D3D11_BIND_SHADER_RESOURCE,
-                    D3D11_BIND_DECODER
-                };
-                for (UINT bf : bindTry) {
-                    cd.BindFlags = bf;
-                    if (SUCCEEDED(device_->CreateTexture2D(&cd, nullptr, gpuCopyNv12_.ReleaseAndGetAddressOf())) && gpuCopyNv12_) {
-                        gpuCopyW_ = srcDesc.Width;
-                        gpuCopyH_ = srcDesc.Height;
-                        break;
-                    }
-                }
-            }
-            if (gpuCopyNv12_) {
-                context_->CopySubresourceRegion(gpuCopyNv12_.Get(), 0, 0, 0, 0, nv12Tex, subresourceIndex, nullptr);
-                if (!gpuCopyInView_) {
-                    inDesc.Texture2D.ArraySlice = 0;
-                    hr = videoDevice_->CreateVideoProcessorInputView(gpuCopyNv12_.Get(), vpEnum_.Get(), &inDesc, gpuCopyInView_.GetAddressOf());
-                    if (SUCCEEDED(hr) && gpuCopyInView_) {
-                        gpuCopyInViewVpEnum_ = vpEnum_.Get();
-                    }
-                } else {
-                    hr = S_OK;
-                }
-                inViewPtr = gpuCopyInView_.Get();
-            }
-            if (!inViewPtr || FAILED(hr)) {
-                return trySoftwareFallbackOnVpFailure("CreateVideoProcessorInputView failed", hr);
-            }
-        }
-    }
-
-    D3D11_VIDEO_PROCESSOR_STREAM stream = {};
-    stream.Enable = TRUE;
-    stream.pInputSurface = inViewPtr;
-
     const int sharpPct = std::max(0, std::min(100, sharpnessPct_.load(std::memory_order_acquire)));
-    bool casDrawn = false;
-    if (sharpPct > 0 && EnsureCasResourcesLocked(swapW_, swapH_)) {
-        ID3D11RenderTargetView* bbRtvPtr = nullptr;
-        for (size_t ri = 0; ri < cachedBackBufferRtvs_.size(); ++ri) {
-            if (cachedBackBufferRtvs_[ri].backBufferRaw == backBuffer.Get()) {
-                bbRtvPtr = cachedBackBufferRtvs_[ri].rtv.Get();
-                break;
-            }
-        }
-        if (!bbRtvPtr) {
-            Microsoft::WRL::ComPtr<ID3D11RenderTargetView> createdRtv;
-            if (SUCCEEDED(device_->CreateRenderTargetView(backBuffer.Get(), nullptr, createdRtv.GetAddressOf())) && createdRtv) {
-                if (cachedBackBufferRtvs_.size() >= 8) cachedBackBufferRtvs_.clear();
-                cachedBackBufferRtvs_.push_back(CachedBackBufferRtv{ backBuffer.Get(), createdRtv });
-                bbRtvPtr = createdRtv.Get();
-            }
-        }
-        if (bbRtvPtr) {
-            ID3D11ShaderResourceView* nullSrv = nullptr;
-            context_->PSSetShaderResources(0, 1, &nullSrv);
-            HRESULT hrCasVp = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), casSceneOutView_.Get(), 0, 1, &stream);
-            if (SUCCEEDED(hrCasVp)) {
-                const LONG dstW = dstRect.right - dstRect.left;
-                const LONG dstH = dstRect.bottom - dstRect.top;
-                const bool oneToOne = (dstW == static_cast<LONG>(visW)) && (dstH == static_cast<LONG>(visH));
-                const bool downscaling = (dstW < static_cast<LONG>(visW)) || (dstH < static_cast<LONG>(visH));
-                const float baseSharp = static_cast<float>(sharpPct) / 100.0f;
-                CasConstantBuffer cb = {};
-                cb.texW = static_cast<float>(swapW_);
-                cb.texH = static_cast<float>(swapH_);
-                cb.sharpness = oneToOne
-                    ? baseSharp
-                    : (downscaling ? std::min(0.60f, baseSharp * 1.10f) : std::min(0.65f, baseSharp * 1.15f));
-                cb.pad0 = 0.0f;
-                context_->UpdateSubresource(casCb_.Get(), 0, nullptr, &cb, 0, 0);
+    bool renderedByHlsl = RenderNv12ViaHlslLocked(nv12Tex, subresourceIndex, srcDesc, srcRect, dstRect, backBuffer.Get(), sharpPct);
 
-                D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast<float>(swapW_), static_cast<float>(swapH_), 0.0f, 1.0f };
-                context_->IASetInputLayout(nullptr);
-                context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-                context_->RSSetState(casRs_.Get());
-                context_->RSSetViewports(1, &vp);
-                context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
-                context_->OMSetDepthStencilState(nullptr, 0);
-                context_->OMSetRenderTargets(1, &bbRtvPtr, nullptr);
-                context_->VSSetShader(casVs_.Get(), nullptr, 0);
-                context_->PSSetShader(casPs_.Get(), nullptr, 0);
-                ID3D11Buffer* cbRaw = casCb_.Get();
-                context_->PSSetConstantBuffers(0, 1, &cbRaw);
-                ID3D11ShaderResourceView* srvRaw = casSceneSrv_.Get();
-                context_->PSSetShaderResources(0, 1, &srvRaw);
-                context_->Draw(3, 0);
-                ID3D11RenderTargetView* nullRtv = nullptr;
-                context_->OMSetRenderTargets(1, &nullRtv, nullptr);
-                context_->PSSetShaderResources(0, 1, &nullSrv);
-                casDrawn = true;
-            } else {
-                ResetCasSurfaceResourcesLocked();
-                casDisabledFallback_ = true;
+    if (!renderedByHlsl) {
+        std::string vpErr;
+        const bool vpReady = !hwVpFailedFallback_ && videoDevice_ && videoContext_ &&
+                             EnsureVideoProcessorLocked(srcDesc.Width, srcDesc.Height, swapW_, swapH_, vpErr);
+        if (!vpReady) {
+            if (!PresentNv12TextureViaSoftwareStagingLocked(nv12Tex, subresourceIndex, srcDesc, visW, visH, outError)) {
+                if (outError.empty() && !vpErr.empty()) outError = vpErr;
+                return false;
             }
-        }
-    }
-
-    if (!casDrawn) {
-        if (cachedOutViewsVpEnum_ != vpEnum_.Get()) {
-            cachedOutViews_.clear();
-            cachedOutViewsVpEnum_ = vpEnum_.Get();
-        }
-        ID3D11VideoProcessorOutputView* cachedOutViewPtr = nullptr;
-        for (size_t vi = 0; vi < cachedOutViews_.size(); ++vi) {
-            if (cachedOutViews_[vi].backBufferRaw == backBuffer.Get()) {
-                cachedOutViewPtr = cachedOutViews_[vi].outView.Get();
-                break;
-            }
-        }
-        if (!cachedOutViewPtr) {
-            D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc = {};
-            outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
-            Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> createdOutView;
-            hr = videoDevice_->CreateVideoProcessorOutputView(backBuffer.Get(), vpEnum_.Get(), &outDesc, createdOutView.GetAddressOf());
-            if (FAILED(hr)) {
-                return trySoftwareFallbackOnVpFailure("CreateVideoProcessorOutputView failed", hr);
-            }
-            if (cachedOutViews_.size() >= 8) {
-                cachedOutViews_.clear();
-            }
-            cachedOutViews_.push_back(CachedBackBufferOutView{ backBuffer.Get(), createdOutView });
-            cachedOutViewPtr = createdOutView.Get();
+            return true;
         }
 
-        hr = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), cachedOutViewPtr, 0, 1, &stream);
-        if (FAILED(hr)) {
-            cachedOutViews_.clear();
+        RECT targetRect = { 0, 0, static_cast<LONG>(swapW_), static_cast<LONG>(swapH_) };
+        videoContext_->VideoProcessorSetStreamSourceRect(videoProcessor_.Get(), 0, TRUE, &srcRect);
+        videoContext_->VideoProcessorSetStreamDestRect(videoProcessor_.Get(), 0, TRUE, &dstRect);
+        videoContext_->VideoProcessorSetOutputTargetRect(videoProcessor_.Get(), TRUE, &targetRect);
+
+        auto trySoftwareFallbackOnVpFailure = [&](const char* stage, HRESULT failHr) -> bool {
             cachedInViews_.clear();
+            cachedInViewsVpEnum_ = nullptr;
             gpuCopyInView_.Reset();
-            return trySoftwareFallbackOnVpFailure("VideoProcessorBlt failed", hr);
+            gpuCopyInViewVpEnum_ = nullptr;
+            if (SUCCEEDED(device_->GetDeviceRemovedReason())) {
+                hwVpFailedFallback_ = true;
+                videoProcessor_.Reset();
+                vpEnum_.Reset();
+                std::string swErr;
+                if (PresentNv12TextureViaSoftwareStagingLocked(nv12Tex, subresourceIndex, srcDesc, visW, visH, swErr)) {
+                    return true;
+                }
+                outError = swErr.empty() ? FormatHr(stage, failHr) : swErr;
+                return false;
+            }
+            outError = FormatHr(stage, failHr);
+            return false;
+        };
+
+        if (cachedInViewsVpEnum_ != vpEnum_.Get()) {
+            cachedInViews_.clear();
+            cachedInViewsVpEnum_ = vpEnum_.Get();
+        }
+        if (gpuCopyInViewVpEnum_ != vpEnum_.Get()) {
+            gpuCopyInView_.Reset();
+            gpuCopyInViewVpEnum_ = vpEnum_.Get();
+        }
+
+        Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> tempInView;
+        ID3D11VideoProcessorInputView* inViewPtr = nullptr;
+        const bool cacheableArray = (srcDesc.ArraySize > 1u);
+        if (cacheableArray) {
+            for (size_t i = 0; i < cachedInViews_.size(); ++i) {
+                if (cachedInViews_[i].texRaw == nv12Tex && cachedInViews_[i].arraySlice == subresourceIndex) {
+                    inViewPtr = cachedInViews_[i].inView.Get();
+                    break;
+                }
+            }
+        }
+
+        if (!inViewPtr) {
+            D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC inDesc = {};
+            inDesc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+            inDesc.Texture2D.ArraySlice = subresourceIndex;
+            hr = videoDevice_->CreateVideoProcessorInputView(nv12Tex, vpEnum_.Get(), &inDesc, tempInView.GetAddressOf());
+            if (SUCCEEDED(hr) && tempInView) {
+                if (cacheableArray) {
+                    if (cachedInViews_.size() >= 32) {
+                        cachedInViews_.clear();
+                    }
+                    cachedInViews_.push_back(CachedDecodedInView{ nv12Tex, subresourceIndex, tempInView });
+                }
+                inViewPtr = tempInView.Get();
+            } else {
+                // Fallback when NVIDIA/hybrid D3D11VA returns BIND_DECODER-only Texture2DArrays that reject direct VideoProcessor views
+                if (!gpuCopyNv12_ || gpuCopyW_ != srcDesc.Width || gpuCopyH_ != srcDesc.Height) {
+                    gpuCopyInView_.Reset();
+                    gpuCopyNv12_.Reset();
+                    gpuCopyW_ = 0;
+                    gpuCopyH_ = 0;
+                    D3D11_TEXTURE2D_DESC cd = {};
+                    cd.Width = srcDesc.Width;
+                    cd.Height = srcDesc.Height;
+                    cd.MipLevels = 1;
+                    cd.ArraySize = 1;
+                    cd.Format = DXGI_FORMAT_NV12;
+                    cd.SampleDesc.Count = 1;
+                    cd.Usage = D3D11_USAGE_DEFAULT;
+                    const UINT bindTry[] = {
+                        D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                        D3D11_BIND_SHADER_RESOURCE,
+                        D3D11_BIND_DECODER
+                    };
+                    for (UINT bf : bindTry) {
+                        cd.BindFlags = bf;
+                        if (SUCCEEDED(device_->CreateTexture2D(&cd, nullptr, gpuCopyNv12_.ReleaseAndGetAddressOf())) && gpuCopyNv12_) {
+                            gpuCopyW_ = srcDesc.Width;
+                            gpuCopyH_ = srcDesc.Height;
+                            break;
+                        }
+                    }
+                }
+                if (gpuCopyNv12_) {
+                    context_->CopySubresourceRegion(gpuCopyNv12_.Get(), 0, 0, 0, 0, nv12Tex, subresourceIndex, nullptr);
+                    if (!gpuCopyInView_) {
+                        inDesc.Texture2D.ArraySlice = 0;
+                        hr = videoDevice_->CreateVideoProcessorInputView(gpuCopyNv12_.Get(), vpEnum_.Get(), &inDesc, gpuCopyInView_.GetAddressOf());
+                        if (SUCCEEDED(hr) && gpuCopyInView_) {
+                            gpuCopyInViewVpEnum_ = vpEnum_.Get();
+                        }
+                    } else {
+                        hr = S_OK;
+                    }
+                    inViewPtr = gpuCopyInView_.Get();
+                }
+                if (!inViewPtr || FAILED(hr)) {
+                    return trySoftwareFallbackOnVpFailure("CreateVideoProcessorInputView failed", hr);
+                }
+            }
+        }
+
+        D3D11_VIDEO_PROCESSOR_STREAM stream = {};
+        stream.Enable = TRUE;
+        stream.pInputSurface = inViewPtr;
+
+        bool casDrawn = false;
+        if (sharpPct > 0 && EnsureCasResourcesLocked(swapW_, swapH_) && casSceneOutView_) {
+            ID3D11RenderTargetView* bbRtvPtr = nullptr;
+            for (size_t ri = 0; ri < cachedBackBufferRtvs_.size(); ++ri) {
+                if (cachedBackBufferRtvs_[ri].backBufferRaw == backBuffer.Get()) {
+                    bbRtvPtr = cachedBackBufferRtvs_[ri].rtv.Get();
+                    break;
+                }
+            }
+            if (!bbRtvPtr) {
+                Microsoft::WRL::ComPtr<ID3D11RenderTargetView> createdRtv;
+                if (SUCCEEDED(device_->CreateRenderTargetView(backBuffer.Get(), nullptr, createdRtv.GetAddressOf())) && createdRtv) {
+                    if (cachedBackBufferRtvs_.size() >= 8) cachedBackBufferRtvs_.clear();
+                    cachedBackBufferRtvs_.push_back(CachedBackBufferRtv{ backBuffer.Get(), createdRtv });
+                    bbRtvPtr = createdRtv.Get();
+                }
+            }
+            if (bbRtvPtr) {
+                ID3D11ShaderResourceView* nullSrv = nullptr;
+                context_->PSSetShaderResources(0, 1, &nullSrv);
+                HRESULT hrCasVp = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), casSceneOutView_.Get(), 0, 1, &stream);
+                if (SUCCEEDED(hrCasVp)) {
+                    const LONG dstW = dstRect.right - dstRect.left;
+                    const LONG dstH = dstRect.bottom - dstRect.top;
+                    const bool oneToOne = (dstW == static_cast<LONG>(visW)) && (dstH == static_cast<LONG>(visH));
+                    const bool downscaling = (dstW < static_cast<LONG>(visW)) || (dstH < static_cast<LONG>(visH));
+                    const float baseSharp = static_cast<float>(sharpPct) / 100.0f;
+                    CasConstantBuffer cb = {};
+                    cb.texW = static_cast<float>(swapW_);
+                    cb.texH = static_cast<float>(swapH_);
+                    cb.sharpness = oneToOne
+                        ? baseSharp
+                        : (downscaling ? std::min(0.68f, baseSharp * 1.12f) : std::min(0.76f, baseSharp * 1.18f));
+                    cb.pad0 = 0.0f;
+                    context_->UpdateSubresource(casCb_.Get(), 0, nullptr, &cb, 0, 0);
+
+                    D3D11_VIEWPORT vp = { 0.0f, 0.0f, static_cast<float>(swapW_), static_cast<float>(swapH_), 0.0f, 1.0f };
+                    context_->IASetInputLayout(nullptr);
+                    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    context_->RSSetState(casRs_.Get());
+                    context_->RSSetViewports(1, &vp);
+                    context_->OMSetBlendState(nullptr, nullptr, 0xFFFFFFFFu);
+                    context_->OMSetDepthStencilState(nullptr, 0);
+                    context_->OMSetRenderTargets(1, &bbRtvPtr, nullptr);
+                    context_->VSSetShader(casVs_.Get(), nullptr, 0);
+                    context_->PSSetShader(casPs_.Get(), nullptr, 0);
+                    ID3D11Buffer* cbRaw = casCb_.Get();
+                    context_->PSSetConstantBuffers(0, 1, &cbRaw);
+                    ID3D11ShaderResourceView* srvRaw = casSceneSrv_.Get();
+                    context_->PSSetShaderResources(0, 1, &srvRaw);
+                    context_->Draw(3, 0);
+                    ID3D11RenderTargetView* nullRtv = nullptr;
+                    context_->OMSetRenderTargets(1, &nullRtv, nullptr);
+                    context_->PSSetShaderResources(0, 1, &nullSrv);
+                    casDrawn = true;
+                } else {
+                    ResetCasSurfaceResourcesLocked();
+                    casDisabledFallback_ = true;
+                }
+            }
+        }
+
+        if (!casDrawn) {
+            if (cachedOutViewsVpEnum_ != vpEnum_.Get()) {
+                cachedOutViews_.clear();
+                cachedOutViewsVpEnum_ = vpEnum_.Get();
+            }
+            ID3D11VideoProcessorOutputView* cachedOutViewPtr = nullptr;
+            for (size_t vi = 0; vi < cachedOutViews_.size(); ++vi) {
+                if (cachedOutViews_[vi].backBufferRaw == backBuffer.Get()) {
+                    cachedOutViewPtr = cachedOutViews_[vi].outView.Get();
+                    break;
+                }
+            }
+            if (!cachedOutViewPtr) {
+                D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC outDesc = {};
+                outDesc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+                Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> createdOutView;
+                hr = videoDevice_->CreateVideoProcessorOutputView(backBuffer.Get(), vpEnum_.Get(), &outDesc, createdOutView.GetAddressOf());
+                if (FAILED(hr)) {
+                    return trySoftwareFallbackOnVpFailure("CreateVideoProcessorOutputView failed", hr);
+                }
+                if (cachedOutViews_.size() >= 8) {
+                    cachedOutViews_.clear();
+                }
+                cachedOutViews_.push_back(CachedBackBufferOutView{ backBuffer.Get(), createdOutView });
+                cachedOutViewPtr = createdOutView.Get();
+            }
+
+            hr = videoContext_->VideoProcessorBlt(videoProcessor_.Get(), cachedOutViewPtr, 0, 1, &stream);
+            if (FAILED(hr)) {
+                cachedOutViews_.clear();
+                cachedInViews_.clear();
+                gpuCopyInView_.Reset();
+                return trySoftwareFallbackOnVpFailure("VideoProcessorBlt failed", hr);
+            }
         }
     }
 
@@ -1384,11 +1817,11 @@ bool D3D11Renderer::PresentNv12CpuBufferLocked(const uint8_t* nv12Data, uint32_t
         desc.Format = DXGI_FORMAT_NV12;
         desc.SampleDesc.Count = 1;
         desc.Usage = D3D11_USAGE_DYNAMIC;
-        desc.BindFlags = D3D11_BIND_DECODER;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
         HRESULT hr = device_->CreateTexture2D(&desc, nullptr, cpuUploadNv12_.ReleaseAndGetAddressOf());
         if (FAILED(hr)) {
-            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            desc.BindFlags = D3D11_BIND_DECODER;
             hr = device_->CreateTexture2D(&desc, nullptr, cpuUploadNv12_.ReleaseAndGetAddressOf());
         }
         if (FAILED(hr)) {

@@ -4,11 +4,84 @@
 #include <strmif.h>
 #include <mferror.h>
 #include <wmcodecdsp.h>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
 
 namespace bobo {
+
+class DecoderAsyncEventCallback final : public IMFAsyncCallback {
+public:
+    DecoderAsyncEventCallback(IMFMediaEventGenerator* gen, std::shared_ptr<DecoderAsyncEventState> state)
+        : gen_(gen), state_(std::move(state)) {}
+
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IMFAsyncCallback) {
+            *ppv = static_cast<IMFAsyncCallback*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override {
+        return static_cast<ULONG>(refCount_.fetch_add(1, std::memory_order_relaxed) + 1);
+    }
+    STDMETHODIMP_(ULONG) Release() override {
+        ULONG r = static_cast<ULONG>(refCount_.fetch_sub(1, std::memory_order_acq_rel) - 1);
+        if (r == 0) delete this;
+        return r;
+    }
+    STDMETHODIMP GetParameters(DWORD* pdwFlags, DWORD* pdwQueue) override {
+        if (pdwFlags) *pdwFlags = 0;
+        if (pdwQueue) *pdwQueue = MFASYNC_CALLBACK_QUEUE_MULTITHREADED;
+        return S_OK;
+    }
+    STDMETHODIMP Invoke(IMFAsyncResult* pAsyncResult) override {
+        if (!gen_ || !state_) return S_OK;
+        Microsoft::WRL::ComPtr<IMFMediaEvent> ev;
+        HRESULT hr = gen_->EndGetEvent(pAsyncResult, ev.GetAddressOf());
+        bool rearm = false;
+        {
+            std::lock_guard<std::mutex> lk(state_->mtx);
+            if (!state_->closed) {
+                if (FAILED(hr) || !ev) {
+                    state_->fatalError = true;
+                } else {
+                    MediaEventType met = MEUnknown;
+                    if (SUCCEEDED(ev->GetType(&met))) {
+                        if (met == METransformNeedInput) {
+                            ++state_->needInput;
+                        } else if (met == METransformHaveOutput) {
+                            ++state_->haveOutput;
+                        } else if (met == MEError) {
+                            state_->fatalError = true;
+                        }
+                    }
+                    rearm = !state_->fatalError;
+                }
+            }
+        }
+        state_->cv.notify_all();
+        if (rearm) {
+            if (FAILED(gen_->BeginGetEvent(this, nullptr))) {
+                std::lock_guard<std::mutex> lk(state_->mtx);
+                state_->fatalError = true;
+                state_->cv.notify_all();
+            }
+        }
+        return S_OK;
+    }
+
+private:
+    ~DecoderAsyncEventCallback() = default;
+    std::atomic<long> refCount_{ 1 };
+    Microsoft::WRL::ComPtr<IMFMediaEventGenerator> gen_;
+    std::shared_ptr<DecoderAsyncEventState> state_;
+};
 
 static HRESULT EnsureDecoderMfStartupOnce() {
     static std::once_flag mfInitOnce;
@@ -63,7 +136,31 @@ MfHardwareDecoder::~MfHardwareDecoder() {
     mfStarted_ = false;
 }
 
+void MfHardwareDecoder::StartAsyncEventPump() {
+    StopAsyncEventPump();
+    if (!isAsync_ || !eventGen_) return;
+    asyncState_ = std::make_shared<DecoderAsyncEventState>();
+    asyncCb_.Attach(new DecoderAsyncEventCallback(eventGen_.Get(), asyncState_));
+    if (FAILED(eventGen_->BeginGetEvent(asyncCb_.Get(), nullptr))) {
+        asyncCb_.Reset();
+        asyncState_.reset();
+    }
+}
+
+void MfHardwareDecoder::StopAsyncEventPump() {
+    if (asyncState_) {
+        {
+            std::lock_guard<std::mutex> lk(asyncState_->mtx);
+            asyncState_->closed = true;
+        }
+        asyncState_->cv.notify_all();
+        asyncState_.reset();
+    }
+    asyncCb_.Reset();
+}
+
 void MfHardwareDecoder::CloseCodec() {
+    StopAsyncEventPump();
     if (decoder_) {
         decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
         decoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -85,11 +182,19 @@ void MfHardwareDecoder::Flush() {
     if (decoder_) {
         decoder_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
         if (isAsync_) {
+            if (asyncState_) {
+                std::lock_guard<std::mutex> lk(asyncState_->mtx);
+                asyncState_->needInput = 0;
+                asyncState_->haveOutput = 0;
+                asyncState_->fatalError = false;
+            }
             pendingInputs_ = 0;
             pendingOutputs_ = 0;
             submittedAwaitingOutput_ = false;
             decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-            PumpAsyncEvents();
+            if (!asyncState_) {
+                PumpAsyncEvents();
+            }
         }
     }
 }
@@ -307,12 +412,23 @@ bool MfHardwareDecoder::OpenCodec(VideoCodec codec, uint32_t width, uint32_t hei
             activeDecoderName_ += " [Async]";
         }
 
+        if (asyncMode) {
+            StartAsyncEventPump();
+        }
         decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
         decoder_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
         if (asyncMode) {
-            for (int w = 0; w < 10 && pendingInputs_ == 0; ++w) {
-                PumpAsyncEvents();
-                if (pendingInputs_ == 0) Sleep(1);
+            if (asyncState_) {
+                auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(15);
+                std::unique_lock<std::mutex> lk(asyncState_->mtx);
+                asyncState_->cv.wait_until(lk, deadline, [&]() {
+                    return asyncState_->closed || asyncState_->fatalError || asyncState_->needInput > 0;
+                });
+            } else {
+                for (int w = 0; w < 10 && pendingInputs_ == 0; ++w) {
+                    PumpAsyncEvents();
+                    if (pendingInputs_ == 0) Sleep(1);
+                }
             }
         }
         return true;
@@ -399,14 +515,30 @@ bool MfHardwareDecoder::SubmitAccessUnit(const uint8_t* data, size_t size, int64
         return false;
     }
     if (isAsync_) {
-        PumpAsyncEvents();
-        for (int w = 0; w < 15 && pendingInputs_ == 0; ++w) {
-            Sleep(1);
+        if (asyncState_) {
+            auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
+            std::unique_lock<std::mutex> lk(asyncState_->mtx);
+            if (asyncState_->needInput == 0 && !asyncState_->fatalError && !asyncState_->closed) {
+                asyncState_->cv.wait_until(lk, deadline, [&]() {
+                    return asyncState_->closed || asyncState_->fatalError || asyncState_->needInput > 0;
+                });
+            }
+            if (asyncState_->needInput == 0) {
+                outError = asyncState_->fatalError ? "Async decoder event error" : "Async decoder input queue busy";
+                return false;
+            }
+            --asyncState_->needInput;
+        } else {
             PumpAsyncEvents();
-        }
-        if (pendingInputs_ == 0) {
-            outError = "Async decoder input queue busy";
-            return false;
+            for (int w = 0; w < 15 && pendingInputs_ == 0; ++w) {
+                Sleep(1);
+                PumpAsyncEvents();
+            }
+            if (pendingInputs_ == 0) {
+                outError = "Async decoder input queue busy";
+                return false;
+            }
+            --pendingInputs_;
         }
     }
     DWORD reqSize = static_cast<DWORD>(size);
@@ -414,27 +546,50 @@ bool MfHardwareDecoder::SubmitAccessUnit(const uint8_t* data, size_t size, int64
         DWORD allocCap = reqSize < 262144u ? 262144u : reqSize;
         inputBuf_.Reset();
         HRESULT allocHr = MFCreateMemoryBuffer(allocCap, inputBuf_.GetAddressOf());
-        if (FAILED(allocHr)) { outError = FormatMfHr("MFCreateMemoryBuffer failed", allocHr); return false; }
+        if (FAILED(allocHr)) {
+            if (isAsync_) {
+                if (asyncState_) { std::lock_guard<std::mutex> lk(asyncState_->mtx); ++asyncState_->needInput; }
+                else ++pendingInputs_;
+            }
+            outError = FormatMfHr("MFCreateMemoryBuffer failed", allocHr);
+            return false;
+        }
         inputBufCapacity_ = allocCap;
     }
 
     BYTE* dst = nullptr;
     HRESULT hr = inputBuf_->Lock(&dst, nullptr, nullptr);
-    if (FAILED(hr)) { outError = FormatMfHr("Buffer Lock failed", hr); return false; }
+    if (FAILED(hr)) {
+        if (isAsync_) {
+            if (asyncState_) { std::lock_guard<std::mutex> lk(asyncState_->mtx); ++asyncState_->needInput; }
+            else ++pendingInputs_;
+        }
+        outError = FormatMfHr("Buffer Lock failed", hr);
+        return false;
+    }
     std::memcpy(dst, data, size);
     inputBuf_->Unlock();
     inputBuf_->SetCurrentLength(reqSize);
 
     Microsoft::WRL::ComPtr<IMFSample> sample;
     hr = MFCreateSample(sample.GetAddressOf());
-    if (FAILED(hr)) { outError = FormatMfHr("MFCreateSample failed", hr); return false; }
+    if (FAILED(hr)) {
+        if (isAsync_) {
+            if (asyncState_) { std::lock_guard<std::mutex> lk(asyncState_->mtx); ++asyncState_->needInput; }
+            else ++pendingInputs_;
+        }
+        outError = FormatMfHr("MFCreateSample failed", hr);
+        return false;
+    }
     sample->AddBuffer(inputBuf_.Get());
     sample->SetSampleTime(pts100ns);
 
-    if (isAsync_) --pendingInputs_;
     hr = decoder_->ProcessInput(0, sample.Get(), 0);
     if (FAILED(hr)) {
-        if (isAsync_) ++pendingInputs_;
+        if (isAsync_) {
+            if (asyncState_) { std::lock_guard<std::mutex> lk(asyncState_->mtx); ++asyncState_->needInput; }
+            else ++pendingInputs_;
+        }
         outError = FormatMfHr("ProcessInput failed", hr);
         return false;
     }
@@ -447,19 +602,45 @@ bool MfHardwareDecoder::PullDecodedFrame(DecodedFrame& outFrame, bool& outNeedMo
     outNeedMoreInput = false;
     if (!decoder_) return false;
     if (isAsync_) {
-        PumpAsyncEvents();
-        if (pendingOutputs_ == 0 && submittedAwaitingOutput_) {
-            for (int w = 0; w < 8 && pendingOutputs_ == 0; ++w) {
-                Sleep(1);
-                PumpAsyncEvents();
+        if (asyncState_) {
+            std::unique_lock<std::mutex> lk(asyncState_->mtx);
+            if (asyncState_->haveOutput == 0 && submittedAwaitingOutput_ && !asyncState_->fatalError && !asyncState_->closed) {
+                // Event-driven wakeup (<0.05ms): wait briefly for decoded output; if MFT immediately asks for another input,
+                // allow up to 1.5ms for the GPU output event before returning need-more-input.
+                auto maxWait = std::chrono::steady_clock::now() + std::chrono::milliseconds(10);
+                asyncState_->cv.wait_until(lk, maxWait, [&]() {
+                    return asyncState_->closed || asyncState_->fatalError ||
+                           asyncState_->haveOutput > 0 || asyncState_->needInput > 0;
+                });
+                if (asyncState_->haveOutput == 0 && asyncState_->needInput > 0 && !asyncState_->closed && !asyncState_->fatalError) {
+                    auto grace = std::chrono::steady_clock::now() + std::chrono::microseconds(1500);
+                    if (grace > maxWait) grace = maxWait;
+                    asyncState_->cv.wait_until(lk, grace, [&]() {
+                        return asyncState_->closed || asyncState_->fatalError || asyncState_->haveOutput > 0;
+                    });
+                }
             }
+            submittedAwaitingOutput_ = false;
+            if (asyncState_->haveOutput == 0) {
+                outNeedMoreInput = true;
+                return false;
+            }
+            --asyncState_->haveOutput;
+        } else {
+            PumpAsyncEvents();
+            if (pendingOutputs_ == 0 && submittedAwaitingOutput_) {
+                for (int w = 0; w < 8 && pendingOutputs_ == 0; ++w) {
+                    Sleep(1);
+                    PumpAsyncEvents();
+                }
+            }
+            submittedAwaitingOutput_ = false;
+            if (pendingOutputs_ == 0) {
+                outNeedMoreInput = true;
+                return false;
+            }
+            --pendingOutputs_;
         }
-        submittedAwaitingOutput_ = false;
-        if (pendingOutputs_ == 0) {
-            outNeedMoreInput = true;
-            return false;
-        }
-        --pendingOutputs_;
     }
 
     MFT_OUTPUT_DATA_BUFFER outBuf = {};

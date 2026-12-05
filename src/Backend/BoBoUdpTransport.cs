@@ -2391,7 +2391,7 @@ namespace DualRemote
                 double effectiveWireKbps = (!enabled && bottleneckCeilingKbps == 0 && congestionSignal == BoBoCongestionSignal.Normal)
                     ? (currentBitrateKbps * 1.18)
                     : currentBitrateKbps;
-                double wireOverRecvRatio = (bottleneckCeilingKbps > 0 || queueDelayMs >= 14.0) ? 0.99 : 1.03;
+                double wireOverRecvRatio = (bottleneckCeilingKbps > 0 || queueDelayMs >= 14.0 || instantQueueDelayMs >= 14.0) ? 0.99 : 1.03;
                 bool deliveryGap = hasSendSample
                     ? (smoothedSendKbps >= 800.0 && smoothedSendKbps > smoothedRecvKbps * 1.15)
                     : (effectiveWireKbps > (smoothedRecvKbps * wireOverRecvRatio));
@@ -2411,6 +2411,7 @@ namespace DualRemote
                 else if (delayTrendMs > overuseThresholdMs * 0.50 ||
                          effectiveJitterMs >= (enabled ? 40.0 : 50.0) ||
                          queueDelayMs >= (enabled ? 24.0 : 30.0) ||
+                         (!isLanLink && instantQueueDelayMs >= 16.0) ||
                          lossPct >= 3.8)
                 {
                     congestionSignal = BoBoCongestionSignal.Hold;
@@ -2579,16 +2580,29 @@ namespace DualRemote
                         }
                     }
 
-                    int maxBps = (enabled && !isLanLink) ? Math.Min(probeCeiling, 45000) : probeCeiling;
-                    double incInterval = (bottleneckCeilingKbps > 0) ? 1100.0 : (enabled ? (isLanLink ? 800.0 : 1200.0) : 650.0);
+                    bool cleanFastRamp = bottleneckCeilingKbps == 0
+                        && congestionSignal == BoBoCongestionSignal.Normal
+                        && smoothedLossPct < 0.8
+                        && queueDelayMs < 5.0
+                        && instantQueueDelayMs < 6.0
+                        && rttJitterMs < 20.0
+                        && (measuredRecvKbps < 600 || appLimited || measuredRecvKbps >= currentBitrateKbps * 0.96);
+                    int maxBps = (enabled && !isLanLink) ? Math.Min(probeCeiling, cleanFastRamp ? 80000 : 45000) : probeCeiling;
+                    double incInterval = (bottleneckCeilingKbps > 0)
+                        ? 1100.0
+                        : (enabled ? (isLanLink ? 500.0 : (cleanFastRamp ? 450.0 : 1200.0)) : 650.0);
                     if (currentBitrateKbps < maxBps && ElapsedMs(lastIncreaseTicks, now) >= incInterval)
                     {
                         int step = enabled
                             ? (isLanLink
-                                ? Math.Max(1500, (int)(currentBitrateKbps * 0.24))
-                                : (currentBitrateKbps >= 14000
-                                    ? Math.Max(600, Math.Min(1300, (int)(currentBitrateKbps * 0.08)))
-                                    : Math.Max(600, (int)(currentBitrateKbps * 0.14))))
+                                ? Math.Max(2500, (int)(currentBitrateKbps * 0.30))
+                                : (cleanFastRamp
+                                    ? (currentBitrateKbps < 15000
+                                        ? Math.Max(2000, (int)(currentBitrateKbps * 0.24))
+                                        : Math.Min(1800, Math.Max(1200, (int)(currentBitrateKbps * 0.10))))
+                                    : (currentBitrateKbps >= 14000
+                                        ? Math.Max(600, Math.Min(1300, (int)(currentBitrateKbps * 0.08)))
+                                        : Math.Max(600, (int)(currentBitrateKbps * 0.14)))))
                             : (!isLanLink && bottleneckCeilingKbps > 0
                                 ? (currentBitrateKbps < 12000
                                     ? Math.Max(900, Math.Min(2000, (int)(currentBitrateKbps * 0.22)))

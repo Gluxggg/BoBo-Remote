@@ -168,10 +168,9 @@ namespace DualRemote
             }
             if (tier == ControlQualityTier.StandardHd)
             {
-                bool hostIs1080pOrLower = (Math.Max(w, h) <= 1920 && Math.Min(w, h) <= 1200);
-                return hostIs1080pOrLower
-                    ? FitTierBox(w, h, 1280, 800)
-                    : FitTierBox(w, h, 1920, 1200);
+                // Preserve crisp native 1080p on 1080p PCs (never downgrade 1080p desktop text to blurry 720p),
+                // while cleanly downscaling 2.5K/4K hosts to razor-sharp 1080p/1200p via GPU Lanczos-2.
+                return FitTierBox(w, h, 1920, 1200);
             }
             return new Size(Math.Max(640, w & ~1), Math.Max(360, h & ~1));
         }
@@ -188,14 +187,14 @@ namespace DualRemote
             int maxKbps;
             if (tier == ControlQualityTier.StandardHd)
             {
-                baseKbps = 8000;
-                minKbps = 8000;
-                maxKbps = 32000;
+                baseKbps = 10000;
+                minKbps = 10000;
+                maxKbps = 36000;
             }
             else if (tier == ControlQualityTier.Original)
             {
-                baseKbps = 42000;
-                minKbps = 42000;
+                baseKbps = 45000;
+                minKbps = 45000;
                 maxKbps = 160000;
             }
             else

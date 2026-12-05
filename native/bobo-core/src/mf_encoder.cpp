@@ -561,54 +561,56 @@ void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrate
         api->SetValue(&CODECAPI_AVEncCommonMaxBitRate, &v);
     }
 
-    // Resolution-aware low-latency VBV floor: never starve 1440p/4K IDRs at low WAN bitrates (2-6 Mbps),
-    // while keeping upper VBV <= 1.5 MiB so motion bursts cannot bloat shallow router queues.
+    // Resolution-aware low-latency VBV: generous enough for crisp 1440p/4K IDRs and rapid scrolls,
+    // while strictly bounded (<= 2.0 MiB) so our UDP Pacer never bloats shallow WAN/ISP router queues.
     uint64_t pixelCount = static_cast<uint64_t>(width_) * static_cast<uint64_t>(height_);
-    uint64_t minVbvBytes = (pixelCount >= 2000000ULL) ? 196608ULL : 131072ULL;
+    uint64_t minVbvBytes = (pixelCount >= 2000000ULL) ? 262144ULL : 163840ULL;
     uint64_t vbvBytes = minVbvBytes;
     if (bitrateKbps < 8000u) {
-        vbvBytes = std::max<uint64_t>(minVbvBytes, std::min<uint64_t>(393216ULL, (meanBps / 8ULL) / 5ULL));
+        vbvBytes = std::max<uint64_t>(minVbvBytes, std::min<uint64_t>(458752ULL, (meanBps / 8ULL) / 4ULL));
     } else if (bitrateKbps < 24000u) {
-        vbvBytes = std::max<uint64_t>(minVbvBytes, std::min<uint64_t>(524288ULL, (meanBps / 8ULL) / 10ULL));
+        vbvBytes = std::max<uint64_t>(minVbvBytes, std::min<uint64_t>(786432ULL, (meanBps / 8ULL) / 6ULL));
     } else if (bitrateKbps < 60000u) {
-        vbvBytes = std::max<uint64_t>(minVbvBytes, std::min<uint64_t>(1048576ULL, (meanBps / 8ULL) / 10ULL));
+        vbvBytes = std::max<uint64_t>(minVbvBytes, std::min<uint64_t>(1310720ULL, (meanBps / 8ULL) / 7ULL));
     } else {
-        vbvBytes = std::max<uint64_t>(minVbvBytes, std::min<uint64_t>(1572864ULL, (meanBps / 8ULL) / 10ULL));
+        vbvBytes = std::max<uint64_t>(minVbvBytes, std::min<uint64_t>(2097152ULL, (meanBps / 8ULL) / 8ULL));
     }
     v.ulVal = static_cast<ULONG>(vbvBytes);
     api->SetValue(&CODECAPI_AVEncCommonBufferSize, &v);
 
-    // Decouple static clarity MinQP (from tier intent) from live motion MaxQP (from bottleneck bitrate)
-    // while keeping QualityVsSpeed in fast real-time presets (18-32) and avoiding QP=51 block collapse.
-    uint32_t minQp = 22u;
-    uint32_t quality = 60u;
-    uint32_t qvs = 18u;
+    // Decouple static clarity MinQP (from tier intent) from live motion MaxQP (from bottleneck bitrate):
+    // crisp text converges rapidly down to low MinQP even in Standard HD while motion stays strictly paced.
+    uint32_t minQp = 16u;
+    uint32_t quality = 68u;
+    uint32_t qvs = 24u;
     if (qpTierKbps >= 34000u) {
-        minQp = 3u;
-        quality = 96u;
-        qvs = 32u;
+        minQp = 2u;
+        quality = 98u;
+        qvs = 48u;
     } else if (qpTierKbps >= 14000u) {
-        minQp = 11u;
-        quality = 85u;
-        qvs = 26u;
+        minQp = 8u;
+        quality = 90u;
+        qvs = 38u;
     } else if (qpTierKbps >= 6500u) {
-        minQp = 20u;
-        quality = 70u;
-        qvs = 20u;
+        minQp = 13u;
+        quality = 78u;
+        qvs = 30u;
     }
 
-    uint32_t maxQp = 45u;
-    if (bitrateKbps >= 36000u) {
-        maxQp = 34u;
+    uint32_t maxQp = 43u;
+    if (bitrateKbps >= 50000u) {
+        maxQp = 28u;
+    } else if (bitrateKbps >= 30000u) {
+        maxQp = 31u;
     } else if (bitrateKbps >= 16000u) {
-        maxQp = 37u;
+        maxQp = 34u;
     } else if (bitrateKbps >= 8000u) {
-        maxQp = 40u;
+        maxQp = 37u;
     } else if (bitrateKbps >= 3500u) {
-        maxQp = 42u;
+        maxQp = 40u;
     }
     if (minQp + 6u > maxQp) {
-        minQp = (maxQp > 10u) ? (maxQp - 6u) : 4u;
+        minQp = (maxQp > 10u) ? (maxQp - 6u) : 2u;
     }
     v.vt = VT_UI4;
     v.ulVal = quality;
@@ -652,11 +654,30 @@ void MfH264Encoder::ApplyCodecApiLowLatency(ICodecAPI* api, uint32_t fps, uint32
     api->SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &v);
 
     v.vt = VT_UI4;
-    v.ulVal = (qpTierKbps >= 14000u) ? 2u : 1u;
+    v.ulVal = (qpTierKbps >= 34000u) ? 3u : ((qpTierKbps >= 8000u) ? 2u : 1u);
     if (FAILED(api->SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v))) {
-        v.ulVal = 1u;
-        api->SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v);
+        v.ulVal = 2u;
+        if (FAILED(api->SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v))) {
+            v.ulVal = 1u;
+            api->SetValue(&CODECAPI_AVEncVideoMaxNumRefFrame, &v);
+        }
     }
+
+    // Hint spatial/frame adaptive quantization where hardware MFT supports it (sharpens desktop text edges)
+    v.vt = VT_UI4;
+    v.ulVal = eAVEncAdaptiveMode_Resolution;
+    api->SetValue(&CODECAPI_AVEncAdaptiveMode, &v);
+
+    // Explicitly signal ITU-R BT.709 Studio colorimetry in encoded bitstream VUI (prevents color shifts across GPUs)
+    v.vt = VT_UI4;
+    v.ulVal = eAVEncVideoColorPrimaries_BT709;
+    api->SetValue(&CODECAPI_AVEncVideoOutputColorPrimaries, &v);
+    v.ulVal = eAVEncVideoColorTransferFunction_22_709;
+    api->SetValue(&CODECAPI_AVEncVideoOutputColorTransferFunction, &v);
+    v.ulVal = eAVEncVideoColorTransferMatrix_BT709;
+    api->SetValue(&CODECAPI_AVEncVideoOutputColorTransferMatrix, &v);
+    v.ulVal = eAVEncVideoColorNominalRange_16_235;
+    api->SetValue(&CODECAPI_AVEncVideoOutputColorNominalRange, &v);
 
     v.vt = VT_UI4;
     v.ulVal = fps * 10u; // 10s GOP (on-demand PLI handles instant recovery without periodic IDR spikes)
@@ -927,6 +948,8 @@ bool MfH264Encoder::ConfigureTransform(IMFTransform* mft, bool isAsync, bool hev
     outMt->SetUINT32(MF_MT_AVG_BITRATE, safeKbps * 1000u);
     outMt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
     outMt->SetUINT32(MF_MT_MPEG2_PROFILE, hevc ? eAVEncH265VProfile_Main_420_8 : eAVEncH264VProfile_High);
+    outMt->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+    outMt->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
     outMt->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
     outMt->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
     MFSetAttributeSize(outMt.Get(), MF_MT_FRAME_SIZE, width, height);
@@ -950,6 +973,8 @@ bool MfH264Encoder::ConfigureTransform(IMFTransform* mft, bool isAsync, bool hev
         hr = mft->SetOutputType(outStreamId_, outMt.Get(), 0);
     }
     if (FAILED(hr)) {
+        outMt->DeleteItem(MF_MT_VIDEO_PRIMARIES);
+        outMt->DeleteItem(MF_MT_TRANSFER_FUNCTION);
         outMt->DeleteItem(MF_MT_YUV_MATRIX);
         outMt->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
         hr = mft->SetOutputType(outStreamId_, outMt.Get(), 0);
@@ -995,6 +1020,8 @@ bool MfH264Encoder::ConfigureTransform(IMFTransform* mft, bool isAsync, bool hev
     inMt->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
     inMt->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12);
     inMt->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    inMt->SetUINT32(MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709);
+    inMt->SetUINT32(MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709);
     inMt->SetUINT32(MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709);
     inMt->SetUINT32(MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235);
     if (!outD3D11Bound) {
@@ -1006,6 +1033,8 @@ bool MfH264Encoder::ConfigureTransform(IMFTransform* mft, bool isAsync, bool hev
 
     hr = mft->SetInputType(inStreamId_, inMt.Get(), 0);
     if (FAILED(hr)) {
+        inMt->DeleteItem(MF_MT_VIDEO_PRIMARIES);
+        inMt->DeleteItem(MF_MT_TRANSFER_FUNCTION);
         inMt->DeleteItem(MF_MT_YUV_MATRIX);
         inMt->DeleteItem(MF_MT_VIDEO_NOMINAL_RANGE);
         hr = mft->SetInputType(inStreamId_, inMt.Get(), 0);

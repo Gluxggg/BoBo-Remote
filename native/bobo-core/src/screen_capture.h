@@ -56,6 +56,10 @@ public:
     uint32_t OutputWidth() const { return outW_; }
     uint32_t OutputHeight() const { return outH_; }
     bool UsingDxgi() const { return dxgiReady_; }
+    bool UsingHlslConverter() const { return hlslConvReady_ && !hlslConvDisabled_; }
+    bool SelfTestHlslConverter(ID3D11Device* extDev, ID3D11DeviceContext* extCtx,
+                               uint32_t srcW, uint32_t srcH, uint32_t dstW, uint32_t dstH,
+                               bool& outHlslUsed, bool& outColorOk);
     ID3D11Device* Device() const { return device_.Get(); }
     uint64_t DeviceGeneration() const { return deviceGen_; }
     const BoBoMonitorInfo& ActiveMonitor() const { return activeMonitor_; }
@@ -63,8 +67,12 @@ public:
 private:
     bool InitDxgiForMonitor(const BoBoMonitorInfo& mon);
     bool EnsureColorConverter(uint32_t srcW, uint32_t srcH);
+    bool EnsureHlslColorConverter();
+    bool PrepareGpuCursorForShader(float& outDrawX, float& outDrawY, float& outDrawW, float& outDrawH);
+    bool ConvertViaHlslToGpuNv12(ID3D11Texture2D* bgraTex, int slot, bool compositeCursor);
     bool ConvertBgraTextureToGpuNv12(ID3D11Texture2D* bgraTex, ID3D11Texture2D** outGpuNv12,
-                                     int targetGpuSlot = -1, int* outUsedGpuSlot = nullptr);
+                                     int targetGpuSlot = -1, int* outUsedGpuSlot = nullptr,
+                                     bool compositeCursor = false);
     bool ConvertBgraTextureToCpuNv12(ID3D11Texture2D* bgraTex, std::vector<uint8_t>& outNv12);
     bool CaptureViaGdi(std::vector<uint8_t>& outNv12);
     static void BgraBufferToNv12(const uint8_t* bgra, uint32_t srcW, uint32_t srcH, uint32_t srcStride,
@@ -92,9 +100,29 @@ private:
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorEnumerator> vpEnum_;
     Microsoft::WRL::ComPtr<ID3D11VideoProcessor> vp_;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> nv12GpuTex_[kGpuNv12Slots];
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> nv12YRtv_[kGpuNv12Slots];
+    Microsoft::WRL::ComPtr<ID3D11RenderTargetView> nv12UvRtv_[kGpuNv12Slots];
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorOutputView> vpOutViews_[kGpuNv12Slots];
     Microsoft::WRL::ComPtr<ID3D11VideoProcessorInputView> vpInView_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> desktopSrv_;
+    ID3D11Texture2D* desktopSrvSrcTex_ = nullptr;
     ID3D11Texture2D* vpInViewSrcTex_ = nullptr;
+    bool hlslConvCompiled_ = false;
+    bool hlslConvReady_ = false;
+    bool hlslConvDisabled_ = false;
+    Microsoft::WRL::ComPtr<ID3D11VertexShader> convVs_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> convPsY_;
+    Microsoft::WRL::ComPtr<ID3D11PixelShader> convPsUv_;
+    Microsoft::WRL::ComPtr<ID3D11Buffer> convCb_;
+    Microsoft::WRL::ComPtr<ID3D11SamplerState> convSampler_;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> convRs_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> gpuCursorTex_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> gpuCursorSrv_;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> gpuCursorXorTex_;
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> gpuCursorXorSrv_;
+    HCURSOR gpuUploadedCursor_ = nullptr;
+    int gpuUploadedCursorW_ = 0;
+    int gpuUploadedCursorH_ = 0;
     int gpuSlot_ = 0;
     ID3D11Texture2D* lastProducedGpuTex_ = nullptr;
     int lastProducedGpuSlot_ = -1;

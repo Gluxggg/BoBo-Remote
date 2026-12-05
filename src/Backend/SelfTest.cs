@@ -668,6 +668,7 @@ namespace DualRemote
             RunV772StyledChoiceDropdownSelfTests();
             RunV774AuditSecurityHardeningSelfTests();
             RunV775UiPolishAndPresenceSelfTests();
+            RunV776QualityClarityAndWeakNetPolishSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -4251,7 +4252,7 @@ namespace DualRemote
                 sz4kHd.Width == 1920 && sz4kHd.Height == 1080 &&
                 sz4kUltra.Width == 2880 && sz4kUltra.Height == 1620 &&
                 sz4kOrig.Width == 3840 && sz4kOrig.Height == 2160 &&
-                sz1080Hd.Width == 1280 && sz1080Hd.Height == 720 &&
+                sz1080Hd.Width == 1920 && sz1080Hd.Height == 1080 &&
                 sz1080Ultra.Width == 1920 && sz1080Ultra.Height == 1080;
 
             var reqFs1080 = new Dictionary<string, object>();
@@ -4428,30 +4429,30 @@ namespace DualRemote
                 && cleanWanEmit && cleanWanGroup == 5
                 && maxAhead110 >= 16 && BoBoUdpRetransmitCache.MaxCachedFrames >= 64;
 
-            // 2. WeakNetworkAdvisoryEvaluator state machine (trigger on 6 bad ticks, auto-hide on 8 healthy ticks, dismiss cooldown, smart target)
+            // 2. WeakNetworkAdvisoryEvaluator state machine (trigger on 12 severe bad ticks, auto-hide on 6 healthy ticks, 180s dismiss cooldown, smart target)
             var eval = new NativeStreamForm.WeakNetworkAdvisoryEvaluator();
             long et0 = Stopwatch.GetTimestamp();
             string reason = "";
             bool earlyShow = false;
-            for (int i = 0; i < 5; i++)
+            for (int i = 0; i < 11; i++)
             {
-                var stBad = new NativeStreamStats { RttMs = 148.0, PacketLossPct = 4.2, JitterMs = 20.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 5200 };
+                var stBad = new NativeStreamStats { RttMs = 280.0, PacketLossPct = 8.5, JitterMs = 40.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 3200, BandwidthLimited = true };
                 if (eval.EvaluateSample(stBad, et0 + (long)(i * 0.5 * Stopwatch.Frequency), out reason)) earlyShow = true;
             }
-            var stBad6 = new NativeStreamStats { RttMs = 148.0, PacketLossPct = 4.2, JitterMs = 20.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 5200 };
-            bool shownOn6 = eval.EvaluateSample(stBad6, et0 + (long)(2.5 * Stopwatch.Frequency), out reason) && !string.IsNullOrEmpty(reason);
-            for (int i = 0; i < 8; i++)
+            var stBad12 = new NativeStreamStats { RttMs = 280.0, PacketLossPct = 8.5, JitterMs = 40.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 3200, BandwidthLimited = true };
+            bool shownOn12 = eval.EvaluateSample(stBad12, et0 + (long)(5.5 * Stopwatch.Frequency), out reason) && !string.IsNullOrEmpty(reason);
+            for (int i = 0; i < 6; i++)
             {
                 var stOk = new NativeStreamStats { RttMs = 28.0, PacketLossPct = 0.0, JitterMs = 3.0, TargetBitrateKbps = 12000, MeasuredRecvKbps = 11500 };
-                eval.EvaluateSample(stOk, et0 + (long)((3.5 + i * 0.5) * Stopwatch.Frequency), out reason);
+                eval.EvaluateSample(stOk, et0 + (long)((6.5 + i * 0.5) * Stopwatch.Frequency), out reason);
             }
             bool autoHidOk = !eval.BannerVisible;
-            eval.MarkDismissed(et0 + Stopwatch.Frequency * 10L);
-            bool suppressedDuringCooldown = !eval.EvaluateSample(stBad6, et0 + Stopwatch.Frequency * 20L, out reason);
+            eval.MarkDismissed(et0 + Stopwatch.Frequency * 12L);
+            bool suppressedDuringCooldown = !eval.EvaluateSample(stBad12, et0 + Stopwatch.Frequency * 120L, out reason);
             bool downTo1080, downTo720;
             NativeStreamForm.WeakNetworkAdvisoryEvaluator.ComputeDowngradeTarget(ControlQualityTier.Original, 1440, 6200, out downTo1080);
             NativeStreamForm.WeakNetworkAdvisoryEvaluator.ComputeDowngradeTarget(ControlQualityTier.Original, 1440, 2800, out downTo720);
-            bool bannerOk = !earlyShow && shownOn6 && autoHidOk && suppressedDuringCooldown && downTo1080 && !downTo720;
+            bool bannerOk = !earlyShow && shownOn12 && autoHidOk && suppressedDuringCooldown && downTo1080 && !downTo720;
 
             // 3. Host BackgroundIncomingBlocked rejects probes/connections when UI closed/hidden without unattended opt-in
             bool bgGateOk = false;
@@ -4648,12 +4649,12 @@ namespace DualRemote
                 staticEval.EvaluateSample(st120, se0 + (long)(i * 0.5 * Stopwatch.Frequency), out sReason120);
             }
             bool silentAt120Ok = !staticEval.BannerVisible;
-            string sReason150 = "";
-            for (int i = 0; i < 10; i++)
+            string sReason280 = "";
+            for (int i = 0; i < 14; i++)
             {
-                var st150 = new NativeStreamStats
+                var st280 = new NativeStreamStats
                 {
-                    RttMs = 150.0,
+                    RttMs = 280.0,
                     PacketLossPct = 0.5,
                     JitterMs = 12.0,
                     TargetBitrateKbps = 45000,
@@ -4662,15 +4663,15 @@ namespace DualRemote
                     MeasuredRecvKbps = 2000,
                     BandwidthLimited = false
                 };
-                staticEval.EvaluateSample(st150, se0 + Stopwatch.Frequency * 10L + (long)(i * 0.5 * Stopwatch.Frequency), out sReason150);
+                staticEval.EvaluateSample(st280, se0 + Stopwatch.Frequency * 10L + (long)(i * 0.5 * Stopwatch.Frequency), out sReason280);
             }
-            bool noFakeBwAt150Ok = staticEval.BannerVisible && sReason150.IndexOf("链路带宽约", StringComparison.Ordinal) < 0;
+            bool noFakeBwAt280Ok = staticEval.BannerVisible && sReason280.IndexOf("带宽受限", StringComparison.Ordinal) < 0;
 
             Check("V7.6.25 54s重复480ms尖峰抗降档 + 系统Tailscale收包过滤 + 160帧NACK缓存 + 静态高RTT防2M误判",
-                replay54sOk && sysTsFilterOk && rtx140Ok && silentAt120Ok && noFakeBwAt150Ok,
+                replay54sOk && sysTsFilterOk && rtx140Ok && silentAt120Ok && noFakeBwAt280Ok,
                 "replay=" + replayAbr.CurrentBitrateKbps + "@" + replayAbr.CurrentFps +
                 " sysTs=" + sysTsFilterOk + " rtx140=" + rtx140Ok +
-                " silent120=" + silentAt120Ok + " r150=" + sReason150);
+                " silent120=" + silentAt120Ok + " r280=" + sReason280);
         }
 
         private static void RunV7626AuditFixesSelfTests()
@@ -6252,6 +6253,91 @@ namespace DualRemote
             Check("V7.7.5 跨网设备直连与待验证精确分流（已配对=绿色直接连接、未配对=黄色等待验证、未开BoBo=灰色）",
                 presenceSplitOk,
                 "A=" + lblA + "/" + toneA + " B=" + lblB + "/" + toneB + " C=" + lblC + "/" + toneC);
+        }
+
+        private static void RunV776QualityClarityAndWeakNetPolishSelfTests()
+        {
+            Log("");
+            Log("—— v7.7.6 降质提醒防误触发 + 高清1080p原生保清晰 + ABR极速收敛自检 ——");
+
+            long t0 = Stopwatch.GetTimestamp();
+            string why = "";
+
+            // 1. Original 90M preset cleanly capped at 24M on a 35M link must NEVER pop up downgrade banner
+            var capEval = new NativeStreamForm.WeakNetworkAdvisoryEvaluator();
+            bool falseCapAlert = false;
+            for (int i = 0; i < 20; i++)
+            {
+                var st = new NativeStreamStats
+                {
+                    RttMs = 22.0,
+                    JitterMs = 8.0,
+                    PacketLossPct = 0.5,
+                    TargetBitrateKbps = 90000,
+                    EncoderBitrateKbps = 24000,
+                    MeasuredSendKbps = 24000,
+                    MeasuredRecvKbps = 23500,
+                    BandwidthLimited = true,
+                    Width = 2560,
+                    Height = 1440
+                };
+                if (capEval.EvaluateSample(st, t0 + (long)(i * 0.5 * Stopwatch.Frequency), out why)) falseCapAlert = true;
+            }
+
+            // 2. Steady 145ms cross-region RTT + 55ms Wi-Fi jitter spikes with 0 frame drops must NEVER pop up
+            var steadyEval = new NativeStreamForm.WeakNetworkAdvisoryEvaluator();
+            bool falseSteadyAlert = false;
+            for (int i = 0; i < 20; i++)
+            {
+                var st = new NativeStreamStats
+                {
+                    RttMs = 145.0,
+                    JitterMs = (i % 2 == 0) ? 55.0 : 18.0,
+                    PacketLossPct = 2.5,
+                    TargetBitrateKbps = 32000,
+                    EncoderBitrateKbps = 32000,
+                    MeasuredSendKbps = 20000,
+                    MeasuredRecvKbps = 19800,
+                    Width = 2560,
+                    Height = 1440
+                };
+                if (steadyEval.EvaluateSample(st, t0 + (long)(i * 0.5 * Stopwatch.Frequency), out why)) falseSteadyAlert = true;
+            }
+
+            // 3. Post-connect / post-reconfigure 8s grace suppresses startup transients
+            var graceEval = new NativeStreamForm.WeakNetworkAdvisoryEvaluator();
+            graceEval.MarkStreamStarted(t0);
+            bool falseGraceAlert = false;
+            for (int i = 0; i < 15; i++)
+            {
+                var st = new NativeStreamStats { RttMs = 320.0, PacketLossPct = 10.0, TargetBitrateKbps = 45000, MeasuredRecvKbps = 2000, BandwidthLimited = true };
+                if (graceEval.EvaluateSample(st, t0 + (long)(i * 0.5 * Stopwatch.Frequency), out why)) falseGraceAlert = true;
+            }
+
+            // 4. Clean WAN Auto ABR fast ramp converges from 6M -> >= 24M within <= 4.5s (vs 25s previously)
+            var fastAbr = new BoBoAdaptiveBitrateController(true, 60000, 144, 18.0, false);
+            int curBps = fastAbr.CurrentBitrateKbps;
+            int curFps = fastAbr.CurrentFps;
+            for (int step = 1; step <= 18; step++)
+            {
+                long stTicks = t0 + (long)(step * 0.25 * Stopwatch.Frequency);
+                int wire = Math.Max(4000, fastAbr.CurrentBitrateKbps);
+                fastAbr.OnTelemetry(19.0, 0.0, 2.0, wire, wire, stTicks, out curBps, out curFps);
+            }
+            bool fastRampOk = fastAbr.CurrentBitrateKbps >= 24000 && fastAbr.CurrentFps == 144;
+
+            // 5. StandardHd keeps native 1080p (1920x1080) with >=10M base and preserves strict tier separation
+            System.Drawing.Size hd1080 = StreamControlCenterModel.ResolveQualityTierSize(ControlQualityTier.StandardHd, 1920, 1080);
+            int hdBps = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.StandardHd, 1920, 1080, 60);
+            int ultraBps = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.UltraHd, 1920, 1080, 60);
+            int origBps = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.Original, 1920, 1080, 60);
+            bool tierOk = hd1080.Width == 1920 && hd1080.Height == 1080 && hdBps == 10000 && ultraBps == 16000 && origBps >= 45000;
+
+            Check("V7.7.6 降质提醒防误触发(24M原画限顶/145ms稳态/8s保护期) + 4.5s快收敛ABR + 高清1080p原生",
+                !falseCapAlert && !falseSteadyAlert && !falseGraceAlert && fastRampOk && tierOk,
+                "cap=" + falseCapAlert + " steady=" + falseSteadyAlert + " grace=" + falseGraceAlert +
+                " fastAbr=" + fastAbr.CurrentBitrateKbps + "@" + fastAbr.CurrentFps +
+                " tiers=" + hdBps + "/" + ultraBps + "/" + origBps);
         }
 
         private static bool IcmpUsable()

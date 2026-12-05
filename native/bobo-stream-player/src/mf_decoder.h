@@ -10,11 +10,23 @@
 #include <mftransform.h>
 #include <wrl/client.h>
 
+#include <condition_variable>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
 namespace bobo {
+
+struct DecoderAsyncEventState {
+    std::mutex mtx;
+    std::condition_variable cv;
+    int needInput = 0;
+    int haveOutput = 0;
+    bool fatalError = false;
+    bool closed = false;
+};
 
 enum class VideoCodec {
     H264,
@@ -62,6 +74,8 @@ public:
 
 private:
     bool NegotiateNv12Output();
+    void StartAsyncEventPump();
+    void StopAsyncEventPump();
     void PumpAsyncEvents();
 
     bool mfStarted_ = false;
@@ -69,6 +83,8 @@ private:
     Microsoft::WRL::ComPtr<IMFDXGIDeviceManager> dxgiManager_;
     Microsoft::WRL::ComPtr<IMFTransform> decoder_;
     Microsoft::WRL::ComPtr<IMFMediaEventGenerator> eventGen_;
+    Microsoft::WRL::ComPtr<IMFAsyncCallback> asyncCb_;
+    std::shared_ptr<DecoderAsyncEventState> asyncState_;
     bool isAsync_ = false;
     bool submittedAwaitingOutput_ = false;
     uint32_t pendingInputs_ = 0;

@@ -2322,7 +2322,7 @@ namespace DualRemote
                 int autoH = isLanDirect ? Math.Max(1800, physH) : Math.Min(1800, Math.Max(1080, physH));
                 int autoFps = isLanDirect ? Math.Min(240, Math.Max(60, displayHz)) : Math.Min(144, Math.Max(60, displayHz));
                 int autoKbps = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.UltraHd, autoW, autoH, autoFps);
-                autoKbps = Math.Max(isLanDirect ? 22000 : 16000, Math.Min(isLanDirect ? 65000 : 32000, autoKbps));
+                autoKbps = Math.Max(isLanDirect ? 24000 : 16000, Math.Min(isLanDirect ? 100000 : 48000, autoKbps));
                 return new QualityOption(
                     "自动超清 · " + autoH + "p" + autoFps + " · " + (autoKbps / 1000) + " Mbps",
                     autoW, autoH, autoFps, autoKbps);

@@ -39,6 +39,52 @@ struct ScopedTimerResolution1ms {
     ~ScopedTimerResolution1ms() { timeEndPeriod(1); }
 };
 
+// Registers a real-time capture/encode/decode thread with Windows MMCSS ("Games") and disables
+// Win11 EcoQoS E-core power throttling so 120/144/240Hz frame pacing stays sub-millisecond steady.
+struct ScopedRealtimeVideoThread {
+    HANDLE mmcssHandle = nullptr;
+    ScopedRealtimeVideoThread() {
+        using FnAvSetMm = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+        static FnAvSetMm fnSet = []() -> FnAvSetMm {
+            HMODULE mod = LoadLibraryW(L"avrt.dll");
+            return mod ? reinterpret_cast<FnAvSetMm>(GetProcAddress(mod, "AvSetMmThreadCharacteristicsW")) : nullptr;
+        }();
+        if (fnSet) {
+            DWORD taskIdx = 0;
+            mmcssHandle = fnSet(L"Games", &taskIdx);
+        }
+        // Disable Windows 11 ThreadPowerThrottling (EcoQoS) so real-time video threads stay on P-cores
+        struct ThreadPowerThrottleState {
+            ULONG Version;
+            ULONG ControlMask;
+            ULONG StateMask;
+        };
+        using FnSetThreadInfo = BOOL(WINAPI*)(HANDLE, int, LPVOID, DWORD);
+        static FnSetThreadInfo fnInfo = []() -> FnSetThreadInfo {
+            HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+            return k32 ? reinterpret_cast<FnSetThreadInfo>(GetProcAddress(k32, "SetThreadInformation")) : nullptr;
+        }();
+        if (fnInfo) {
+            ThreadPowerThrottleState st = {};
+            st.Version = 1;
+            st.ControlMask = 1; // THREAD_POWER_THROTTLING_EXECUTION_SPEED
+            st.StateMask = 0;   // Disable EcoQoS throttling
+            fnInfo(GetCurrentThread(), 3 /* ThreadPowerThrottling */, &st, sizeof(st));
+        }
+    }
+    ~ScopedRealtimeVideoThread() {
+        if (mmcssHandle) {
+            using FnAvRevert = BOOL(WINAPI*)(HANDLE);
+            static FnAvRevert fnRev = []() -> FnAvRevert {
+                HMODULE mod = GetModuleHandleW(L"avrt.dll");
+                return mod ? reinterpret_cast<FnAvRevert>(GetProcAddress(mod, "AvRevertMmThreadCharacteristics")) : nullptr;
+            }();
+            if (fnRev) fnRev(mmcssHandle);
+            mmcssHandle = nullptr;
+        }
+    }
+};
+
 struct ScopedPerMonitorDpiContext {
     using FnSetThreadDpiAwarenessContext = HANDLE(WINAPI*)(HANDLE);
     HANDLE prevCtx = nullptr;
@@ -190,13 +236,15 @@ struct BoBoHostSession {
     }
 
     void RunEncodeLoop() {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        ScopedRealtimeVideoThread rtGuard;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         MfH264Encoder encoder;
         std::vector<uint8_t> h264Buf;
         uint32_t encW = 0, encH = 0, encFps = 0;
         int32_t encMon = -1;
         int32_t encBps = 0;
+        int32_t appliedMftBps = 0;
         uint32_t hostRefreshHz = 0;
         int32_t lastReqFpsRaw = 0;
         bool encOpen = false;
@@ -206,6 +254,9 @@ struct BoBoHostSession {
         auto rateWinStart = std::chrono::steady_clock::now();
         uint64_t rateWinBytes = 0;
         uint32_t rateWinFrames = 0;
+        auto vfrWinStart = std::chrono::steady_clock::now();
+        uint64_t vfrWinBytes = 0;
+        uint32_t vfrWinFrames = 0;
         auto lastOvershootReopen = std::chrono::steady_clock::now() - std::chrono::seconds(10);
 
         while (true) {
@@ -290,7 +341,7 @@ struct BoBoHostSession {
             }
 
             bool wantHevc = work.preferHevc && IsMfHevcEncodeSupported();
-            bool needZeroCopy = (!work.compositeCursor && work.zeroCopyDev != nullptr && work.gpuTex != nullptr);
+            bool needZeroCopy = (work.zeroCopyDev != nullptr && work.gpuTex != nullptr);
             bool zeroCopyMismatch = encOpen &&
                 ((needZeroCopy && !encoder.IsD3D11ZeroCopy() && encoderAllowZeroCopy.load(std::memory_order_acquire)) ||
                  (!needZeroCopy && encoder.IsD3D11ZeroCopy()));
@@ -301,7 +352,7 @@ struct BoBoHostSession {
                 encoder.Close();
                 encOpen = false;
                 std::string encOpenErr;
-                ID3D11Device* zcDev = (!work.compositeCursor) ? work.zeroCopyDev.Get() : nullptr;
+                ID3D11Device* zcDev = work.zeroCopyDev.Get();
                 int32_t clampedReqBps = (work.bitrateKbps >= 500 && work.bitrateKbps <= kMaxHostBitrateKbps) ? work.bitrateKbps : 14000;
                 lastAttemptedHevc = wantHevc;
                 if (encoder.Open(work.width, work.height,
@@ -314,10 +365,14 @@ struct BoBoHostSession {
                     encFps = reqEncFps;
                     encMon = work.monitorIndex;
                     encBps = clampedReqBps;
+                    appliedMftBps = clampedReqBps;
                     consecutiveEncodeFailures = 0;
                     rateWinStart = std::chrono::steady_clock::now();
                     rateWinBytes = 0;
                     rateWinFrames = 0;
+                    vfrWinStart = rateWinStart;
+                    vfrWinBytes = 0;
+                    vfrWinFrames = 0;
                     activeVideoCodec.store(encoder.IsHevc() ? kVideoCodecHevc : kVideoCodecH264, std::memory_order_release);
                     actualEncoderBitrateKbps.store(static_cast<int32_t>(encoder.BitrateKbps()), std::memory_order_release);
                     encoderAllowZeroCopy.store(encoder.IsD3D11ZeroCopy(), std::memory_order_release);
@@ -343,9 +398,13 @@ struct BoBoHostSession {
                     encoder.UpdateBitrateLive(static_cast<uint32_t>(baseBps), isExplicitReconfig);
                     actualEncoderBitrateKbps.store(static_cast<int32_t>(encoder.BitrateKbps()), std::memory_order_release);
                     encBps = baseBps;
+                    appliedMftBps = baseBps;
                     rateWinStart = std::chrono::steady_clock::now();
                     rateWinBytes = 0;
                     rateWinFrames = 0;
+                    vfrWinStart = rateWinStart;
+                    vfrWinBytes = 0;
+                    vfrWinFrames = 0;
                 }
             }
 
@@ -393,6 +452,42 @@ struct BoBoHostSession {
                             userCtx);
                     rateWinBytes += h264Buf.size();
                     ++rateWinFrames;
+                    vfrWinBytes += h264Buf.size();
+                    ++vfrWinFrames;
+                    // VFR high-Hz per-frame budget compensation: hardware MF CBR MFTs divide bitrate by
+                    // configured FPS (120/144/240), starving desktop frames when VFR emits 25-60fps.
+                    // Safely lift MFT nominal rate during sparse VFR updates while strictly respecting encBps wire ceiling.
+                    int64_t vfrElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(nowClock - vfrWinStart).count();
+                    if (vfrElapsedMs >= 420) {
+                        if (encFps >= 90u && encBps >= 6000) {
+                            double actualFps = (static_cast<double>(vfrWinFrames) * 1000.0) / static_cast<double>(vfrElapsedMs);
+                            double actualKbps = (static_cast<double>(vfrWinBytes) * 8.0) / static_cast<double>(vfrElapsedMs);
+                            int32_t desiredMftBps = encBps;
+                            if (actualFps < static_cast<double>(encFps) * 0.68 &&
+                                actualKbps < static_cast<double>(encBps) * 0.72 &&
+                                transportBacklogMs.load(std::memory_order_acquire) < 20) {
+                                double denomFps = std::max(30.0, actualFps * 1.25);
+                                double boost = std::min(2.2, std::max(1.0, static_cast<double>(encFps) / denomFps));
+                                desiredMftBps = std::min<int32_t>(kMaxHostBitrateKbps, static_cast<int32_t>(encBps * boost));
+                            } else if (actualFps >= static_cast<double>(encFps) * 0.78 ||
+                                       actualKbps >= static_cast<double>(encBps) * 0.85 ||
+                                       transportBacklogMs.load(std::memory_order_acquire) >= 25) {
+                                desiredMftBps = encBps;
+                            } else {
+                                desiredMftBps = appliedMftBps;
+                            }
+                            if (std::abs(desiredMftBps - appliedMftBps) >= std::max(1500, encBps / 8)) {
+                                encoder.UpdateBitrateLive(static_cast<uint32_t>(desiredMftBps), false);
+                                appliedMftBps = desiredMftBps;
+                            }
+                        } else if (appliedMftBps != encBps) {
+                            encoder.UpdateBitrateLive(static_cast<uint32_t>(encBps), false);
+                            appliedMftBps = encBps;
+                        }
+                        vfrWinStart = nowClock;
+                        vfrWinBytes = 0;
+                        vfrWinFrames = 0;
+                    }
                     int64_t elapsedWinMs = std::chrono::duration_cast<std::chrono::milliseconds>(nowClock - rateWinStart).count();
                     if (elapsedWinMs >= 2500) {
                         if (encBps > 0 && rateWinFrames >= 45) {
@@ -447,7 +542,8 @@ struct BoBoHostSession {
         // Bind to the active input desktop BEFORE CoInitializeEx or any D3D11/DXGI/GDI handle is created on this thread.
         (void)SyncThreadToInputDesktop(nullptr);
         SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        ScopedRealtimeVideoThread rtCapGuard;
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         ScopedTimerResolution1ms timerGuard;
         HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         ScreenCapturer capturer;
@@ -658,9 +754,9 @@ struct BoBoHostSession {
             int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(frameStart - startClock).count();
             bool needKeepalive = hasEmittedAnyRealFrame && (nowMs - lastEncodedMs.load(std::memory_order_acquire) >= 1000);
             bool needSettle = hasEmittedAnyRealFrame && !forceKey &&
-                              ((settlePassesSent == 0 && (nowMs - lastMotionFrameMs) >= 45) ||
-                               (settlePassesSent == 1 && (nowMs - lastMotionFrameMs) >= 135) ||
-                               (settlePassesSent == 2 && (nowMs - lastMotionFrameMs) >= 280));
+                              ((settlePassesSent == 0 && (nowMs - lastMotionFrameMs) >= 35) ||
+                               (settlePassesSent == 1 && (nowMs - lastMotionFrameMs) >= 105) ||
+                               (settlePassesSent == 2 && (nowMs - lastMotionFrameMs) >= 220));
             if (needSettle && capturer.UsingDxgi() && capWaitMs > 4) {
                 capWaitMs = 4;
             }
@@ -698,7 +794,7 @@ struct BoBoHostSession {
             int outGpuSlot = -1;
             std::string capErr;
             ID3D11Texture2D* gpuNv12Tex = nullptr;
-            bool preferGpu = allowZeroCopy && !curCompositeCursor && capturer.UsingDxgi();
+            bool preferGpu = allowZeroCopy && capturer.UsingDxgi();
             bool capOk = capturer.CaptureFrame(
                 capWaitMs, preferGpu, curCompositeCursor, forceProduce,
                 &gpuNv12Tex, nv12Buf, changed, capErr,
@@ -815,7 +911,7 @@ struct BoBoHostSession {
                     }
                     activeReconfigSeq = 0;
                     deferredMotionPending = false;
-                    staged.zeroCopyDev = (capturer.UsingDxgi() && !curCompositeCursor) ? capturer.Device() : nullptr;
+                    staged.zeroCopyDev = (hasGpuFrame && capturer.UsingDxgi()) ? capturer.Device() : nullptr;
                     stagedGpuSlot = staged.gpuSlot;
                 }
                 frameCv.notify_one();
@@ -2366,7 +2462,8 @@ static bool HasFillerNal(const uint8_t* data, size_t len, bool isHevc) {
 
 void BoBoClientSession::RunDecodeLoop() {
     ScopedTimerResolution1ms timerGuard;
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    ScopedRealtimeVideoThread rtDecGuard;
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     auto lastPresentClock = std::chrono::steady_clock::time_point{};
     int consecutiveDecodeOrPresentFailures = 0;
@@ -3599,6 +3696,73 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
                   " mac=" + std::to_string(macNotchNear16x10 ? 1 : 0) +
                   " 16x10=" + std::to_string(aspect16x10Vs16x9 ? 1 : 0) +
                   " uwReject=" + std::to_string(ultraWideRejected ? 1 : 0));
+    }
+
+    // 21. v7.7.6 Direct HLSL NV12 scaler (1:1 / Catmull-Rom upscale / Lanczos-2 downscale + RCAS) & Host GPU cursor zero-copy
+    {
+        bool hlslRenderOk = !d3dOk;
+        bool hlslActiveFlag = false;
+        if (d3dOk) {
+            std::vector<uint8_t> synNv12 = nv12;
+            if (synNv12.empty()) {
+                synNv12.assign(640u * 360u * 3u / 2u, 128u);
+                std::memset(synNv12.data(), 72, 640u * 360u);
+            }
+            WNDCLASSEXW hWc = {};
+            hWc.cbSize = sizeof(hWc);
+            hWc.lpfnWndProc = DefWindowProcW;
+            hWc.hInstance = GetModuleHandleW(nullptr);
+            hWc.lpszClassName = L"BoBoSelfTestHlslScaleHost";
+            RegisterClassExW(&hWc);
+            HWND hWnd = CreateWindowExW(0, L"BoBoSelfTestHlslScaleHost", L"", WS_POPUP,
+                                        0, 0, 640, 360, nullptr, nullptr, hWc.hInstance, nullptr);
+            if (hWnd) {
+                std::string hErr;
+                D3D11Renderer hRen;
+                bool rInit = hRen.InitializeDevice(true, hErr) && hRen.AttachToHwnd(hWnd, 640, 360, hErr);
+                hRen.SetScaleMode(1);
+                hRen.SetSharpnessPercent(50);
+                bool p1to1 = rInit && hRen.PresentNv12CpuBuffer(synNv12.data(), 640, 360, 640, hErr);
+                bool rUp = rInit && hRen.ResizeSwapChain(960, 540, hErr);
+                hRen.SetSharpnessPercent(38);
+                bool pUp = rUp && hRen.PresentNv12CpuBuffer(synNv12.data(), 640, 360, 640, hErr);
+                bool rDown = rInit && hRen.ResizeSwapChain(480, 270, hErr);
+                hRen.SetSharpnessPercent(22);
+                bool pDown = rDown && hRen.PresentNv12CpuBuffer(synNv12.data(), 640, 360, 640, hErr);
+                hlslActiveFlag = hRen.IsUsingHlslNv12Pipeline();
+                bool hwExpect = hRen.Capabilities().isSoftwareWarp ? true : hlslActiveFlag;
+                hlslRenderOk = p1to1 && pUp && pDown && hwExpect;
+                DestroyWindow(hWnd);
+            }
+            UnregisterClassW(L"BoBoSelfTestHlslScaleHost", hWc.hInstance);
+        }
+
+        bool hostGpuCurOk = true;
+        bool hostHlslUsed = false;
+        bool hostColorOk = false;
+        {
+            D3D11Renderer hostTestDev;
+            std::string hDevErr;
+            if (hostTestDev.InitializeDevice(true, hDevErr) && hostTestDev.Device() && !hostTestDev.Capabilities().isSoftwareWarp) {
+                Microsoft::WRL::ComPtr<ID3D11DeviceContext> devCtx;
+                hostTestDev.Device()->GetImmediateContext(devCtx.GetAddressOf());
+                ScreenCapturer gpuCap;
+                bool hlsl1 = false, col1 = false, hlsl2 = false, col2 = false;
+                bool ok1 = gpuCap.SelfTestHlslConverter(hostTestDev.Device(), devCtx.Get(), 640, 360, 640, 360, hlsl1, col1);
+                bool ok2 = gpuCap.SelfTestHlslConverter(hostTestDev.Device(), devCtx.Get(), 1280, 720, 640, 360, hlsl2, col2);
+                hostHlslUsed = hlsl1 && hlsl2;
+                hostColorOk = col1 && col2;
+                hostGpuCurOk = ok1 && ok2 && hostColorOk;
+            }
+        }
+
+        check("v7.7.6 Direct HLSL NV12 scaler (1:1/Catmull-Rom/Lanczos-2 + RCAS) & Host HLSL BT.709 converter",
+              hlslRenderOk && hostGpuCurOk,
+              "hlslRender=" + std::to_string(hlslRenderOk ? 1 : 0) +
+                  " hlslActive=" + std::to_string(hlslActiveFlag ? 1 : 0) +
+                  " hostGpuConv=" + std::to_string(hostGpuCurOk ? 1 : 0) +
+                  " hostHlsl=" + std::to_string(hostHlslUsed ? 1 : 0) +
+                  " hostBt709=" + std::to_string(hostColorOk ? 1 : 0));
     }
 
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";
