@@ -7654,6 +7654,53 @@ namespace DualRemote
             Check("V8.2.0 统一二级弹窗多DPI零截断度量 + 控制中心画质/场景黑框立即联动跟随校验",
                 shortcutsDpiOk && ccFollowOk,
                 "dlg100=" + sz100 + " dlg200=" + sz200 + " ccFollow=" + ccFollowOk);
+
+            // 5. V8.2.1: Zero stray black outline box above sleeping/sitting cat + seamless black nape + 6-phase gallop motion
+            bool v821CatOk = false;
+            int strayTopDark = 0, gallopDiff = 0;
+            using (var bCheck = new System.Drawing.Bitmap(260, 130, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using (var bG1 = new System.Drawing.Bitmap(180, 96, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using (var bG2 = new System.Drawing.Bitmap(180, 96, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                System.Drawing.Color paperBg = System.Drawing.Color.FromArgb(243, 239, 230);
+                using (var g = System.Drawing.Graphics.FromImage(bCheck))
+                {
+                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    g.Clear(paperBg);
+                    // Anchor at (130, 90) with scale=2.0 -> s=0.68; cat back peaks around y = 90 - 59*0.68 = ~50; old stray box top was at y = 90 - 78*0.68 = ~37!
+                    CowCat3DAnimator.DrawSleepingOnBarCowCat(g, new System.Drawing.PointF(130f, 90f), 2.0f, 0.9f, 0f, 1f);
+                }
+                // Verify top margin band y=[24..42], x=[50..145] directly over the sleeping back has ZERO stray black box pixels!
+                for (int y = 24; y <= 42; y++)
+                    for (int x = 50; x <= 145; x++)
+                    {
+                        var c = bCheck.GetPixel(x, y);
+                        if (c.R < 100 && c.G < 100 && c.B < 100) strayTopDark++;
+                    }
+                using (var g1 = System.Drawing.Graphics.FromImage(bG1))
+                {
+                    g1.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    g1.Clear(paperBg);
+                    CowCat3DAnimator.DrawGallopingCowCat(g1, new System.Drawing.PointF(20f, 76f), new System.Drawing.PointF(160f, 76f), 0.5f, 0.02f, 1.3f, RemoteTheme.Ink, 1f);
+                }
+                using (var g2 = System.Drawing.Graphics.FromImage(bG2))
+                {
+                    g2.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    g2.Clear(paperBg);
+                    CowCat3DAnimator.DrawGallopingCowCat(g2, new System.Drawing.PointF(20f, 76f), new System.Drawing.PointF(160f, 76f), 0.5f, 0.29f, 1.3f, RemoteTheme.Ink, 1f);
+                }
+                for (int y = 0; y < 96; y++)
+                    for (int x = 0; x < 180; x++)
+                    {
+                        var c1 = bG1.GetPixel(x, y);
+                        var c2 = bG2.GetPixel(x, y);
+                        if (Math.Abs(c1.R - c2.R) + Math.Abs(c1.G - c2.G) + Math.Abs(c1.B - c2.B) > 30) gallopDiff++;
+                    }
+                v821CatOk = strayTopDark == 0 && gallopDiff > 240;
+            }
+            Check("V8.2.1 趴睡奶牛猫背部上方零黑框残留 + 6拍Catmull-Rom屈爪驰骋动态差异校验",
+                v821CatOk,
+                "strayTopDark=" + strayTopDark + " gallopDiff=" + gallopDiff);
         }
 
         private static void Check(string name, bool passed, string detail)

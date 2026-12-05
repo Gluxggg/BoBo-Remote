@@ -325,6 +325,8 @@ namespace DualRemote
             private readonly Theme.Card card;
             private readonly Timer sleepTimer;
             private readonly System.Diagnostics.Stopwatch sleepClock = System.Diagnostics.Stopwatch.StartNew();
+            private double lastWakeTickSec;
+            private bool highResAcquired;
             private bool sleepingActive;
             private bool catHovered;
             private float wakeAmount;
@@ -346,18 +348,22 @@ namespace DualRemote
                 card.MouseMove += OnCardMouseMove;
                 card.MouseLeave += delegate { SetCatHovered(false); };
 
-                sleepTimer = new Timer { Interval = 33 };
+                sleepTimer = new Timer { Interval = 10 };
                 sleepTimer.Tick += delegate
                 {
                     if (IsDisposed || !Visible || !sleepingActive || !UiTransition.AreAnimationsEnabled())
                     {
-                        sleepTimer.Stop();
+                        StopSleepTimer();
                         return;
                     }
+                    double nowSec = sleepClock.Elapsed.TotalSeconds;
+                    float dt = (float)Math.Max(0.001, Math.Min(0.05, nowSec - lastWakeTickSec));
+                    lastWakeTickSec = nowSec;
                     float targetWake = catHovered ? 1f : 0f;
-                    float step = catHovered ? 0.16f : 0.08f;
-                    if (Math.Abs(wakeAmount - targetWake) > 0.005f)
-                        wakeAmount = wakeAmount + (targetWake - wakeAmount) * step;
+                    float speed = catHovered ? 11.5f : 5.8f;
+                    float blend = 1f - (float)Math.Exp(-speed * dt);
+                    if (Math.Abs(wakeAmount - targetWake) > 0.003f)
+                        wakeAmount = wakeAmount + (targetWake - wakeAmount) * blend;
                     else
                         wakeAmount = targetWake;
 
@@ -365,13 +371,13 @@ namespace DualRemote
                     int topPad = ComputeTopHeadroom(scale);
                     Invalidate(new Rectangle(0, 0, Width, topPad + 3));
                     if (card != null && !card.IsDisposed)
-                        card.Invalidate(new Rectangle(0, 0, card.Width, (int)Math.Ceiling(12f * scale)));
+                        card.Invalidate(new Rectangle(0, 0, card.Width, (int)Math.Ceiling(16f * scale)));
                 };
             }
 
             internal int ComputeTopHeadroom(float scale)
             {
-                return sleepingActive ? (int)Math.Round(25f * scale) : 0;
+                return sleepingActive ? (int)Math.Round(30f * scale) : 0;
             }
 
             internal void SetSleepingActive(bool active)
@@ -390,15 +396,40 @@ namespace DualRemote
                 SyncTimer();
             }
 
+            private void StopSleepTimer()
+            {
+                if (sleepTimer.Enabled)
+                {
+                    frozenSec = (float)sleepClock.Elapsed.TotalSeconds;
+                    sleepTimer.Stop();
+                }
+                if (highResAcquired)
+                {
+                    highResAcquired = false;
+                    UiTransition.ReleaseGlobalHighRes();
+                }
+            }
+
             private void SyncTimer()
             {
                 if (IsDisposed) return;
                 bool shouldRun = Visible && IsHandleCreated && sleepingActive && UiTransition.AreAnimationsEnabled();
-                if (shouldRun && !sleepTimer.Enabled) sleepTimer.Start();
-                else if (!shouldRun && sleepTimer.Enabled)
+                if (shouldRun)
                 {
-                    frozenSec = (float)sleepClock.Elapsed.TotalSeconds;
-                    sleepTimer.Stop();
+                    if (!highResAcquired)
+                    {
+                        UiTransition.AcquireGlobalHighRes();
+                        highResAcquired = true;
+                    }
+                    if (!sleepTimer.Enabled)
+                    {
+                        lastWakeTickSec = sleepClock.Elapsed.TotalSeconds;
+                        sleepTimer.Start();
+                    }
+                }
+                else
+                {
+                    StopSleepTimer();
                 }
             }
 
@@ -458,8 +489,14 @@ namespace DualRemote
             protected override void OnVisibleChanged(EventArgs e)
             {
                 base.OnVisibleChanged(e);
-                if (!Visible) sleepTimer.Stop();
+                if (!Visible) StopSleepTimer();
                 else SyncTimer();
+            }
+
+            protected override void OnHandleDestroyed(EventArgs e)
+            {
+                StopSleepTimer();
+                base.OnHandleDestroyed(e);
             }
 
             protected override void OnHandleCreated(EventArgs e)
@@ -511,7 +548,7 @@ namespace DualRemote
             {
                 if (disposing)
                 {
-                    try { sleepTimer.Stop(); sleepTimer.Dispose(); } catch { }
+                    try { StopSleepTimer(); sleepTimer.Dispose(); } catch { }
                 }
                 base.Dispose(disposing);
             }
@@ -651,6 +688,7 @@ namespace DualRemote
         {
             private readonly Timer animTimer;
             private readonly System.Diagnostics.Stopwatch animClock = System.Diagnostics.Stopwatch.StartNew();
+            private bool highResAcquired;
             private float elapsedSec;
             private int mode;
             private bool hasAuthUrl;
@@ -662,12 +700,12 @@ namespace DualRemote
                 TabStop = false;
                 DoubleBuffered = true;
                 SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-                animTimer = new Timer { Interval = 16 };
+                animTimer = new Timer { Interval = 10 };
                 animTimer.Tick += delegate
                 {
                     if (IsDisposed || !Visible || !UiTransition.AreAnimationsEnabled())
                     {
-                        animTimer.Stop();
+                        StopAnimTimer();
                         return;
                     }
                     elapsedSec = (float)animClock.Elapsed.TotalSeconds;
@@ -680,24 +718,51 @@ namespace DualRemote
                 bool changed = (mode != nextMode || hasAuthUrl != hasUrl);
                 mode = nextMode;
                 hasAuthUrl = hasUrl;
-                animTimer.Interval = (mode == 1) ? 16 : 36;
+                animTimer.Interval = (mode == 2) ? 14 : 10;
                 SyncTimer();
                 if (changed) Invalidate();
+            }
+
+            private void StopAnimTimer()
+            {
+                if (animTimer.Enabled) animTimer.Stop();
+                if (highResAcquired)
+                {
+                    highResAcquired = false;
+                    UiTransition.ReleaseGlobalHighRes();
+                }
             }
 
             private void SyncTimer()
             {
                 if (IsDisposed) return;
                 bool shouldRun = Visible && IsHandleCreated && UiTransition.AreAnimationsEnabled();
-                if (shouldRun && !animTimer.Enabled) animTimer.Start();
-                else if (!shouldRun && animTimer.Enabled) animTimer.Stop();
+                if (shouldRun)
+                {
+                    if (!highResAcquired)
+                    {
+                        UiTransition.AcquireGlobalHighRes();
+                        highResAcquired = true;
+                    }
+                    if (!animTimer.Enabled) animTimer.Start();
+                }
+                else
+                {
+                    StopAnimTimer();
+                }
             }
 
             protected override void OnVisibleChanged(EventArgs e)
             {
                 base.OnVisibleChanged(e);
-                if (!Visible) animTimer.Stop();
+                if (!Visible) StopAnimTimer();
                 else SyncTimer();
+            }
+
+            protected override void OnHandleDestroyed(EventArgs e)
+            {
+                StopAnimTimer();
+                base.OnHandleDestroyed(e);
             }
 
             protected override void OnHandleCreated(EventArgs e)
@@ -710,7 +775,7 @@ namespace DualRemote
             {
                 if (disposing)
                 {
-                    try { animTimer.Stop(); animTimer.Dispose(); } catch { }
+                    try { StopAnimTimer(); animTimer.Dispose(); } catch { }
                 }
                 base.Dispose(disposing);
             }

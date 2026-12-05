@@ -5340,6 +5340,7 @@ namespace DualRemote
             private bool pointerInStage;
             private PointF pointerPos;
             private readonly Stopwatch animClock = Stopwatch.StartNew();
+            private bool highResAcquired;
             private float animSec;
             private PointF attractorPos;
             private bool attractorReady;
@@ -5372,12 +5373,12 @@ namespace DualRemote
                 cancelBtn.Click += delegate { if (onCancel != null) onCancel(); };
                 Controls.Add(cancelBtn);
 
-                animTimer = new System.Windows.Forms.Timer { Interval = 16 };
+                animTimer = new System.Windows.Forms.Timer { Interval = 10 };
                 animTimer.Tick += delegate
                 {
                     if (IsDisposed || !Visible || errorState || !UiTransition.AreAnimationsEnabled())
                     {
-                        animTimer.Stop();
+                        StopAnimTimer();
                         return;
                     }
                     animSec = (float)animClock.Elapsed.TotalSeconds;
@@ -5385,7 +5386,41 @@ namespace DualRemote
                     Invalidate();
                 };
                 if (UiTransition.AreAnimationsEnabled())
-                    animTimer.Start();
+                    StartAnimTimer();
+            }
+
+            private void StartAnimTimer()
+            {
+                if (IsDisposed || !UiTransition.AreAnimationsEnabled()) return;
+                if (!highResAcquired)
+                {
+                    UiTransition.AcquireGlobalHighRes();
+                    highResAcquired = true;
+                }
+                if (!animTimer.Enabled) animTimer.Start();
+            }
+
+            private void StopAnimTimer()
+            {
+                if (animTimer != null && animTimer.Enabled) animTimer.Stop();
+                if (highResAcquired)
+                {
+                    highResAcquired = false;
+                    UiTransition.ReleaseGlobalHighRes();
+                }
+            }
+
+            protected override void OnVisibleChanged(EventArgs e)
+            {
+                base.OnVisibleChanged(e);
+                if (!Visible) StopAnimTimer();
+                else if (!errorState) StartAnimTimer();
+            }
+
+            protected override void OnHandleDestroyed(EventArgs e)
+            {
+                StopAnimTimer();
+                base.OnHandleDestroyed(e);
             }
 
             protected override void OnMouseMove(MouseEventArgs e)
@@ -5420,8 +5455,8 @@ namespace DualRemote
                 retryBtn.Visible = canRetry;
                 cancelBtn.Text = isError ? "关闭窗口" : "取消并退出";
                 cancelBtn.AccessibleName = cancelBtn.Text;
-                if (isError) animTimer.Stop();
-                else if (Visible) animTimer.Start();
+                if (isError) StopAnimTimer();
+                else if (Visible) StartAnimTimer();
                 Invalidate();
             }
 
@@ -5434,8 +5469,8 @@ namespace DualRemote
             internal void SetOverlayVisible(bool visible)
             {
                 Visible = visible;
-                if (visible && !errorState) animTimer.Start();
-                else animTimer.Stop();
+                if (visible && !errorState) StartAnimTimer();
+                else StopAnimTimer();
             }
 
             internal void UpdateDpiLayout(float dpiScale, Size parentClient)
@@ -5471,7 +5506,7 @@ namespace DualRemote
             {
                 if (disposing)
                 {
-                    try { animTimer.Stop(); animTimer.Dispose(); } catch { }
+                    try { StopAnimTimer(); animTimer.Dispose(); } catch { }
                 }
                 base.Dispose(disposing);
             }

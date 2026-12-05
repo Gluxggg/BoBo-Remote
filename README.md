@@ -26,7 +26,11 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v8.2.0`）
+### 核心速览（`v8.2.1`）
+
+- **1:1 奶牛猫模型精修、零黑框零颈缝与真 60+ FPS 高精度动效引擎升级（`v8.2.1`）**：
+  - **纯黑底廓无接缝建模 + 细节精修**：[CowCat3DAnimator.cs](src/CowCat3DAnimator.cs) 站立、端坐、趴睡、攀爬与驰骋全姿态改用「纯黑底廓优先 + 内嵌裁剪纯白肚胸/吻部」管线，并加入随抬头形变的纯黑肩颈桥与纯白咽喉桥，彻底根治颈肩 1px 浅缝与黑背抗锯齿白边；移除后胯人造灰弧线，耳间白色负空间发丝线收尖克制，趴睡白前爪补齐精致爪瓣刻线，登录栏顶部呼吸空间拓至 `30px` 防悬停竖耳裁顶。
+  - **60+ FPS 高精度节拍 + 进阶猫科生物力学**：[MainForm.Devices.cs](src/MainForm.Devices.cs)（`CrossNetPerchSlot` / `CrossNetVisualStage`）与 [NativeStreamForm.cs](src/NativeStreamForm.cs)（`ConnectingOverlayCard`）全部收紧至 `10ms` 定时器并接入引用计数 `UiTransition.AcquireGlobalHighRes()`（隐藏/销毁自动释放）与帧率无关 `Stopwatch` 弹簧阻尼，摆脱 Windows 默认 15.6ms 节拍量化卡顿；新增非对称猫科呼吸曲线、5 节点跨栏沿无缝行波垂尾与偶发梦境尾尖轻弹、错拍竖耳平滑睁眼，以及 6 拍 Catmull-Rom 无顿挫驰骋与腾空屈爪反馈。
 
 - **1:1 图标奶牛猫关节建模与登录栏趴睡、单栏合并玻璃砂质顶栏、悬浮球极速贴边小竖条、控制中心黑框即时跟随与持续长时高延迟弱网判定（`v8.2.0`）**：
   - **1:1 图标奶牛猫重构 + 登录后趴在登录栏顶沿睡觉**：借鉴 `yetone/magpie` 品牌轮廓关节拆层驱动架构，按 [bobo-logo.png](assets/bobo-logo.png) 256×256 像素蓝图 1:1 重写 [CowCat3DAnimator.cs](src/CowCat3DAnimator.cs)（高挑 J 形黑尾、双耳白发丝线、白杏仁负空间眼缝、S 波浪黑白分界、纯白描边前双腿与纯黑后双腿）；在 [MainForm.Devices.cs](src/MainForm.Devices.cs) 新增 `CrossNetPerchSlot`，跨网登录完成后小猫趴在登录栏顶边线慢呼吸并垂下白爪与黑尾，鼠标悬停会抬头竖耳睁眼偷看。
@@ -241,7 +245,7 @@
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v8.2.0`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v8.2.1`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转（含时间窗丢包监测）** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端、高速传文件常设会员付费墙 | 缺少防窥、双向文件浏览器或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2.8K/4K @ 240 Hz（最高 200 Mbps + GPU CAS 锐化）**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、**会内双向文件浏览/多选拖拽/跨重启断点续传 (2 GiB)** 全部开放 |
@@ -289,7 +293,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v8.2.0` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v8.2.1` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航、iOS 观看与双向文件浏览器 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（240 Hz / 200M + `GPU CAS` + `CABAC`/静止精修 + 原子防抖双击 + `Per-Monitor v2`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + 会内双向/批量断点续传 + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、统一 `RECONFIGURED` 回滚、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -302,11 +306,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v8.2.0`）
+### 当前已落地架构（`BoBo6.2` · `v8.2.1`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v8.2.0)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v8.2.1)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]
@@ -406,7 +410,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**`v8.2.0` 已验证测试矩阵**：
+**`v8.2.1` 已验证测试矩阵**：
 - **本地 Windows 与纯 Go 全量回归**：
   - 原生 `BoBoCore.dll` 自检 **`33/33`**（解锁桌面 CI 全通过；涵盖 **`v8.0.0`** 真 RGB 4:4:4 脏块无损编解码/畸形包防崩/HLSL BGRA 4:4:4 渲染/Waitable SwapChain `MaxLatency=1` 与 P50–Max 统计、**`v7.8.2`** DXGI 56B 出画与 P99 归因、`v7.7.9` WASAPI 无爆音微淡入与 8000Hz 原生合并，MSVC `/W4 /WX` 零警告）
   - 纯 Go `native/bobo-tsnet` **`12/12`** 单测 + `--self-test` 通过；纯 Go `tools/bobo-relay` **`8/8`** 单测通过（新增 V8 多租户 9 位码注册/防劫持 `409`/解析/配对/鉴权轮询 `403` + `BOBOR8` TCP 拼房 + `BOP8` UDP 房间端到端自检）
