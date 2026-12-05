@@ -88,6 +88,9 @@ private:
     int outputBitsPerSample_ = 16;
     bool outputFloat_ = false;
     bool active_ = false;
+    std::wstring activeDeviceId_;
+    std::atomic<bool> defaultRenderChanged_{ false };
+    IMMNotificationClient* notifyClient_ = nullptr;
     std::atomic<float> volumeGain_{ 1.0f };
     std::vector<int16_t> pcmBuf_;
 };

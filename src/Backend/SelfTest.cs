@@ -670,6 +670,7 @@ namespace DualRemote
             RunV775UiPolishAndPresenceSelfTests();
             RunV776QualityClarityAndWeakNetPolishSelfTests();
             RunV777ZeroFlashAudioAndOverlaySelfTests();
+            RunV778BidirectionalClipboardAudioAndUxSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -6355,6 +6356,100 @@ namespace DualRemote
             Check("V7.7.7 全套浅色磨砂玻璃串流浮层(Toast/HUD/降质条)布局与主题同步 + 667Hz局域网高刷鼠标步调",
                 overlaysOk && mouseCadenceOk,
                 "overlays=" + overlaysOk + " mouseMs=" + lanMv + "/" + fastWanMv + "/" + wideWanMv);
+        }
+
+        private static void RunV778BidirectionalClipboardAudioAndUxSelfTests()
+        {
+            Log("");
+            Log("—— v7.7.8 双向自动剪贴板(文本/截图) + 极速高刷 NACK + 实时 RCAS 锐化面板自检 ——");
+
+            // 1. Clipboard loop-guard anti-echo & PNG Bitmap round-trip
+            var guard = new BoBoClipboardLoopGuard();
+            long t0 = Stopwatch.GetTimestamp();
+            string dA = BoBoClipboardSyncHelper.ComputeTextDigest("BoBo v7.7.8 clipboard sync");
+            string dB = BoBoClipboardSyncHelper.ComputeTextDigest("BoBo v7.7.8 second text");
+            guard.RecordRemoteApplied(dA, t0);
+            bool suppressedDuringWindow = !guard.ShouldForwardLocal(dA, t0 + Stopwatch.Frequency * 400 / 1000)
+                && !guard.ShouldForwardLocal(dB, t0 + Stopwatch.Frequency * 400 / 1000);
+            long tAfter = t0 + Stopwatch.Frequency * 1700 / 1000;
+            bool sameDigestBlocked = !guard.ShouldForwardLocal(dA, tAfter);
+            bool newDigestForwarded = guard.ShouldForwardLocal(dB, tAfter);
+            bool duplicateNewBlocked = !guard.ShouldForwardLocal(dB, tAfter + Stopwatch.Frequency * 200 / 1000);
+
+            bool pngRoundTripOk = false;
+            using (var srcBmp = new System.Drawing.Bitmap(32, 20, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                using (var g = System.Drawing.Graphics.FromImage(srcBmp))
+                {
+                    g.Clear(System.Drawing.Color.FromArgb(255, 24, 144, 255));
+                    g.FillRectangle(System.Drawing.Brushes.Crimson, 4, 4, 10, 8);
+                }
+                byte[] png = BoBoClipboardSyncHelper.EncodeImageToPng(srcBmp);
+                string imgDigest = BoBoClipboardSyncHelper.ComputeImageDigest(png);
+                using (var decBmp = BoBoClipboardSyncHelper.DecodePngToBitmap(png))
+                {
+                    if (png != null && png.Length > 32 && !string.IsNullOrEmpty(imgDigest) &&
+                        decBmp != null && decBmp.Width == 32 && decBmp.Height == 20)
+                    {
+                        System.Drawing.Color c = decBmp.GetPixel(6, 6);
+                        pngRoundTripOk = c.R > 180 && c.G < 60;
+                    }
+                }
+            }
+
+            // 2. High-Hz LAN fast NACK recovery trigger (~5ms on 4ms LAN RTT)
+            var lanAsm = new BoBoUdpVideoAssembler { NackEnabled = true };
+            var lanBatch = new List<BoBoReassembledVideoFrame>();
+            byte[] lanF1 = new byte[600];
+            List<byte[]> lanS1 = BoBoUdpFec.BuildVideoShards(1u, 100u, 1920, 1080, true, lanF1, 0.0, false, true);
+            bool lanPli = false;
+            lanAsm.ProcessShardBatch(lanS1[0], 4.0, lanBatch, out lanPli);
+            byte[] lanF2 = new byte[2500];
+            List<byte[]> lanS2 = BoBoUdpFec.BuildVideoShards(2u, 107u, 1920, 1080, false, lanF2, 0.0, false, true);
+            lanAsm.ProcessShardBatch(lanS2[0], 4.0, lanBatch, out lanPli);
+            long tLan = Stopwatch.GetTimestamp();
+            var lanNacks = new List<BoBoUdpNackRequest>();
+            bool lanPollPli;
+            lanAsm.PollRecovery(tLan + Stopwatch.Frequency * 5 / 1000, 4.0, lanNacks, out lanPollPli);
+            bool fastLanNackOk = !lanPollPli && lanNacks.Count == 2;
+
+            // 3. CodexStreamCommandForm RCAS sharpness row & auto-clipboard toggle layout + 768p compact height
+            int pickedSharp = -999;
+            bool toggledAutoClip = true;
+            var v778Model = new StreamControlCenterModel
+            {
+                HostDisplayName = "高刷工作站",
+                CurrentWidth = 2560,
+                CurrentHeight = 1440,
+                Fps = 144,
+                MeasuredFps = 143.6,
+                LiveRttMs = 11.4,
+                MeasuredRecvKbps = 44000,
+                SharpnessPreset = -1,
+                AutoClipboardSync = true,
+                OnSelectSharpnessPreset = delegate(int p) { pickedSharp = p; },
+                OnToggleAutoClipboardSync = delegate(bool on) { toggledAutoClip = on; }
+            };
+            bool sharpPanelOk = false;
+            string sharpPanelMsg = "";
+            using (var cf778 = new CodexStreamCommandForm(null, v778Model, 2.0f, 768))
+            {
+                bool layoutValid = cf778.ValidateLayoutAndHitTest(out sharpPanelMsg);
+                bool trigSharp = cf778.TriggerHotspotForTest("sharp_70");
+                bool trigClip = cf778.TriggerHotspotForTest("act_disp");
+                cf778.CreateControl();
+                using (var bmp = new System.Drawing.Bitmap(cf778.Width, cf778.Height))
+                    cf778.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, cf778.Width, cf778.Height));
+                sharpPanelOk = layoutValid && cf778.Height <= 748 && trigSharp && trigClip &&
+                    pickedSharp == 70 && !toggledAutoClip;
+                sharpPanelMsg += " h=" + cf778.Height + " sharp=" + pickedSharp + " clip=" + toggledAutoClip;
+            }
+
+            Check("V7.7.8 双向自动剪贴板防回环/PNG编解码 + 5ms 局域网极速NACK + RCAS锐化与768p紧凑面板",
+                suppressedDuringWindow && sameDigestBlocked && newDigestForwarded && duplicateNewBlocked &&
+                pngRoundTripOk && fastLanNackOk && sharpPanelOk,
+                "guard=" + (suppressedDuringWindow && sameDigestBlocked && newDigestForwarded && duplicateNewBlocked) +
+                " png=" + pngRoundTripOk + " fastNack=" + fastLanNackOk + "(" + lanNacks.Count + ") panel=" + sharpPanelMsg);
         }
 
         private static bool IcmpUsable()

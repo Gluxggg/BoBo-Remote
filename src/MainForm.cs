@@ -1706,6 +1706,77 @@ namespace DualRemote
                         }
                         catch { }
                     };
+                    boboHostServer.ClipboardImageReceived += delegate(byte[] pngBytes)
+                    {
+                        if (IsDisposed || !IsHandleCreated || pngBytes == null || pngBytes.Length < 8) return;
+                        try
+                        {
+                            BeginInvoke(new Action(delegate
+                            {
+                                try
+                                {
+                                    using (Bitmap bmp = BoBoClipboardSyncHelper.DecodePngToBitmap(pngBytes))
+                                    {
+                                        if (bmp != null) Clipboard.SetImage(bmp);
+                                    }
+                                }
+                                catch { }
+                            }));
+                        }
+                        catch { }
+                    };
+                    boboHostServer.QueryHostClipboardSnapshot = delegate
+                    {
+                        var tcs = new TaskCompletionSource<BoBoClipboardSnapshot>();
+                        if (IsDisposed || !IsHandleCreated)
+                        {
+                            tcs.TrySetResult(null);
+                            return tcs.Task;
+                        }
+                        try
+                        {
+                            BeginInvoke(new Action(delegate
+                            {
+                                BoBoClipboardSnapshot snap = null;
+                                try
+                                {
+                                    if (Clipboard.ContainsText())
+                                    {
+                                        string txt = Clipboard.GetText();
+                                        if (!string.IsNullOrEmpty(txt) && txt.Length <= BoBoClipboardSyncHelper.MaxClipboardTextChars)
+                                        {
+                                            snap = new BoBoClipboardSnapshot
+                                            {
+                                                IsImage = false,
+                                                Text = txt,
+                                                Digest = BoBoClipboardSyncHelper.ComputeTextDigest(txt)
+                                            };
+                                        }
+                                    }
+                                    else if (Clipboard.ContainsImage())
+                                    {
+                                        using (Image img = Clipboard.GetImage())
+                                        {
+                                            byte[] png = BoBoClipboardSyncHelper.EncodeImageToPng(img);
+                                            if (png != null)
+                                            {
+                                                snap = new BoBoClipboardSnapshot
+                                                {
+                                                    IsImage = true,
+                                                    PngBytes = png,
+                                                    Digest = BoBoClipboardSyncHelper.ComputeImageDigest(png)
+                                                };
+                                            }
+                                        }
+                                    }
+                                }
+                                catch { }
+                                tcs.TrySetResult(snap);
+                            }));
+                        }
+                        catch { tcs.TrySetResult(null); }
+                        return tcs.Task;
+                    };
                     boboHostServer.FileReceived += delegate(string senderName, string savedPath)
                     {
                         if (IsDisposed || !IsHandleCreated) return;

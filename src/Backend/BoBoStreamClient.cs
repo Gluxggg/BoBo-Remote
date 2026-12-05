@@ -272,6 +272,8 @@ namespace DualRemote
         internal event Action<BoBoReconfigureResult> ReconfigureCompleted;
         internal event Action<bool, int, string> DisplayScaleStateChanged;
         internal event Action<byte[], bool, int, int> RawVideoFrameReceived;
+        internal event Action<string> RemoteClipboardTextReceived;
+        internal event Action<byte[]> RemoteClipboardImageReceived;
 
         internal bool SuperDisplayActive { get; private set; }
         internal bool SuperDisplayNativeMatch { get; private set; }
@@ -2493,6 +2495,32 @@ namespace DualRemote
                         {
                             PublishDisplayState(msg, true, true);
                         }
+                        else if (t == "CLIPBOARD_TEXT")
+                        {
+                            string cbTxt = BoBoProtocol.GetStr(msg, "text", "");
+                            if (!string.IsNullOrEmpty(cbTxt) && cbTxt.Length <= BoBoClipboardSyncHelper.MaxClipboardTextChars)
+                            {
+                                Action<string> cbEv = RemoteClipboardTextReceived;
+                                if (cbEv != null) { try { cbEv(cbTxt); } catch { } }
+                            }
+                        }
+                        else if (t == "CLIPBOARD_IMAGE")
+                        {
+                            string b64 = BoBoProtocol.GetStr(msg, "pngBase64", "");
+                            if (!string.IsNullOrEmpty(b64) && b64.Length <= (BoBoClipboardSyncHelper.MaxClipboardPngBytes * 4 / 3) + 16)
+                            {
+                                try
+                                {
+                                    byte[] png = Convert.FromBase64String(b64);
+                                    if (png != null && png.Length >= 8 && png.Length <= BoBoClipboardSyncHelper.MaxClipboardPngBytes)
+                                    {
+                                        Action<byte[]> imgEv = RemoteClipboardImageReceived;
+                                        if (imgEv != null) { try { imgEv(png); } catch { } }
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
                         else if (t == "DISPLAY_SCALE_STATE")
                         {
                             bool ok = BoBoProtocol.GetBool(msg, "ok", false);
@@ -4084,13 +4112,22 @@ namespace DualRemote
             SendJsonFireAndForget(cmd);
         }
 
-        internal void SendClipboardText(string text)
+        internal void SendClipboardText(string text, bool injectUnicode = true)
         {
-            if (string.IsNullOrEmpty(text)) return;
+            if (string.IsNullOrEmpty(text) || text.Length > BoBoClipboardSyncHelper.MaxClipboardTextChars) return;
             var cmd = new Dictionary<string, object>();
             cmd["type"] = "CLIPBOARD_TEXT";
             cmd["text"] = text;
-            cmd["injectUnicode"] = true;
+            cmd["injectUnicode"] = injectUnicode;
+            SendJsonFireAndForget(cmd);
+        }
+
+        internal void SendClipboardImage(byte[] pngBytes)
+        {
+            if (pngBytes == null || pngBytes.Length < 8 || pngBytes.Length > BoBoClipboardSyncHelper.MaxClipboardPngBytes) return;
+            var cmd = new Dictionary<string, object>();
+            cmd["type"] = "CLIPBOARD_IMAGE";
+            cmd["pngBase64"] = Convert.ToBase64String(pngBytes);
             SendJsonFireAndForget(cmd);
         }
 

@@ -250,6 +250,8 @@ namespace DualRemote
         internal Func<bool> QueryAutoPrivacyEnabled;
         internal event Action<BoBoAuthorizedPeer> PeerPaired;
         internal event Action<string> ClipboardTextReceived;
+        internal event Action<byte[]> ClipboardImageReceived;
+        internal Func<Task<BoBoClipboardSnapshot>> QueryHostClipboardSnapshot;
         internal event Action<string, string> FileReceived;
 
         internal BoBoHostServer(BoBoIdentityStore identityStore, int port, bool enableDiscovery)
@@ -1383,6 +1385,8 @@ namespace DualRemote
             int waitingForRecoveryKeyframe = 0;
             HostUdpSession activeUdpSession = null;
             CancellationTokenSource cursorPollCts = null;
+            CancellationTokenSource hostClipboardCts = null;
+            var hostClipboardGuard = new BoBoClipboardLoopGuard();
             CancellationTokenSource activeWriteOpCts = null;
             CancellationTokenRegistration activeWriteOpReg = default(CancellationTokenRegistration);
             BoBoAdaptiveBitrateController abrController = null;
@@ -2034,6 +2038,7 @@ namespace DualRemote
                             reqMon = activeMonitorIndex;
 
                             if (cursorPollCts != null) { try { cursorPollCts.Cancel(); cursorPollCts.Dispose(); } catch { } cursorPollCts = null; }
+                            if (hostClipboardCts != null) { try { hostClipboardCts.Cancel(); hostClipboardCts.Dispose(); } catch { } hostClipboardCts = null; }
                             if (activeUdpSession != null)
                             {
                                 HostUdpSession oldU;
@@ -2335,6 +2340,56 @@ namespace DualRemote
                                                 else conn.SendFrameFireAndForget(BoBoPacketType.CursorShape, ++seq, payload, true, null);
                                             }
                                             await Task.Delay(12, cpCt).ConfigureAwait(false);
+                                        }
+                                        catch { break; }
+                                    }
+                                });
+                            }
+
+                            // Bidirectional PC-to-PC clipboard watcher (Host -> Client): polls 1-microsecond sequence number
+                            // every 350ms with zero clipboard locking until the host user actually presses Ctrl+C.
+                            Func<Task<BoBoClipboardSnapshot>> cbSnapQuery = QueryHostClipboardSnapshot;
+                            if (cbSnapQuery != null)
+                            {
+                                hostClipboardCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                                CancellationToken hcCt = hostClipboardCts.Token;
+                                uint initSeq = BoBoClipboardSyncHelper.QueryClipboardSequence();
+                                Task _hcb = Task.Run(async delegate
+                                {
+                                    uint lastSeq = initSeq;
+                                    while (!hcCt.IsCancellationRequested && hostStarted)
+                                    {
+                                        try
+                                        {
+                                            await Task.Delay(350, hcCt).ConfigureAwait(false);
+                                            if (hcCt.IsCancellationRequested || !hostStarted || !allowIncomingControl ||
+                                                !object.ReferenceEquals(activeStreamConn, conn)) break;
+                                            uint seqNow = BoBoClipboardSyncHelper.QueryClipboardSequence();
+                                            if (seqNow == 0u || seqNow == lastSeq) continue;
+                                            lastSeq = seqNow;
+                                            BoBoClipboardSnapshot snap = await cbSnapQuery().ConfigureAwait(false);
+                                            if (snap == null || string.IsNullOrEmpty(snap.Digest)) continue;
+                                            if (!hostClipboardGuard.ShouldForwardLocal(snap.Digest, Stopwatch.GetTimestamp())) continue;
+                                            if (snap.IsImage)
+                                            {
+                                                if (snap.PngBytes != null && snap.PngBytes.Length > 0 &&
+                                                    snap.PngBytes.Length <= BoBoClipboardSyncHelper.MaxClipboardPngBytes)
+                                                {
+                                                    var imgMsg = new Dictionary<string, object>();
+                                                    imgMsg["type"] = "CLIPBOARD_IMAGE";
+                                                    imgMsg["pngBase64"] = Convert.ToBase64String(snap.PngBytes);
+                                                    conn.SendJsonHighPriorityFireAndForget(imgMsg);
+                                                }
+                                            }
+                                            else if (!string.IsNullOrEmpty(snap.Text) &&
+                                                     snap.Text.Length <= BoBoClipboardSyncHelper.MaxClipboardTextChars)
+                                            {
+                                                var txtMsg = new Dictionary<string, object>();
+                                                txtMsg["type"] = "CLIPBOARD_TEXT";
+                                                txtMsg["text"] = snap.Text;
+                                                txtMsg["injectUnicode"] = false;
+                                                conn.SendJsonHighPriorityFireAndForget(txtMsg);
+                                            }
                                         }
                                         catch { break; }
                                     }
@@ -2913,8 +2968,10 @@ namespace DualRemote
                             }
                             string text = BoBoProtocol.GetStr(msg, "text", "");
                             bool typeText = BoBoProtocol.GetBool(msg, "injectUnicode", true);
-                            if (!string.IsNullOrEmpty(text))
+                            if (!string.IsNullOrEmpty(text) && text.Length <= BoBoClipboardSyncHelper.MaxClipboardTextChars)
                             {
+                                hostClipboardGuard.RecordRemoteApplied(
+                                    BoBoClipboardSyncHelper.ComputeTextDigest(text), Stopwatch.GetTimestamp());
                                 Action<string> cbEv = ClipboardTextReceived;
                                 if (cbEv != null) { try { cbEv(text); } catch { } }
                                 if (typeText)
@@ -2927,6 +2984,31 @@ namespace DualRemote
                                             "主机当前处于锁屏或 UAC 安全桌面，请先在主机「网络与内核 → 安装/修复锁屏服务」中启用后即可远控并解锁。");
                                     }
                                 }
+                            }
+                            continue;
+                        }
+
+                        if (msgType == "CLIPBOARD_IMAGE")
+                        {
+                            if (!(authorized && allowIncomingControl && hostStarted && object.ReferenceEquals(activeStreamConn, conn)))
+                            {
+                                continue;
+                            }
+                            string b64 = BoBoProtocol.GetStr(msg, "pngBase64", "");
+                            if (!string.IsNullOrEmpty(b64) && b64.Length <= (BoBoClipboardSyncHelper.MaxClipboardPngBytes * 4 / 3) + 16)
+                            {
+                                try
+                                {
+                                    byte[] png = Convert.FromBase64String(b64);
+                                    if (png != null && png.Length >= 8 && png.Length <= BoBoClipboardSyncHelper.MaxClipboardPngBytes)
+                                    {
+                                        hostClipboardGuard.RecordRemoteApplied(
+                                            BoBoClipboardSyncHelper.ComputeImageDigest(png), Stopwatch.GetTimestamp());
+                                        Action<byte[]> imgEv = ClipboardImageReceived;
+                                        if (imgEv != null) { try { imgEv(png); } catch { } }
+                                    }
+                                }
+                                catch { }
                             }
                             continue;
                         }
@@ -3340,6 +3422,7 @@ namespace DualRemote
                 hostStarted = false;
                 conn.ForceClose("session closed");
                 if (cursorPollCts != null) { try { cursorPollCts.Cancel(); cursorPollCts.Dispose(); } catch { } }
+                if (hostClipboardCts != null) { try { hostClipboardCts.Cancel(); hostClipboardCts.Dispose(); } catch { } }
                 if (activeWriteOpCts != null)
                 {
                     byte rmW;

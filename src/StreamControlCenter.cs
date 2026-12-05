@@ -48,6 +48,7 @@ namespace DualRemote
         internal int HostNativeHeight = 1080;
         internal int HostDisplayHz = 0;
         internal double MeasuredFps = 0.0;
+        internal double LiveRttMs = 0.0;
         internal int CurrentWidth = 1920;
         internal int CurrentHeight = 1080;
         internal int DisplayScalePercent = 100;
@@ -64,6 +65,8 @@ namespace DualRemote
         internal int Fps = 60;
         internal bool TrueColor = false;
         internal bool HdrEnabled = false;
+        internal int SharpnessPreset = -1; // -1=自动, 0=关闭, 24=柔和, 46=清晰, 70=极锐
+        internal bool AutoClipboardSync = true;
 
         internal bool AspectFit = true;
         internal int ScaleMode = 1; // 0=1:1, 1=AspectFit, 2=Stretch
@@ -103,6 +106,8 @@ namespace DualRemote
         internal Action<int> OnSelectFps;
         internal Action<bool> OnSelectTrueColor;
         internal Action<bool> OnToggleHdr;
+        internal Action<int> OnSelectSharpnessPreset;
+        internal Action<bool> OnToggleAutoClipboardSync;
         internal Action OnSelectWeakNetwork;
 
         internal Action<bool> OnSelectAspectFit;
@@ -904,6 +909,39 @@ namespace DualRemote
 
             items.Add(new CcMenuItem
             {
+                Icon = CcIcon.Quality,
+                Text = "画面锐化 (RCAS)",
+                Subtitle = m.SharpnessPreset < 0 ? "当前：自动匹配画质档位" : (m.SharpnessPreset == 0 ? "当前：关闭" : ("当前：" + m.SharpnessPreset + "% · 实时生效")),
+                SubmenuBuilder = delegate
+                {
+                    var sh = new List<CcMenuItem>();
+                    var presets = new[]
+                    {
+                        Tuple.Create(-1, "自动匹配（推荐）", "随高清 / 超清 / 原画与码率自适应调节"),
+                        Tuple.Create(0, "关闭锐化 (0%)", "纯 Lanczos-2 采样，零边缘增强"),
+                        Tuple.Create(24, "柔和锐化 (24%)", "轻微提亮桌面小字与细线条"),
+                        Tuple.Create(46, "清晰锐化 (46%)", "高对比文本与 UI 边缘清晰锐利"),
+                        Tuple.Create(70, "极锐增强 (70%)", "高分辨率代码 / 表格极致锐度")
+                    };
+                    foreach (var p in presets)
+                    {
+                        int capVal = p.Item1;
+                        sh.Add(new CcMenuItem
+                        {
+                            Text = p.Item2,
+                            Subtitle = p.Item3,
+                            RadioSelected = m.SharpnessPreset == capVal,
+                            OnClick = delegate { if (m.OnSelectSharpnessPreset != null) m.OnSelectSharpnessPreset(capVal); }
+                        });
+                    }
+                    return sh;
+                }
+            });
+
+            items.Add(new CcMenuItem { IsSeparator = true });
+
+            items.Add(new CcMenuItem
+            {
                 Icon = CcIcon.Activity,
                 Text = "弱网抗丢包",
                 Subtitle = "720p · 30 帧 · 3.5 Mbps，自适应码率",
@@ -1188,7 +1226,15 @@ namespace DualRemote
             items.Add(new CcMenuItem
             {
                 Icon = CcIcon.Clipboard,
-                Text = "同步本机剪贴板文本到远端",
+                Text = "双向自动同步剪贴板（文本 / 截图）",
+                Subtitle = "主控与被控端 Ctrl+C 自动无感互通，防回环去重",
+                CheckSelected = m.AutoClipboardSync,
+                OnClick = delegate { if (m.OnToggleAutoClipboardSync != null) m.OnToggleAutoClipboardSync(!m.AutoClipboardSync); }
+            });
+            items.Add(new CcMenuItem
+            {
+                Icon = CcIcon.Clipboard,
+                Text = "立即推送本机剪贴板到远端（文本 / 图片）",
                 OnClick = delegate { if (m.OnSendClipboardText != null) m.OnSendClipboardText(); }
             });
             items.Add(new CcMenuItem
@@ -2317,6 +2363,8 @@ namespace DualRemote
             ControlQualityTier.Original
         };
         private static readonly string[] TierLabels = new[] { "自动", "高清", "超清", "原画" };
+        private static readonly int[] SharpnessValues = new[] { -1, 0, 24, 46, 70 };
+        private static readonly string[] SharpnessLabels = new[] { "自动", "关闭", "柔和", "清晰", "极锐" };
 
         private readonly StreamControlCenterSession session;
         private readonly StreamControlCenterModel model;
@@ -2341,6 +2389,7 @@ namespace DualRemote
         private int fpsRowY;
         private int scaleRowY;
         private int displayModeRowY;
+        private int sharpnessRowY;
         private Rectangle[] yDividers;
 
         private int hoveredHotspotIndex = -1;
@@ -2382,7 +2431,7 @@ namespace DualRemote
             int trackMaxW = SystemInformation.MaxWindowTrackSize.Width;
             if (trackMaxW > 200 && trackMaxW - 16 < availW)
                 availW = trackMaxW - 16;
-            float fitScale = Math.Min(Math.Max(320, availW - 16) / 400f, Math.Max(360, availH - 24) / 464f);
+            float fitScale = Math.Min(Math.Max(320, availW - 16) / 400f, Math.Max(360, availH - 24) / 496f);
             float clampedReq = Math.Max(1f, Math.Min(2.5f, explicitScale));
             float minAllowed = fitScale < 1f ? 0.82f : 1f;
             this.dpiScale = Math.Max(minAllowed, Math.Min(clampedReq, fitScale));
@@ -2710,7 +2759,33 @@ namespace DualRemote
                     Invalidate();
                 }
             });
-            y += S(35);
+            y += S(33);
+
+            // Row 4c: Live GPU RCAS Sharpness (自动 / 关闭 / 柔和 / 清晰 / 极锐)
+            sharpnessRowY = y;
+            int sharpW = (segW - segGap * (SharpnessValues.Length - 1)) / SharpnessValues.Length;
+            for (int i = 0; i < SharpnessValues.Length; i++)
+            {
+                int sharpVal = SharpnessValues[i];
+                int itemW = (i == SharpnessValues.Length - 1)
+                    ? Math.Max(sharpW, segW - i * (sharpW + segGap))
+                    : sharpW;
+                hotspots.Add(new CommandHotspot
+                {
+                    Id = "sharp_" + sharpVal,
+                    Rect = new Rectangle(segLeft + i * (sharpW + segGap), y, itemW, S(25)),
+                    Label = SharpnessLabels[i],
+                    Active = model.SharpnessPreset == sharpVal,
+                    OnClick = delegate
+                    {
+                        model.SharpnessPreset = sharpVal;
+                        if (model.OnSelectSharpnessPreset != null) model.OnSelectSharpnessPreset(sharpVal);
+                        BuildLayout();
+                        Invalidate();
+                    }
+                });
+            }
+            y += S(34);
             divList.Add(new Rectangle(padX, y, innerW, 1));
             y += S(10);
 
@@ -2764,17 +2839,23 @@ namespace DualRemote
 
             bool multiMon = model.RemoteMonitors != null && model.RemoteMonitors.Count > 1;
             AddActionSpot(padX + 3 * (actW + actGap), y, actW, actH, "act_disp",
-                multiMon ? ("切屏 " + (model.SelectedMonitorIndex + 1) + "/" + model.RemoteMonitors.Count) : "同步剪贴板",
-                multiMon ? Theme.Glyph.SwitchDisplay : Theme.Glyph.Copy, multiMon, false, !multiMon,
+                multiMon
+                    ? ("切屏 " + (model.SelectedMonitorIndex + 1) + "/" + model.RemoteMonitors.Count)
+                    : (model.AutoClipboardSync ? "双向剪贴" : "剪贴关闭"),
+                multiMon ? Theme.Glyph.SwitchDisplay : Theme.Glyph.Copy,
+                multiMon || model.AutoClipboardSync, false, false,
                 delegate
                 {
                     if (multiMon && model.OnSwitchNextDisplay != null)
                     {
                         model.OnSwitchNextDisplay();
                     }
-                    else if (model.OnSendClipboardText != null)
+                    else
                     {
-                        model.OnSendClipboardText();
+                        bool nextClip = !model.AutoClipboardSync;
+                        model.AutoClipboardSync = nextClip;
+                        if (model.OnToggleAutoClipboardSync != null) model.OnToggleAutoClipboardSync(nextClip);
+                        else if (nextClip && model.OnSendClipboardText != null) model.OnSendClipboardText();
                     }
                     BuildLayout();
                     Invalidate();
@@ -3057,8 +3138,15 @@ namespace DualRemote
             string fpsStat = model.MeasuredFps > 0.5
                 ? (model.MeasuredFps.ToString("F0", System.Globalization.CultureInfo.InvariantCulture) + "fps")
                 : (model.Fps + "Hz");
+            string rttTail = model.LiveRttMs > 0.1
+                ? (" · " + Math.Round(model.LiveRttMs).ToString(System.Globalization.CultureInfo.InvariantCulture) + "ms")
+                : "";
+            int liveKbps = model.MeasuredRecvKbps > 0 ? model.MeasuredRecvKbps : model.MeasuredSendKbps;
+            string rateTail = liveKbps >= 500
+                ? (" · " + (liveKbps / 1000.0).ToString("F0", System.Globalization.CultureInfo.InvariantCulture) + "M")
+                : "";
             string subStat = (model.CurrentWidth > 0 ? (model.CurrentWidth + "x" + model.CurrentHeight) : "")
-                + " · " + fpsStat + (model.HostDisplayHz > 0 ? ("/" + model.HostDisplayHz + "Hz") : "");
+                + " · " + fpsStat + rttTail + rateTail;
             TextRenderer.DrawText(g, subStat, Theme.GetFont(Theme.TextSize.Small),
                 new Rectangle(headerTextLeft, S(27), maxTitleW, S(15)), Theme.Muted, Theme.Paper, SingleText | TextFormatFlags.EndEllipsis);
 
@@ -3071,6 +3159,7 @@ namespace DualRemote
             TextRenderer.DrawText(g, "帧率", labelFont, new Rectangle(padX, fpsRowY, capW, S(25)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
             TextRenderer.DrawText(g, "系统缩放", labelFont, new Rectangle(padX, scaleRowY, capW, S(25)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
             TextRenderer.DrawText(g, "画面适配", labelFont, new Rectangle(padX, displayModeRowY, capW, S(25)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "画面锐化", labelFont, new Rectangle(padX, sharpnessRowY, capW, S(25)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
 
             // Bitrate Slider & Readout
             PaintSlider(g, bitrateTrackRect, bitratePos.Value, bitrateEmphasis.Value, draggingWhich == 1);

@@ -486,6 +486,16 @@ bool WasapiAdpcmPlayer::InitializeLocked(int sampleRate, int channels) {
         uninitGuard();
         return false;
     }
+    activeDeviceId_ = GetMmDeviceIdString(device_.Get());
+    defaultRenderChanged_.store(false, std::memory_order_release);
+    if (!notifyClient_) {
+        auto* nc = new DefaultRenderDeviceNotifyClient(defaultRenderChanged_);
+        if (SUCCEEDED(deviceEnum_->RegisterEndpointNotificationCallback(nc))) {
+            notifyClient_ = nc;
+        } else {
+            nc->Release();
+        }
+    }
 
     WAVEFORMATEX* mixFmt = nullptr;
     if (FAILED(audioClient_->GetMixFormat(&mixFmt)) || !mixFmt) {
@@ -547,7 +557,15 @@ void WasapiAdpcmPlayer::PlayAdpcm(const uint8_t* adpcmData, int len, int sampleR
     std::lock_guard<std::mutex> lk(mutex_);
     if (!adpcmData || len < 9) return;
     if (sampleRate <= 0) sampleRate = 48000;
-    if (!active_ || activeRate_ != sampleRate) {
+    bool deviceHotSwitched = false;
+    if (active_ && defaultRenderChanged_.exchange(false, std::memory_order_acq_rel) && deviceEnum_) {
+        Microsoft::WRL::ComPtr<IMMDevice> curDev;
+        if (SUCCEEDED(deviceEnum_->GetDefaultAudioEndpoint(eRender, eConsole, curDev.GetAddressOf()))) {
+            std::wstring curId = GetMmDeviceIdString(curDev.Get());
+            if (!curId.empty() && curId != activeDeviceId_) deviceHotSwitched = true;
+        }
+    }
+    if (!active_ || activeRate_ != sampleRate || deviceHotSwitched) {
         if (!InitializeLocked(sampleRate, channels)) return;
     }
 
@@ -561,7 +579,15 @@ void WasapiAdpcmPlayer::PlayAac(const uint8_t* aacData, int len, int sampleRate,
     if (!aacData || len < 7) return;
     if (sampleRate <= 0) sampleRate = 48000;
     int ch = channels > 0 ? channels : 2;
-    if (!active_ || activeRate_ != sampleRate) {
+    bool deviceHotSwitched = false;
+    if (active_ && defaultRenderChanged_.exchange(false, std::memory_order_acq_rel) && deviceEnum_) {
+        Microsoft::WRL::ComPtr<IMMDevice> curDev;
+        if (SUCCEEDED(deviceEnum_->GetDefaultAudioEndpoint(eRender, eConsole, curDev.GetAddressOf()))) {
+            std::wstring curId = GetMmDeviceIdString(curDev.Get());
+            if (!curId.empty() && curId != activeDeviceId_) deviceHotSwitched = true;
+        }
+    }
+    if (!active_ || activeRate_ != sampleRate || deviceHotSwitched) {
         if (!InitializeLocked(sampleRate, ch)) return;
     }
     if (!aacDec_.IsOpen() || aacDec_.SampleRate() != sampleRate || aacDec_.Channels() != ch) {
@@ -655,9 +681,18 @@ void WasapiAdpcmPlayer::ShutdownLocked() {
     active_ = false;
     activeRate_ = 0;
     bufferFrameCount_ = 0;
+    activeDeviceId_.clear();
+    defaultRenderChanged_.store(false, std::memory_order_release);
     aacDec_.Close();
     if (audioClient_) {
         audioClient_->Stop();
+    }
+    if (deviceEnum_ && notifyClient_) {
+        deviceEnum_->UnregisterEndpointNotificationCallback(notifyClient_);
+    }
+    if (notifyClient_) {
+        notifyClient_->Release();
+        notifyClient_ = nullptr;
     }
     renderClient_.Reset();
     audioClient_.Reset();

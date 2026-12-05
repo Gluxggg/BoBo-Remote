@@ -467,7 +467,13 @@ int D3D11Renderer::ScaleMode() const {
 void D3D11Renderer::SetSharpnessPercent(int sharpnessPct) {
     if (sharpnessPct < 0) sharpnessPct = 0;
     if (sharpnessPct > 100) sharpnessPct = 100;
-    sharpnessPct_.store(sharpnessPct, std::memory_order_release);
+    int prev = sharpnessPct_.exchange(sharpnessPct, std::memory_order_acq_rel);
+    if (prev != sharpnessPct) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (hasLastFrame_ && swapChain_) {
+            RepaintLastFrameLocked();
+        }
+    }
 }
 
 int D3D11Renderer::SharpnessPercent() const {

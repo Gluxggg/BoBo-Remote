@@ -888,4 +888,146 @@ namespace DualRemote
             return v;
         }
     }
+
+    internal sealed class BoBoClipboardSnapshot
+    {
+        internal bool IsImage;
+        internal string Text = "";
+        internal byte[] PngBytes;
+        internal string Digest = "";
+    }
+
+    internal sealed class BoBoClipboardLoopGuard
+    {
+        private readonly object gate = new object();
+        private string lastDigest = "";
+        private long suppressUntilTicks;
+
+        internal void RecordRemoteApplied(string digest, long nowTicks)
+        {
+            if (string.IsNullOrEmpty(digest)) return;
+            lock (gate)
+            {
+                lastDigest = digest;
+                suppressUntilTicks = nowTicks + (long)(System.Diagnostics.Stopwatch.Frequency * 1.5);
+            }
+        }
+
+        internal bool ShouldForwardLocal(string digest, long nowTicks)
+        {
+            if (string.IsNullOrEmpty(digest)) return false;
+            lock (gate)
+            {
+                if (nowTicks < suppressUntilTicks) return false;
+                if (string.Equals(lastDigest, digest, StringComparison.Ordinal)) return false;
+                lastDigest = digest;
+                return true;
+            }
+        }
+
+        internal void SeedLocal(string digest)
+        {
+            if (string.IsNullOrEmpty(digest)) return;
+            lock (gate) { lastDigest = digest; }
+        }
+    }
+
+    internal static class BoBoClipboardSyncHelper
+    {
+        internal const int MaxClipboardTextChars = 262144;       // 256K chars
+        internal const int MaxClipboardPngBytes = 1400 * 1024;   // ~1.37 MiB raw -> <1.9 MiB Base64 JSON (fits 2 MiB ControlJson limit)
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern uint GetClipboardSequenceNumber();
+
+        internal static uint QueryClipboardSequence()
+        {
+            try { return GetClipboardSequenceNumber(); }
+            catch { return 0u; }
+        }
+
+        internal static string ComputeTextDigest(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            byte[] utf8 = Encoding.UTF8.GetBytes("T:" + text);
+            return Sha256Hex(utf8);
+        }
+
+        internal static string ComputeImageDigest(byte[] pngBytes)
+        {
+            if (pngBytes == null || pngBytes.Length == 0) return "";
+            byte[] buf = new byte[pngBytes.Length + 2];
+            buf[0] = (byte)'I';
+            buf[1] = (byte)':';
+            Buffer.BlockCopy(pngBytes, 0, buf, 2, pngBytes.Length);
+            return Sha256Hex(buf);
+        }
+
+        internal static byte[] EncodeImageToPng(System.Drawing.Image img)
+        {
+            if (img == null) return null;
+            try
+            {
+                using (var ms = new MemoryStream())
+                {
+                    img.Save(ms, System.Drawing.Imaging.ImageFormat.Png);
+                    if (ms.Length > 0 && ms.Length <= MaxClipboardPngBytes) return ms.ToArray();
+                }
+                // Oversized 4K full-screen capture: gracefully fall back to high-quality JPEG (Q90) so it fits the 2 MiB control frame
+                using (var msJpg = new MemoryStream())
+                {
+                    System.Drawing.Imaging.ImageCodecInfo jpgCodec = null;
+                    var codecs = System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders();
+                    for (int i = 0; i < codecs.Length; i++)
+                    {
+                        if (codecs[i].FormatID == System.Drawing.Imaging.ImageFormat.Jpeg.Guid)
+                        {
+                            jpgCodec = codecs[i];
+                            break;
+                        }
+                    }
+                    if (jpgCodec != null)
+                    {
+                        using (var ep = new System.Drawing.Imaging.EncoderParameters(1))
+                        {
+                            ep.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 90L);
+                            img.Save(msJpg, jpgCodec, ep);
+                        }
+                    }
+                    else
+                    {
+                        img.Save(msJpg, System.Drawing.Imaging.ImageFormat.Jpeg);
+                    }
+                    if (msJpg.Length > 0 && msJpg.Length <= MaxClipboardPngBytes) return msJpg.ToArray();
+                }
+                return null;
+            }
+            catch { return null; }
+        }
+
+        internal static System.Drawing.Bitmap DecodePngToBitmap(byte[] pngBytes)
+        {
+            if (pngBytes == null || pngBytes.Length < 8 || pngBytes.Length > MaxClipboardPngBytes) return null;
+            try
+            {
+                using (var ms = new MemoryStream(pngBytes, false))
+                using (var decoded = new System.Drawing.Bitmap(ms))
+                {
+                    return new System.Drawing.Bitmap(decoded);
+                }
+            }
+            catch { return null; }
+        }
+
+        private static string Sha256Hex(byte[] data)
+        {
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            {
+                byte[] hash = sha.ComputeHash(data);
+                var sb = new StringBuilder(hash.Length * 2);
+                for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
+                return sb.ToString();
+            }
+        }
+    }
 }

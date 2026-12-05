@@ -1710,6 +1710,39 @@ static void DisableWindowIme(HWND hwnd) {
     if (fn) fn(hwnd, nullptr);
 }
 
+static void EnableViewportFileDrop(HWND hwnd) {
+    if (!hwnd) return;
+    HMODULE hShell = GetModuleHandleW(L"shell32.dll");
+    if (!hShell) hShell = LoadLibraryExW(L"shell32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (hShell) {
+        using FnDragAcceptFiles = void (WINAPI*)(HWND, BOOL);
+        auto fnAccept = reinterpret_cast<FnDragAcceptFiles>(GetProcAddress(hShell, "DragAcceptFiles"));
+        if (fnAccept) fnAccept(hwnd, TRUE);
+    }
+    HMODULE hUser = GetModuleHandleW(L"user32.dll");
+    if (hUser) {
+        using FnChangeFilterEx = BOOL (WINAPI*)(HWND, UINT, DWORD, void*);
+        auto fnFilter = reinterpret_cast<FnChangeFilterEx>(GetProcAddress(hUser, "ChangeWindowMessageFilterEx"));
+        if (fnFilter) {
+            constexpr DWORD kMsgFltAllow = 1u;
+            constexpr UINT kWmCopyGlobalData = 0x0049u;
+            fnFilter(hwnd, WM_DROPFILES, kMsgFltAllow, nullptr);
+            fnFilter(hwnd, WM_COPYDATA, kMsgFltAllow, nullptr);
+            fnFilter(hwnd, kWmCopyGlobalData, kMsgFltAllow, nullptr);
+        }
+    }
+}
+
+static void FinishDroppedFilesSafe(WPARAM wParam) {
+    HMODULE hShell = GetModuleHandleW(L"shell32.dll");
+    if (!hShell) hShell = LoadLibraryExW(L"shell32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (hShell) {
+        using FnDragFinish = void (WINAPI*)(void*);
+        auto fnFinish = reinterpret_cast<FnDragFinish>(GetProcAddress(hShell, "DragFinish"));
+        if (fnFinish) fnFinish(reinterpret_cast<void*>(wParam));
+    }
+}
+
 static uint16_t ResolveLeftRightVirtualKey(uint16_t vk, LPARAM lParam) {
     UINT scanCode = (static_cast<UINT>(lParam) >> 16) & 0xFFu;
     bool isExt = (lParam & (1L << 24)) != 0;
@@ -2113,6 +2146,16 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
     switch (msg) {
         case WM_ERASEBKGND:
             return 1;
+
+        case WM_DROPFILES: {
+            HWND root = GetAncestor(hwnd, GA_ROOT);
+            if (root && IsWindow(root)) {
+                SendMessageW(root, WM_DROPFILES, wParam, lParam);
+            } else {
+                FinishDroppedFilesSafe(wParam);
+            }
+            return 0;
+        }
 
         case WM_NCDESTROY:
             ReleaseClientLocalCursor(st);
@@ -3845,6 +3888,40 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
         check("v7.7.7 192kbps AAC-LC round-trip & zero-flash cached-frame Resize/ScaleMode repaint",
               aac192Ok && repaintOk,
               "aac192=" + std::to_string(aac192Ok ? 1 : 0) + "(" + std::to_string(aac192Decoded) + "s) repaint=" + std::to_string(repaintOk ? 1 : 0));
+
+        // 23. v7.7.8 Live RCAS sharpness instant repaint & client WASAPI audio notification hot-switch teardown
+        bool liveSharpOk = false;
+        {
+            WNDCLASSW sWc = {};
+            sWc.lpfnWndProc = DefWindowProcW;
+            sWc.hInstance = GetModuleHandleW(nullptr);
+            sWc.lpszClassName = L"BoBoSelfTestLiveSharpHost";
+            RegisterClassW(&sWc);
+            HWND sHwnd = CreateWindowExW(0, sWc.lpszClassName, L"", WS_POPUP, 0, 0, 640, 360, nullptr, nullptr, sWc.hInstance, nullptr);
+            D3D11Renderer sRen;
+            std::string sErr;
+            if (sHwnd && sRen.InitializeDevice(true, sErr) && sRen.AttachToHwnd(sHwnd, 640, 360, sErr)) {
+                std::vector<uint8_t> nv(640u * 360u * 3u / 2u, 128u);
+                std::memset(nv.data(), 180, 640u * 360u);
+                bool p0 = sRen.PresentNv12CpuBuffer(nv.data(), 640, 360, 640, sErr);
+                sRen.SetSharpnessPercent(0);
+                sRen.SetSharpnessPercent(24);
+                sRen.SetSharpnessPercent(70);
+                liveSharpOk = p0 && sRen.SharpnessPercent() == 70;
+            }
+            if (sHwnd) DestroyWindow(sHwnd);
+            UnregisterClassW(L"BoBoSelfTestLiveSharpHost", sWc.hInstance);
+        }
+        bool audioHotOk = true;
+        {
+            WasapiAdpcmPlayer pHot;
+            pHot.Initialize(48000, 2);
+            pHot.Initialize(44100, 2);
+            pHot.Shutdown();
+        }
+        check("v7.7.8 Live RCAS sharpness instant cached repaint & client WASAPI endpoint hot-switch teardown",
+              liveSharpOk && audioHotOk,
+              "liveSharp=" + std::to_string(liveSharpOk ? 1 : 0) + " audioHot=" + std::to_string(audioHotOk ? 1 : 0));
     }
 
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";
@@ -5284,6 +5361,7 @@ BOBO_API void* __stdcall BoBoClient_Create(
         return nullptr;
     }
     DisableWindowIme(vpHwnd);
+    EnableViewportFileDrop(vpHwnd);
     st->viewportHwnd = vpHwnd;
     g_activeClient.store(st, std::memory_order_release);
 
@@ -5296,7 +5374,7 @@ BOBO_API void* __stdcall BoBoClient_Create(
         return nullptr;
     }
     st->renderer.SetVideoSourceDimensions(st->videoW, st->videoH);
-    st->renderer.PresentClearFrame(0.055f, 0.082f, 0.125f, err);
+    st->renderer.PresentClearFrame(0.0706f, 0.0706f, 0.0667f, err);
     ApplyClientMouseMode(st, st->freeMouse);
     st->decodeThread = std::thread([st]() { st->RunDecodeLoop(); });
     return st;

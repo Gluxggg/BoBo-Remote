@@ -97,14 +97,20 @@ namespace DualRemote
         private bool hasSavedPreMiniBounds;
         private Rectangle savedPreMiniBounds;
         private double lastRttMs;
+        private bool autoClipboardSync = true;
+        private int sharpnessOverridePct = -1;
+        private bool clipboardListenerRegistered;
+        private readonly BoBoClipboardLoopGuard localClipboardGuard = new BoBoClipboardLoopGuard();
 
         // UI components
         private readonly Panel nativeTopBar;
         private readonly Panel mobileNavBar;
         private readonly PictureBox topBarLogo;
         private readonly Label topBarTitleLabel;
+        private readonly TopBarTelemetryPill topBarTelemetryPill;
         private readonly Button topBarMousePillBtn;
         private readonly Button topBarMuteBtn;
+        private readonly Button topBarFullscreenBtn;
         private readonly Button topBarControlCenterBtn;
         private readonly Button topBarExitBtn;
         private readonly Panel videoHost;
@@ -382,6 +388,15 @@ namespace DualRemote
             };
             leftFlow.Controls.Add(topBarTitleLabel);
 
+            topBarTelemetryPill = new TopBarTelemetryPill(dpi);
+            topBarTelemetryPill.Click += delegate
+            {
+                if (ToggleHudRequested != null) ToggleHudRequested();
+                else SetHudVisible(!hudVisible);
+                FocusChildViewport();
+            };
+            leftFlow.Controls.Add(topBarTelemetryPill);
+
             topBarMousePillBtn = CreateTopBarButton("锁鼠 · 按 Ctrl+Alt 释放", Theme.ButtonStyle.WarningSoft, Theme.Glyph.Lock, dpi);
             topBarMousePillBtn.Visible = false;
             topBarMousePillBtn.Click += delegate { ApplyMouseModeSelection(ControlMouseMode.Free, true); FocusChildViewport(); };
@@ -418,6 +433,11 @@ namespace DualRemote
                 FocusChildViewport();
             };
 
+            topBarFullscreenBtn = CreateTopBarButton("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Expand, dpi);
+            topBarFullscreenBtn.Width = (int)Math.Round(34 * dpi);
+            topBarFullscreenBtn.AccessibleName = "进入全屏 (Ctrl+Alt+F)";
+            topBarFullscreenBtn.Click += delegate { HandleToggleFullscreenRequest(); };
+
             topBarControlCenterBtn = CreateTopBarButton("控制中心", Theme.ButtonStyle.Chip, Theme.Glyph.Sliders, dpi);
             topBarControlCenterBtn.Click += delegate { ToggleTopBarControlCenter(); };
 
@@ -425,6 +445,7 @@ namespace DualRemote
             topBarExitBtn.Click += delegate { DisconnectAndClose(true); };
 
             topBarActions.Controls.Add(topBarMuteBtn);
+            topBarActions.Controls.Add(topBarFullscreenBtn);
             topBarActions.Controls.Add(topBarControlCenterBtn);
             topBarActions.Controls.Add(topBarExitBtn);
 
@@ -480,6 +501,7 @@ namespace DualRemote
             AttachTopBarDrag(mobileNavBar);
             WireFileDropTarget(nativeTopBar);
             WireFileDropTarget(topBarTitleLabel);
+            WireFileDropTarget(topBarTelemetryPill);
             RefreshTopBarVisuals();
 
             // 宽敞精美的进入/连接提醒卡片（彻底解决旧版字块太挤、高 DPI 挤压的问题）
@@ -543,6 +565,7 @@ namespace DualRemote
             {
                 FocusChildViewport();
                 SyncLocalLockKeysToRemote();
+                TryAutoForwardLocalClipboardToRemote();
             };
 
             KeyDown += delegate(object s, KeyEventArgs e)
@@ -676,6 +699,7 @@ namespace DualRemote
                 HostNativeHeight = hostNativeHeight > 0 ? hostNativeHeight : currentHeight,
                 HostDisplayHz = hostDisplayHz,
                 MeasuredFps = lastPresentedFps,
+                LiveRttMs = lastRttMs,
                 CurrentWidth = actualStreamSize.Width > 0 ? actualStreamSize.Width : currentWidth,
                 CurrentHeight = actualStreamSize.Height > 0 ? actualStreamSize.Height : currentHeight,
                 DisplayScalePercent = displayScalePercent,
@@ -691,6 +715,8 @@ namespace DualRemote
                 Fps = currentFps,
                 TrueColor = trueColor,
                 HdrEnabled = hdrEnabled,
+                SharpnessPreset = sharpnessOverridePct,
+                AutoClipboardSync = autoClipboardSync,
                 AspectFit = scaleMode != 0,
                 ScaleMode = scaleMode,
                 SuperDisplayActive = superDisplayMode,
@@ -944,6 +970,31 @@ namespace DualRemote
                     preferHevc = on || trueColor;
                     ShowToastHint(on ? "已开启 HDR 优先传输" : "已关闭 HDR 传输");
                     await SwitchQualityAsync(currentWidth, currentHeight, currentFps, currentBitrateKbps, currentModeTag);
+                },
+                OnSelectSharpnessPreset = delegate(int pct)
+                {
+                    sharpnessOverridePct = pct < 0 ? -1 : Math.Max(0, Math.Min(100, pct));
+                    int effBps = lastEncoderBitrateKbps > 0 ? lastEncoderBitrateKbps : currentBitrateKbps;
+                    SyncRendererSharpness(effBps);
+                    string desc = sharpnessOverridePct < 0
+                        ? "画面锐化已设为「自动匹配」（随档位与码率智能调整）"
+                        : (sharpnessOverridePct == 0
+                            ? "已关闭 RCAS 画面锐化（纯 GPU Lanczos-2 采样）"
+                            : ("RCAS 画面锐化已实时切换为 " + sharpnessOverridePct + "%"));
+                    ShowToastHint(desc);
+                },
+                OnToggleAutoClipboardSync = delegate(bool on)
+                {
+                    autoClipboardSync = on;
+                    if (on)
+                    {
+                        TryAutoForwardLocalClipboardToRemote();
+                        ShowToastHint("双向剪贴板自动同步已开启（文本 / 截图实时互通）");
+                    }
+                    else
+                    {
+                        ShowToastHint("已暂停双向自动剪贴板同步");
+                    }
                 },
                 OnSelectWeakNetwork = async delegate
                 {
@@ -1439,21 +1490,92 @@ namespace DualRemote
         {
             try
             {
-                if (!Clipboard.ContainsText())
+                BoBoStreamClient sc = streamClient;
+                if (sc == null || !sc.IsConnected)
                 {
-                    ShowToastHint("本机剪贴板暂无文本内容可同步");
+                    ShowToastHint("当前未连接远端，暂无法同步剪贴板");
                     return;
                 }
-                string text = Clipboard.GetText();
-                if (string.IsNullOrEmpty(text)) return;
-                if (text.Length > 4000) text = text.Substring(0, 4000);
-                SendRemoteText(text);
-                ShowToastHint("已将本机剪贴板文本同步输入到远端（" + text.Length + " 字）");
+                if (Clipboard.ContainsText())
+                {
+                    string text = Clipboard.GetText();
+                    if (string.IsNullOrEmpty(text)) return;
+                    if (text.Length > BoBoClipboardSyncHelper.MaxClipboardTextChars)
+                        text = text.Substring(0, BoBoClipboardSyncHelper.MaxClipboardTextChars);
+                    string digest = BoBoClipboardSyncHelper.ComputeTextDigest(text);
+                    localClipboardGuard.SeedLocal(digest);
+                    if (text.Length <= 4000)
+                    {
+                        sc.SendClipboardText(text, true);
+                        ShowToastHint("已将本机剪贴板文本同步到远端（" + text.Length + " 字）");
+                    }
+                    else
+                    {
+                        sc.SendClipboardText(text, false);
+                        ShowToastHint("已将长文本写入远端剪贴板（" + text.Length + " 字，请直接 Ctrl+V）");
+                    }
+                    return;
+                }
+                if (Clipboard.ContainsImage())
+                {
+                    using (Image img = Clipboard.GetImage())
+                    {
+                        byte[] png = BoBoClipboardSyncHelper.EncodeImageToPng(img);
+                        if (png == null || png.Length == 0)
+                        {
+                            ShowToastHint("本机剪贴板图片过大，建议使用拖放文件传输");
+                            return;
+                        }
+                        string digest = BoBoClipboardSyncHelper.ComputeImageDigest(png);
+                        localClipboardGuard.SeedLocal(digest);
+                        sc.SendClipboardImage(png);
+                        ShowToastHint("已将本机剪贴板图片同步到远端（" + Math.Max(1, png.Length / 1024) + " KB，可直接 Ctrl+V）");
+                        return;
+                    }
+                }
+                ShowToastHint("本机剪贴板暂无文本或图片可同步");
             }
             catch
             {
                 ShowToastHint("读取本机剪贴板失败");
             }
+        }
+
+        private void TryAutoForwardLocalClipboardToRemote()
+        {
+            if (!autoClipboardSync || !remoteSessionConnected || closingIntentionally || IsDisposed) return;
+            if (mouseMode == ControlMouseMode.ViewOnly) return;
+            BoBoStreamClient sc = streamClient;
+            if (sc == null || !sc.IsConnected) return;
+            try
+            {
+                long nowTicks = Stopwatch.GetTimestamp();
+                if (Clipboard.ContainsText())
+                {
+                    string txt = Clipboard.GetText();
+                    if (string.IsNullOrEmpty(txt) || txt.Length > BoBoClipboardSyncHelper.MaxClipboardTextChars) return;
+                    string digest = BoBoClipboardSyncHelper.ComputeTextDigest(txt);
+                    if (localClipboardGuard.ShouldForwardLocal(digest, nowTicks))
+                    {
+                        sc.SendClipboardText(txt, false);
+                    }
+                    return;
+                }
+                if (Clipboard.ContainsImage())
+                {
+                    using (Image img = Clipboard.GetImage())
+                    {
+                        byte[] png = BoBoClipboardSyncHelper.EncodeImageToPng(img);
+                        if (png == null || png.Length == 0) return;
+                        string digest = BoBoClipboardSyncHelper.ComputeImageDigest(png);
+                        if (localClipboardGuard.ShouldForwardLocal(digest, nowTicks))
+                        {
+                            sc.SendClipboardImage(png);
+                        }
+                    }
+                }
+            }
+            catch { }
         }
 
         private void CaptureScreenshotToPictures()
@@ -2048,6 +2170,37 @@ namespace DualRemote
                 {
                     if (gen != sessionGeneration || IsDisposed || string.IsNullOrEmpty(nmsg)) return;
                     ShowToastHint(nmsg);
+                });
+            };
+
+            client.RemoteClipboardTextReceived += delegate(string remoteText)
+            {
+                if (gen != sessionGeneration || IsDisposed || !autoClipboardSync) return;
+                if (string.IsNullOrEmpty(remoteText) || remoteText.Length > BoBoClipboardSyncHelper.MaxClipboardTextChars) return;
+                string digest = BoBoClipboardSyncHelper.ComputeTextDigest(remoteText);
+                localClipboardGuard.RecordRemoteApplied(digest, Stopwatch.GetTimestamp());
+                SafeUiInvoke(delegate
+                {
+                    if (gen != sessionGeneration || IsDisposed || !autoClipboardSync) return;
+                    try { Clipboard.SetText(remoteText); } catch { }
+                });
+            };
+
+            client.RemoteClipboardImageReceived += delegate(byte[] remotePng)
+            {
+                if (gen != sessionGeneration || IsDisposed || !autoClipboardSync) return;
+                if (remotePng == null || remotePng.Length == 0 || remotePng.Length > BoBoClipboardSyncHelper.MaxClipboardPngBytes) return;
+                Bitmap bmp = BoBoClipboardSyncHelper.DecodePngToBitmap(remotePng);
+                if (bmp == null) return;
+                string digest = BoBoClipboardSyncHelper.ComputeImageDigest(remotePng);
+                localClipboardGuard.RecordRemoteApplied(digest, Stopwatch.GetTimestamp());
+                SafeUiInvoke(delegate
+                {
+                    using (bmp)
+                    {
+                        if (gen != sessionGeneration || IsDisposed || !autoClipboardSync) return;
+                        try { Clipboard.SetImage(bmp); } catch { }
+                    }
                 });
             };
 
@@ -3052,6 +3205,18 @@ namespace DualRemote
         [DllImport("user32.dll")]
         private static extern bool ReleaseCapture();
 
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool AddClipboardFormatListener(IntPtr hwnd);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool RemoveClipboardFormatListener(IntPtr hwnd);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        private static extern uint DragQueryFileW(IntPtr hDrop, uint iFile, StringBuilder lpszFile, uint cch);
+
+        [DllImport("shell32.dll")]
+        private static extern void DragFinish(IntPtr hDrop);
+
         private void NotifyPostDragBoundsChanged()
         {
             if (IsDisposed) return;
@@ -3185,15 +3350,65 @@ namespace DualRemote
             return base.ProcessCmdKey(ref msg, keyData);
         }
 
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            try { clipboardListenerRegistered = AddClipboardFormatListener(Handle); } catch { }
+        }
+
+        protected override void OnHandleDestroyed(EventArgs e)
+        {
+            if (clipboardListenerRegistered)
+            {
+                clipboardListenerRegistered = false;
+                try { RemoveClipboardFormatListener(Handle); } catch { }
+            }
+            base.OnHandleDestroyed(e);
+        }
+
         protected override void WndProc(ref Message m)
         {
             const int WmNcLButtonDown = 0x00A1;
             const int WmNcLButtonDblClk = 0x00A3;
             const int WmDpiChanged = 0x02E0;
+            const int WmDropFiles = 0x0233;
+            const int WmClipboardUpdate = 0x031D;
             const int WmMouseMoveMsg = 0x0200;
             const int WmLButtonUpMsg = 0x0202;
             const int WmCaptureChangedMsg = 0x0215;
             const int HtCaption = 2;
+
+            if (m.Msg == WmClipboardUpdate)
+            {
+                TryAutoForwardLocalClipboardToRemote();
+                m.Result = IntPtr.Zero;
+                return;
+            }
+            if (m.Msg == WmDropFiles && m.WParam != IntPtr.Zero)
+            {
+                IntPtr hDrop = m.WParam;
+                var dropped = new List<string>();
+                try
+                {
+                    uint count = DragQueryFileW(hDrop, 0xFFFFFFFFu, null, 0);
+                    for (uint i = 0; i < count && i < 256; i++)
+                    {
+                        uint len = DragQueryFileW(hDrop, i, null, 0);
+                        if (len == 0 || len > 32767) continue;
+                        var sb = new StringBuilder((int)len + 2);
+                        if (DragQueryFileW(hDrop, i, sb, (uint)sb.Capacity) > 0)
+                            dropped.Add(sb.ToString());
+                    }
+                }
+                catch { }
+                finally
+                {
+                    try { DragFinish(hDrop); } catch { }
+                }
+                HandleDroppedFilePaths(dropped.ToArray());
+                m.Result = IntPtr.Zero;
+                return;
+            }
 
             if (m.Msg == WmDpiChanged)
             {
@@ -3445,6 +3660,7 @@ namespace DualRemote
                     nativeTopBar.Invalidate(true);
                 }
                 if (topBarTitleLabel != null && !topBarTitleLabel.IsDisposed) topBarTitleLabel.ForeColor = Theme.Ink;
+                if (topBarTelemetryPill != null && !topBarTelemetryPill.IsDisposed) topBarTelemetryPill.Invalidate();
                 if (mobileNavBar != null && !mobileNavBar.IsDisposed)
                 {
                     mobileNavBar.BackColor = Theme.ChromeBg;
@@ -3465,10 +3681,33 @@ namespace DualRemote
                 nativeTopBar.Visible = windowedMode || miniWindowMode;
                 if (topBarTitleLabel != null)
                 {
-                    string rttText = (remoteSessionConnected && lastRttMs > 0.1)
-                        ? (" · " + Math.Round(lastRttMs) + "ms")
-                        : "";
-                    topBarTitleLabel.Text = hostDisplayName + "  ·  " + currentModeTag + rttText;
+                    topBarTitleLabel.Text = hostDisplayName;
+                }
+                if (topBarTelemetryPill != null && !topBarTelemetryPill.IsDisposed)
+                {
+                    string codecTag = preferHevc ? "H.265" : "H.264";
+                    string tierTag = FormatQualityTierBadge(qualityTier, currentBitrateKbps);
+                    string pillText;
+                    int dotState; // 0=connecting, 1=good, 2=warn
+                    if (remoteSessionConnected && firstFramePresented)
+                    {
+                        int fpsShow = lastPresentedFps >= 1.0 ? (int)Math.Round(lastPresentedFps) : currentFps;
+                        string rttPart = lastRttMs > 0.1
+                            ? (" · " + Math.Round(lastRttMs).ToString(CultureInfo.InvariantCulture) + "ms")
+                            : "";
+                        pillText = fpsShow + " FPS" + rttPart + " · " + tierTag + " · " + codecTag;
+                        dotState = lastRttMs >= 160.0 ? 2 : 1;
+                    }
+                    else
+                    {
+                        pillText = currentModeTag + " · " + codecTag;
+                        dotState = 0;
+                    }
+                    topBarTelemetryPill.UpdateTelemetry(pillText, dotState, hudVisible);
+                }
+                if (topBarFullscreenBtn != null && !topBarFullscreenBtn.IsDisposed)
+                {
+                    topBarFullscreenBtn.Visible = windowedMode && !miniWindowMode;
                 }
                 if (topBarMuteBtn != null)
                 {
@@ -3526,26 +3765,33 @@ namespace DualRemote
             BoBoCoreInterop.BoBoClientNativeHandle nc = nativeClient;
             if (nc == null) return;
             int targetPct;
-            if (qualityTier == ControlQualityTier.StandardHd)
+            if (sharpnessOverridePct >= 0)
             {
-                targetPct = 22;
-            }
-            else if (qualityTier == ControlQualityTier.Original)
-            {
-                targetPct = 50;
-            }
-            else if (qualityTier == ControlQualityTier.Custom)
-            {
-                targetPct = currentBitrateKbps >= 32000 ? 50 : (currentBitrateKbps >= 14000 ? 38 : (currentBitrateKbps >= 5000 ? 22 : 0));
+                targetPct = Math.Max(0, Math.Min(100, sharpnessOverridePct));
             }
             else
             {
-                targetPct = 38;
-            }
-            // Avoid sharpening compression blocks if active congestion throttles below 3.5 Mbps
-            if (effectiveBitrateKbps > 0 && effectiveBitrateKbps < 3500)
-            {
-                targetPct = 0;
+                if (qualityTier == ControlQualityTier.StandardHd)
+                {
+                    targetPct = 22;
+                }
+                else if (qualityTier == ControlQualityTier.Original)
+                {
+                    targetPct = 50;
+                }
+                else if (qualityTier == ControlQualityTier.Custom)
+                {
+                    targetPct = currentBitrateKbps >= 32000 ? 50 : (currentBitrateKbps >= 14000 ? 38 : (currentBitrateKbps >= 5000 ? 22 : 0));
+                }
+                else
+                {
+                    targetPct = 38;
+                }
+                // Avoid sharpening compression blocks if active congestion throttles below 3.5 Mbps
+                if (effectiveBitrateKbps > 0 && effectiveBitrateKbps < 3500)
+                {
+                    targetPct = 0;
+                }
             }
             if (targetPct != lastAppliedSharpnessPct)
             {
@@ -3600,24 +3846,28 @@ namespace DualRemote
             control.DragDrop += delegate(object s, DragEventArgs e)
             {
                 if (e.Data == null || !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
-                var dropped = e.Data.GetData(DataFormats.FileDrop) as string[];
-                if (dropped == null || dropped.Length == 0) return;
-                var files = new List<string>();
-                int skippedDirs = 0;
-                for (int i = 0; i < dropped.Length; i++)
-                {
-                    string p = dropped[i];
-                    if (string.IsNullOrEmpty(p)) continue;
-                    if (File.Exists(p)) files.Add(p);
-                    else if (Directory.Exists(p)) skippedDirs++;
-                }
-                if (files.Count == 0)
-                {
-                    if (skippedDirs > 0) ShowToastHint("暂仅支持直接拖拽发送文件（不支持直接拖拽整个文件夹）");
-                    return;
-                }
-                var _ = SendFilesInSessionAsync(files.ToArray());
+                HandleDroppedFilePaths(e.Data.GetData(DataFormats.FileDrop) as string[]);
             };
+        }
+
+        private void HandleDroppedFilePaths(string[] dropped)
+        {
+            if (dropped == null || dropped.Length == 0) return;
+            var files = new List<string>();
+            int skippedDirs = 0;
+            for (int i = 0; i < dropped.Length; i++)
+            {
+                string p = dropped[i];
+                if (string.IsNullOrEmpty(p)) continue;
+                if (File.Exists(p)) files.Add(p);
+                else if (Directory.Exists(p)) skippedDirs++;
+            }
+            if (files.Count == 0)
+            {
+                if (skippedDirs > 0) ShowToastHint("暂仅支持直接拖拽发送文件（不支持直接拖拽整个文件夹）");
+                return;
+            }
+            var _ = SendFilesInSessionAsync(files.ToArray());
         }
 
         private void PickAndSendFilesInSession()
@@ -4384,6 +4634,73 @@ namespace DualRemote
                 weak.UpdateAdvisory("网络丢包 8.5% · 建议降质保流畅");
                 weak.SyncTheme();
                 return hud.Width >= 320 && hud.Height >= 60 && weak.Width >= 240 && weak.Height >= 40;
+            }
+        }
+
+        private sealed class TopBarTelemetryPill : Control
+        {
+            private const TextFormatFlags SingleText = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter;
+            private readonly float dpi;
+            private string text = "";
+            private int dotState;
+            private bool hudActive;
+            private bool hovered;
+
+            internal TopBarTelemetryPill(float dpiScale)
+            {
+                dpi = Math.Max(1f, dpiScale);
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+                DoubleBuffered = true;
+                Cursor = Cursors.Hand;
+                TabStop = false;
+                Height = Math.Max(24, (int)Math.Round(25 * dpi));
+                Width = (int)Math.Round(132 * dpi);
+                Margin = new Padding(0, (int)Math.Round(3 * dpi), (int)Math.Round(8 * dpi), 0);
+                AccessibleName = "实时遥测（点击切换性能监测浮层）";
+            }
+
+            internal void UpdateTelemetry(string label, int state, bool hudOn)
+            {
+                string next = label ?? "";
+                if (string.Equals(text, next, StringComparison.Ordinal) && dotState == state && hudActive == hudOn) return;
+                text = next;
+                dotState = state;
+                hudActive = hudOn;
+                Font f = Theme.GetFont(Theme.TextSize.Small);
+                Size sz = TextRenderer.MeasureText(text, f, new Size(480, Height), SingleText);
+                int wantW = Math.Max((int)Math.Round(96 * dpi), Math.Min((int)Math.Round(360 * dpi), sz.Width + (int)Math.Round(28 * dpi)));
+                if (Width != wantW) Width = wantW;
+                Invalidate();
+            }
+
+            protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hovered = true; Invalidate(); }
+            protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hovered = false; Invalidate(); }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.Clear(Parent != null ? Parent.BackColor : Theme.ChromeBg);
+
+                Color bg = hudActive
+                    ? Theme.AccentLight
+                    : (hovered ? Theme.NavHover : Theme.SurfaceSubtle);
+                Color border = hudActive ? Theme.AccentBorder : Theme.Stroke;
+                float r = Math.Min(Height * 0.5f, (float)Math.Round(12 * dpi));
+                Theme.Surface(g, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), r, bg, border, 1f);
+
+                float dotD = (float)Math.Round(6.5f * dpi);
+                float dotX = (float)Math.Round(9 * dpi);
+                float dotY = (Height - dotD) * 0.5f;
+                Color dotCol = dotState == 1 ? Theme.SuccessDot : (dotState == 2 ? Theme.WarningDot : Theme.Muted);
+                using (var dotBrush = new SolidBrush(dotCol))
+                    g.FillEllipse(dotBrush, dotX, dotY, dotD, dotD);
+
+                int textLeft = (int)Math.Round(dotX + dotD + 6 * dpi);
+                Rectangle textRect = new Rectangle(textLeft, 0, Math.Max(8, Width - textLeft - (int)Math.Round(8 * dpi)), Height);
+                TextRenderer.DrawText(g, text, Theme.GetFont(Theme.TextSize.Small), textRect,
+                    hudActive ? Theme.Ink : Theme.BodyInk, bg, SingleText | TextFormatFlags.EndEllipsis);
             }
         }
 

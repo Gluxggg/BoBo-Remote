@@ -1643,7 +1643,7 @@ namespace DualRemote
                             double idleMs = (nowTicks - b.LastShardTicks) * 1000.0 / Stopwatch.Frequency;
                             bool hasNewerFrame = b.FrameId != highestSeenFrameId;
                             int maxRetries = b.IsKeyframe ? 3 : 2;
-                            double retryIntervalMs = Math.Max(18.0, Math.Min(130.0, baseRtt * 0.95 + 6.0));
+                            double retryIntervalMs = Math.Max(10.0, Math.Min(120.0, baseRtt * 0.90 + 4.0));
 
                             int groupCount = b.ParityCount > 0 ? b.ParityCount : 1;
                             for (int g = 0; g < groupCount && outNacks.Count < BoBoUdpNackCodec.MaxEntriesPerPacket; g++)
@@ -1670,19 +1670,20 @@ namespace DualRemote
                                 if (missingCount == 0) continue;
 
                                 bool groupEligible;
+                                double fastIdleMs = Math.Max(3.5, Math.Min(8.0, baseRtt * 0.35));
                                 if (missingCount >= 2)
                                 {
-                                    groupEligible = hasNewerFrame || b.AnyParitySeen || idleMs >= 8.0 || b.HighestDataIdxSeen >= lastMissing + 3;
+                                    groupEligible = hasNewerFrame || b.AnyParitySeen || idleMs >= fastIdleMs || b.HighestDataIdxSeen >= lastMissing + 2;
                                 }
                                 else if (b.ParityCount == 0)
                                 {
-                                    groupEligible = hasNewerFrame || idleMs >= 10.0 || b.HighestDataIdxSeen >= firstMissing + 3;
+                                    groupEligible = hasNewerFrame || idleMs >= Math.Max(4.5, Math.Min(10.0, baseRtt * 0.40)) || b.HighestDataIdxSeen >= firstMissing + 2;
                                 }
                                 else
                                 {
                                     double pacerTailGraceMs = b.AnyParitySeen
-                                        ? Math.Max(3.0, Math.Min(12.0, baseRtt * 0.25))
-                                        : Math.Max(6.0, Math.Min(20.0, baseRtt * 0.4));
+                                        ? Math.Max(2.5, Math.Min(10.0, baseRtt * 0.22))
+                                        : Math.Max(4.5, Math.Min(16.0, baseRtt * 0.35));
                                     groupEligible = hasNewerFrame || idleMs >= pacerTailGraceMs;
                                 }
                                 if (!groupEligible) continue;
