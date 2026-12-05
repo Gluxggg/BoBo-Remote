@@ -850,51 +850,51 @@ namespace DualRemote
                     int labelAlpha = (int)Math.Round(200 * clamped);
                     int subAlpha = (int)Math.Round(190 * clamped);
 
-                    // Soft elevated shadow behind card
+                    // Soft warm obsidian shadow behind card
                     var shadowRect = new RectangleF(card.X - 2f, card.Y + 5f * unit, card.Width + 4f, card.Height + 3f);
                     using (var sp = CreateRoundedRect(shadowRect, 16f * unit))
-                    using (var sb = new SolidBrush(Color.FromArgb(shadowAlpha, 2, 6, 23)))
+                    using (var sb = new SolidBrush(Color.FromArgb(shadowAlpha, 16, 15, 13)))
                     {
                         g.FillPath(sb, sp);
                     }
 
-                    // Main frosted dark slate card
+                    // Main editorial deep charcoal card (#1A1A1A / #2B2B2B with #E8E2D4 hairline border)
                     using (var path = CreateRoundedRect(card, 14f * unit))
-                    using (var bg = new SolidBrush(Color.FromArgb(bgAlpha, 15, 23, 42)))
-                    using (var border = new Pen(Color.FromArgb(borderAlpha, 148, 184, 226), 1.15f))
+                    using (var bg = new SolidBrush(Color.FromArgb(bgAlpha, 26, 26, 26)))
+                    using (var border = new Pen(Color.FromArgb(borderAlpha, 232, 226, 212), 1.15f))
                     {
                         g.FillPath(bg, path);
                         g.DrawPath(border, path);
                     }
 
-                    // Subtle top cyan accent bar
-                    var accentBar = new RectangleF(card.X + 22f * unit, card.Y, card.Width - 44f * unit, 2.5f * unit);
-                    using (var accentBrush = new SolidBrush(Color.FromArgb(accentAlpha, 56, 189, 248)))
+                    // Subtle top warm sand accent rule (#E8E2D4)
+                    var accentBar = new RectangleF(card.X + 22f * unit, card.Y, card.Width - 44f * unit, 2.2f * unit);
+                    using (var accentBrush = new SolidBrush(Color.FromArgb(accentAlpha, 232, 226, 212)))
                     {
                         g.FillRectangle(accentBrush, accentBar);
                     }
 
-                    // Left shield icon badge
+                    // Left shield icon badge (#2B2B2B fill + #E8E2D4 rim + #F3EFE6 glyph)
                     float iconX = card.X + padLeft;
                     float iconY = card.Y + (card.Height - iconSize) * 0.5f;
-                    using (var badgeBg = new SolidBrush(Color.FromArgb((int)Math.Round(215 * clamped), 24, 52, 86)))
-                    using (var badgeBorder = new Pen(Color.FromArgb((int)Math.Round(135 * clamped), 56, 189, 248), 1.2f))
+                    using (var badgeBg = new SolidBrush(Color.FromArgb((int)Math.Round(225 * clamped), 43, 43, 43)))
+                    using (var badgeBorder = new Pen(Color.FromArgb((int)Math.Round(145 * clamped), 232, 226, 212), 1.2f))
                     {
                         g.FillEllipse(badgeBg, iconX, iconY, iconSize, iconSize);
                         g.DrawEllipse(badgeBorder, iconX, iconY, iconSize, iconSize);
                     }
                     DrawShieldMark(g, iconX + iconSize * 0.5f, iconY + iconSize * 0.5f, iconSize * 0.34f,
-                        Color.FromArgb(titleAlpha, 96, 198, 255));
+                        Color.FromArgb(titleAlpha, 243, 239, 230));
 
-                    // Right text & keycap column
+                    // Right text & keycap column (#F3EFE6 title, #B8B0A0 label, #E8E2D4 subtitle)
                     float tx = iconX + iconSize + iconGap;
                     float y1 = card.Y + padTop;
 
-                    using (var titleBrush = new SolidBrush(Color.FromArgb(titleAlpha, 248, 250, 252)))
-                    using (var labelBrush = new SolidBrush(Color.FromArgb(labelAlpha, 168, 186, 212)))
-                    using (var subBrush = new SolidBrush(Color.FromArgb(subAlpha, 147, 197, 253)))
+                    using (var titleBrush = new SolidBrush(Color.FromArgb(titleAlpha, 243, 239, 230)))
+                    using (var labelBrush = new SolidBrush(Color.FromArgb(labelAlpha, 184, 176, 160)))
+                    using (var subBrush = new SolidBrush(Color.FromArgb(subAlpha, 232, 226, 212)))
                     {
-                        // Row 1: Title + green status pill
+                        // Row 1: Title + harmonized sage status pill
                         g.DrawString(title, titleFont, titleBrush, new RectangleF(tx, y1, titleSz.Width + 6f, row1H), leftFmt);
 
                         float tagX = tx + titleSz.Width + 12f * unit;
@@ -905,9 +905,9 @@ namespace DualRemote
                         {
                             var tagRect = new RectangleF(tagX, tagY, tagW, tagH);
                             using (var tp = CreateRoundedRect(tagRect, tagH * 0.5f))
-                            using (var tbg = new SolidBrush(Color.FromArgb((int)Math.Round(190 * clamped), 16, 72, 54)))
-                            using (var tbd = new Pen(Color.FromArgb((int)Math.Round(150 * clamped), 52, 211, 153), 1f))
-                            using (var tbr = new SolidBrush(Color.FromArgb(titleAlpha, 110, 231, 183)))
+                            using (var tbg = new SolidBrush(Color.FromArgb((int)Math.Round(200 * clamped), 38, 72, 56)))
+                            using (var tbd = new Pen(Color.FromArgb((int)Math.Round(155 * clamped), 130, 178, 146), 1f))
+                            using (var tbr = new SolidBrush(Color.FromArgb(titleAlpha, 214, 236, 218)))
                             {
                                 g.FillPath(tbg, tp);
                                 g.DrawPath(tbd, tp);
@@ -915,14 +915,14 @@ namespace DualRemote
                             }
                         }
 
-                        // Row 2: "本地退出" + separated rounded keycaps
+                        // Row 2: "本地退出" + editorial dark charcoal keycaps (#2B2B2B + #E8E2D4 rim + #F3EFE6 text)
                         float y2 = y1 + row1H + rowGap1;
                         g.DrawString(hintPrefix, labelFont, labelBrush, new RectangleF(tx, y2, prefixSz.Width + 4f, row2H), leftFmt);
                         float kx = tx + prefixSz.Width + 10f * unit;
                         float ky = y2 + (row2H - keyH) * 0.5f;
-                        using (var keyBg = new SolidBrush(Color.FromArgb((int)Math.Round(220 * clamped), 30, 41, 59)))
-                        using (var keyBorder = new Pen(Color.FromArgb((int)Math.Round(155 * clamped), 100, 116, 139), 1f))
-                        using (var keyBrush = new SolidBrush(Color.FromArgb(titleAlpha, 241, 245, 249)))
+                        using (var keyBg = new SolidBrush(Color.FromArgb((int)Math.Round(230 * clamped), 58, 58, 58)))
+                        using (var keyBorder = new Pen(Color.FromArgb((int)Math.Round(150 * clamped), 197, 187, 168), 1f))
+                        using (var keyBrush = new SolidBrush(Color.FromArgb(titleAlpha, 243, 239, 230)))
                         {
                             for (int i = 0; i < keys.Length; i++)
                             {

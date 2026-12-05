@@ -5403,10 +5403,12 @@ namespace DualRemote
                                     out ox, out oy, out weight);
                                 if (errorState && !pointerInStage) weight *= 0.25f;
 
-                                float radius = baseDotR * (1f + 0.85f * weight);
-                                int shade = (int)Math.Round(206f - 168f * weight);
-                                int alpha = (int)Math.Round(105f + 95f * weight);
-                                dotBrush.Color = Color.FromArgb(Math.Max(0, Math.Min(255, alpha)), shade, shade, Math.Max(0, shade - 2));
+                                float radius = baseDotR * (1f + 0.95f * weight);
+                                int dr = (int)Math.Round(198f - 172f * weight);
+                                int dg = (int)Math.Round(190f - 164f * weight);
+                                int db = (int)Math.Round(172f - 146f * weight);
+                                int alpha = (int)Math.Round(110f + 115f * weight);
+                                dotBrush.Color = Color.FromArgb(Math.Max(0, Math.Min(255, alpha)), dr, dg, db);
                                 g.FillEllipse(dotBrush, ox - radius, oy - radius, radius * 2f, radius * 2f);
                             }
                         }

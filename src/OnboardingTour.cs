@@ -891,7 +891,7 @@ namespace DualRemote
                         TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                     int prevW = Math.Max((int)Math.Round(70f * scale), prevTextSz.Width + (int)Math.Round(20f * scale));
                     prevRect = new Rectangle(nextRect.Left - (int)Math.Round(8f * scale) - prevW, m.FooterRect.Top, prevW, m.FooterRect.Height);
-                    Color prevBg = (pressed == OnboardingHitTarget.Prev) ? Theme.NavHover : (hover == OnboardingHitTarget.Prev) ? Theme.SurfaceSubtle : Color.White;
+                    Color prevBg = (pressed == OnboardingHitTarget.Prev) ? Theme.NavHover : (hover == OnboardingHitTarget.Prev) ? Theme.SurfaceSubtle : Theme.Paper;
                     Theme.Surface(g, prevRect, 7f * scale, prevBg, Theme.StrokeStrong, 1f);
                     TextRenderer.DrawText(g, "上一步", btnLightFont, prevRect, Theme.Ink,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
@@ -1062,7 +1062,7 @@ namespace DualRemote
                 MaximumSize = Size.Empty;
                 ShowInTaskbar = false;
                 StartPosition = FormStartPosition.Manual;
-                BackColor = Color.White;
+                BackColor = Theme.Paper;
                 KeyPreview = true;
                 SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
             }
@@ -1118,7 +1118,7 @@ namespace DualRemote
             {
                 if (step == null || metrics == null)
                 {
-                    e.Graphics.Clear(Color.White);
+                    e.Graphics.Clear(Theme.Paper);
                     return;
                 }
                 PaintCardContentSurface(e.Graphics, metrics, step, stepIndex, totalSteps, scale,
