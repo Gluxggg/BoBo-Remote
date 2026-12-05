@@ -994,11 +994,27 @@ namespace DualRemote
             Theme.Row(addrCol, 22, Theme.Text("本机直连地址", Theme.TextSize.Small, Theme.Muted));
             Theme.Row(addrCol, 6);
 
+            var addrPill = new Panel
+            {
+                Dock = DockStyle.Fill,
+                Margin = Padding.Empty,
+                Padding = new Padding(10, 4, 4, 4),
+                BackColor = Theme.Paper
+            };
+            addrPill.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                pe.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                float sc = Math.Max(1f, pe.Graphics.DpiX / 96f);
+                Theme.Surface(pe.Graphics, new RectangleF(0.5f, 0.5f, addrPill.Width - 1f, addrPill.Height - 1f),
+                    8f * sc, Theme.SurfaceSubtle, Theme.Stroke, 1f);
+            };
             var addrLine = Theme.Grid(3);
+            addrLine.BackColor = Theme.SurfaceSubtle;
             Theme.FillColumn(addrLine);
-            Theme.FixedColumn(addrLine, 6);
-            Theme.FixedColumn(addrLine, 34);
-            localAssistAddressLabel = Theme.Text("正在检测地址…", Theme.TextSize.BigCode, Theme.Ink);
+            Theme.FixedColumn(addrLine, 4);
+            Theme.FixedColumn(addrLine, 30);
+            localAssistAddressLabel = Theme.Text("正在检测地址…", Theme.TextSize.CodeBold, Theme.Ink);
+            localAssistAddressLabel.BackColor = Theme.SurfaceSubtle;
             localAssistAddressLabel.AutoEllipsis = true;
             localAssistAddressLabel.AccessibleName = "本机连接地址";
             localAssistAddressEyeButton = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.EyeOff);
@@ -1009,8 +1025,9 @@ namespace DualRemote
                 Theme.ChangeGlyph(localAssistAddressEyeButton, localAssistAddressVisible ? Theme.Glyph.Eye : Theme.Glyph.EyeOff);
                 UpdateLocalAssistAddressLabel();
             };
-            Theme.Row(addrLine, 38, localAssistAddressLabel, null, localAssistAddressEyeButton);
-            Theme.Row(addrCol, 38, addrLine);
+            Theme.Row(addrLine, 30, localAssistAddressLabel, null, localAssistAddressEyeButton);
+            addrPill.Controls.Add(addrLine);
+            Theme.Row(addrCol, 38, addrPill);
 
             localPairStatusLabel = Theme.Text("点击生成 4 位临时配对码", Theme.TextSize.Small, Theme.Muted);
             localPairStatusLabel.AutoEllipsis = true;

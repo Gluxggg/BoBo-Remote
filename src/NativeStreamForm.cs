@@ -4217,6 +4217,8 @@ namespace DualRemote
             private float pulsePhase;
             private bool pointerInStage;
             private PointF pointerPos;
+            private readonly Stopwatch animClock = Stopwatch.StartNew();
+            private float animSec;
             private PointF attractorPos;
             private bool attractorReady;
             private RectangleF lastStageRect;
@@ -4248,7 +4250,7 @@ namespace DualRemote
                 cancelBtn.Click += delegate { if (onCancel != null) onCancel(); };
                 Controls.Add(cancelBtn);
 
-                animTimer = new System.Windows.Forms.Timer { Interval = 28 };
+                animTimer = new System.Windows.Forms.Timer { Interval = 16 };
                 animTimer.Tick += delegate
                 {
                     if (IsDisposed || !Visible || errorState || !UiTransition.AreAnimationsEnabled())
@@ -4256,8 +4258,8 @@ namespace DualRemote
                         animTimer.Stop();
                         return;
                     }
-                    pulsePhase += 0.013f;
-                    if (pulsePhase >= 1f) pulsePhase -= 1f;
+                    animSec = (float)animClock.Elapsed.TotalSeconds;
+                    pulsePhase = (animSec / 2.25f) % 1f;
                     Invalidate();
                 };
                 if (UiTransition.AreAnimationsEnabled())
@@ -4462,7 +4464,7 @@ namespace DualRemote
                         }
                     }
 
-                    // 3. 奶牛猫从本机奔跑跃向远端主机动画（含爪印拖尾、奔跑腾跃倾角与到达涟漪）
+                    // 3. 60fps 3D 骨骼奶牛猫从本机奔跑跃向远端主机（四拍驰骋脊柱伸展 + 爪印尘埃 + 到达涟漪）
                     if (!errorState)
                     {
                         DrawRunningCowCat(g, p0, p1, easedT, pulsePhase, inkColor);
@@ -4470,9 +4472,7 @@ namespace DualRemote
                     else
                     {
                         PointF midPt = EvaluateElasticBezierPoint(p0, p1, 0.5f);
-                        float cw = 32f * scale;
-                        float ch = 28f * scale;
-                        Theme.DrawBrandCatCutout(g, new RectangleF(midPt.X - cw * 0.5f, midPt.Y - ch + 3f * scale, cw, ch), false, true, 0.72f);
+                        CowCat3DAnimator.DrawSittingIdleCowCat(g, new PointF(midPt.X, midPt.Y + 8f * scale), 22f * scale, animSec, false, -5f, 0.88f);
                     }
 
                     // 4. Clean Pure-White Minimalist Node Cards (LOCAL -> HOST)
@@ -4517,64 +4517,8 @@ namespace DualRemote
 
             private void DrawRunningCowCat(Graphics g, PointF p0, PointF p1, float t, float rawPhase, Color inkColor)
             {
-                float fade = 1f;
-                if (t < 0.08f) fade = Math.Max(0.05f, t / 0.08f);
-                else if (t > 0.92f) fade = Math.Max(0.05f, (1f - t) / 0.08f);
-
-                // 1. 沿路径留下逐级淡出的奶牛猫奔跑爪印
-                using (var pawBr = new SolidBrush(Color.Black))
-                {
-                    for (int i = 5; i >= 1; i--)
-                    {
-                        float st = t - i * 0.055f;
-                        if (st <= 0.02f || st >= 0.96f) continue;
-                        float sf = (1f - i * 0.16f) * fade;
-                        if (sf <= 0.04f) continue;
-                        PointF sp = EvaluateElasticBezierPoint(p0, p1, st);
-                        float yOff = ((i % 2 == 0) ? -2.2f : 2.2f) * scale;
-                        float pr = (1.6f - i * 0.15f) * scale;
-                        pawBr.Color = Color.FromArgb((int)Math.Round(105f * sf), inkColor);
-                        g.FillEllipse(pawBr, sp.X - pr, sp.Y + yOff - pr, pr * 2f, pr * 2f);
-                        g.FillEllipse(pawBr, sp.X - pr * 2.1f, sp.Y + yOff - pr * 1.4f, pr * 1.1f, pr * 1.1f);
-                        g.FillEllipse(pawBr, sp.X + pr * 0.8f, sp.Y + yOff - pr * 1.4f, pr * 1.1f, pr * 1.1f);
-                    }
-                }
-
-                // 2. 计算三步奔跑腾跃周期：高度抛物线 + 俯仰倾角 + 轻度挤压拉伸
-                PointF groundPt = EvaluateElasticBezierPoint(p0, p1, t);
-                double stride = rawPhase * Math.PI * 6.0;
-                float hopFactor = (float)Math.Abs(Math.Sin(stride));
-                float hopY = -hopFactor * 7.8f * scale;
-                float tiltDeg = -7.5f * (float)Math.Cos(stride);
-                float stretch = (float)Math.Sin(stride * 2.0);
-                float sx = 1f + 0.06f * stretch;
-                float sy = 1f - 0.05f * stretch;
-
-                // 地面接触影（跃起越高，影子越轻越小）
-                float shW = (22f - 6f * hopFactor) * scale;
-                float shH = (3.8f - 1.2f * hopFactor) * scale;
-                int shA = (int)Math.Round((28f - 14f * hopFactor) * fade);
-                if (shA > 2)
-                {
-                    using (var shBr = new SolidBrush(Color.FromArgb(shA, inkColor)))
-                        g.FillEllipse(shBr, groundPt.X - shW * 0.5f, groundPt.Y + 4f * scale, shW, shH);
-                }
-
-                // 3. 绘制奔跑中的抠图奶牛猫
-                float catW = 36f * scale;
-                float catH = 32f * scale;
-                GraphicsState cs = g.Save();
-                try
-                {
-                    g.TranslateTransform(groundPt.X, groundPt.Y + hopY - catH * 0.36f);
-                    if (Math.Abs(tiltDeg) > 0.1f) g.RotateTransform(tiltDeg);
-                    g.ScaleTransform(sx, sy);
-                    Theme.DrawBrandCatCutout(g, new RectangleF(-catW * 0.5f, -catH * 0.5f, catW, catH), false, false, fade);
-                }
-                finally
-                {
-                    g.Restore(cs);
-                }
+                float tSec = UiTransition.AreAnimationsEnabled() ? (float)animClock.Elapsed.TotalSeconds : (rawPhase * 2.25f);
+                CowCat3DAnimator.DrawGallopingCowCat(g, p0, p1, t, tSec, scale, inkColor, 1f);
             }
 
             private void DrawLinkNodeCard(Graphics g, RectangleF rect, string microLabel, string nameLabel, bool isLeft, Color dotColor)

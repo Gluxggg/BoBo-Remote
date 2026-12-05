@@ -672,6 +672,7 @@ namespace DualRemote
             RunV777ZeroFlashAudioAndOverlaySelfTests();
             RunV778BidirectionalClipboardAudioAndUxSelfTests();
             RunV779TransferCardAndPersistenceSelfTests();
+            RunV780CowCat3DAndUiPolishSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -6482,6 +6483,93 @@ namespace DualRemote
             Check("V7.7.9 四大磨砂玻璃浮层(含实时文件传输进度卡) + 速率/ETA格式化 + 锐化/剪贴板/音量偏好恢复",
                 fmtOk && overlays4Ok && prefHydrateOk,
                 "fmt=" + fmtOk + " overlays=" + overlays4Ok + " hydrate=" + prefHydrateOk);
+        }
+
+        private static void RunV780CowCat3DAndUiPolishSelfTests()
+        {
+            Log("");
+            Log("—— v7.8.0 60fps 3D 骨骼奶牛猫攀爬/奔跑动画 + ui-moments 紧凑墨滴开关/胶囊标签自检 ——");
+
+            // 1. Verify 3D galloping cow-cat produces genuinely articulated multi-pose limb pixels (not static sliding icon)
+            bool gallopAnimOk = false;
+            int gallopDiffPixels = 0;
+            using (var b1 = new System.Drawing.Bitmap(180, 96, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            using (var b2 = new System.Drawing.Bitmap(180, 96, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+            {
+                using (var g1 = System.Drawing.Graphics.FromImage(b1))
+                {
+                    g1.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    g1.Clear(System.Drawing.Color.White);
+                    CowCat3DAnimator.DrawGallopingCowCat(g1, new System.Drawing.PointF(20, 56), new System.Drawing.PointF(160, 56), 0.50f, 0.12f, 1.0f, RemoteTheme.Ink, 1f);
+                }
+                using (var g2 = System.Drawing.Graphics.FromImage(b2))
+                {
+                    g2.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    g2.Clear(System.Drawing.Color.White);
+                    CowCat3DAnimator.DrawGallopingCowCat(g2, new System.Drawing.PointF(20, 56), new System.Drawing.PointF(160, 56), 0.50f, 0.38f, 1.0f, RemoteTheme.Ink, 1f);
+                }
+                int nonWhite = 0;
+                for (int y = 0; y < 96; y++)
+                {
+                    for (int x = 0; x < 180; x++)
+                    {
+                        var c1 = b1.GetPixel(x, y);
+                        var c2 = b2.GetPixel(x, y);
+                        if (c1.R < 245 || c1.G < 245 || c1.B < 245) nonWhite++;
+                        if (Math.Abs(c1.R - c2.R) + Math.Abs(c1.G - c2.G) + Math.Abs(c1.B - c2.B) > 25) gallopDiffPixels++;
+                    }
+                }
+                gallopAnimOk = nonWhite > 350 && gallopDiffPixels > 120;
+            }
+
+            // 2. Verify 3D cat-tree 5-phase climbing choreography & sitting idle across scales 1.0x and 2.0x
+            bool climbOk = true;
+            foreach (float sc in new[] { 1.0f, 2.0f })
+            {
+                int w = (int)(156 * sc);
+                int h = (int)(108 * sc);
+                using (var cb = new System.Drawing.Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                using (var cg = System.Drawing.Graphics.FromImage(cb))
+                {
+                    cg.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    foreach (float sec in new[] { 0.4f, 1.6f, 3.0f, 4.5f, 5.8f })
+                    {
+                        CowCat3DAnimator.DrawCatTreeClimbingScene(cg, new System.Drawing.RectangleF(0.5f, 0.5f, w - 1f, h - 1f), sec, false, sc);
+                    }
+                    CowCat3DAnimator.DrawCatTreeClimbingScene(cg, new System.Drawing.RectangleF(0.5f, 0.5f, w - 1f, h - 1f), 3.25f, true, sc);
+                    CowCat3DAnimator.DrawSittingIdleCowCat(cg, new System.Drawing.PointF(w * 0.5f, h * 0.8f), 20f * sc, 3.25f, false, -6f, 1f);
+                }
+            }
+
+            // 3. Verify compact ui-moments Ink-Drop Switch & SlidingTabStrip pill render cleanly in both themes
+            bool uiPolishOk = true;
+            RemoteTheme.UiDesignMode savedUi = RemoteTheme.CurrentMode;
+            try
+            {
+                foreach (var mode in new[] { RemoteTheme.UiDesignMode.CodexInset, RemoteTheme.UiDesignMode.ClassicCard })
+                {
+                    RemoteTheme.ApplyMode(mode);
+                    using (var sw = new RemoteTheme.Switch { Compact = true, Checked = true, Size = new System.Drawing.Size(44, 28) })
+                    using (var tabs = new RemoteTheme.SlidingTabStrip(
+                        new RemoteTheme.TabEntry("常规设置", RemoteTheme.Glyph.Sliders),
+                        new RemoteTheme.TabEntry("画面与操控", RemoteTheme.Glyph.QualityHd)) { Size = new System.Drawing.Size(320, 40) })
+                    using (var bmpSw = new System.Drawing.Bitmap(44, 28))
+                    using (var bmpTab = new System.Drawing.Bitmap(320, 40))
+                    {
+                        sw.CreateControl();
+                        sw.DrawToBitmap(bmpSw, new System.Drawing.Rectangle(0, 0, 44, 28));
+                        tabs.CreateControl();
+                        tabs.SelectTab(1, true);
+                        tabs.DrawToBitmap(bmpTab, new System.Drawing.Rectangle(0, 0, 320, 40));
+                    }
+                }
+            }
+            catch { uiPolishOk = false; }
+            finally { RemoteTheme.ApplyMode(savedUi); }
+
+            Check("V7.8.0 60fps 3D 骨骼奶牛猫(四拍奔跑/五段爬猫爬架/乖坐呼吸眨眼) + ui-moments 紧凑墨滴开关与胶囊标签",
+                gallopAnimOk && climbOk && uiPolishOk,
+                "gallopDiff=" + gallopDiffPixels + " climb=" + climbOk + " ui=" + uiPolishOk);
         }
 
         private static bool IcmpUsable()

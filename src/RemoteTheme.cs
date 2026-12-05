@@ -4014,7 +4014,7 @@ namespace DualRemote
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 float scale = e.Graphics.DpiX / 96f;
-                float radius = 8f * scale;
+                float radius = 10f * scale;
                 if (DashedBorder)
                 {
                     var dashBox = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
@@ -4029,8 +4029,18 @@ namespace DualRemote
                 float hover = Interactive ? hoverTransition.Value : 0f;
                 Color fillCol = ActiveSurfaceColor();
                 Color borderCol = Mix(Stroke, CurrentMode == UiDesignMode.CodexInset ? StrokeStrong : AccentBorder, hover);
-                var box = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
+                var box = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1.5f);
+                if (!SystemInformation.HighContrast && hover > 0.02f)
+                {
+                    var shadowBox = new RectangleF(box.X + 0.5f, box.Y + 1.2f * scale, box.Width - 1f, box.Height);
+                    Surface(e.Graphics, shadowBox, radius, Color.FromArgb((int)Math.Round(18f * hover), Ink), Color.Transparent);
+                }
                 Surface(e.Graphics, box, radius, fillCol, borderCol, 1f);
+                if (!SystemInformation.HighContrast && Width > 24 && Height > 12)
+                {
+                    using (var topHi = new Pen(Color.FromArgb(145, 255, 255, 255), 1f))
+                        e.Graphics.DrawLine(topHi, box.X + radius, box.Y + 1f, box.Right - radius, box.Y + 1f);
+                }
             }
         }
 
@@ -4596,6 +4606,7 @@ namespace DualRemote
             private readonly UiTransition pressTransition;
             private bool pressed;
             internal bool ShowStateText = false;
+            internal bool Compact = false;
 
             internal float PositionValue { get { return position.Value; } }
 
@@ -4692,7 +4703,8 @@ namespace DualRemote
             protected override void OnCheckedChanged(EventArgs e)
             {
                 base.OnCheckedChanged(e);
-                position.AnimateTo(Checked ? 1f : 0f, 240, UiEase.SpringSmooth);
+                // Adapted from https://github.com/guanmo-ai/ui-moments (MIT License) — gallery/originals/index.html (Ink Drop Switch spring)
+                position.AnimateTo(Checked ? 1f : 0f, 260, UiEase.UiMomentsSpring);
                 Invalidate();
             }
 
@@ -4705,9 +4717,9 @@ namespace DualRemote
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
 
                 float scale = GetDpiScale(this);
-                float w = (float)Math.Round(42f * scale);
-                float h = (float)Math.Round(22f * scale);
-                float inset = (float)Math.Ceiling(4f * scale);
+                float w = (float)Math.Round((Compact ? 34f : 38f) * scale);
+                float h = (float)Math.Round((Compact ? 18f : 20f) * scale);
+                float inset = (float)Math.Ceiling(3f * scale);
                 float x = Math.Max(inset, Width - w - inset);
                 float y = (float)Math.Round((Height - h) / 2f);
                 float progress = position.Value;
@@ -4725,7 +4737,7 @@ namespace DualRemote
                 if (hover > 0.01f && Enabled && !SystemInformation.HighContrast)
                 {
                     float glowPad = 2.0f * scale;
-                    Color haloCol = Color.FromArgb((int)Math.Round((clampedP > 0.3f ? 32f : 18f) * hover), clampedP > 0.3f ? Accent : BodyInk);
+                    Color haloCol = Color.FromArgb((int)Math.Round((clampedP > 0.3f ? 28f : 16f) * hover), clampedP > 0.3f ? Accent : BodyInk);
                     Surface(g, new RectangleF(x - glowPad, y - glowPad, w + glowPad * 2f, h + glowPad * 2f),
                         h / 2f + glowPad, haloCol, Color.Transparent);
                 }
@@ -4733,13 +4745,13 @@ namespace DualRemote
                 Color onFill = Enabled ? Mix(Accent, AccentHover, Math.Max(hover, press * 0.55f)) : AccentBorder;
                 Color offFill = Enabled ? Mix(SwitchOffTrack, SwitchOffHover, Math.Max(hover, press * 0.7f)) : DisabledBg;
                 Color trackFill = Mix(offFill, onFill, clampedP);
-                Color trackBorder = Enabled ? Color.Transparent : StrokeStrong;
-                Surface(g, new RectangleF(x, y, w, h), h / 2f, trackFill, trackBorder, scale);
+                Color trackBorder = Enabled ? Color.FromArgb(clampedP > 0.5f ? 0 : 28, Ink) : StrokeStrong;
+                Surface(g, new RectangleF(x, y, w, h), h / 2f, trackFill, trackBorder, 1f);
 
-                float pad = (float)Math.Round(3f * scale);
+                float pad = (float)Math.Round((Compact ? 2.2f : 2.5f) * scale);
                 float diameter = h - pad * 2f;
                 float flight = Math.Max(0f, 4f * clampedP * (1f - clampedP));
-                float stretch = (3.2f * press + 1.8f * flight) * scale;
+                float stretch = (2.8f * press + 2.4f * flight) * scale;
                 float thumbW = Math.Min(w - pad * 2f, diameter + Math.Max(0f, stretch));
                 float travel = w - pad * 2f - thumbW;
                 float rawX = x + pad + travel * progress;
@@ -4747,12 +4759,23 @@ namespace DualRemote
 
                 if (!SystemInformation.HighContrast)
                 {
-                    Surface(g, new RectangleF(thumbX, y + pad + 0.9f * scale, thumbW, diameter),
-                        diameter * 0.5f, Color.FromArgb(Enabled ? 30 : 12, Ink), Color.Transparent);
+                    Surface(g, new RectangleF(thumbX, y + pad + 0.85f * scale, thumbW, diameter),
+                        diameter * 0.5f, Color.FromArgb(Enabled ? 34 : 12, Ink), Color.Transparent);
                 }
                 Color thumbFill = Enabled ? Paper : SurfaceSubtle;
-                Color thumbRing = Color.FromArgb(18, Ink);
+                Color thumbRing = Color.FromArgb(20, Ink);
                 Surface(g, new RectangleF(thumbX, y + pad, thumbW, diameter), diameter * 0.5f, thumbFill, thumbRing, 1f);
+
+                // ui-moments Ink-Drop micro core bloom inside knob when active
+                if (Enabled && clampedP > 0.55f && !SystemInformation.HighContrast)
+                {
+                    float coreT = (clampedP - 0.55f) / 0.45f;
+                    float coreD = Math.Max(2.5f, diameter * 0.28f * coreT);
+                    float cx = thumbX + thumbW * 0.5f;
+                    float cy = y + pad + diameter * 0.5f;
+                    using (var inkCore = new SolidBrush(Color.FromArgb((int)Math.Round(110f * coreT), Accent)))
+                        g.FillEllipse(inkCore, cx - coreD * 0.5f, cy - coreD * 0.5f, coreD, coreD);
+                }
 
                 if (Focused && ShowFocusCues)
                 {
@@ -5085,11 +5108,17 @@ namespace DualRemote
                     bool active = i == selectedIndex;
                     bool hot = i == hoveredIndex;
                     Color itemBg = bg;
-                    if (hot && !active)
+                    if (active)
+                    {
+                        itemBg = CurrentMode == UiDesignMode.CodexInset ? SurfaceSubtle : Mix(bg, AccentLight, 0.75f);
+                        var activePill = new RectangleF(itemRect.X + 2f, itemRect.Y + 3f * scale, itemRect.Width - 4f, itemRect.Height - 9f * scale);
+                        Surface(g, activePill, 7f * scale, itemBg, CurrentMode == UiDesignMode.CodexInset ? Stroke : AccentBorder, 1f);
+                    }
+                    else if (hot)
                     {
                         itemBg = Mix(bg, SurfaceSubtle, 0.9f);
                         var pillRect = new RectangleF(itemRect.X + 2f, itemRect.Y + 3f * scale, itemRect.Width - 4f, itemRect.Height - 9f * scale);
-                        Surface(g, pillRect, 6f * scale, itemBg, Color.Transparent);
+                        Surface(g, pillRect, 7f * scale, itemBg, Color.Transparent);
                     }
 
                     Color fg = active ? Accent : (hot ? BodyInk : Muted);

@@ -779,8 +779,11 @@ namespace DualRemote
                     using (var whitePen = new Pen(Color.FromArgb(245, 255, 255, 255), 2.2f * scale))
                         g.DrawPath(whitePen, whiteRing);
 
+                    Color ringAccent = Theme.CurrentMode == Theme.UiDesignMode.CodexInset
+                        ? Color.FromArgb(145, Theme.Ink)
+                        : Color.FromArgb(185, Theme.Accent);
                     using (var accentRing = Theme.Round(RectangleF.Inflate(spotRect, -1.2f * scale, -1.2f * scale), Math.Max(2f, spotRadius - 1.2f * scale)))
-                    using (var accentPen = new Pen(Color.FromArgb(185, 51, 122, 255), 1.1f * scale))
+                    using (var accentPen = new Pen(ringAccent, 1.1f * scale))
                         g.DrawPath(accentPen, accentRing);
                 }
 

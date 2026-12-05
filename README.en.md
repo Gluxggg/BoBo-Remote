@@ -26,7 +26,12 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v7.7.9`)
+### At a Glance (`v7.8.0`)
+
+- **60fps 3D Volumetric Articulated Cow-Cat Animation Engine & `guanmo-ai/ui-moments` Frontend Craft Overhaul (`v7.8.0`)**:
+  - **True 60fps Blender-Style 3D Volumetric Skeletal Cow-Cat Rig**: New [CowCat3DAnimator.cs](src/CowCat3DAnimator.cs) replaces flat icon translation with studio 3-point shaded 3D clay/plush volumes, AO-darkened far limbs, analytical 2-bone IK legs, flexing Bezier spine, 6-segment traveling-wave tail, dual-catchlight glossy blinking eyes, and ear-tip secondary bounce.
+  - **5-Phase 3D Cat-Tower Climbing Choreography & 4-Beat Feline Gallop**: [MainForm.Devices.cs](src/MainForm.Devices.cs) renders a 3D cylindrical sisal post, beveled plush perches, and a pendulum pom-pom toy where the cow-cat naturally crouches, springs onto Perch 1, climbs hand-over-hand up the sisal post, leaps to the top lookout, and sits calmly tracking the pulsing Breath Orb; [NativeStreamForm.cs](src/NativeStreamForm.cs) runs a 60fps 4-beat gallop with push-off dust puffs and dynamic contact shadows.
+  - **Studio Frontend & Layout Polish (`guanmo-ai/ui-moments`)**: [RemoteTheme.cs](src/RemoteTheme.cs) introduces compact `UiMomentsSpring` Ink-Drop switches with active core bloom, top-lit elevated `Card` surfaces, and pill-backed `SlidingTabStrip` tabs; [MainForm.Pages.cs](src/MainForm.Pages.cs), [MainForm.cs](src/MainForm.cs), and [OnboardingTour.cs](src/OnboardingTour.cs) refine inspector code pills, compact toggle rhythm, non-truncating Assist IP chips, and theme-adaptive onboarding spotlights, verified by `V7.8.0` multi-pose pixel-diff & dual-theme render self-tests in [SelfTest.cs](src/Backend/SelfTest.cs).
 
 - **PC-to-PC Zero-Click Adaptive Audio Drift Control, 8000Hz Gaming Mouse Native Coalescing, Frosted File Transfer Card & Full Preference Persistence (`v7.7.9`)**:
   - **Zero-Click WASAPI Fade-In Ramp & Smooth 3.1% Drift Drain**: [wasapi_loopback.h](native/bobo-core/src/wasapi_loopback.h) and [wasapi_loopback.cpp](native/bobo-core/src/wasapi_loopback.cpp) apply a `3ms` linear fade-in ramp after init, device hot-switch, underrun, or burst drop to eliminate clicks/pops, and smoothly time-compress stereo PCM by `~3.1%` via linear interpolation whenever WAN jitter pushes render padding above `28ms` so lip-sync quietly drains back under `20ms`.
@@ -204,7 +209,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.7.9`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.8.0`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -246,7 +251,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v7.7.9` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v7.8.0` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -259,11 +264,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v7.7.9`)
+### Shipped Architecture (`BoBo6.2` · `v7.8.0`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.7.9)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.8.0)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]
@@ -363,7 +368,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**Verified Test Coverage (`v7.7.9`)**
+**Verified Test Coverage (`v7.8.0`)**
 - **Local Windows & Pure-Go suite**:
   - **`31/31`** native `BoBoCore.dll` self-tests (`MSVC /W4 /WX` zero warnings, including `v7.7.9` WASAPI anti-click fade-in/drift compression & 8000Hz Raw-Input coalescing barrier, `v7.7.8` live RCAS cached repaint & client WASAPI endpoint hot-switch, `v7.7.7` 192kbps AAC-LC & zero-flash Resize/ScaleMode repaint)
   - **`12/12`** pure-Go `native/bobo-tsnet` unit tests (including `TestShouldUseSystemProxySplitHorizon` + `/udp-bridge` `128`-slot burst stall-drop regression) + `--self-test`, and **`7/7`** pure-Go `tools/bobo-relay` unit tests

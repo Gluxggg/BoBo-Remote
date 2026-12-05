@@ -358,7 +358,7 @@ namespace DualRemote
             internal int ComputeDesiredHeight(int availWidth, float scale)
             {
                 if (mode == 1)
-                    return (int)Math.Round(108f * scale);
+                    return (int)Math.Round(118f * scale);
                 bool compactInline = availWidth >= (int)Math.Round(540f * scale);
                 return compactInline ? (int)Math.Round(48f * scale) : (int)Math.Round(84f * scale);
             }
@@ -376,8 +376,8 @@ namespace DualRemote
 
                 if (mode == 1)
                 {
-                    int stageW = (int)Math.Round(132f * scale);
-                    int stageH = Math.Min(h, (int)Math.Round(96f * scale));
+                    int stageW = (int)Math.Round(156f * scale);
+                    int stageH = Math.Min(h, (int)Math.Round(108f * scale));
                     stage.Bounds = new Rectangle(0, Math.Max(0, (h - stageH) / 2), stageW, stageH);
 
                     int leftX = stageW + (int)Math.Round(14f * scale);
@@ -438,7 +438,8 @@ namespace DualRemote
         private sealed class CrossNetVisualStage : Control
         {
             private readonly Timer animTimer;
-            private float phase;
+            private readonly System.Diagnostics.Stopwatch animClock = System.Diagnostics.Stopwatch.StartNew();
+            private float elapsedSec;
             private int mode;
             private bool hasAuthUrl;
 
@@ -449,16 +450,15 @@ namespace DualRemote
                 TabStop = false;
                 DoubleBuffered = true;
                 SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
-                animTimer = new Timer { Interval = 33 };
+                animTimer = new Timer { Interval = 16 };
                 animTimer.Tick += delegate
                 {
-                    if (IsDisposed || !Visible || (mode != 1 && mode != 2) || !UiTransition.AreAnimationsEnabled())
+                    if (IsDisposed || !Visible || !UiTransition.AreAnimationsEnabled())
                     {
                         animTimer.Stop();
                         return;
                     }
-                    phase += (mode == 1) ? 0.013f : 0.008f;
-                    if (phase >= 1f) phase -= 1f;
+                    elapsedSec = (float)animClock.Elapsed.TotalSeconds;
                     Invalidate();
                 };
             }
@@ -468,6 +468,7 @@ namespace DualRemote
                 bool changed = (mode != nextMode || hasAuthUrl != hasUrl);
                 mode = nextMode;
                 hasAuthUrl = hasUrl;
+                animTimer.Interval = (mode == 1) ? 16 : 36;
                 SyncTimer();
                 if (changed) Invalidate();
             }
@@ -475,7 +476,7 @@ namespace DualRemote
             private void SyncTimer()
             {
                 if (IsDisposed) return;
-                bool shouldRun = Visible && IsHandleCreated && (mode == 1 || mode == 2) && UiTransition.AreAnimationsEnabled();
+                bool shouldRun = Visible && IsHandleCreated && UiTransition.AreAnimationsEnabled();
                 if (shouldRun && !animTimer.Enabled) animTimer.Start();
                 else if (!shouldRun && animTimer.Enabled) animTimer.Stop();
             }
@@ -511,6 +512,7 @@ namespace DualRemote
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 float scale = Math.Max(1f, g.DpiX / 96f);
+                float tSec = UiTransition.AreAnimationsEnabled() ? (float)animClock.Elapsed.TotalSeconds : elapsedSec;
 
                 if (mode == 2)
                 {
@@ -518,144 +520,33 @@ namespace DualRemote
                     var badgeRect = new RectangleF((Width - side) * 0.5f, (Height - side) * 0.5f, side, side);
                     Theme.Surface(g, badgeRect, side * 0.5f, Theme.SuccessLight, Theme.SuccessBorder, 1f);
                     // Adapted from https://github.com/guanmo-ai/ui-moments (MIT License) — gallery/originals/gestures.html (Breath Orb)
-                    Theme.DrawBreathOrb(g, new PointF(Width * 0.5f, Height * 0.5f), 4.2f * scale, Theme.SuccessDot, phase * 4.2f, true);
+                    Theme.DrawBreathOrb(g, new PointF(Width * 0.5f, Height * 0.5f), 4.2f * scale, Theme.SuccessDot, tSec, true);
                     return;
                 }
 
                 if (mode == 0)
                 {
-                    var standRect = new RectangleF(3f * scale, 4f * scale, Width - 6f * scale, Height - 8f * scale);
-                    Theme.DrawBrandCatCutout(g, standRect, false, true);
+                    float side = Math.Min(Width - 2f * scale, Height - 2f * scale);
+                    var podRect = new RectangleF((Width - side) * 0.5f, (Height - side) * 0.5f, side, side);
+                    Theme.Surface(g, podRect, 10f * scale, Theme.SurfaceSubtle, Theme.Stroke, 1f);
+                    CowCat3DAnimator.DrawSittingIdleCowCat(
+                        g,
+                        new PointF(Width * 0.5f, podRect.Bottom - 5f * scale),
+                        Math.Max(14f, side * 0.44f),
+                        tSec,
+                        false,
+                        -5f,
+                        1f);
                     return;
                 }
 
-                // mode == 1: 奶牛猫爬上猫爬架专属舞台
-                DrawCatTreeClimbScene(g, scale);
-            }
-
-            private void DrawCatTreeClimbScene(Graphics g, float scale)
-            {
-                var stageRect = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
-                float stageR = 10f * scale;
-                using (var stagePath = Theme.Round(stageRect, stageR))
-                {
-                    using (var stageBg = new SolidBrush(Theme.SurfaceSubtle))
-                        g.FillPath(stageBg, stagePath);
-
-                    GraphicsState clipSave = g.Save();
-                    g.SetClip(stagePath);
-
-                    float floorY = stageRect.Bottom - 9f * scale;
-                    float postX = stageRect.X + stageRect.Width * 0.44f;
-                    float postW = 7f * scale;
-                    float topPlatY = stageRect.Y + 26f * scale;
-                    float midPlatY = stageRect.Y + 48f * scale;
-                    float lowPlatY = stageRect.Y + 68f * scale;
-
-                    // 1. 猫爬架底座、立柱与三层跳板
-                    using (var woodBr = new SolidBrush(Color.FromArgb(228, 224, 214)))
-                    using (var woodPen = new Pen(Theme.StrokeStrong, 1f))
-                    using (var ropePen = new Pen(Color.FromArgb(145, 168, 160, 146), 1.1f * scale))
-                    using (var padBr = new SolidBrush(Theme.Paper))
-                    {
-                        var baseRect = new RectangleF(stageRect.X + 12f * scale, floorY - 5f * scale, stageRect.Width - 24f * scale, 5.5f * scale);
-                        using (var bp = Theme.Round(baseRect, 2.5f * scale))
-                        {
-                            g.FillPath(woodBr, bp);
-                            g.DrawPath(woodPen, bp);
-                        }
-
-                        var postRect = new RectangleF(postX - postW * 0.5f, topPlatY + 3f * scale, postW, floorY - 5f * scale - (topPlatY + 3f * scale));
-                        g.FillRectangle(woodBr, postRect);
-                        g.DrawRectangle(woodPen, postRect.X, postRect.Y, postRect.Width, postRect.Height);
-                        for (float ry = postRect.Y + 4f * scale; ry < postRect.Bottom - 3f * scale; ry += 5.5f * scale)
-                        {
-                            g.DrawLine(ropePen, postRect.X + 1f, ry, postRect.Right - 1f, ry + 2.5f * scale);
-                        }
-
-                        var p1 = new RectangleF(stageRect.X + 16f * scale, lowPlatY, 38f * scale, 5f * scale);
-                        using (var rp1 = Theme.Round(p1, 2.5f * scale)) { g.FillPath(padBr, rp1); g.DrawPath(woodPen, rp1); }
-
-                        var p2 = new RectangleF(postX - 2f * scale, midPlatY, 44f * scale, 5f * scale);
-                        using (var rp2 = Theme.Round(p2, 2.5f * scale)) { g.FillPath(padBr, rp2); g.DrawPath(woodPen, rp2); }
-
-                        var p3 = new RectangleF(postX - 24f * scale, topPlatY, 48f * scale, 6f * scale);
-                        using (var rp3 = Theme.Round(p3, 3f * scale)) { g.FillPath(padBr, rp3); g.DrawPath(woodPen, rp3); }
-                    }
-
-                    // 顶层瞭望台信号光环（Adapted from https://github.com/guanmo-ai/ui-moments Breath Orb）
-                    PointF beaconPt = new PointF(postX + 13f * scale, topPlatY - 7f * scale);
-                    Color beaconCol = hasAuthUrl ? Theme.WarningDot : Theme.Accent;
-                    Theme.DrawBreathOrb(g, beaconPt, 2.6f * scale, beaconCol, phase * 4.2f, true);
-
-                    // 2. 奶牛猫沿猫爬架逐级攀爬位置插值
-                    float catW = 28f * scale;
-                    float catH = 25f * scale;
-                    float catX;
-                    float catY;
-                    float tiltDeg = 0f;
-
-                    if (!hasAuthUrl)
-                    {
-                        float p = phase;
-                        if (p < 0.34f)
-                        {
-                            float t = p / 0.34f;
-                            float e = UiTransition.EvaluateCurve(t, UiEase.UiMomentsSpring);
-                            float arc = (float)Math.Sin(Math.PI * Math.Min(1f, t)) * 10f * scale;
-                            catX = stageRect.X + 18f * scale + 12f * scale * e;
-                            catY = (floorY - 4f * scale) + (lowPlatY - (floorY - 4f * scale)) * e - arc;
-                            tiltDeg = -10f * (float)Math.Sin(Math.PI * Math.Min(1f, t));
-                        }
-                        else if (p < 0.72f)
-                        {
-                            float t = (p - 0.34f) / 0.38f;
-                            float e = UiTransition.EvaluateCurve(t, UiEase.EaseOutCubic);
-                            float arc = (float)Math.Sin(Math.PI * t) * 7f * scale;
-                            catX = (stageRect.X + 30f * scale) + ((postX + 8f * scale) - (stageRect.X + 30f * scale)) * e;
-                            catY = lowPlatY + (midPlatY - lowPlatY) * e - arc;
-                            tiltDeg = -14f * (float)Math.Sin(Math.PI * t);
-                        }
-                        else
-                        {
-                            float t = (p - 0.72f) / 0.28f;
-                            float bob = (float)Math.Abs(Math.Sin(t * Math.PI * 2.0)) * 3.5f * scale;
-                            catX = postX + 8f * scale;
-                            catY = midPlatY - bob;
-                            tiltDeg = -6f * (float)Math.Sin(t * Math.PI * 2.0);
-                        }
-                    }
-                    else
-                    {
-                        float hop = (float)Math.Abs(Math.Sin(phase * Math.PI * 2.0));
-                        catX = postX - 18f * scale + 6f * scale * (float)Math.Sin(phase * Math.PI * 2.0);
-                        catY = midPlatY - (midPlatY - topPlatY) * 0.45f * hop;
-                        tiltDeg = -11f * hop;
-                    }
-                    catY = Math.Max(stageRect.Y + catH + 2f * scale, catY);
-
-                    using (var pawBr = new SolidBrush(Color.FromArgb(80, Theme.Muted)))
-                    {
-                        g.FillEllipse(pawBr, stageRect.X + 24f * scale, floorY - 9f * scale, 2.5f * scale, 2.5f * scale);
-                        g.FillEllipse(pawBr, postX - 9f * scale, lowPlatY - 7f * scale, 2.5f * scale, 2.5f * scale);
-                    }
-
-                    GraphicsState cs = g.Save();
-                    try
-                    {
-                        g.TranslateTransform(catX + catW * 0.5f, catY - catH * 0.5f);
-                        if (Math.Abs(tiltDeg) > 0.1f) g.RotateTransform(tiltDeg);
-                        Theme.DrawBrandCatCutout(g, new RectangleF(-catW * 0.5f, -catH * 0.5f, catW, catH), false, true);
-                    }
-                    finally
-                    {
-                        g.Restore(cs);
-                    }
-
-                    g.Restore(clipSave);
-                    using (var borderPen = new Pen(Theme.Stroke, 1f))
-                        g.DrawPath(borderPen, stagePath);
-                }
+                // mode == 1: 60fps Blender 三点柔光 3D 奶牛猫爬猫爬架编舞舞台
+                CowCat3DAnimator.DrawCatTreeClimbingScene(
+                    g,
+                    new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f),
+                    tSec,
+                    hasAuthUrl,
+                    scale);
             }
         }
 

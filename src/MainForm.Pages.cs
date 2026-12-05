@@ -2233,19 +2233,28 @@ namespace DualRemote
             Theme.Row(stack, 24, headRow);
             Theme.Row(stack, 8);
 
-            // Device code box
+            // Device code box (rounded tactile studio container)
             var codeCard = new Panel
             {
                 Dock = DockStyle.Fill,
                 Margin = Padding.Empty,
-                Padding = new Padding(10, 7, 8, 7),
-                BackColor = Theme.SurfaceSubtle
+                Padding = new Padding(10, 6, 7, 6),
+                BackColor = Theme.Paper
+            };
+            codeCard.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                pe.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                float sc = Math.Max(1f, pe.Graphics.DpiX / 96f);
+                var rc = new RectangleF(0.5f, 0.5f, codeCard.Width - 1f, codeCard.Height - 1f);
+                Theme.Surface(pe.Graphics, rc, 8f * sc, Theme.SurfaceSubtle, Theme.Stroke, 1f);
             };
             var codeGrid = Theme.Grid(3);
+            codeGrid.BackColor = Theme.SurfaceSubtle;
             Theme.FillColumn(codeGrid);
             Theme.FixedColumn(codeGrid, 6);
             Theme.FixedColumn(codeGrid, 64);
             inspectorCodeValueLabel = Theme.Text(BoBoIdentityStore.Default.FormattedDeviceCode, Theme.TextSize.CodeBold, Theme.Ink);
+            inspectorCodeValueLabel.BackColor = Theme.SurfaceSubtle;
             inspectorCopyCodeBtn = Theme.Action("复制", Theme.ButtonStyle.Secondary, Theme.Glyph.Copy);
             inspectorCopyCodeBtn.Click += delegate
             {
@@ -2284,6 +2293,8 @@ namespace DualRemote
             Theme.Row(stack, 6);
 
             inspectorIncomingSwitch = BuildToggle("允许被控", allowIncomingControl);
+            var swIn = inspectorIncomingSwitch as Theme.Switch;
+            if (swIn != null) swIn.Compact = true;
             inspectorIncomingSwitch.CheckedChanged += delegate
             {
                 if (suppressHostPermSync) return;
@@ -2292,6 +2303,8 @@ namespace DualRemote
             AddInspectorSwitchRow(stack, "允许本机被控", inspectorIncomingSwitch);
 
             inspectorFileReadSwitch = BuildToggle("共享目录读取", allowRemoteFileRead);
+            var swRd = inspectorFileReadSwitch as Theme.Switch;
+            if (swRd != null) swRd.Compact = true;
             inspectorFileReadSwitch.CheckedChanged += delegate
             {
                 if (suppressHostPermSync) return;
@@ -2300,6 +2313,8 @@ namespace DualRemote
             AddInspectorSwitchRow(stack, "共享目录读取", inspectorFileReadSwitch);
 
             inspectorFileWriteSwitch = BuildToggle("允许接收文件", allowRemoteFileWrite);
+            var swWr = inspectorFileWriteSwitch as Theme.Switch;
+            if (swWr != null) swWr.Compact = true;
             inspectorFileWriteSwitch.CheckedChanged += delegate
             {
                 if (suppressHostPermSync) return;
@@ -2308,6 +2323,8 @@ namespace DualRemote
             AddInspectorSwitchRow(stack, "允许接收文件", inspectorFileWriteSwitch);
 
             inspectorFullDriveSwitch = BuildToggle("整盘浏览", allowFullDriveBrowse);
+            var swFd = inspectorFullDriveSwitch as Theme.Switch;
+            if (swFd != null) swFd.Compact = true;
             inspectorFullDriveSwitch.CheckedChanged += delegate
             {
                 if (suppressHostPermSync) return;
@@ -2344,9 +2361,9 @@ namespace DualRemote
             var row = Theme.Grid(3);
             Theme.FillColumn(row);
             Theme.FixedColumn(row, 8);
-            Theme.FixedColumn(row, 48);
-            Theme.Row(row, 30, Theme.Text(title, Theme.TextSize.Label, Theme.BodyInk), null, sw);
-            Theme.Row(stack, 32, row);
+            Theme.FixedColumn(row, 42);
+            Theme.Row(row, 28, Theme.Text(title, Theme.TextSize.Label, Theme.BodyInk), null, sw);
+            Theme.Row(stack, 29, row);
         }
 
         private void UpdateInspectorServiceStatus()
