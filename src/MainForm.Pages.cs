@@ -909,10 +909,12 @@ namespace DualRemote
             Theme.Row(h, 52, diagDetailsLabel);
             Theme.Row(h, 10);
 
-            var btnBar = Theme.Grid(4);
+            var btnBar = Theme.Grid(6);
             Theme.FixedColumn(btnBar, 114);
             Theme.FixedColumn(btnBar, 10);
             Theme.FixedColumn(btnBar, 128);
+            Theme.FixedColumn(btnBar, 10);
+            Theme.FixedColumn(btnBar, 146);
             Theme.FillColumn(btnBar);
             var refreshDiag = Theme.Action("刷新诊断", Theme.ButtonStyle.Secondary, Theme.Glyph.Refresh);
             refreshDiag.Click += async delegate
@@ -923,7 +925,31 @@ namespace DualRemote
             };
             var openGuide = Theme.Action("查看使用指南", Theme.ButtonStyle.Secondary, Theme.Glyph.Help);
             openGuide.Click += delegate { OpenGuide("README.md"); };
-            Theme.Row(btnBar, 36, refreshDiag, null, openGuide, null);
+            var exportDiag = Theme.Action("导出脱敏诊断包", Theme.ButtonStyle.Secondary, Theme.Glyph.CloudDownload);
+            exportDiag.Click += async delegate
+            {
+                exportDiag.Enabled = false;
+                try
+                {
+                    string zipPath = await System.Threading.Tasks.Task.Run(delegate { return ConnectionTelemetry.ExportAnonymizedDiagnosticBundle(); });
+                    if (!IsDisposed && !string.IsNullOrEmpty(zipPath))
+                    {
+                        try { System.Diagnostics.Process.Start("explorer.exe", "/select,\"" + zipPath + "\""); } catch { }
+                        MessageBox.Show(this,
+                            "已导出脱敏诊断包（含 12 场景拥塞基线、60 秒飞行日志与会话体检，已自动隐去原始 IP）：\r\n" + zipPath,
+                            "BoBo远程 · 诊断包已导出",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Information);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    if (!IsDisposed)
+                        MessageBox.Show(this, "导出诊断包失败：" + ex.Message, "BoBo远程", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                }
+                finally { if (!IsDisposed) exportDiag.Enabled = true; }
+            };
+            Theme.Row(btnBar, 36, refreshDiag, null, openGuide, null, exportDiag, null);
             Theme.Row(h, 36, btnBar);
             hostCard.Controls.Add(h);
 

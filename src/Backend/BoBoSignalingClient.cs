@@ -67,6 +67,16 @@ namespace DualRemote
         private static readonly byte[] TcpRoomMagic = Encoding.ASCII.GetBytes("BOBOR8\r\n");
         private static readonly byte[] UdpRoomMagic = Encoding.ASCII.GetBytes("BOP8");
 
+        static BoBoSignalingClient()
+        {
+            try
+            {
+                if (ServicePointManager.DefaultConnectionLimit < 16)
+                    ServicePointManager.DefaultConnectionLimit = 16;
+            }
+            catch { }
+        }
+
         internal static string DeriveBaseUrl(BoBoCustomRelay relay)
         {
             if (relay == null || string.IsNullOrWhiteSpace(relay.Host)) return "";
@@ -359,8 +369,9 @@ namespace DualRemote
                 req.Timeout = Math.Max(1000, timeoutMs);
                 req.ReadWriteTimeout = Math.Max(1000, timeoutMs);
                 req.Proxy = null;
-                req.KeepAlive = false;
+                req.KeepAlive = true;
                 req.ServicePoint.Expect100Continue = false;
+                req.ServicePoint.ConnectionLeaseTimeout = 60000;
                 using (ct.Register(delegate { try { req.Abort(); } catch { } }))
                 {
                     if (body != null)

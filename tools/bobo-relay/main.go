@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	relayVersion    = "8.1.2"
+	relayVersion    = "8.3.0"
 	stunMagicCookie = uint32(0x2112A442)
 )
 
@@ -42,7 +42,8 @@ type HealthSnapshot struct {
 	Region            string  `json:"region"`
 	UDPPort           int     `json:"udpPort,omitempty"`
 	STUNPort          int     `json:"stunPort,omitempty"`
-	V8Rendezvous      bool    `json:"v8Rendezvous"`
+	V8Rendezvous       bool    `json:"v8Rendezvous"`
+	V8SignalingEnabled bool    `json:"v8SignalingEnabled"`
 	RegisteredHosts   int     `json:"registeredHosts"`
 	ActiveRooms       int     `json:"activeRooms"`
 	UptimeSeconds     int64   `json:"uptimeSeconds"`
@@ -484,7 +485,8 @@ func (s *RelayServer) Snapshot() HealthSnapshot {
 		Region:            s.cfg.Region,
 		UDPPort:           s.udpPort,
 		STUNPort:          s.stunPort,
-		V8Rendezvous:      true,
+		V8Rendezvous:       true,
+		V8SignalingEnabled: true,
 		RegisteredHosts:   regHosts,
 		ActiveRooms:       actRooms,
 		UptimeSeconds:     int64(time.Since(s.startedAt).Seconds()),

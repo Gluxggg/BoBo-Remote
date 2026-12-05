@@ -215,16 +215,18 @@ namespace DualRemote
             Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
             Application.ThreadException += delegate(object sender, ThreadExceptionEventArgs e)
             {
+                ConnectionTelemetry.WriteCrashSnapshot(e.Exception, "Application.ThreadException");
                 EmergencyRestoreHardwareState();
                 try
                 {
-                    MessageBox.Show("程序发生未处理界面异常，已自动解除防窥锁与分辨率保护：\r\n" + (e.Exception != null ? e.Exception.Message : "未知错误"),
+                    MessageBox.Show("程序发生未处理界面异常，已自动解除防窥锁与分辨率保护，并保存脱敏崩溃诊断报告：\r\n" + (e.Exception != null ? e.Exception.Message : "未知错误"),
                         "BoBo远程", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
                 catch { }
             };
-            AppDomain.CurrentDomain.UnhandledException += delegate
+            AppDomain.CurrentDomain.UnhandledException += delegate(object sender, UnhandledExceptionEventArgs e)
             {
+                ConnectionTelemetry.WriteCrashSnapshot(e.ExceptionObject as Exception, "AppDomain.UnhandledException");
                 EmergencyRestoreHardwareState();
             };
             try

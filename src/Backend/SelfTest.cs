@@ -7701,6 +7701,90 @@ namespace DualRemote
             Check("V8.2.1 趴睡奶牛猫背部上方零黑框残留 + 6拍Catmull-Rom屈爪驰骋动态差异校验",
                 v821CatOk,
                 "strayTopDark=" + strayTopDark + " gallopDiff=" + gallopDiff);
+
+            // 6. V8.3.0 Phase 1: v8Rendezvous compatibility + 12-scenario deterministic BWE baseline + Session QoE v2 anonymized bundle
+            Log("—— v8.3.0 Phase 1：v8Rendezvous 探测兼容 + 12场景拥塞基线仿真 + Session QoE v2 脱敏诊断包自检 ——");
+            bool v8FlagRendezvous = BoBoRelayScheduler.ParseV8SignalingFlag("{\"ok\":true,\"v8Rendezvous\":true}");
+            bool v8FlagLegacy = BoBoRelayScheduler.ParseV8SignalingFlag("{\"ok\":true,\"v8SignalingEnabled\":true}");
+            bool v8FlagEmpty = !BoBoRelayScheduler.ParseV8SignalingFlag("{\"ok\":true}");
+            Check("V8.3.0 中继健康接口 v8Rendezvous 与 v8SignalingEnabled 双字段兼容校验",
+                v8FlagRendezvous && v8FlagLegacy && v8FlagEmpty,
+                "rendezvous=" + v8FlagRendezvous + " legacy=" + v8FlagLegacy);
+
+            List<BweSimResult> sim12 = BoBoBweSimulator.RunAll12Scenarios();
+            bool all12Healthy = sim12.Count == 12;
+            double lanUtil = 0.0, lanP95 = 999.0, cliffSec = -1.0, wifiFalseThrot = -1.0, asymFalseThrot = -1.0;
+            for (int i = 0; i < sim12.Count; i++)
+            {
+                if (!sim12[i].Healthy) all12Healthy = false;
+                if (sim12[i].ScenarioName == "lan-clean") { lanUtil = sim12[i].AvgUtilPct; lanP95 = sim12[i].QueueP95Ms; }
+                if (sim12[i].ScenarioName == "bandwidth-cliff-50to3") cliffSec = sim12[i].CliffConvergeSec;
+                if (sim12[i].ScenarioName == "wifi-random-5pct") wifiFalseThrot = sim12[i].FalseThrottlePct;
+                if (sim12[i].ScenarioName == "asymmetric-uplink-spike") asymFalseThrot = sim12[i].FalseThrottlePct;
+            }
+            Log("V8.3.0 12 场景拥塞控制基线成绩单（将作为 v8.4 BoBo-BWE v9 重构前后对比基准）：\r\n" + BoBoBweSimulator.FormatScorecard(sim12));
+            Check("V8.3.0 12场景确定性拥塞仿真台全量运行 + 基线度量校验",
+                all12Healthy && lanUtil >= 70.0 && lanP95 <= 30.0 && cliffSec >= 0.0 && cliffSec <= 4.0,
+                "count=" + sim12.Count + " lanUtil=" + lanUtil + "% lanQ95=" + lanP95 + "ms cliff=" + cliffSec + "s wifiFalseThrot=" + wifiFalseThrot + "% asymFalseThrot=" + asymFalseThrot + "%");
+
+            bool diagBundleOk = false;
+            string diagDetail = "";
+            string diagTmpDir = Path.Combine(Path.GetTempPath(), "bobo-v83-diag-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                ConnectionTelemetry.RecordFlightEvent("selftest_probe", "peer=192.168.77.88 v6=2408:8207:1234::99");
+                ConnectionTelemetry.RecordSessionSummary(new SessionQoESummary
+                {
+                    SessionId = "v83selftest",
+                    HostTarget = "192.168.77.88",
+                    WinningPath = "STUN 打洞直连",
+                    Codec = "HEVC",
+                    TerminationReason = "USER_EXIT",
+                    FirstFrameMs = 215.0,
+                    DurationSec = 42.5,
+                    Width = 1920,
+                    Height = 1200,
+                    TargetFps = 120,
+                    DisplayedFps = 119.4,
+                    FrameP50Ms = 8.3,
+                    FrameP95Ms = 9.1,
+                    FrameP99Ms = 11.2,
+                    AvgRttMs = 18.4,
+                    AvgLossPct = 0.2,
+                    Chroma444Active = true,
+                    AutoBitrate = true
+                });
+                string zipPath = ConnectionTelemetry.ExportAnonymizedDiagnosticBundle(diagTmpDir);
+                bool hasSys = false, hasFlight = false, hasBwe = false, noRawIpLeak = true;
+                using (var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var zip = new System.IO.Compression.ZipArchive(fs, System.IO.Compression.ZipArchiveMode.Read))
+                {
+                    foreach (var entry in zip.Entries)
+                    {
+                        if (entry.FullName == "system-summary.json") hasSys = true;
+                        else if (entry.FullName == "bwe-baseline-12.txt") hasBwe = true;
+                        else if (entry.FullName == "flight-recorder.json")
+                        {
+                            hasFlight = true;
+                            using (var sr = new StreamReader(entry.Open(), Encoding.UTF8))
+                            {
+                                string txt = sr.ReadToEnd();
+                                if (txt.IndexOf("192.168.77.88", StringComparison.Ordinal) >= 0 ||
+                                    txt.IndexOf("2408:8207:1234::99", StringComparison.OrdinalIgnoreCase) >= 0)
+                                    noRawIpLeak = false;
+                            }
+                        }
+                    }
+                }
+                diagBundleOk = File.Exists(zipPath) && hasSys && hasFlight && hasBwe && noRawIpLeak;
+                diagDetail = "sys=" + hasSys + " flight=" + hasFlight + " bwe=" + hasBwe + " anon=" + noRawIpLeak;
+            }
+            finally
+            {
+                try { if (Directory.Exists(diagTmpDir)) Directory.Delete(diagTmpDir, true); } catch { }
+            }
+            Check("V8.3.0 Session QoE v2 飞行记录仪 + 一键脱敏诊断包(.zip)生成与零原始IP泄露校验",
+                diagBundleOk, diagDetail);
         }
 
         private static void Check(string name, bool passed, string detail)

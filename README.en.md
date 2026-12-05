@@ -26,7 +26,12 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v8.2.1`)
+### At a Glance (`v8.3.0`)
+
+- **v9.0 Engineering Foundation Phase 1: Cross-Platform `bobo-netem` Chaos Lab, 12-Scenario Deterministic BWE Baseline, Session QoE v2 Flight Recorder & Relay Discovery Fix (`v8.3.0`)**:
+  - **Zero-Driver `tools/bobo-netem` Chaos Proxy + 12-Scenario Deterministic BWE Simulator**: Introduces cross-platform Go network impairment proxy [tools/bobo-netem](tools/bobo-netem/README.md) (Gilbert-Elliott burst loss, asymmetric delay/jitter, bandwidth cliff steps, 800ms bufferbloat, 8s blackout windows) and deterministic C# benchmark harness [BoBoBweSimulator.cs](src/Backend/BoBoBweSimulator.cs) producing repeatable baseline scorecards (utilization, Queue P95, rate CV%, cliff convergence, false-throttle %) ahead of `BoBo-BWE v9`.
+  - **Privacy-First Session QoE v2, 60s Flight Recorder, MiniDump Crash Catcher & One-Click Anonymized Diagnostic Export**: Upgrades [ConnectionTelemetry.cs](src/Backend/ConnectionTelemetry.cs) with Schema v2 session summaries (first-frame time, winning path, P50/P95/P99 frame interval, >250ms freeze count, FEC/NACK recovery, termination reason), wires `MiniDumpWriteDump` crash capture in [Program.cs](src/Backend/Program.cs), and adds a one-click IP-anonymized `.zip` diagnostic exporter in [MainForm.Pages.cs](src/MainForm.Pages.cs).
+  - **V8 Signaling Discovery Fix & HTTP Keep-Alive Pooling**: Fixes the `v8Rendezvous` / `v8SignalingEnabled` mismatch between [BoBoRelayScheduler.cs](src/Backend/BoBoRelayScheduler.cs) and [tools/bobo-relay/main.go](tools/bobo-relay/main.go) and enables HTTP Keep-Alive connection pooling in [BoBoSignalingClient.cs](src/Backend/BoBoSignalingClient.cs).
 
 - **Seamless Black-First 1:1 Cow-Cat Modeling Polish & True 60+ FPS High-Resolution Animation Upgrade (`v8.2.1`)**:
   - **Zero-Seam Black-First Silhouette & Micro-Detail Craft**: [CowCat3DAnimator.cs](src/CowCat3DAnimator.cs) adopts a black-first fill + clipped warm-white belly/muzzle pipeline with morphing nape and white throat bridges across standing, sitting, sleeping, climbing, and galloping poses—eliminating neck hairline cracks and dorsal anti-alias fringes, removing the synthetic haunch arc, tightening the tapered inter-ear white separator, refining sleeping mitten/dangling paw toe ticks, and raising login-bar top headroom to `30px` for unclipped waking ears.
@@ -242,7 +247,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v8.2.1`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v8.3.0`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -284,7 +289,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v8.2.1` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v8.3.0` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -297,11 +302,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v8.2.1`)
+### Shipped Architecture (`BoBo6.2` · `v8.3.0`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v8.2.1)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v8.3.0)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]
@@ -401,7 +406,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**Verified Test Coverage (`v8.2.1`)**
+**Verified Test Coverage (`v8.3.0`)**
 - **Local Windows & Pure-Go suite**:
   - **`33/33`** native `BoBoCore.dll` self-tests (on unlocked Windows CI; `MSVC /W4 /WX` zero warnings, covering **`v8.0.0`** true RGB 4:4:4 dirty-tile lossless codec/fuzz guard/HLSL BGRA 4:4:4 render/Waitable SwapChain `MaxLatency=1` & P50–Max summary, **`v7.8.2`** DXGI 56B pacing & P99 drop attribution, and `v7.7.9` WASAPI anti-click/drift compression & 8000Hz coalescing)
   - **`12/12`** pure-Go `native/bobo-tsnet` unit tests + `--self-test`, and **`8/8`** pure-Go `tools/bobo-relay` unit tests (including V8 multi-tenant 9-digit register/`409` anti-hijack/resolve/pair/`403` auth poll + `BOBOR8` TCP room splice + `BOP8` UDP room relay)

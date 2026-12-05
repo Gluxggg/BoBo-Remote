@@ -205,6 +205,14 @@ namespace DualRemote
         private long lastPacingSkippedFrames;
         private long lastDwmReplacedFrames;
         private long lastStutterOver50Ms;
+        private readonly string qoeSessionId = Guid.NewGuid().ToString("N");
+        private readonly long qoeSessionStartTicks = Stopwatch.GetTimestamp();
+        private double qoeFirstFrameMs;
+        private double qoeRttSum;
+        private double qoeLossSum;
+        private int qoeSampleCount;
+        private int qoeFreezeOver250Count;
+        private bool qoeSummaryRecorded;
         private int pendingReconfigRequestedFps;
         private bool waitingNewFrameAfterReconfig;
         private long presentedFramesAtReconfigAck;
@@ -788,6 +796,7 @@ namespace DualRemote
                 if (!closingIntentionally)
                 {
                     closingIntentionally = true;
+                    RecordSessionQoESummaryOnce(hasEverPresentedFrame ? "USER_EXIT" : "ABORTED_BEFORE_FIRST_FRAME");
                     bool shouldLockRemote = lockHostOnDisconnect && (remoteSessionConnected || hasEverPresentedFrame);
                     CleanupSessionResources(true, shouldLockRemote, restoreHostAudioOnDisconnect);
                 }
@@ -2873,6 +2882,16 @@ namespace DualRemote
                 lastPacingSkippedFrames = stats.PacingSkippedFrames;
                 lastDwmReplacedFrames = stats.DwmReplacedFrames;
                 lastStutterOver50Ms = stats.StutterOver50Ms;
+                if (stats.RttMs > 0.1)
+                {
+                    qoeRttSum += stats.RttMs;
+                    qoeLossSum += Math.Max(0.0, stats.PacketLossPct);
+                    qoeSampleCount++;
+                }
+                if (stats.FrameIntervalMaxMs >= 250.0)
+                {
+                    qoeFreezeOver250Count++;
+                }
                 SyncRendererSharpness(liveBps);
 
                 long nowTicks = Stopwatch.GetTimestamp();
@@ -3017,6 +3036,14 @@ namespace DualRemote
             if (gen != sessionGeneration || IsDisposed || closingIntentionally || firstFramePresented) return;
             firstFramePresented = true;
             hasEverPresentedFrame = true;
+            if (qoeFirstFrameMs <= 0.0)
+            {
+                qoeFirstFrameMs = (Stopwatch.GetTimestamp() - qoeSessionStartTicks) * 1000.0 / Stopwatch.Frequency;
+                ConnectionTelemetry.RecordFlightEvent("first_frame",
+                    "ms=" + qoeFirstFrameMs.ToString("F0", CultureInfo.InvariantCulture)
+                    + " path=" + GetConnectionPath(streamClient)
+                    + " " + currentWidth + "x" + currentHeight + "@" + currentFps);
+            }
             lastStalledEndpoint = "";
             reconnecting = false;
             CancelReconnectLoop();
@@ -4826,6 +4853,47 @@ namespace DualRemote
                 chroma444Active ? "RGB444_LOSSLESS" : "NV12_420",
                 pacingMode == 1 ? "SmoothPacing" : "LowLatencyDirect",
                 ccOpen ? 1 : 0, fileCardOpen ? 1 : 0, weakNetOpen ? 1 : 0);
+        }
+
+        private void RecordSessionQoESummaryOnce(string reason)
+        {
+            if (qoeSummaryRecorded) return;
+            qoeSummaryRecorded = true;
+            try
+            {
+                BoBoStreamClient sc = streamClient;
+                double durSec = Math.Max(0.0, (Stopwatch.GetTimestamp() - qoeSessionStartTicks) / (double)Stopwatch.Frequency);
+                var sum = new SessionQoESummary
+                {
+                    SessionId = qoeSessionId,
+                    HostTarget = host ?? "",
+                    WinningPath = GetConnectionPath(sc),
+                    Codec = sc != null ? (sc.ActiveVideoCodecLabel ?? "") : "",
+                    TerminationReason = string.IsNullOrEmpty(lastErrorMessage) ? (reason ?? "USER_EXIT") : ("ERROR:" + reason),
+                    FirstFrameMs = qoeFirstFrameMs,
+                    DurationSec = durSec,
+                    Width = actualStreamSize.Width > 0 ? actualStreamSize.Width : currentWidth,
+                    Height = actualStreamSize.Height > 0 ? actualStreamSize.Height : currentHeight,
+                    TargetFps = currentFps,
+                    DisplayedFps = lastDisplayedFps > 0.1 ? lastDisplayedFps : lastPresentedFps,
+                    FrameP50Ms = lastFrameIntervalP50Ms,
+                    FrameP95Ms = lastFrameIntervalP95Ms,
+                    FrameP99Ms = lastFrameIntervalP99Ms,
+                    FrameMaxMs = lastFrameIntervalMaxMs,
+                    StutterOver50Ms = (int)Math.Min(int.MaxValue, lastStutterOver50Ms),
+                    FreezeOver250Ms = qoeFreezeOver250Count,
+                    FecRecovered = sc != null ? sc.UdpFecRecoveredPackets : 0,
+                    NackRecovered = sc != null ? sc.UdpNackRecoveredPackets : 0,
+                    NetDroppedFrames = (int)Math.Min(int.MaxValue, lastNetIncompleteDrops),
+                    DecodeDroppedFrames = (int)Math.Min(int.MaxValue, lastDecodeDroppedFrames),
+                    AvgRttMs = qoeSampleCount > 0 ? (qoeRttSum / qoeSampleCount) : lastRttMs,
+                    AvgLossPct = qoeSampleCount > 0 ? (qoeLossSum / qoeSampleCount) : 0.0,
+                    Chroma444Active = lastChroma444Active,
+                    AutoBitrate = autoBitrate
+                };
+                ConnectionTelemetry.RecordSessionSummary(sum);
+            }
+            catch { }
         }
 
         internal string ExportFramePacingBenchmarkReport(string overrideDir = null)

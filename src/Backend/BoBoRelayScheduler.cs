@@ -192,7 +192,7 @@ namespace DualRemote
             {
                 var serializer = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 };
                 var dict = serializer.DeserializeObject(json) as IDictionary<string, object>;
-                return dict != null && ReadBool(dict, "v8SignalingEnabled", false);
+                return dict != null && (ReadBool(dict, "v8Rendezvous", false) || ReadBool(dict, "v8SignalingEnabled", false));
             }
             catch { return false; }
         }
