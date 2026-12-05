@@ -5,6 +5,18 @@ namespace DualRemote
     {
         internal double Fps;
         internal double DecodedFps;
+        internal double DisplayedFps;
+        internal bool HasDxgiDisplayStats;
+        internal double FrameIntervalP95Ms;
+        internal double FrameIntervalP99Ms;
+        internal long PacingSkippedFrames;
+        internal long DwmReplacedFrames;
+        internal long StutterOver50Ms;
+        internal int PacingMode; // 0=LowLatencyDirect, 1=SmoothPacing
+        internal int TargetFps;
+        internal int ConfirmedHostFps;
+        internal int LocalDisplayHz;
+        internal string ChromaFormat = "NV12 4:2:0";
         internal long TotalPresentedFrames;
         internal long TotalDecodedFrames;
         internal ulong LastPresentedTickMs;

@@ -2521,6 +2521,12 @@ namespace DualRemote
             nativeForm.SetPinnedPeerIdentity(clientPairNodeId, clientPairThumbprint, clientPairAlternateEndpoints);
 
             nativeForm.LocalPrivacyActiveProvider = delegate { return privacyCurtain.IsActive; };
+            nativeForm.FloatBallBoundsProvider = delegate
+            {
+                return (activeStreamToolbar != null && !activeStreamToolbar.IsDisposed && activeStreamToolbar.Visible)
+                    ? activeStreamToolbar.Bounds
+                    : Rectangle.Empty;
+            };
 
             nativeForm.StreamConnected += delegate
             {

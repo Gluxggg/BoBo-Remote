@@ -58,6 +58,7 @@ public:
     RECT GetVideoViewportRect() const;
     bool GetLastFrameSize(uint32_t& outW, uint32_t& outH) const;
     bool CaptureLastFrameBgra(std::vector<uint8_t>& outBgra, uint32_t& outW, uint32_t& outH, std::string& outError);
+    bool QueryDxgiFrameStatistics(uint32_t& outPresentCount, uint32_t& outSyncRefreshCount, int64_t& outSyncQpcTime) const;
 
     ID3D11Device* Device() const { return device_.Get(); }
     ID3D11DeviceContext* Context() const { return context_.Get(); }

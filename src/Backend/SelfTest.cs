@@ -674,6 +674,7 @@ namespace DualRemote
             RunV779TransferCardAndPersistenceSelfTests();
             RunV780CowCat3DAndUiPolishSelfTests();
             RunV781PopTrustAndAccessibilitySelfTests();
+            RunV782PacingReconfigAndCompactPopSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -6851,6 +6852,104 @@ namespace DualRemote
             Check("V7.8.1 P1/P2 控制中心全键盘+防误触退出+UIA无障碍 + 审批弹窗取消即关 + 多弹层零重叠与静止零重绘",
                 approvalFormDismissOk && ccDragCancelOk && ccKeyboardFlowOk && ccClassicKbOk && overlaysOk,
                 ccDetail + " | " + overlayDetail);
+        }
+
+        private static void RunV782PacingReconfigAndCompactPopSelfTests()
+        {
+            Log("");
+            Log("—— v7.8.2 DXGI 真实帧率/P99/三路丢帧 + 切档确认态同步 + 弱网零冗余重绘 + 520x240 小窗排布自检 ——");
+
+            // 1. CodexStreamCommandForm truthful pending reconfigure state, Host clamp sync & scenario presets
+            bool pendingFpsOk = false;
+            bool clampSyncOk = false;
+            bool pendingTierRollbackOk = false;
+            bool scenarioPacingOk = false;
+            string reconfigDetail = "";
+            try
+            {
+                int reqFps = 0;
+                int reqScenario = 0;
+                int reqPacing = -1;
+                var m = new StreamControlCenterModel
+                {
+                    HostDisplayName = "V782Host",
+                    QualityTier = ControlQualityTier.StandardHd,
+                    AutoBitrate = false,
+                    BitrateKbps = 12000,
+                    Fps = 60,
+                    ConfirmedFps = 60,
+                    HostDisplayHz = 120,
+                    LocalDisplayHz = 165,
+                    MeasuredFps = 0.0,
+                    DisplayedFps = 0.0,
+                    HasDxgiDisplayStats = true,
+                    TrueColor = false,
+                    OnSelectFps = delegate(int f) { reqFps = f; },
+                    OnSelectQualityScenario = delegate(int s) { reqScenario = s; },
+                    OnSelectPacingMode = delegate(int p) { reqPacing = p; }
+                };
+                using (var cf = new CodexStreamCommandForm(null, m, 1.5f, new System.Drawing.Rectangle(0, 0, 1280, 720)))
+                {
+                    string layoutMsg;
+                    bool layoutOk = cf.ValidateLayoutAndHitTest(out layoutMsg);
+                    // Click 144Hz: confirmed model.Fps MUST stay 60 while fps_144 enters Pending state ("144…")
+                    cf.TriggerHotspotForTest("fps_144");
+                    bool a60, p60, a144, p144;
+                    string l60, l144;
+                    cf.GetHotspotStateForTest("fps_60", out a60, out p60, out l60);
+                    cf.GetHotspotStateForTest("fps_144", out a144, out p144, out l144);
+                    pendingFpsOk = layoutOk && reqFps == 144 && m.Fps == 60 && a60 && !p60 && !a144 && p144 && l144.Contains("144");
+
+                    // Host ack clamps FPS to 120Hz -> RefreshFromModel must sync confirmed selection to 120Hz and clear Pending
+                    m.ReconfigurePending = false;
+                    m.Fps = 120;
+                    m.ConfirmedFps = 120;
+                    cf.RefreshFromModel();
+                    bool a120, p120;
+                    string l120;
+                    cf.GetHotspotStateForTest("fps_120", out a120, out p120, out l120);
+                    cf.GetHotspotStateForTest("fps_144", out a144, out p144, out l144);
+                    clampSyncOk = a120 && !p120 && !a144 && !p144;
+
+                    // Click Original tier -> StandardHd remains Active, Original shows Pending; rollback clears Pending cleanly
+                    cf.TriggerHotspotForTest("tier_Original");
+                    bool aStd, pStd, aOrig, pOrig;
+                    string lStd, lOrig;
+                    cf.GetHotspotStateForTest("tier_StandardHd", out aStd, out pStd, out lStd);
+                    cf.GetHotspotStateForTest("tier_Original", out aOrig, out pOrig, out lOrig);
+                    bool duringTierPend = m.QualityTier == ControlQualityTier.StandardHd && aStd && !aOrig && pOrig;
+                    m.ReconfigurePending = false;
+                    cf.RefreshFromModel();
+                    cf.GetHotspotStateForTest("tier_Original", out aOrig, out pOrig, out lOrig);
+                    pendingTierRollbackOk = duringTierPend && !aOrig && !pOrig;
+
+                    // Scenario presets (文字清晰 / 动作流畅) & Pacing mode toggle
+                    cf.TriggerHotspotForTest("scen_text");
+                    bool textOk = reqScenario == 1;
+                    cf.TriggerHotspotForTest("scen_motion");
+                    bool motionOk = reqScenario == 2;
+                    cf.TriggerHotspotForTest("scen_pacing");
+                    bool paceOk = reqPacing == 1;
+                    cf.CreateControl();
+                    using (var bmp = new System.Drawing.Bitmap(cf.Width, cf.Height))
+                        cf.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, cf.Width, cf.Height));
+                    scenarioPacingOk = textOk && motionOk && paceOk && cf.Height <= 720;
+                    reconfigDetail = "pendFps=" + pendingFpsOk + " clamp=" + clampSyncOk + " tierRb=" + pendingTierRollbackOk
+                        + " scen=" + scenarioPacingOk + " h=" + cf.Height + " " + layoutMsg;
+                }
+            }
+            catch (Exception ex)
+            {
+                reconfigDetail = "ex=" + ex.Message;
+            }
+
+            // 2. WeakNetworkBanner zero redundant layered redraw + 520x240 compact mini-window layout + truthful HUD formatting
+            string pop782Detail;
+            bool pop782Ok = NativeStreamForm.TestV782PacingWeakBannerAndMiniLayout(out pop782Detail);
+
+            Check("V7.8.2 P1/P2 切档真实确认态与降档回滚 + 场景预设/平滑出画 + 弱网零冗余重绘 + 520x240 零重叠与真实HUD指标",
+                pendingFpsOk && clampSyncOk && pendingTierRollbackOk && scenarioPacingOk && pop782Ok,
+                reconfigDetail + " | " + pop782Detail);
         }
 
         private static bool IcmpUsable()

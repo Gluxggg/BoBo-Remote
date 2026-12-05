@@ -1901,6 +1901,18 @@ bool D3D11Renderer::IsDeviceRemoved() const {
     return device_ && FAILED(device_->GetDeviceRemovedReason());
 }
 
+bool D3D11Renderer::QueryDxgiFrameStatistics(uint32_t& outPresentCount, uint32_t& outSyncRefreshCount, int64_t& outSyncQpcTime) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!swapChain_) return false;
+    DXGI_FRAME_STATISTICS fs = {};
+    HRESULT hr = swapChain_->GetFrameStatistics(&fs);
+    if (FAILED(hr)) return false;
+    outPresentCount = fs.PresentCount;
+    outSyncRefreshCount = fs.SyncRefreshCount;
+    outSyncQpcTime = fs.SyncQPCTime.QuadPart;
+    return true;
+}
+
 bool D3D11Renderer::RecoverDevice(std::string& outError) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!attachedHwnd_ || !IsWindow(attachedHwnd_)) {

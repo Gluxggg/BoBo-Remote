@@ -54,6 +54,17 @@ typedef struct BoBoClientPresentationStats {
     int32_t hasPresentedFrame;
 } BoBoClientPresentationStats;
 
+typedef struct BoBoClientPacingStats {
+    double displayedFps;
+    double frameIntervalP95Ms;
+    double frameIntervalP99Ms;
+    uint64_t pacingSkippedFrames;
+    uint64_t dwmReplacedFrames;
+    uint64_t stutterOver50Ms;
+    int32_t hasDxgiDisplayStats;
+    int32_t pacingMode;
+} BoBoClientPacingStats;
+
 #define BOBO_PUSH_VIDEO_IGNORED 0
 #define BOBO_PUSH_VIDEO_ACCEPTED 1
 #define BOBO_PUSH_VIDEO_NEED_KEYFRAME 2
@@ -290,6 +301,8 @@ BOBO_API void __stdcall BoBoClient_SetRemoteCursorInfo(void* handle, int32_t sha
 BOBO_API void __stdcall BoBoClient_GetStats(void* handle, BoBoClientStats* outStats);
 BOBO_API void __stdcall BoBoClient_GetStatsEx(void* handle, BoBoClientStatsEx* outStats);
 BOBO_API void __stdcall BoBoClient_GetPresentationStats(void* handle, BoBoClientPresentationStats* outStats);
+BOBO_API void __stdcall BoBoClient_GetPacingStats(void* handle, BoBoClientPacingStats* outStats);
+BOBO_API void __stdcall BoBoClient_SetPacingMode(void* handle, int32_t pacingMode);
 BOBO_API int32_t __stdcall BoBoClient_CaptureFrameBgra(void* handle, uint8_t* outBuf, int32_t bufBytes, int32_t* outWidth, int32_t* outHeight);
 BOBO_API void __stdcall BoBoClient_Destroy(void* handle);
 

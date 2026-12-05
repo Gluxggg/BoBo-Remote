@@ -1034,6 +1034,7 @@ struct BoBoHostSession {
 
 static_assert(sizeof(BoBoClientStats) == 96, "BoBoClientStats ABI size mismatch");
 static_assert(sizeof(BoBoClientStatsEx) == 148, "BoBoClientStatsEx ABI size mismatch");
+static_assert(sizeof(BoBoClientPacingStats) == 56, "BoBoClientPacingStats ABI size mismatch");
 static_assert(sizeof(BoBoClientPresentationStats) == 44, "BoBoClientPresentationStats ABI size mismatch");
 
 struct QueuedH264Frame {
@@ -1301,7 +1302,46 @@ struct BoBoClientSession {
     std::atomic<uint64_t> totalDecodedFrames{ 0 };
     std::atomic<uint64_t> lastPresentedTickMs{ 0 };
     std::atomic<bool> firstFramePresented{ false };
+    std::atomic<int> pacingMode{ 0 }; // 0=LowLatencyDirect, 1=SmoothPacing
+    std::atomic<uint64_t> pacingSkippedFrames{ 0 };
+    std::atomic<uint64_t> dwmReplacedFrames{ 0 };
+    std::atomic<uint64_t> stutterOver50Ms{ 0 };
+    std::atomic<int> hasDxgiDisplayStats{ 0 };
+    static constexpr size_t kIntervalRingCap = 120;
+    double intervalRing[kIntervalRingCap] = {};
+    size_t intervalCount = 0;
+    size_t intervalHead = 0;
+    double measuredDisplayedFps = 0.0;
+    bool dxgiBaselineValid = false;
+    uint32_t lastDxgiPresentCount = 0;
+    int64_t lastDxgiSyncQpc = 0;
+    uint64_t submittedSinceDxgiSync = 0;
     std::string statsDecoderName;
+
+    void RecordActiveFrameIntervalLocked(double intervalMs) {
+        if (intervalMs <= 0.2 || intervalMs > 500.0) return;
+        intervalRing[intervalHead] = intervalMs;
+        intervalHead = (intervalHead + 1u) % kIntervalRingCap;
+        if (intervalCount < kIntervalRingCap) ++intervalCount;
+        if (intervalMs > 50.0) {
+            stutterOver50Ms.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
+    void ComputeIntervalPercentilesLocked(double& outP95, double& outP99) const {
+        outP95 = 0.0;
+        outP99 = 0.0;
+        if (intervalCount == 0) return;
+        double sorted[kIntervalRingCap];
+        for (size_t i = 0; i < intervalCount; ++i) sorted[i] = intervalRing[i];
+        std::sort(sorted, sorted + intervalCount);
+        size_t i95 = (intervalCount * 95u) / 100u;
+        size_t i99 = (intervalCount * 99u) / 100u;
+        if (i95 >= intervalCount) i95 = intervalCount - 1u;
+        if (i99 >= intervalCount) i99 = intervalCount - 1u;
+        outP95 = sorted[i95];
+        outP99 = sorted[i99];
+    }
 
     void RunDecodeLoop();
 };
@@ -2678,19 +2718,28 @@ void BoBoClientSession::RunDecodeLoop() {
             ++pulledCount;
             f = DecodedFrame{};
         }
+        if (pulledCount > 1) {
+            pacingSkippedFrames.fetch_add(static_cast<uint64_t>(pulledCount - 1), std::memory_order_relaxed);
+        }
 
-        // Only skip Present() when genuine backlog exists (>=3 queued frames, 2 frames aged >=14ms, or 1 frame aged >=22ms)
-        // so normal 2-frame Wi-Fi A-MPDU bursts at 120-240Hz never drop frames unnecessarily,
-        // while still capping consecutive skips at ~33ms so live display keeps updating under heavy load.
+        // Only skip Present() when genuine backlog exists. SmoothPacing (mode=1) tolerates deeper burst
+        // absorption before skipping so high-Hz motion stays evenly paced; LowLatencyDirect (mode=0) trims tail queue faster.
         bool skipPresent = false;
+        const int curPacingMode = pacingMode.load(std::memory_order_acquire);
         if (moreQueued) {
             auto nowChk = std::chrono::steady_clock::now();
             std::lock_guard<std::mutex> lk(queueMutex);
             size_t qSize = decodeQueue.Size();
             double frontAgeMs = decodeQueue.FrontAgeMs(nowChk);
-            skipPresent = (qSize >= 3u) ||
-                          (qSize == 2u && frontAgeMs >= 14.0) ||
-                          (qSize == 1u && frontAgeMs >= 22.0);
+            if (curPacingMode == 1) {
+                skipPresent = (qSize >= 5u) ||
+                              (qSize >= 3u && frontAgeMs >= 22.0) ||
+                              (qSize == 2u && frontAgeMs >= 32.0);
+            } else {
+                skipPresent = (qSize >= 3u) ||
+                              (qSize == 2u && frontAgeMs >= 14.0) ||
+                              (qSize == 1u && frontAgeMs >= 22.0);
+            }
         }
         if (skipPresent) {
             if (lastPresentClock == std::chrono::steady_clock::time_point{}) {
@@ -2703,9 +2752,17 @@ void BoBoClientSession::RunDecodeLoop() {
                 }
             }
         }
+        if (haveLatest && skipPresent) {
+            pacingSkippedFrames.fetch_add(1, std::memory_order_relaxed);
+        }
 
         int presented = 0;
         double renMs = 0.0;
+        double activeIntervalMs = 0.0;
+        bool gotDxgiStats = false;
+        uint32_t dxgiPresentCount = 0;
+        uint32_t dxgiSyncRefresh = 0;
+        int64_t dxgiSyncQpc = 0;
         if (haveLatest && !skipPresent) {
             auto tRen0 = std::chrono::steady_clock::now();
             bool ok = false;
@@ -2723,8 +2780,12 @@ void BoBoClientSession::RunDecodeLoop() {
             if (ok) {
                 presented = 1;
                 consecutiveDecodeOrPresentFailures = 0;
+                if (lastPresentClock != std::chrono::steady_clock::time_point{}) {
+                    activeIntervalMs = std::chrono::duration<double, std::milli>(tRen1 - lastPresentClock).count();
+                }
                 lastPresentClock = tRen1;
                 renMs = std::chrono::duration<double, std::milli>(tRen1 - tRen0).count();
+                gotDxgiStats = renderer.QueryDxgiFrameStatistics(dxgiPresentCount, dxgiSyncRefresh, dxgiSyncQpc);
             } else {
                 if (renderer.IsDeviceRemoved() || ++consecutiveDecodeOrPresentFailures >= 4) {
                     latestFrame = DecodedFrame{};
@@ -2757,6 +2818,41 @@ void BoBoClientSession::RunDecodeLoop() {
             std::lock_guard<std::mutex> slk(statsMutex);
             presentedFramesWindow += static_cast<uint64_t>(presented);
             decodedFramesWindow += static_cast<uint64_t>(pulledCount);
+            if (presented > 0) {
+                if (activeIntervalMs > 0.2) {
+                    RecordActiveFrameIntervalLocked(activeIntervalMs);
+                }
+                if (gotDxgiStats) {
+                    hasDxgiDisplayStats.store(1, std::memory_order_release);
+                    submittedSinceDxgiSync += static_cast<uint64_t>(presented);
+                    if (!dxgiBaselineValid || dxgiPresentCount < lastDxgiPresentCount) {
+                        dxgiBaselineValid = true;
+                        lastDxgiPresentCount = dxgiPresentCount;
+                        lastDxgiSyncQpc = dxgiSyncQpc;
+                        submittedSinceDxgiSync = 0;
+                    } else if (dxgiPresentCount > lastDxgiPresentCount) {
+                        uint64_t dp = static_cast<uint64_t>(dxgiPresentCount - lastDxgiPresentCount);
+                        if (submittedSinceDxgiSync > dp + 1u) {
+                            dwmReplacedFrames.fetch_add(submittedSinceDxgiSync - dp, std::memory_order_relaxed);
+                        }
+                        if (dxgiSyncQpc > lastDxgiSyncQpc) {
+                            LARGE_INTEGER qpf = {};
+                            if (QueryPerformanceFrequency(&qpf) && qpf.QuadPart > 0) {
+                                double dtSec = static_cast<double>(dxgiSyncQpc - lastDxgiSyncQpc) / static_cast<double>(qpf.QuadPart);
+                                if (dtSec >= 0.08 && dtSec <= 2.5) {
+                                    double instDispFps = static_cast<double>(dp) / dtSec;
+                                    measuredDisplayedFps = (measuredDisplayedFps <= 0.1)
+                                        ? instDispFps
+                                        : (measuredDisplayedFps * 0.65 + instDispFps * 0.35);
+                                }
+                            }
+                        }
+                        lastDxgiPresentCount = dxgiPresentCount;
+                        lastDxgiSyncQpc = dxgiSyncQpc;
+                        submittedSinceDxgiSync = 0;
+                    }
+                }
+            }
             decodeMsAccum += decMs;
             renderMsAccum += renMs;
             queueWaitMsAccum += qWaitMs;
@@ -4034,6 +4130,35 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
         check("v7.7.9 WASAPI anti-click fade-in + drift compression & 8000Hz Raw-Input coalescing barrier",
               audioSmoothOk && rawCoalesceOk,
               "audioSmooth=" + std::to_string(audioSmoothOk ? 1 : 0) + " rawCoalesce=" + std::to_string(rawCoalesceOk ? 1 : 0));
+    }
+
+    // 25. v7.8.2 DXGI pacing stats ABI(56B), P95/P99 active frame-interval math & 3-way drop attribution
+    {
+        bool abiOk = (sizeof(BoBoClientPacingStats) == 56);
+        BoBoClientSession simPace;
+        BoBoClient_SetPacingMode(&simPace, 1);
+        // Simulate 98 steady 6.94ms (144Hz) frames, 1 28ms micro-spike, 1 62ms stutter (>50ms), and 1 1200ms static pause (ignored!)
+        {
+            std::lock_guard<std::mutex> lk(simPace.statsMutex);
+            for (int k = 0; k < 98; ++k) simPace.RecordActiveFrameIntervalLocked(6.94);
+            simPace.RecordActiveFrameIntervalLocked(28.0);
+            simPace.RecordActiveFrameIntervalLocked(62.0);
+            simPace.RecordActiveFrameIntervalLocked(1200.0); // Static desktop gap must NOT pollute active P99 or stutter!
+        }
+        simPace.pacingSkippedFrames.store(3, std::memory_order_release);
+        simPace.dwmReplacedFrames.store(2, std::memory_order_release);
+        BoBoClientPacingStats ps = {};
+        BoBoClient_GetPacingStats(&simPace, &ps);
+        bool mathOk = (ps.pacingMode == 1) &&
+                      (ps.frameIntervalP95Ms >= 6.9 && ps.frameIntervalP95Ms <= 8.0) &&
+                      (ps.frameIntervalP99Ms >= 61.5 && ps.frameIntervalP99Ms <= 62.5) &&
+                      (ps.stutterOver50Ms == 1) &&
+                      (ps.pacingSkippedFrames == 3) &&
+                      (ps.dwmReplacedFrames == 2);
+        check("v7.8.2 DXGI pacing stats ABI(56B), active P95/P99 frame-interval & 3-way drop attribution",
+              abiOk && mathOk,
+              "abi=" + std::to_string(sizeof(BoBoClientPacingStats)) + "B p95=" + std::to_string(ps.frameIntervalP95Ms) +
+                  " p99=" + std::to_string(ps.frameIntervalP99Ms) + " st50=" + std::to_string(ps.stutterOver50Ms));
     }
 
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";
@@ -5759,6 +5884,37 @@ BOBO_API void __stdcall BoBoClient_GetPresentationStats(void* handle, BoBoClient
     outStats->totalDecodedFrames = st->totalDecodedFrames.load(std::memory_order_acquire);
     outStats->lastPresentedTickMs = st->lastPresentedTickMs.load(std::memory_order_acquire);
     outStats->hasPresentedFrame = st->firstFramePresented.load(std::memory_order_acquire) ? 1 : 0;
+}
+
+BOBO_API void __stdcall BoBoClient_SetPacingMode(void* handle, int32_t pacingMode) {
+    auto* st = static_cast<BoBoClientSession*>(handle);
+    if (!st) return;
+    st->pacingMode.store(pacingMode == 1 ? 1 : 0, std::memory_order_release);
+}
+
+BOBO_API void __stdcall BoBoClient_GetPacingStats(void* handle, BoBoClientPacingStats* outStats) {
+    if (!outStats) return;
+    std::memset(outStats, 0, sizeof(*outStats));
+    auto* st = static_cast<BoBoClientSession*>(handle);
+    if (!st) return;
+
+    double p95 = 0.0, p99 = 0.0, dispFps = 0.0;
+    {
+        std::lock_guard<std::mutex> slk(st->statsMutex);
+        st->ComputeIntervalPercentilesLocked(p95, p99);
+        // Zero out displayedFps cleanly when stream has been static > 650ms so static desktops never report stale FPS
+        uint64_t lastTick = st->lastPresentedTickMs.load(std::memory_order_acquire);
+        uint64_t nowTick = GetTickCount64();
+        dispFps = (lastTick > 0 && nowTick >= lastTick && (nowTick - lastTick) <= 650ULL) ? st->measuredDisplayedFps : 0.0;
+    }
+    outStats->displayedFps = dispFps;
+    outStats->frameIntervalP95Ms = p95;
+    outStats->frameIntervalP99Ms = p99;
+    outStats->pacingSkippedFrames = st->pacingSkippedFrames.load(std::memory_order_acquire);
+    outStats->dwmReplacedFrames = st->dwmReplacedFrames.load(std::memory_order_acquire);
+    outStats->stutterOver50Ms = st->stutterOver50Ms.load(std::memory_order_acquire);
+    outStats->hasDxgiDisplayStats = st->hasDxgiDisplayStats.load(std::memory_order_acquire);
+    outStats->pacingMode = st->pacingMode.load(std::memory_order_acquire);
 }
 
 BOBO_API int32_t __stdcall BoBoClient_CaptureFrameBgra(

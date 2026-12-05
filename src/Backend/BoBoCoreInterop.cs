@@ -94,6 +94,19 @@ namespace DualRemote
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    internal struct BoBoNativeClientPacingStats
+    {
+        internal double DisplayedFps;
+        internal double FrameIntervalP95Ms;
+        internal double FrameIntervalP99Ms;
+        internal ulong PacingSkippedFrames;
+        internal ulong DwmReplacedFrames;
+        internal ulong StutterOver50Ms;
+        internal int HasDxgiDisplayStats;
+        internal int PacingMode;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
     internal struct BoBoInputPacket
     {
         internal byte Kind;   // 1=MouseAbs, 2=MouseRel, 3=MouseBtn, 4=MouseWheel, 5=Key, 6=ReleaseAll
@@ -454,6 +467,12 @@ namespace DualRemote
         private delegate void FnClientGetPresentationStats(IntPtr handle, ref BoBoNativeClientPresentationStats outStats);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void FnClientGetPacingStats(IntPtr handle, ref BoBoNativeClientPacingStats outStats);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate void FnClientSetPacingMode(IntPtr handle, int pacingMode);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int FnClientCaptureFrameBgra(IntPtr handle, IntPtr outBuf, int bufBytes, out int outWidth, out int outHeight);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -529,6 +548,8 @@ namespace DualRemote
         private static FnClientGetStats fnClientGetStats;
         private static FnClientGetStatsEx fnClientGetStatsEx;
         private static FnClientGetPresentationStats fnClientGetPresentationStats;
+        private static FnClientGetPacingStats fnClientGetPacingStats;
+        private static FnClientSetPacingMode fnClientSetPacingMode;
         private static FnClientCaptureFrameBgra fnClientCaptureFrameBgra;
         private static FnClientDestroy fnClientDestroy;
 
@@ -646,6 +667,8 @@ namespace DualRemote
                     fnClientGetStats = Bind<FnClientGetStats>(mod, "BoBoClient_GetStats");
                     fnClientGetStatsEx = TryBind<FnClientGetStatsEx>(mod, "BoBoClient_GetStatsEx");
                     fnClientGetPresentationStats = TryBind<FnClientGetPresentationStats>(mod, "BoBoClient_GetPresentationStats");
+                    fnClientGetPacingStats = TryBind<FnClientGetPacingStats>(mod, "BoBoClient_GetPacingStats");
+                    fnClientSetPacingMode = TryBind<FnClientSetPacingMode>(mod, "BoBoClient_SetPacingMode");
                     fnClientCaptureFrameBgra = TryBind<FnClientCaptureFrameBgra>(mod, "BoBoClient_CaptureFrameBgra");
                     fnClientDestroy = Bind<FnClientDestroy>(mod, "BoBoClient_Destroy");
 
@@ -1627,9 +1650,33 @@ namespace DualRemote
                         st.LastPresentedTickMs = pres.LastPresentedTickMs;
                         st.HasPresentedFrame = pres.HasPresentedFrame != 0;
                     }
+                    if (fnClientGetPacingStats != null)
+                    {
+                        var pace = new BoBoNativeClientPacingStats();
+                        fnClientGetPacingStats(handle, ref pace);
+                        st.DisplayedFps = pace.DisplayedFps;
+                        st.HasDxgiDisplayStats = pace.HasDxgiDisplayStats != 0;
+                        st.FrameIntervalP95Ms = pace.FrameIntervalP95Ms;
+                        st.FrameIntervalP99Ms = pace.FrameIntervalP99Ms;
+                        st.PacingSkippedFrames = unchecked((long)pace.PacingSkippedFrames);
+                        st.DwmReplacedFrames = unchecked((long)pace.DwmReplacedFrames);
+                        st.StutterOver50Ms = unchecked((long)pace.StutterOver50Ms);
+                        st.PacingMode = pace.PacingMode;
+                    }
                 }
                 finally { rwLock.ExitReadLock(); }
                 return st;
+            }
+
+            internal void SetPacingMode(int pacingMode)
+            {
+                rwLock.EnterReadLock();
+                try
+                {
+                    if (handle != IntPtr.Zero && fnClientSetPacingMode != null)
+                        fnClientSetPacingMode(handle, pacingMode == 1 ? 1 : 0);
+                }
+                finally { rwLock.ExitReadLock(); }
             }
 
             internal System.Drawing.Bitmap TryCaptureDecodedFrameBitmap()

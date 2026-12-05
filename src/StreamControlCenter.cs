@@ -47,8 +47,15 @@ namespace DualRemote
         internal int HostNativeWidth = 1920;
         internal int HostNativeHeight = 1080;
         internal int HostDisplayHz = 0;
+        internal int LocalDisplayHz = 0;
         internal double MeasuredFps = 0.0;
+        internal double DisplayedFps = 0.0;
+        internal bool HasDxgiDisplayStats = false;
+        internal double FrameIntervalP99Ms = 0.0;
         internal double LiveRttMs = 0.0;
+        internal string ChromaFormat = "NV12 4:2:0";
+        internal int PacingMode = 0; // 0=低延迟直出, 1=平滑出画
+        internal int QualityScenario = 0; // 0=自动/自定义, 1=文字清晰, 2=动作流畅
         internal int CurrentWidth = 1920;
         internal int CurrentHeight = 1080;
         internal int DisplayScalePercent = 100;
@@ -66,6 +73,13 @@ namespace DualRemote
         internal bool TrueColor = false;
         internal bool HdrEnabled = false;
         internal int SharpnessPreset = -1; // -1=自动, 0=关闭, 24=柔和, 46=清晰, 70=极锐
+        internal bool ReconfigurePending = false;
+        internal ControlQualityTier PendingQualityTier = ControlQualityTier.Auto;
+        internal int PendingFps = 0;
+        internal bool PendingTrueColor = false;
+        internal int PendingBitrateKbps = 0;
+        internal bool PendingAutoBitrate = false;
+        internal int ConfirmedFps = 60;
         internal bool AutoClipboardSync = true;
         internal bool ClipboardSyncPending = false;
         internal bool ClipboardSyncPendingTarget = false;
@@ -114,6 +128,8 @@ namespace DualRemote
         internal Action<bool> OnSelectTrueColor;
         internal Action<bool> OnToggleHdr;
         internal Action<int> OnSelectSharpnessPreset;
+        internal Action<int> OnSelectQualityScenario; // 1=文字清晰, 2=动作流畅
+        internal Action<int> OnSelectPacingMode; // 0=低延迟直出, 1=平滑出画
         internal Action<bool> OnToggleAutoClipboardSync;
         internal Action OnSelectWeakNetwork;
 
@@ -541,6 +557,23 @@ namespace DualRemote
             return false;
         }
 
+        internal Rectangle ActiveScreenBounds
+        {
+            get
+            {
+                Rectangle union = Rectangle.Empty;
+                if (activeCodexForm != null && !activeCodexForm.IsDisposed && activeCodexForm.Visible)
+                    union = activeCodexForm.Bounds;
+                for (int i = 0; i < activePopups.Count; i++)
+                {
+                    StreamMenuPopupForm f = activePopups[i];
+                    if (f != null && !f.IsDisposed && f.Visible)
+                        union = union.IsEmpty ? f.Bounds : Rectangle.Union(union, f.Bounds);
+                }
+                return union;
+            }
+        }
+
         internal void RefreshLiveModel(StreamControlCenterModel updated)
         {
             if (closed || updated == null) return;
@@ -557,7 +590,31 @@ namespace DualRemote
             model.QualityTier = updated.QualityTier;
             model.AutoBitrate = updated.AutoBitrate;
             model.BitrateKbps = updated.BitrateKbps;
+            model.CustomBitrateKbps = updated.CustomBitrateKbps;
             model.Fps = updated.Fps;
+            model.ConfirmedFps = updated.ConfirmedFps > 0 ? updated.ConfirmedFps : updated.Fps;
+            model.TrueColor = updated.TrueColor;
+            model.SharpnessPreset = updated.SharpnessPreset;
+            model.PacingMode = updated.PacingMode;
+            model.QualityScenario = updated.QualityScenario;
+            model.ReconfigurePending = updated.ReconfigurePending;
+            model.PendingQualityTier = updated.PendingQualityTier;
+            model.PendingFps = updated.PendingFps;
+            model.PendingTrueColor = updated.PendingTrueColor;
+            model.PendingBitrateKbps = updated.PendingBitrateKbps;
+            model.PendingAutoBitrate = updated.PendingAutoBitrate;
+            model.MeasuredFps = updated.MeasuredFps;
+            model.DisplayedFps = updated.DisplayedFps;
+            model.HasDxgiDisplayStats = updated.HasDxgiDisplayStats;
+            model.FrameIntervalP99Ms = updated.FrameIntervalP99Ms;
+            model.LiveRttMs = updated.LiveRttMs;
+            model.HostDisplayHz = updated.HostDisplayHz;
+            model.LocalDisplayHz = updated.LocalDisplayHz;
+            model.CurrentWidth = updated.CurrentWidth;
+            model.CurrentHeight = updated.CurrentHeight;
+            model.MeasuredRecvKbps = updated.MeasuredRecvKbps;
+            model.MeasuredSendKbps = updated.MeasuredSendKbps;
+            if (!string.IsNullOrEmpty(updated.ChromaFormat)) model.ChromaFormat = updated.ChromaFormat;
             model.ScaleMode = updated.ScaleMode;
             model.MouseMode = updated.MouseMode;
             model.ShowNetworkStats = updated.ShowNetworkStats;
@@ -931,7 +988,23 @@ namespace DualRemote
             var items = new List<CcMenuItem>();
             items.Add(new CcMenuItem
             {
-                Text = "自动 (超清)",
+                Text = "文字清晰（办公 / 代码 / CAD）",
+                Subtitle = "低延迟直出 · RCAS 46% 锐化 · 原生/超清细节优先",
+                RadioSelected = m.QualityScenario == 1,
+                OnClick = delegate { if (m.OnSelectQualityScenario != null) m.OnSelectQualityScenario(1); }
+            });
+            items.Add(new CcMenuItem
+            {
+                Text = "动作流畅（游戏 / 滚动 / 拖窗）",
+                Subtitle = "平滑出画稳帧 · 零边缘锐化 · 高刷新率优先",
+                RadioSelected = m.QualityScenario == 2,
+                OnClick = delegate { if (m.OnSelectQualityScenario != null) m.OnSelectQualityScenario(2); }
+            });
+            items.Add(new CcMenuItem { IsSeparator = true });
+            bool pendAuto = m.ReconfigurePending && (m.PendingAutoBitrate || m.PendingQualityTier == ControlQualityTier.Auto) && !(m.AutoBitrate || activeTier == ControlQualityTier.Auto);
+            items.Add(new CcMenuItem
+            {
+                Text = pendAuto ? "自动 (超清) · 切换中…" : "自动 (超清)",
                 Subtitle = "按当前网络动态调节分辨率与码率",
                 RadioSelected = m.AutoBitrate || activeTier == ControlQualityTier.Auto,
                 OnClick = delegate
@@ -940,9 +1013,10 @@ namespace DualRemote
                     else if (m.OnSelectBitrate != null) m.OnSelectBitrate(ultraKbps, true);
                 }
             });
+            bool pendOrig = m.ReconfigurePending && !m.PendingAutoBitrate && m.PendingQualityTier == ControlQualityTier.Original && (m.AutoBitrate || activeTier != ControlQualityTier.Original);
             items.Add(new CcMenuItem
             {
-                Text = "原画 " + (origKbps / 1000) + "M",
+                Text = "原画 " + (origKbps / 1000) + "M" + (pendOrig ? " · 切换中…" : ""),
                 Subtitle = origSize.Width + "×" + origSize.Height + " · 原生像素峰值码率",
                 RadioSelected = !m.AutoBitrate && activeTier == ControlQualityTier.Original,
                 OnClick = delegate
@@ -951,9 +1025,10 @@ namespace DualRemote
                     else if (m.OnSelectBitrate != null) m.OnSelectBitrate(origKbps, false);
                 }
             });
+            bool pendUltra = m.ReconfigurePending && !m.PendingAutoBitrate && m.PendingQualityTier == ControlQualityTier.UltraHd && (m.AutoBitrate || activeTier != ControlQualityTier.UltraHd);
             items.Add(new CcMenuItem
             {
-                Text = "超清 " + (ultraKbps / 1000) + "M",
+                Text = "超清 " + (ultraKbps / 1000) + "M" + (pendUltra ? " · 切换中…" : ""),
                 Subtitle = ultraSize.Width + "×" + ultraSize.Height + " · 锐利高帧",
                 RadioSelected = !m.AutoBitrate && activeTier == ControlQualityTier.UltraHd,
                 OnClick = delegate
@@ -962,9 +1037,10 @@ namespace DualRemote
                     else if (m.OnSelectBitrate != null) m.OnSelectBitrate(ultraKbps, false);
                 }
             });
+            bool pendHd = m.ReconfigurePending && !m.PendingAutoBitrate && m.PendingQualityTier == ControlQualityTier.StandardHd && (m.AutoBitrate || activeTier != ControlQualityTier.StandardHd);
             items.Add(new CcMenuItem
             {
-                Text = "高清 " + (hdKbps / 1000) + "M",
+                Text = "高清 " + (hdKbps / 1000) + "M" + (pendHd ? " · 切换中…" : ""),
                 Subtitle = hdSize.Width + "×" + hdSize.Height + " · 清晰流畅省流",
                 RadioSelected = !m.AutoBitrate && activeTier == ControlQualityTier.StandardHd,
                 OnClick = delegate
@@ -1008,9 +1084,10 @@ namespace DualRemote
                 string hzSub = (m.HostDisplayHz >= 30 && cap > Math.Max(60, m.HostDisplayHz))
                     ? ("受被控端物理屏 " + m.HostDisplayHz + "Hz 限制")
                     : "";
+                bool fpsPending = m.ReconfigurePending && m.PendingFps == cap && m.Fps != cap;
                 items.Add(new CcMenuItem
                 {
-                    Text = cap + " 帧",
+                    Text = fpsPending ? (cap + " 帧 · 切换中…") : (cap + " 帧"),
                     Subtitle = hzSub,
                     RadioSelected = m.Fps == cap,
                     OnClick = delegate { if (m.OnSelectFps != null) m.OnSelectFps(cap); }
@@ -1019,19 +1096,37 @@ namespace DualRemote
 
             items.Add(new CcMenuItem { IsSeparator = true });
 
+            bool pendHevc = m.ReconfigurePending && m.PendingTrueColor && !m.TrueColor;
+            bool pendAvc = m.ReconfigurePending && !m.PendingTrueColor && m.TrueColor;
             items.Add(new CcMenuItem
             {
-                Text = "高效画质 (H.265)",
-                Subtitle = "HEVC 4:2:0 编码 · 同码率更清晰省带宽",
+                Text = pendHevc ? "高效画质 (H.265) · 切换中…" : "高效画质 (H.265)",
+                Subtitle = "HEVC NV12 4:2:0 编码 · 同码率更清晰省带宽",
                 RadioSelected = m.TrueColor,
                 OnClick = delegate { if (m.OnSelectTrueColor != null) m.OnSelectTrueColor(true); }
             });
             items.Add(new CcMenuItem
             {
-                Text = "标准兼容 (H.264)",
-                Subtitle = "AVC 编码 · 广泛硬件兼容",
+                Text = pendAvc ? "标准兼容 (H.264) · 切换中…" : "标准兼容 (H.264)",
+                Subtitle = "AVC NV12 4:2:0 编码 · 广泛硬件兼容",
                 RadioSelected = !m.TrueColor,
                 OnClick = delegate { if (m.OnSelectTrueColor != null) m.OnSelectTrueColor(false); }
+            });
+
+            items.Add(new CcMenuItem { IsSeparator = true });
+            items.Add(new CcMenuItem
+            {
+                Text = "出画节拍：低延迟直出",
+                Subtitle = "最新帧优先，输入跟手优先（办公 / 常规推荐）",
+                RadioSelected = m.PacingMode == 0,
+                OnClick = delegate { if (m.OnSelectPacingMode != null) m.OnSelectPacingMode(0); }
+            });
+            items.Add(new CcMenuItem
+            {
+                Text = "出画节拍：平滑出画",
+                Subtitle = "减少解码后主动跳帧，压低高刷帧间隔抖动（游戏 / 滚动）",
+                RadioSelected = m.PacingMode == 1,
+                OnClick = delegate { if (m.OnSelectPacingMode != null) m.OnSelectPacingMode(1); }
             });
 
             items.Add(new CcMenuItem { IsSeparator = true });
@@ -2678,6 +2773,7 @@ namespace DualRemote
             internal string Label;
             internal Theme.Glyph Glyph;
             internal bool Active;
+            internal bool Pending;
             internal bool Danger;
             internal bool CloseOnClick;
             internal Action OnClick;
@@ -2715,6 +2811,7 @@ namespace DualRemote
         private Rectangle headerLogoRect;
         private int headerTextLeft;
         private int headerCloseX;
+        private int scenarioRowY;
         private int tierRowY;
         private int bitrateRowY;
         private int fpsRowY;
@@ -2775,7 +2872,7 @@ namespace DualRemote
             int trackMaxW = SystemInformation.MaxWindowTrackSize.Width;
             if (trackMaxW > 200 && trackMaxW - 16 < availW)
                 availW = trackMaxW - 16;
-            float fitScale = Math.Min(Math.Max(320, availW - 16) / 400f, Math.Max(360, availH - 24) / 496f);
+            float fitScale = Math.Min(Math.Max(320, availW - 16) / 400f, Math.Max(360, availH - 24) / 500f);
             float clampedReq = Math.Max(1f, Math.Min(2.5f, explicitScale));
             float minAllowed = fitScale < 1f ? 0.82f : 1f;
             this.dpiScale = Math.Max(minAllowed, Math.Min(clampedReq, fitScale));
@@ -2913,17 +3010,25 @@ namespace DualRemote
                 Glyph = Theme.Glyph.Close,
                 CloseOnClick = true
             });
-            int hevcW = S(58);
+            int hevcW = S(64);
+            bool codecPending = model.ReconfigurePending && model.PendingTrueColor != model.TrueColor;
             hotspots.Add(new CommandHotspot
             {
                 Id = "hdr_codec",
                 Rect = new Rectangle(headerCloseX - S(6) - hevcW, y + S(3), hevcW, S(24)),
-                Label = model.TrueColor ? "H.265" : "H.264",
+                Label = codecPending ? "切换中…" : (model.TrueColor ? "H.265" : "H.264"),
                 Active = model.TrueColor,
+                Pending = codecPending,
                 OnClick = delegate
                 {
                     bool next = !model.TrueColor;
-                    model.TrueColor = next;
+                    // Do NOT mutate confirmed model.TrueColor before Host ack — mark pending only
+                    model.ReconfigurePending = true;
+                    model.PendingTrueColor = next;
+                    model.PendingQualityTier = model.QualityTier;
+                    model.PendingAutoBitrate = model.AutoBitrate;
+                    model.PendingFps = model.Fps;
+                    model.PendingBitrateKbps = model.BitrateKbps;
                     if (model.OnSelectTrueColor != null) model.OnSelectTrueColor(next);
                     BuildLayout();
                     Invalidate();
@@ -2931,25 +3036,77 @@ namespace DualRemote
             });
             y += S(38);
             divList.Add(new Rectangle(padX, y, innerW, 1));
-            y += S(10);
+            y += S(8);
 
-            // Row 1: Quality Tier Segmented Pills (自动 / 高清 / 超清 / 原画)
+            // Row 0: Scenario Preset & Frame Pacing (文字清晰 / 动作流畅 / 平滑出画|低延迟)
             int labelColW = S(68);
             int segLeft = padX + labelColW;
             int segW = w - padX - segLeft;
             int segGap = S(5);
+            scenarioRowY = y;
+            int scW = (segW - segGap * 2) / 3;
+            int scLastW = Math.Max(scW, segW - 2 * (scW + segGap));
+            hotspots.Add(new CommandHotspot
+            {
+                Id = "scen_text",
+                Rect = new Rectangle(segLeft + 0 * (scW + segGap), y, scW, S(24)),
+                Label = "文字清晰",
+                Active = model.QualityScenario == 1,
+                OnClick = delegate
+                {
+                    model.QualityScenario = 1;
+                    if (model.OnSelectQualityScenario != null) model.OnSelectQualityScenario(1);
+                    BuildLayout();
+                    Invalidate();
+                }
+            });
+            hotspots.Add(new CommandHotspot
+            {
+                Id = "scen_motion",
+                Rect = new Rectangle(segLeft + 1 * (scW + segGap), y, scW, S(24)),
+                Label = "动作流畅",
+                Active = model.QualityScenario == 2,
+                OnClick = delegate
+                {
+                    model.QualityScenario = 2;
+                    if (model.OnSelectQualityScenario != null) model.OnSelectQualityScenario(2);
+                    BuildLayout();
+                    Invalidate();
+                }
+            });
+            hotspots.Add(new CommandHotspot
+            {
+                Id = "scen_pacing",
+                Rect = new Rectangle(segLeft + 2 * (scW + segGap), y, scLastW, S(24)),
+                Label = model.PacingMode == 1 ? "平滑出画" : "低延迟出画",
+                Active = model.PacingMode == 1,
+                OnClick = delegate
+                {
+                    int nextPacing = model.PacingMode == 1 ? 0 : 1;
+                    model.PacingMode = nextPacing;
+                    if (model.OnSelectPacingMode != null) model.OnSelectPacingMode(nextPacing);
+                    BuildLayout();
+                    Invalidate();
+                }
+            });
+            y += S(29);
+
+            // Row 1: Quality Tier Segmented Pills (自动 / 高清 / 超清 / 原画)
             tierRowY = y;
             int tierW = (segW - segGap * 3) / 4;
             for (int i = 0; i < 4; i++)
             {
                 ControlQualityTier tier = TierValues[i];
                 bool sel = model.QualityTier == tier || (model.AutoBitrate && tier == ControlQualityTier.Auto);
+                bool tierPend = model.ReconfigurePending && !sel &&
+                    (model.PendingQualityTier == tier || (model.PendingAutoBitrate && tier == ControlQualityTier.Auto));
                 hotspots.Add(new CommandHotspot
                 {
                     Id = "tier_" + tier,
-                    Rect = new Rectangle(segLeft + i * (tierW + segGap), y, tierW, S(26)),
-                    Label = TierLabels[i],
+                    Rect = new Rectangle(segLeft + i * (tierW + segGap), y, tierW, S(25)),
+                    Label = tierPend ? (TierLabels[i] + "…") : TierLabels[i],
                     Active = sel,
+                    Pending = tierPend,
                     OnClick = delegate
                     {
                         bool hasCustomRef = model.HostNativeWidth > 0 && model.HostNativeHeight > 0 &&
@@ -2960,54 +3117,62 @@ namespace DualRemote
                         int kbps = tier == ControlQualityTier.Auto
                             ? 0
                             : StreamControlCenterModel.ComputeTierBitrateKbps(tier, tierSz.Width, tierSz.Height, model.Fps);
-                        model.QualityTier = tier;
-                        model.AutoBitrate = tier == ControlQualityTier.Auto;
-                        if (kbps > 0)
-                        {
-                            model.BitrateKbps = kbps;
-                            pendingMbps = Math.Max(1, Math.Min(200, (int)Math.Round(kbps / 1000.0)));
-                            bitratePos.AnimateTo((pendingMbps - 1) / 199f, 140, UiEase.EaseOutQuint);
-                        }
+                        // Keep confirmed model.QualityTier/AutoBitrate/BitrateKbps intact until Host ack!
+                        model.ReconfigurePending = true;
+                        model.PendingQualityTier = tier;
+                        model.PendingAutoBitrate = tier == ControlQualityTier.Auto;
+                        model.PendingFps = model.Fps;
+                        model.PendingTrueColor = model.TrueColor;
+                        model.PendingBitrateKbps = kbps > 0 ? kbps : model.BitrateKbps;
                         if (model.OnSelectQualityTier != null) model.OnSelectQualityTier(tier, kbps);
                         BuildLayout();
                         Invalidate();
                     }
                 });
             }
-            y += S(34);
+            y += S(30);
 
             // Row 2: Bitrate Slider (1 - 200 Mbps)
             bitrateRowY = y;
             bitrateReadoutRect = new Rectangle(w - padX - S(74), y, S(74), S(20));
             bitrateTrackRect = new Rectangle(segLeft, y + S(9), segW - S(78), S(5));
-            y += S(30);
+            y += S(28);
 
             // Row 3: FPS Segmented Pills (30 / 60 / 90 / 120 / 144 [+ high-refresh host Hz up to 240])
             fpsRowY = y;
-            bool showHighHzPill = (model.HostDisplayHz > 144 && model.HostDisplayHz <= 240) || model.Fps > 144;
+            bool showHighHzPill = (model.HostDisplayHz > 144 && model.HostDisplayHz <= 240) || model.Fps > 144 || (model.ReconfigurePending && model.PendingFps > 144);
             int[] rowFps = showHighHzPill
-                ? new[] { 30, 60, 90, 120, 144, Math.Max(165, Math.Min(240, Math.Max(model.HostDisplayHz, model.Fps))) }
+                ? new[] { 30, 60, 90, 120, 144, Math.Max(165, Math.Min(240, Math.Max(model.HostDisplayHz, Math.Max(model.Fps, model.PendingFps)))) }
                 : FpsValues;
             int fpsW = (segW - segGap * (rowFps.Length - 1)) / rowFps.Length;
             for (int i = 0; i < rowFps.Length; i++)
             {
                 int fpsVal = rowFps[i];
+                bool fpsSel = model.Fps == fpsVal;
+                bool fpsPend = model.ReconfigurePending && !fpsSel && model.PendingFps == fpsVal;
                 hotspots.Add(new CommandHotspot
                 {
                     Id = "fps_" + fpsVal,
-                    Rect = new Rectangle(segLeft + i * (fpsW + segGap), y, fpsW, S(25)),
-                    Label = fpsVal + "Hz",
-                    Active = model.Fps == fpsVal,
+                    Rect = new Rectangle(segLeft + i * (fpsW + segGap), y, fpsW, S(24)),
+                    Label = fpsPend ? (fpsVal + "…") : (fpsVal + "Hz"),
+                    Active = fpsSel,
+                    Pending = fpsPend,
                     OnClick = delegate
                     {
-                        model.Fps = fpsVal;
+                        // Keep confirmed model.Fps intact until Host ack — mark pending only
+                        model.ReconfigurePending = true;
+                        model.PendingFps = fpsVal;
+                        model.PendingQualityTier = model.QualityTier;
+                        model.PendingAutoBitrate = model.AutoBitrate;
+                        model.PendingTrueColor = model.TrueColor;
+                        model.PendingBitrateKbps = model.BitrateKbps;
                         if (model.OnSelectFps != null) model.OnSelectFps(fpsVal);
                         BuildLayout();
                         Invalidate();
                     }
                 });
             }
-            y += S(33);
+            y += S(30);
 
             // Row 4: Remote Windows System DPI Scale (100% / 125% / 150% / 175% / 200% / 225%->300% cycle)
             scaleRowY = y;
@@ -3018,7 +3183,7 @@ namespace DualRemote
                 hotspots.Add(new CommandHotspot
                 {
                     Id = "scale_" + pct,
-                    Rect = new Rectangle(segLeft + i * (scaleW + segGap), y, scaleW, S(25)),
+                    Rect = new Rectangle(segLeft + i * (scaleW + segGap), y, scaleW, S(24)),
                     Label = pct + "%",
                     Active = model.DisplayScalePercent == pct,
                     OnClick = delegate
@@ -3034,7 +3199,7 @@ namespace DualRemote
             hotspots.Add(new CommandHotspot
             {
                 Id = "scale_225plus",
-                Rect = new Rectangle(segLeft + 5 * (scaleW + segGap), y, Math.Max(scaleW, segW - 5 * (scaleW + segGap)), S(25)),
+                Rect = new Rectangle(segLeft + 5 * (scaleW + segGap), y, Math.Max(scaleW, segW - 5 * (scaleW + segGap)), S(24)),
                 Label = highScaleActive ? (model.DisplayScalePercent + "%") : "225%+",
                 Active = highScaleActive,
                 OnClick = delegate
@@ -3047,7 +3212,7 @@ namespace DualRemote
                     Invalidate();
                 }
             });
-            y += S(33);
+            y += S(30);
 
             // Row 4b: Display Adaptation (跟随被控 / 跟随主控 / 超级屏)
             displayModeRowY = y;
@@ -3056,7 +3221,7 @@ namespace DualRemote
             hotspots.Add(new CommandHotspot
             {
                 Id = "disp_follow_host",
-                Rect = new Rectangle(segLeft + 0 * (dispPillW + segGap), y, dispPillW, S(25)),
+                Rect = new Rectangle(segLeft + 0 * (dispPillW + segGap), y, dispPillW, S(24)),
                 Label = "跟随被控",
                 Active = model.ResolutionMode == ControlResolutionMode.FollowHost && !model.SuperDisplayActive,
                 OnClick = delegate
@@ -3073,7 +3238,7 @@ namespace DualRemote
             hotspots.Add(new CommandHotspot
             {
                 Id = "disp_follow_local",
-                Rect = new Rectangle(segLeft + 1 * (dispPillW + segGap), y, dispPillW, S(25)),
+                Rect = new Rectangle(segLeft + 1 * (dispPillW + segGap), y, dispPillW, S(24)),
                 Label = "跟随主控",
                 Active = model.ResolutionMode == ControlResolutionMode.FollowLocal,
                 OnClick = delegate
@@ -3090,7 +3255,7 @@ namespace DualRemote
             hotspots.Add(new CommandHotspot
             {
                 Id = "disp_super_toggle",
-                Rect = new Rectangle(segLeft + 2 * (dispPillW + segGap), y, dispPillLastW, S(25)),
+                Rect = new Rectangle(segLeft + 2 * (dispPillW + segGap), y, dispPillLastW, S(24)),
                 Label = model.SuperDisplayActive ? "超级屏开" : "超级屏关",
                 Active = model.SuperDisplayActive,
                 OnClick = delegate
@@ -3103,7 +3268,7 @@ namespace DualRemote
                     Invalidate();
                 }
             });
-            y += S(33);
+            y += S(30);
 
             // Row 4c: Live GPU RCAS Sharpness (自动 / 关闭 / 柔和 / 清晰 / 极锐)
             sharpnessRowY = y;
@@ -3117,7 +3282,7 @@ namespace DualRemote
                 hotspots.Add(new CommandHotspot
                 {
                     Id = "sharp_" + sharpVal,
-                    Rect = new Rectangle(segLeft + i * (sharpW + segGap), y, itemW, S(25)),
+                    Rect = new Rectangle(segLeft + i * (sharpW + segGap), y, itemW, S(24)),
                     Label = SharpnessLabels[i],
                     Active = model.SharpnessPreset == sharpVal,
                     OnClick = delegate
@@ -3129,22 +3294,22 @@ namespace DualRemote
                     }
                 });
             }
-            y += S(34);
+            y += S(30);
             divList.Add(new Rectangle(padX, y, innerW, 1));
-            y += S(10);
+            y += S(8);
 
             // Row 5: Remote Audio Volume Slider + Mute Button
             volumeMuteRect = new Rectangle(padX, y, S(26), S(24));
             volumeReadoutRect = new Rectangle(w - padX - S(46), y, S(46), S(24));
             volumeTrackRect = new Rectangle(segLeft, y + S(10), segW - S(52), S(5));
-            y += S(34);
+            y += S(30);
             divList.Add(new Rectangle(padX, y, innerW, 1));
-            y += S(10);
+            y += S(8);
 
             // Row 6: Quick Control Matrix (4 columns x 3 rows = 12 one-click actions)
-            int actGap = S(6);
+            int actGap = S(5);
             int actW = (innerW - actGap * 3) / 4;
-            int actH = S(30);
+            int actH = S(29);
 
             // Row 6a
             string privLabel = model.PrivacyPending
@@ -3659,9 +3824,12 @@ namespace DualRemote
             pendingMbps = Math.Max(1, Math.Min(200, mbps));
             bitratePos.MoveTo((pendingMbps - 1) / 199f, animate ? 120 : 0);
             int kbps = pendingMbps * 1000;
-            model.QualityTier = ControlQualityTier.Custom;
-            model.AutoBitrate = false;
-            model.BitrateKbps = kbps;
+            model.ReconfigurePending = true;
+            model.PendingQualityTier = ControlQualityTier.Custom;
+            model.PendingAutoBitrate = false;
+            model.PendingBitrateKbps = kbps;
+            model.PendingFps = model.Fps;
+            model.PendingTrueColor = model.TrueColor;
             model.CustomBitrateKbps = kbps;
             if (model.OnSelectQualityTier != null) model.OnSelectQualityTier(ControlQualityTier.Custom, kbps);
             else if (model.OnSelectBitrate != null) model.OnSelectBitrate(kbps, false);
@@ -3709,22 +3877,32 @@ namespace DualRemote
 
             // Header: cow-cat badge + host title + live stats
             Theme.DrawBrandMark(g, headerLogoRect);
-            int maxTitleW = Math.Max(40, headerCloseX - headerTextLeft - S(70));
+            int maxTitleW = Math.Max(40, headerCloseX - headerTextLeft - S(76));
             TextRenderer.DrawText(g, model.HostDisplayName ?? "远程桌面", Theme.GetFont(Theme.TextSize.LabelBold),
                 new Rectangle(headerTextLeft, S(10), maxTitleW, S(18)), Theme.Ink, Theme.Paper, SingleText | TextFormatFlags.EndEllipsis);
 
-            string fpsStat = model.MeasuredFps > 0.5
-                ? (model.MeasuredFps.ToString("F0", System.Globalization.CultureInfo.InvariantCulture) + "fps")
-                : (model.Fps + "Hz");
+            double liveFps = model.HasDxgiDisplayStats && model.DisplayedFps >= 1.5
+                ? model.DisplayedFps
+                : model.MeasuredFps;
+            string fpsStat;
+            if (liveFps >= 1.5)
+            {
+                fpsStat = (model.HasDxgiDisplayStats && model.DisplayedFps >= 1.5 ? "出画" : "提交")
+                    + liveFps.ToString("F0", System.Globalization.CultureInfo.InvariantCulture) + "fps";
+            }
+            else
+            {
+                fpsStat = "静止省流(确认" + (model.ConfirmedFps > 0 ? model.ConfirmedFps : model.Fps) + "Hz)";
+            }
+            string localHzTail = model.LocalDisplayHz >= 30 ? ("/本机" + model.LocalDisplayHz + "Hz") : "";
+            string p99Tail = (liveFps >= 1.5 && model.FrameIntervalP99Ms > 0.2)
+                ? (" · P99 " + model.FrameIntervalP99Ms.ToString("F0", System.Globalization.CultureInfo.InvariantCulture) + "ms")
+                : "";
             string rttTail = model.LiveRttMs > 0.1
                 ? (" · " + Math.Round(model.LiveRttMs).ToString(System.Globalization.CultureInfo.InvariantCulture) + "ms")
                 : "";
-            int liveKbps = model.MeasuredRecvKbps > 0 ? model.MeasuredRecvKbps : model.MeasuredSendKbps;
-            string rateTail = liveKbps >= 500
-                ? (" · " + (liveKbps / 1000.0).ToString("F0", System.Globalization.CultureInfo.InvariantCulture) + "M")
-                : "";
             string subStat = (model.CurrentWidth > 0 ? (model.CurrentWidth + "x" + model.CurrentHeight) : "")
-                + " · " + fpsStat + rttTail + rateTail;
+                + " · " + fpsStat + localHzTail + p99Tail + rttTail;
             TextRenderer.DrawText(g, subStat, Theme.GetFont(Theme.TextSize.Small),
                 new Rectangle(headerTextLeft, S(27), maxTitleW, S(15)), Theme.Muted, Theme.Paper, SingleText | TextFormatFlags.EndEllipsis);
 
@@ -3732,12 +3910,13 @@ namespace DualRemote
             int padX = S(16);
             int capW = S(64);
             Font labelFont = Theme.GetFont(Theme.TextSize.Label);
-            TextRenderer.DrawText(g, "画质", labelFont, new Rectangle(padX, tierRowY, capW, S(26)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "场景模式", labelFont, new Rectangle(padX, scenarioRowY, capW, S(24)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "画质", labelFont, new Rectangle(padX, tierRowY, capW, S(25)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
             TextRenderer.DrawText(g, "码率", labelFont, new Rectangle(padX, bitrateRowY, capW, S(20)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
-            TextRenderer.DrawText(g, "帧率", labelFont, new Rectangle(padX, fpsRowY, capW, S(25)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
-            TextRenderer.DrawText(g, "系统缩放", labelFont, new Rectangle(padX, scaleRowY, capW, S(25)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
-            TextRenderer.DrawText(g, "画面适配", labelFont, new Rectangle(padX, displayModeRowY, capW, S(25)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
-            TextRenderer.DrawText(g, "画面锐化", labelFont, new Rectangle(padX, sharpnessRowY, capW, S(25)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "帧率", labelFont, new Rectangle(padX, fpsRowY, capW, S(24)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "系统缩放", labelFont, new Rectangle(padX, scaleRowY, capW, S(24)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "画面适配", labelFont, new Rectangle(padX, displayModeRowY, capW, S(24)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "画面锐化", labelFont, new Rectangle(padX, sharpnessRowY, capW, S(24)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
 
             // Bitrate Slider & Readout
             PaintSlider(g, bitrateTrackRect, bitratePos.Value, bitrateEmphasis.Value, draggingWhich == 1);
@@ -3775,17 +3954,19 @@ namespace DualRemote
                     ? (pressed || hot ? Theme.Alert : Theme.AlertLight)
                     : hs.Active
                         ? (pressed ? Theme.AccentPressed : (hot ? Theme.AccentHover : Theme.Accent))
-                        : (pressed ? Theme.NavActive : (hot ? Theme.NavHover : Theme.SurfaceSubtle));
+                        : hs.Pending
+                            ? Theme.WarningLight
+                            : (pressed ? Theme.NavActive : (hot ? Theme.NavHover : Theme.SurfaceSubtle));
                 Color border = focused
                     ? (hs.Danger ? Theme.Alert : Theme.Ink)
                     : (hs.Danger
                         ? Theme.AlertBorder
-                        : hs.Active ? Theme.Accent : Theme.Stroke);
+                        : hs.Active ? Theme.Accent : (hs.Pending ? Theme.Warning : Theme.Stroke));
                 Color fg = hs.Danger
                     ? (pressed || hot ? Theme.Paper : Theme.Alert)
-                    : hs.Active ? Theme.Paper : (hot ? Theme.Ink : Theme.BodyInk);
+                    : hs.Active ? Theme.Paper : (hs.Pending ? Theme.Warning : (hot ? Theme.Ink : Theme.BodyInk));
 
-                Theme.Surface(g, hs.Rect, S(7), bg, border, focused ? 1.8f : 1f);
+                Theme.Surface(g, hs.Rect, S(7), bg, border, focused ? 1.8f : (hs.Pending ? 1.4f : 1f));
 
                 if (hs.Glyph != Theme.Glyph.None && string.IsNullOrEmpty(hs.Label))
                 {
@@ -3878,6 +4059,24 @@ namespace DualRemote
                     return true;
                 }
             }
+            return false;
+        }
+
+        internal bool GetHotspotStateForTest(string id, out bool active, out bool pending, out string label)
+        {
+            for (int i = 0; i < hotspots.Count; i++)
+            {
+                if (string.Equals(hotspots[i].Id, id, StringComparison.Ordinal))
+                {
+                    active = hotspots[i].Active;
+                    pending = hotspots[i].Pending;
+                    label = hotspots[i].Label ?? "";
+                    return true;
+                }
+            }
+            active = false;
+            pending = false;
+            label = "";
             return false;
         }
     }
