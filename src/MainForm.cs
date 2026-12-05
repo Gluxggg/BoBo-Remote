@@ -2503,7 +2503,10 @@ namespace DualRemote
                 customBitrateKbps,
                 autoModeSelected,
                 autoPreserveNative,
-                defaultResolutionMode);
+                defaultResolutionMode,
+                streamSharpnessPreset,
+                autoClipboardSync,
+                streamVolumePercent);
 
             if (route != null) nativeForm.SetRouteTransportHints(route);
             nativeForm.SetPinnedPeerIdentity(clientPairNodeId, clientPairThumbprint, clientPairAlternateEndpoints);
@@ -2685,6 +2688,24 @@ namespace DualRemote
                 SavePreferences();
             };
 
+            nativeForm.SharpnessPreferenceChanged += delegate(int pct)
+            {
+                streamSharpnessPreset = pct;
+                SavePreferences();
+            };
+
+            nativeForm.AutoClipboardSyncPreferenceChanged += delegate(bool on)
+            {
+                autoClipboardSync = on;
+                SavePreferences();
+            };
+
+            nativeForm.VolumePreferenceChanged += delegate(int vol)
+            {
+                streamVolumePercent = Math.Max(0, Math.Min(100, vol));
+                SavePreferences();
+            };
+
             nativeForm.StatusUpdated += delegate(string statusText)
             {
                 if (IsDisposed) return;
@@ -2777,6 +2798,10 @@ namespace DualRemote
                 BitrateKbps = p.BitrateKbps,
                 CustomBitrateKbps = customBitrateKbps,
                 Fps = p.Fps,
+                SharpnessPreset = streamSharpnessPreset,
+                AutoClipboardSync = autoClipboardSync,
+                VolumePercent = streamVolumePercent,
+                AudioMuted = streamVolumePercent <= 0,
                 IsFullscreen = !windowedStream,
                 MuteHostAudio = !playAudioOnHost,
                 LocalPrivacyActive = privacyCurtain.IsActive,

@@ -1511,8 +1511,8 @@ bool D3D11Renderer::PresentNv12TextureLocked(ID3D11Texture2D* nv12Tex, uint32_t 
                        lastFrameVisW_ != visW || lastFrameVisH_ != visH;
     bool needSnapshotCopy = sizeChanged ||
                             screenshotRequested_.exchange(false, std::memory_order_acq_rel) ||
-                            (sincePrevPresent >= 120ULL) ||
-                            (lastSnapshotTickMs_ == 0 || nowTick < lastSnapshotTickMs_ || (nowTick - lastSnapshotTickMs_) >= 2000ULL);
+                            (sincePrevPresent >= 45ULL) ||
+                            (lastSnapshotTickMs_ == 0 || nowTick < lastSnapshotTickMs_ || (nowTick - lastSnapshotTickMs_) >= 500ULL);
     if (needSnapshotCopy) {
         if (!lastFrameNv12_ || lastFrameTexW_ != srcDesc.Width || lastFrameTexH_ != srcDesc.Height) {
             lastFrameNv12_.Reset();

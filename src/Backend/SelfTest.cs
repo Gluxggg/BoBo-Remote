@@ -671,6 +671,7 @@ namespace DualRemote
             RunV776QualityClarityAndWeakNetPolishSelfTests();
             RunV777ZeroFlashAudioAndOverlaySelfTests();
             RunV778BidirectionalClipboardAudioAndUxSelfTests();
+            RunV779TransferCardAndPersistenceSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -6450,6 +6451,37 @@ namespace DualRemote
                 pngRoundTripOk && fastLanNackOk && sharpPanelOk,
                 "guard=" + (suppressedDuringWindow && sameDigestBlocked && newDigestForwarded && duplicateNewBlocked) +
                 " png=" + pngRoundTripOk + " fastNack=" + fastLanNackOk + "(" + lanNacks.Count + ") panel=" + sharpPanelMsg);
+        }
+
+        private static void RunV779TransferCardAndPersistenceSelfTests()
+        {
+            Log("");
+            Log("—— v7.7.9 磨砂文件传输进度卡 + 速率/ETA格式化 + 串流偏好持久化自检 ——");
+
+            bool fmtOk = NativeStreamForm.FormatByteSize(512) == "512 B" &&
+                NativeStreamForm.FormatByteSize(1536) == "1.5 KB" &&
+                NativeStreamForm.FormatByteSize(5L * 1024 * 1024) == "5.0 MB" &&
+                NativeStreamForm.FormatTransferSpeed(52.5 * 1024 * 1024) == "52.5 MB/s" &&
+                NativeStreamForm.FormatEtaSeconds(75.0) == "1m15s" &&
+                NativeStreamForm.FormatEtaSeconds(0.2) == "<1s";
+            bool overlays4Ok = NativeStreamForm.TestFrostedOverlaysSmoke();
+
+            bool prefHydrateOk = false;
+            using (var prefForm = new NativeStreamForm(
+                "127.0.0.1", "测试主机", 1920, 1080, 144, 45000, "1080p144",
+                true, true, false, false, true, null,
+                false, false, false, false, true, 100, false,
+                BoBoProtocol.DefaultTcpPort, true, 50000, false, true,
+                ControlResolutionMode.FollowHost, 46, false, 72))
+            {
+                StreamControlCenterModel hydrated = prefForm.BuildControlCenterModel();
+                prefHydrateOk = hydrated.SharpnessPreset == 46 && !hydrated.AutoClipboardSync &&
+                    hydrated.VolumePercent == 72 && !hydrated.AudioMuted;
+            }
+
+            Check("V7.7.9 四大磨砂玻璃浮层(含实时文件传输进度卡) + 速率/ETA格式化 + 锐化/剪贴板/音量偏好恢复",
+                fmtOk && overlays4Ok && prefHydrateOk,
+                "fmt=" + fmtOk + " overlays=" + overlays4Ok + " hydrate=" + prefHydrateOk);
         }
 
         private static bool IcmpUsable()

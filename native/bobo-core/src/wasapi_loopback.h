@@ -70,6 +70,9 @@ public:
     void SetVolume(float gain);
     void Shutdown();
 
+    static void SmoothTimeCompressStereo(const int16_t* src, uint32_t inFrames, std::vector<int16_t>& outStereo, uint32_t& outFrames);
+    static void ApplyFadeInRampStereo(int16_t* pcmStereo, uint32_t frames, uint32_t rampFrames);
+
 private:
     bool InitializeLocked(int sampleRate, int channels);
     void RenderPcmStereoLocked(const int16_t* pcmStereo, uint32_t frames);
@@ -92,7 +95,10 @@ private:
     std::atomic<bool> defaultRenderChanged_{ false };
     IMMNotificationClient* notifyClient_ = nullptr;
     std::atomic<float> volumeGain_{ 1.0f };
+    bool hadDiscontinuity_ = true;
+    int highWaterStreak_ = 0;
     std::vector<int16_t> pcmBuf_;
+    std::vector<int16_t> smoothBuf_;
 };
 
 } // namespace bobo

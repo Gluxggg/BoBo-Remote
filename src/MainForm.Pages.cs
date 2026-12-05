@@ -112,6 +112,9 @@ namespace DualRemote
         private bool sendSystemShortcuts = true;
         private int customBitrateKbps = 50000;
         private int miniWindowOpacity = 100;
+        private int streamSharpnessPreset = -1;
+        private bool autoClipboardSync = true;
+        private int streamVolumePercent = 100;
 
         private Control BuildChrome()
         {
@@ -2087,6 +2090,13 @@ namespace DualRemote
                         defaultResolutionMode = ControlResolutionMode.FollowLocal;
                     else
                         defaultResolutionMode = ControlResolutionMode.FollowHost;
+                    int savedSharp;
+                    if (lines.Length > 31 && int.TryParse(lines[31], out savedSharp) && savedSharp >= -1 && savedSharp <= 100)
+                        streamSharpnessPreset = savedSharp;
+                    autoClipboardSync = ReadFlag(lines, 32, true);
+                    int savedVol;
+                    if (lines.Length > 33 && int.TryParse(lines[33], out savedVol) && savedVol >= 0 && savedVol <= 100)
+                        streamVolumePercent = savedVol;
                 }
                 else
                 {
@@ -2145,7 +2155,10 @@ namespace DualRemote
                     WriteFlag(allowFullDriveBrowse),
                     ((int)uiDesignMode).ToString(),
                     WriteFlag(allowBackgroundIncoming),
-                    ((int)defaultResolutionMode).ToString()
+                    ((int)defaultResolutionMode).ToString(),
+                    streamSharpnessPreset.ToString(),
+                    WriteFlag(autoClipboardSync),
+                    streamVolumePercent.ToString()
                 });
                 ShowSettingsBanner("设置已自动保存到本机。", Theme.PillTone.Success);
             }

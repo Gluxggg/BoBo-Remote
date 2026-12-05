@@ -1255,6 +1255,11 @@ struct BoBoClientSession {
     bool hasLastRawAbs = false;
     LONG lastRawAbsX = 0;
     LONG lastRawAbsY = 0;
+    int32_t rawDeltaAccumX = 0;
+    int32_t rawDeltaAccumY = 0;
+    int64_t lastRawEmitQpc = 0;
+    int64_t qpcFreq = 0;
+    bool rawFlushTimerActive = false;
     bool hasLastFallbackClientPt = false;
     int lastFallbackClientX = 0;
     int lastFallbackClientY = 0;
@@ -1692,10 +1697,10 @@ static bool IsModifierVk(uint16_t vk) {
 
 static bool IsBoBoLocalClientHotkey(uint16_t vk, bool ctrl, bool alt, bool shift) {
     if (ctrl && alt && shift) {
-        return vk == 'Q' || vk == 'B' || vk == 'S' || vk == 'Z' || vk == 'P';
+        return vk == 'Q' || vk == 'B' || vk == 'S' || vk == 'Z' || vk == 'P' || vk == 'R';
     }
     if (ctrl && alt && !shift) {
-        return vk == 'M' || vk == 'F' || vk == 'G' || vk == 'U' || vk == VK_RIGHT;
+        return vk == 'M' || vk == 'F' || vk == 'G' || vk == 'U' || vk == 'S' || vk == VK_RIGHT;
     }
     return false;
 }
@@ -1917,9 +1922,55 @@ static void SyncClientSysKeyHook(BoBoClientSession* st) {
 }
 
 static constexpr UINT kMsgRefreshCursor = WM_APP + 1;
+static constexpr UINT_PTR kRawFlushTimerId = 0xB0B01u;
+
+static void EmitInput(BoBoClientSession* st, const BoBoInputPacket& pkt);
+
+static void FlushPendingRawMouseDelta(BoBoClientSession* st) {
+    if (!st) return;
+    if (st->rawFlushTimerActive && st->viewportHwnd && IsWindow(st->viewportHwnd)) {
+        KillTimer(st->viewportHwnd, kRawFlushTimerId);
+    }
+    st->rawFlushTimerActive = false;
+    if (st->rawDeltaAccumX == 0 && st->rawDeltaAccumY == 0) return;
+    int32_t dx = st->rawDeltaAccumX;
+    int32_t dy = st->rawDeltaAccumY;
+    st->rawDeltaAccumX = 0;
+    st->rawDeltaAccumY = 0;
+    LARGE_INTEGER nowQpc = {};
+    if (QueryPerformanceCounter(&nowQpc)) {
+        st->lastRawEmitQpc = nowQpc.QuadPart;
+    }
+    BoBoInputPacket pkt = {};
+    pkt.kind = 2;
+    pkt.a = static_cast<int16_t>(std::max<int32_t>(-32767, std::min<int32_t>(32767, dx)));
+    pkt.b = static_cast<int16_t>(std::max<int32_t>(-32767, std::min<int32_t>(32767, dy)));
+    EmitInput(st, pkt);
+}
+
+static void AccumulateRawMouseDelta(BoBoClientSession* st, int32_t dx, int32_t dy) {
+    if (!st || (dx == 0 && dy == 0)) return;
+    st->rawDeltaAccumX += dx;
+    st->rawDeltaAccumY += dy;
+    if (st->qpcFreq <= 0) {
+        LARGE_INTEGER freq = {};
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) st->qpcFreq = freq.QuadPart;
+    }
+    LARGE_INTEGER nowQpc = {};
+    bool haveNow = QueryPerformanceCounter(&nowQpc) != FALSE;
+    bool readyToEmit = !haveNow || st->qpcFreq <= 0 || st->lastRawEmitQpc == 0 ||
+                       ((nowQpc.QuadPart - st->lastRawEmitQpc) * 1000LL >= st->qpcFreq);
+    if (readyToEmit) {
+        FlushPendingRawMouseDelta(st);
+    } else if (!st->rawFlushTimerActive && st->viewportHwnd && IsWindow(st->viewportHwnd)) {
+        SetTimer(st->viewportHwnd, kRawFlushTimerId, 1, nullptr);
+        st->rawFlushTimerActive = true;
+    }
+}
 
 static void ApplyClientMouseMode(BoBoClientSession* st, bool freeMouse) {
     if (!st || !st->viewportHwnd) return;
+    FlushPendingRawMouseDelta(st);
     st->freeMouse = freeMouse;
     st->hasLastRawAbs = false;
     st->hasLastFallbackClientPt = false;
@@ -2093,6 +2144,7 @@ static bool EmitAbsMouseAtClientPoint(BoBoClientSession* st, int x, int y,
 
 static bool HandleClientViewportButtonDown(BoBoClientSession* st, HWND hwnd,
                                            int rawX, int rawY, int16_t btnCode, uint32_t maskBit) {
+    FlushPendingRawMouseDelta(st);
     SetFocus(hwnd);
     UINT dblMs = GetDoubleClickTime();
     if (dblMs < 200u || dblMs > 2000u) dblMs = 500u;
@@ -2126,6 +2178,7 @@ static bool HandleClientViewportButtonDown(BoBoClientSession* st, HWND hwnd,
 }
 
 static void HandleClientViewportButtonUp(BoBoClientSession* st, int16_t btnCode, uint32_t maskBit) {
+    FlushPendingRawMouseDelta(st);
     st->heldClientBtnMask &= ~maskBit;
     if (st->heldClientBtnMask == 0u) {
         st->holdDragUnlocked = false;
@@ -2146,6 +2199,13 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
     switch (msg) {
         case WM_ERASEBKGND:
             return 1;
+
+        case WM_TIMER:
+            if (wParam == kRawFlushTimerId) {
+                FlushPendingRawMouseDelta(st);
+                return 0;
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
 
         case WM_DROPFILES: {
             HWND root = GetAncestor(hwnd, GA_ROOT);
@@ -2281,11 +2341,7 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
                         if (ri->header.dwType == RIM_TYPEMOUSE) {
                             if ((ri->data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
                                 if (ri->data.mouse.lLastX != 0 || ri->data.mouse.lLastY != 0) {
-                                    BoBoInputPacket pkt = {};
-                                    pkt.kind = 2;
-                                    pkt.a = static_cast<int16_t>(std::max<LONG>(-32767, std::min<LONG>(32767, ri->data.mouse.lLastX)));
-                                    pkt.b = static_cast<int16_t>(std::max<LONG>(-32767, std::min<LONG>(32767, ri->data.mouse.lLastY)));
-                                    EmitInput(st, pkt);
+                                    AccumulateRawMouseDelta(st, static_cast<int32_t>(ri->data.mouse.lLastX), static_cast<int32_t>(ri->data.mouse.lLastY));
                                 }
                             } else {
                                 // Absolute Raw Input (laptop Precision Touchpad / pen / VM mouse): convert to relative delta
@@ -2299,11 +2355,7 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
                                     int dx = static_cast<int>(std::lround(static_cast<double>(ax - st->lastRawAbsX) * static_cast<double>(vW) / 65535.0));
                                     int dy = static_cast<int>(std::lround(static_cast<double>(ay - st->lastRawAbsY) * static_cast<double>(vH) / 65535.0));
                                     if (dx != 0 || dy != 0) {
-                                        BoBoInputPacket pkt = {};
-                                        pkt.kind = 2;
-                                        pkt.a = static_cast<int16_t>(std::max(-32767, std::min(32767, dx)));
-                                        pkt.b = static_cast<int16_t>(std::max(-32767, std::min(32767, dy)));
-                                        EmitInput(st, pkt);
+                                        AccumulateRawMouseDelta(st, dx, dy);
                                     }
                                 }
                                 st->hasLastRawAbs = true;
@@ -2354,6 +2406,7 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
                 GET_XBUTTON_WPARAM(wParam) == XBUTTON1 ? (1u << 3) : (1u << 4));
             return TRUE;
         case WM_MOUSEWHEEL: {
+            FlushPendingRawMouseDelta(st);
             if (st->freeMouse && !st->pointerInVideoRect) {
                 POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
                 if (ScreenToClient(hwnd, &pt) && EmitAbsMouseAtClientPoint(st, pt.x, pt.y)) {
@@ -2365,6 +2418,7 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
             return 0;
         }
         case WM_MOUSEHWHEEL: {
+            FlushPendingRawMouseDelta(st);
             if (st->freeMouse && !st->pointerInVideoRect) {
                 POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
                 if (ScreenToClient(hwnd, &pt) && EmitAbsMouseAtClientPoint(st, pt.x, pt.y)) {
@@ -2410,6 +2464,14 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
                 EmitHotkey(st, 10, 0);
                 return 0;
             }
+            if (ctrl && alt && shift && vk == 'R') {
+                EmitHotkey(st, 15, 0);
+                return 0;
+            }
+            if (ctrl && alt && !shift && vk == 'S') {
+                EmitHotkey(st, 14, 0);
+                return 0;
+            }
             if (ctrl && alt && !shift && vk == 'M') {
                 ApplyClientMouseMode(st, !st->freeMouse);
                 EmitHotkey(st, 1, st->freeMouse ? 1 : 0);
@@ -2435,6 +2497,7 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
             }
 
             bool extended = ((lParam & (1L << 24)) != 0) || IsExtendedVirtualKey(vk);
+            FlushPendingRawMouseDelta(st);
             BoBoInputPacket pkt = {};
             pkt.kind = 5;
             pkt.flags = static_cast<uint8_t>(1 | (extended ? 2 : 0));
@@ -2445,6 +2508,7 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
 
         case WM_KEYUP:
         case WM_SYSKEYUP: {
+            FlushPendingRawMouseDelta(st);
             uint16_t vk = ResolveLeftRightVirtualKey(static_cast<uint16_t>(wParam), lParam);
             if (vk == 0) return 0;
             bool isCtrlOrAlt = (vk == VK_CONTROL || vk == VK_LCONTROL || vk == VK_RCONTROL || vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU);
@@ -2467,6 +2531,7 @@ static LRESULT CALLBACK ClientViewportWndProc(HWND hwnd, UINT msg, WPARAM wParam
         }
 
         case WM_KILLFOCUS:
+            FlushPendingRawMouseDelta(st);
             st->pointerInVideoRect = false;
             st->mouseTracking = false;
             st->heldClientBtnMask = 0u;
@@ -3922,6 +3987,53 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
         check("v7.7.8 Live RCAS sharpness instant cached repaint & client WASAPI endpoint hot-switch teardown",
               liveSharpOk && audioHotOk,
               "liveSharp=" + std::to_string(liveSharpOk ? 1 : 0) + " audioHot=" + std::to_string(audioHotOk ? 1 : 0));
+
+        // 24. v7.7.9 WASAPI anti-click fade-in + smooth drift compression & 8000Hz Raw-Input coalescing barrier
+        bool audioSmoothOk = false;
+        {
+            std::vector<int16_t> inPcm(1024u * 2u, 20000);
+            std::vector<int16_t> outPcm;
+            uint32_t outFrames = 0;
+            WasapiAdpcmPlayer::SmoothTimeCompressStereo(inPcm.data(), 1024u, outPcm, outFrames);
+            WasapiAdpcmPlayer::ApplyFadeInRampStereo(outPcm.data(), outFrames, 144u);
+            audioSmoothOk = (outFrames == 992u) && (outPcm.size() == 992u * 2u) &&
+                            (outPcm[0] == 0) && (outPcm[1] == 0) &&
+                            (outPcm[72u * 2u] > 8000 && outPcm[72u * 2u] < 12000) &&
+                            (outPcm[200u * 2u] == 20000);
+        }
+        bool rawCoalesceOk = false;
+        {
+            struct RawRec { int count = 0; int sumX = 0; int sumY = 0; int firstBtnIdx = -1; };
+            RawRec rec;
+            BoBoClientSession simSt;
+            simSt.alive.store(true);
+            simSt.freeMouse = false;
+            simSt.viewOnly = false;
+            simSt.userCtx = &rec;
+            simSt.onInput = [](const BoBoInputPacket* p, void* ctx) {
+                auto* r = static_cast<RawRec*>(ctx);
+                if (p->kind == 2) {
+                    r->count++;
+                    r->sumX += p->a;
+                    r->sumY += p->b;
+                } else if (p->kind == 3 && r->firstBtnIdx < 0) {
+                    r->firstBtnIdx = r->sumX;
+                }
+            };
+            // Burst 8 sub-ms raw moves (simulating 8000Hz gaming mouse): first emits immediately, remaining 7 coalesce until barrier
+            for (int ri = 0; ri < 8; ++ri) {
+                AccumulateRawMouseDelta(&simSt, 3, -2);
+            }
+            int emittedBeforeBarrier = rec.count;
+            FlushPendingRawMouseDelta(&simSt);
+            BoBoInputPacket clickPkt = { 3, 1, 1, 0 };
+            EmitInput(&simSt, clickPkt);
+            rawCoalesceOk = (emittedBeforeBarrier == 1) && (rec.count == 2) &&
+                            (rec.sumX == 24) && (rec.sumY == -16) && (rec.firstBtnIdx == 24);
+        }
+        check("v7.7.9 WASAPI anti-click fade-in + drift compression & 8000Hz Raw-Input coalescing barrier",
+              audioSmoothOk && rawCoalesceOk,
+              "audioSmooth=" + std::to_string(audioSmoothOk ? 1 : 0) + " rawCoalesce=" + std::to_string(rawCoalesceOk ? 1 : 0));
     }
 
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";

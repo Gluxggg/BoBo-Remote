@@ -26,7 +26,12 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v7.7.8`)
+### At a Glance (`v7.7.9`)
+
+- **PC-to-PC Zero-Click Adaptive Audio Drift Control, 8000Hz Gaming Mouse Native Coalescing, Frosted File Transfer Card & Full Preference Persistence (`v7.7.9`)**:
+  - **Zero-Click WASAPI Fade-In Ramp & Smooth 3.1% Drift Drain**: [wasapi_loopback.h](native/bobo-core/src/wasapi_loopback.h) and [wasapi_loopback.cpp](native/bobo-core/src/wasapi_loopback.cpp) apply a `3ms` linear fade-in ramp after init, device hot-switch, underrun, or burst drop to eliminate clicks/pops, and smoothly time-compress stereo PCM by `~3.1%` via linear interpolation whenever WAN jitter pushes render padding above `28ms` so lip-sync quietly drains back under `20ms`.
+  - **1000–8000Hz Gaming Mouse Native Raw-Input Coalescing + Exact Click Ordering Barrier & 4× Fresher GPU Snapshots**: [bobo_core.cpp](native/bobo-core/src/bobo_core.cpp) coalesces locked-mode high-polling-rate raw mouse deltas in C++ (`1ms` cap, cutting managed boundary crossings 8×) with an immediate ordering flush before every click, wheel, or key event; [d3d11_renderer.cpp](native/bobo-stream-player/src/d3d11_renderer.cpp) refreshes cached GPU frames up to 4× faster (`45ms / 500ms`) for crisp resizing, sharpness toggling, and screenshots.
+  - **In-Stream Frosted-Glass Live File Transfer Card, Cross-Session Preference Persistence & Quick Hotkeys**: [NativeStreamForm.cs](src/NativeStreamForm.cs), [MainForm.cs](src/MainForm.cs), [MainForm.Pages.cs](src/MainForm.Pages.cs), and [StreamControlCenter.cs](src/StreamControlCenter.cs) add a bottom-right `WS_EX_LAYERED` frosted progress card (live filename, EWMA `MB/s` speed, progress bar, ETA, and 1-click Cancel), persist RCAS sharpness, auto-clipboard sync, and stream volume across sessions, and add `Ctrl+Alt+S` (instant lossless screenshot) and `Ctrl+Alt+Shift+R` (live RCAS sharpness cycle), verified by `31/31` native and `V7.7.9` self-tests.
 
 - **PC-to-PC Bidirectional Auto-Clipboard (Text + Screenshots), Audio Device Hot-Switch, Live RCAS Sharpness Preview, Full-Viewport File Drop & Ultra-Fast High-Hz NACK (`v7.7.8`)**:
   - **Bidirectional Auto-Clipboard Sync (Text + PNG Screenshots with Anti-Echo Guard)**: [BoBoProtocol.cs](src/Backend/BoBoProtocol.cs), [BoBoHostServer.cs](src/Backend/BoBoHostServer.cs), [BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs), [MainForm.cs](src/MainForm.cs), and [NativeStreamForm.cs](src/NativeStreamForm.cs) synchronize `Ctrl+C / Ctrl+V` text and image screenshots seamlessly in both directions via `AddClipboardFormatListener`, `GetClipboardSequenceNumber` zero-overhead change detection, and a SHA-256 1.5s loop guard.
@@ -199,7 +204,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.7.8`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v7.7.9`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -241,7 +246,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v7.7.8` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v7.7.9` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -254,11 +259,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v7.7.8`)
+### Shipped Architecture (`BoBo6.2` · `v7.7.9`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.7.8)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v7.7.9)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]
@@ -358,9 +363,9 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**Verified Test Coverage (`v7.7.8`)**
+**Verified Test Coverage (`v7.7.9`)**
 - **Local Windows & Pure-Go suite**:
-  - **`30/30`** native `BoBoCore.dll` self-tests (`MSVC /W4 /WX` zero warnings, including `v7.7.8` live RCAS cached repaint & client WASAPI endpoint hot-switch, `v7.7.7` 192kbps AAC-LC, zero-flash Resize/ScaleMode repaint, and `v7.7.6` dual-side hardware GPU HLSL NV12/BT.709 verification)
+  - **`31/31`** native `BoBoCore.dll` self-tests (`MSVC /W4 /WX` zero warnings, including `v7.7.9` WASAPI anti-click fade-in/drift compression & 8000Hz Raw-Input coalescing barrier, `v7.7.8` live RCAS cached repaint & client WASAPI endpoint hot-switch, `v7.7.7` 192kbps AAC-LC & zero-flash Resize/ScaleMode repaint)
   - **`12/12`** pure-Go `native/bobo-tsnet` unit tests (including `TestShouldUseSystemProxySplitHorizon` + `/udp-bridge` `128`-slot burst stall-drop regression) + `--self-test`, and **`7/7`** pure-Go `tools/bobo-relay` unit tests
   - Full managed `BoBo远程.exe --self-test` & `--smoke-check` pass (adding **`v7.6.25`** 54s repeated-`480 ms`-spike immunity replay, `KindTailscale` vs `KindTsNet` path filter, `160-frame / 24 MiB` RTX retention across 140 frames, and static high-RTT no-fake-2M banner checks on top of `v7.6.24`–`BoBo6.2` regressions; 0 `/warn:4` warnings)
   - GUI installer `--self-test` (`EXIT=0`) and repository PowerShell AST syntax checks (`Errors=0`)

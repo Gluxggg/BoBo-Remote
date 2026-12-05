@@ -1291,7 +1291,7 @@ namespace DualRemote
                 dlg.StartPosition = FormStartPosition.CenterScreen;
                 dlg.TopMost = true;
                 dlg.BackColor = Theme.Paper;
-                dlg.ClientSize = new Size(490, 418);
+                dlg.ClientSize = new Size(496, 474);
                 dlg.Font = new Font("Microsoft YaHei UI", 9.5f);
 
                 var layout = new TableLayoutPanel
@@ -1299,7 +1299,7 @@ namespace DualRemote
                     Dock = DockStyle.Fill,
                     Padding = new Padding(22, 18, 22, 18),
                     ColumnCount = 2,
-                    RowCount = 12
+                    RowCount = 14
                 };
                 layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 55f));
                 layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 45f));
@@ -1327,6 +1327,8 @@ namespace DualRemote
                     { "强制释放鼠标并展开控制中心", "Ctrl + Alt + Shift + B" },
                     { "立即断开并退出远控", "Ctrl + Alt + Shift + Q" },
                     { "转发远端截屏与系统热键", "Win+Shift+S / PrtScn / Ctrl+Alt+A" },
+                    { "保存当前无损高清截屏至本机", "Ctrl + Alt + S" },
+                    { "实时循环切换 RCAS 画面锐化", "Ctrl + Alt + Shift + R" },
                     { "开启 / 退出本机防窥壁纸", "Ctrl + Alt + Shift + P" }
                 };
 

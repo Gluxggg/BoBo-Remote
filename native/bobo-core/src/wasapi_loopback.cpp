@@ -549,8 +549,48 @@ bool WasapiAdpcmPlayer::InitializeLocked(int sampleRate, int channels) {
 
     activeRate_ = sampleRate;
     active_ = true;
+    hadDiscontinuity_ = true;
+    highWaterStreak_ = 0;
     uninitGuard();
     return true;
+}
+
+void WasapiAdpcmPlayer::SmoothTimeCompressStereo(const int16_t* src, uint32_t inFrames,
+                                                 std::vector<int16_t>& outStereo, uint32_t& outFrames) {
+    outFrames = 0;
+    if (!src || inFrames == 0) return;
+    if (inFrames < 32u) {
+        outStereo.assign(src, src + static_cast<size_t>(inFrames) * 2u);
+        outFrames = inFrames;
+        return;
+    }
+    uint32_t dropFrames = std::max<uint32_t>(1u, inFrames / 32u); // ~3.1% gentle drift drain
+    if (dropFrames >= inFrames) dropFrames = 1u;
+    outFrames = inFrames - dropFrames;
+    outStereo.resize(static_cast<size_t>(outFrames) * 2u);
+    const double step = static_cast<double>(inFrames - 1u) / static_cast<double>(outFrames - 1u);
+    for (uint32_t i = 0; i < outFrames; ++i) {
+        double pos = static_cast<double>(i) * step;
+        uint32_t idx0 = static_cast<uint32_t>(pos);
+        uint32_t idx1 = (idx0 + 1u < inFrames) ? (idx0 + 1u) : (inFrames - 1u);
+        double frac = pos - static_cast<double>(idx0);
+        double l = static_cast<double>(src[static_cast<size_t>(idx0) * 2u]) * (1.0 - frac) +
+                   static_cast<double>(src[static_cast<size_t>(idx1) * 2u]) * frac;
+        double r = static_cast<double>(src[static_cast<size_t>(idx0) * 2u + 1u]) * (1.0 - frac) +
+                   static_cast<double>(src[static_cast<size_t>(idx1) * 2u + 1u]) * frac;
+        outStereo[static_cast<size_t>(i) * 2u] = static_cast<int16_t>(std::max(-32768.0, std::min(32767.0, l)));
+        outStereo[static_cast<size_t>(i) * 2u + 1u] = static_cast<int16_t>(std::max(-32768.0, std::min(32767.0, r)));
+    }
+}
+
+void WasapiAdpcmPlayer::ApplyFadeInRampStereo(int16_t* pcmStereo, uint32_t frames, uint32_t rampFrames) {
+    if (!pcmStereo || frames == 0 || rampFrames == 0) return;
+    uint32_t n = std::min(frames, rampFrames);
+    for (uint32_t i = 0; i < n; ++i) {
+        float w = static_cast<float>(i) / static_cast<float>(n);
+        pcmStereo[static_cast<size_t>(i) * 2u] = static_cast<int16_t>(static_cast<float>(pcmStereo[static_cast<size_t>(i) * 2u]) * w);
+        pcmStereo[static_cast<size_t>(i) * 2u + 1u] = static_cast<int16_t>(static_cast<float>(pcmStereo[static_cast<size_t>(i) * 2u + 1u]) * w);
+    }
 }
 
 void WasapiAdpcmPlayer::PlayAdpcm(const uint8_t* adpcmData, int len, int sampleRate, int channels) {
@@ -616,7 +656,47 @@ void WasapiAdpcmPlayer::RenderPcmStereoLocked(const int16_t* pcmStereo, uint32_t
         if (padHr == AUDCLNT_E_DEVICE_INVALIDATED) ShutdownLocked();
         return;
     }
-    if (padding + frames > bufferFrameCount_) return; // drop backlog naturally to keep latency low
+    if (padding == 0) {
+        hadDiscontinuity_ = true;
+        highWaterStreak_ = 0;
+    }
+    if (padding + frames > bufferFrameCount_) {
+        hadDiscontinuity_ = true;
+        highWaterStreak_ = 0;
+        return; // drop overflow burst and ramp smoothly on next frame to avoid clicks
+    }
+
+    const int16_t* srcPcm = pcmStereo;
+    bool usingSmoothBuf = false;
+    const uint32_t highWaterFrames = activeRate_ > 0
+        ? static_cast<uint32_t>((static_cast<uint64_t>(activeRate_) * 28ULL) / 1000ULL)
+        : 1344u;
+    if (padding > highWaterFrames && frames >= 64u) {
+        ++highWaterStreak_;
+        if (highWaterStreak_ >= 3) {
+            uint32_t compressedFrames = 0;
+            SmoothTimeCompressStereo(pcmStereo, frames, smoothBuf_, compressedFrames);
+            if (compressedFrames > 0 && padding + compressedFrames <= bufferFrameCount_) {
+                srcPcm = smoothBuf_.data();
+                frames = compressedFrames;
+                usingSmoothBuf = true;
+            }
+        }
+    } else if (padding < (highWaterFrames * 2u) / 3u) {
+        highWaterStreak_ = 0;
+    }
+
+    if (hadDiscontinuity_) {
+        if (!usingSmoothBuf) {
+            smoothBuf_.assign(srcPcm, srcPcm + static_cast<size_t>(frames) * 2u);
+            srcPcm = smoothBuf_.data();
+        }
+        uint32_t rampFrames = activeRate_ > 0
+            ? static_cast<uint32_t>((static_cast<uint64_t>(activeRate_) * 3ULL) / 1000ULL)
+            : 144u;
+        ApplyFadeInRampStereo(smoothBuf_.data(), frames, std::max<uint32_t>(32u, rampFrames));
+        hadDiscontinuity_ = false;
+    }
 
     BYTE* dst = nullptr;
     HRESULT bufHr = renderClient_->GetBuffer(frames, &dst);
@@ -636,8 +716,8 @@ void WasapiAdpcmPlayer::RenderPcmStereoLocked(const int16_t* pcmStereo, uint32_t
         float* fdst = reinterpret_cast<float*>(dst);
         if (ch > 2) std::memset(dst, 0, totalBytes);
         for (uint32_t i = 0; i < frames; ++i) {
-            float l = (static_cast<float>(pcmStereo[i * 2]) / 32768.0f) * gain;
-            float r = (static_cast<float>(pcmStereo[i * 2 + 1]) / 32768.0f) * gain;
+            float l = (static_cast<float>(srcPcm[i * 2]) / 32768.0f) * gain;
+            float r = (static_cast<float>(srcPcm[i * 2 + 1]) / 32768.0f) * gain;
             if (ch >= 2) {
                 fdst[static_cast<size_t>(i) * ch + 0] = l;
                 fdst[static_cast<size_t>(i) * ch + 1] = r;
@@ -649,8 +729,8 @@ void WasapiAdpcmPlayer::RenderPcmStereoLocked(const int16_t* pcmStereo, uint32_t
         int16_t* sdst = reinterpret_cast<int16_t*>(dst);
         if (ch > 2) std::memset(dst, 0, totalBytes);
         for (uint32_t i = 0; i < frames; ++i) {
-            int16_t l = static_cast<int16_t>(static_cast<float>(pcmStereo[i * 2]) * gain);
-            int16_t r = static_cast<int16_t>(static_cast<float>(pcmStereo[i * 2 + 1]) * gain);
+            int16_t l = static_cast<int16_t>(static_cast<float>(srcPcm[i * 2]) * gain);
+            int16_t r = static_cast<int16_t>(static_cast<float>(srcPcm[i * 2 + 1]) * gain);
             if (ch >= 2) {
                 sdst[static_cast<size_t>(i) * ch + 0] = l;
                 sdst[static_cast<size_t>(i) * ch + 1] = r;
@@ -662,8 +742,8 @@ void WasapiAdpcmPlayer::RenderPcmStereoLocked(const int16_t* pcmStereo, uint32_t
         int32_t* idst = reinterpret_cast<int32_t*>(dst);
         if (ch > 2) std::memset(dst, 0, totalBytes);
         for (uint32_t i = 0; i < frames; ++i) {
-            int32_t l = static_cast<int32_t>(static_cast<float>(pcmStereo[i * 2]) * gain) << 16;
-            int32_t r = static_cast<int32_t>(static_cast<float>(pcmStereo[i * 2 + 1]) * gain) << 16;
+            int32_t l = static_cast<int32_t>(static_cast<float>(srcPcm[i * 2]) * gain) << 16;
+            int32_t r = static_cast<int32_t>(static_cast<float>(srcPcm[i * 2 + 1]) * gain) << 16;
             if (ch >= 2) {
                 idst[static_cast<size_t>(i) * ch + 0] = l;
                 idst[static_cast<size_t>(i) * ch + 1] = r;
@@ -681,6 +761,8 @@ void WasapiAdpcmPlayer::ShutdownLocked() {
     active_ = false;
     activeRate_ = 0;
     bufferFrameCount_ = 0;
+    hadDiscontinuity_ = true;
+    highWaterStreak_ = 0;
     activeDeviceId_.clear();
     defaultRenderChanged_.store(false, std::memory_order_release);
     aacDec_.Close();
