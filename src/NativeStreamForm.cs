@@ -40,6 +40,8 @@ namespace DualRemote
         private bool preferHevc;
         private bool isCustomRelayRoute;
         private int relayUdpPort;
+        private string v8RelayBaseUrl = "";
+        private string v8TargetDeviceCode = "";
         private string customStunHost = "";
         private int customStunPort;
         private bool preferCompressedAudio = true;
@@ -1110,7 +1112,9 @@ namespace DualRemote
                 {
                     hdrEnabled = on;
                     preferHevc = on || trueColor;
-                    ShowToastHint(on ? "正在开启 HDR 优先传输…" : "正在关闭 HDR 传输…");
+                    ShowToastHint(on
+                        ? "当前硬件管线为 8-bit HEVC NV12，已优先切换 HEVC 编码（真 10-bit HDR 暂未开放）"
+                        : "已恢复标准编码选择（8-bit NV12）");
                     await SwitchQualityAsync(currentWidth, currentHeight, currentFps, currentBitrateKbps, currentModeTag);
                 },
                 OnSelectSharpnessPreset = delegate(int pct)
@@ -2680,6 +2684,8 @@ namespace DualRemote
                 ClientFullscreen = lastRequestedFullscreen,
                 IsCustomRelay = isCustomRelayRoute,
                 RelayUdpPort = relayUdpPort,
+                V8RelayBaseUrl = v8RelayBaseUrl,
+                V8TargetDeviceCode = v8TargetDeviceCode,
                 CustomStunHost = customStunHost,
                 CustomStunPort = customStunPort,
                 ConnectTimeoutMs = connectTimeoutMs
@@ -2744,6 +2750,8 @@ namespace DualRemote
             if (route == null) return;
             isCustomRelayRoute = (route.Kind == BoBoRouteKind.CustomRelay);
             relayUdpPort = route.CustomRelayUdpPort;
+            v8RelayBaseUrl = route.V8RelayBaseUrl ?? "";
+            v8TargetDeviceCode = route.V8TargetDeviceCode ?? "";
             customStunHost = route.RemoteAddress != null ? route.RemoteAddress.ToString() : "";
             customStunPort = route.CustomRelayStunPort;
         }
@@ -4967,7 +4975,9 @@ namespace DualRemote
                         cts.Token,
                         pinnedHostNodeId,
                         pinnedHostThumbprint,
-                        tid);
+                        tid,
+                        v8RelayBaseUrl,
+                        v8TargetDeviceCode);
 
                     if (!res.IdentityConflict)
                     {
@@ -5111,7 +5121,9 @@ namespace DualRemote
                 pinnedHostNodeId,
                 pinnedHostThumbprint,
                 BoBoIdentityStore.Default,
-                Icon);
+                Icon,
+                v8RelayBaseUrl,
+                v8TargetDeviceCode);
             dlg.OnNotifyStreamHost = delegate(string msg)
             {
                 SafeUiInvoke(delegate

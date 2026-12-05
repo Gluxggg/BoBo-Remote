@@ -31,6 +31,7 @@ namespace DualRemote
         internal string Region = "";
         internal int UdpPort;
         internal int StunPort;
+        internal bool V8SignalingEnabled;
         internal double Score = double.PositiveInfinity;
         internal string Summary = "";
     }
@@ -182,6 +183,18 @@ namespace DualRemote
             {
                 return false;
             }
+        }
+
+        internal static bool ParseV8SignalingFlag(string json)
+        {
+            if (string.IsNullOrWhiteSpace(json)) return false;
+            try
+            {
+                var serializer = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 };
+                var dict = serializer.DeserializeObject(json) as IDictionary<string, object>;
+                return dict != null && ReadBool(dict, "v8SignalingEnabled", false);
+            }
+            catch { return false; }
         }
 
         private sealed class RelayDropSample
@@ -352,6 +365,7 @@ namespace DualRemote
                 snap.Region = region;
                 snap.UdpPort = udpPort;
                 snap.StunPort = stunPort;
+                snap.V8SignalingEnabled = ParseV8SignalingFlag(healthJson);
             }
             else
             {

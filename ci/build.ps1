@@ -10,7 +10,7 @@
 param(
     [string] $OutputDirectory = 'ci-out',
     [ValidatePattern('^[0-9]+[.][0-9]+[.][0-9]+$')]
-    [string] $ReleaseVersion = '8.0.0'
+    [string] $ReleaseVersion = '8.1.0'
 )
 
 $ErrorActionPreference = 'Stop'

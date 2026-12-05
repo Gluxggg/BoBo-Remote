@@ -40,6 +40,9 @@ namespace DualRemote
         internal BoBoRelaySelectionMode CustomRelaySelectionMode { get; private set; }
         internal int CustomRelayUdpPort { get; private set; }
         internal int CustomRelayStunPort { get; private set; }
+        internal string V8RelayBaseUrl { get; private set; }
+        internal string V8TargetDeviceCode { get; private set; }
+        internal bool IsV8DynamicRoom { get { return !string.IsNullOrEmpty(V8RelayBaseUrl) && !string.IsNullOrEmpty(V8TargetDeviceCode); } }
 
         internal bool IsTailnet
         {
@@ -71,10 +74,11 @@ namespace DualRemote
                 {
                     case BoBoRouteKind.Lan: return "局域网直连";
                     case BoBoRouteKind.CustomRelay:
+                        string prefix = IsV8DynamicRoom ? "V8 动态房间 · " : "自建兜底中转 · ";
                         string baseLabel;
-                        if (!string.IsNullOrEmpty(CustomRelayName)) baseLabel = "自建兜底中转 · " + CustomRelayName;
-                        else if (!string.IsNullOrEmpty(CustomRelayEndpoint)) baseLabel = "自建兜底中转 · " + CustomRelayEndpoint;
-                        else baseLabel = "自建兜底中转";
+                        if (!string.IsNullOrEmpty(CustomRelayName)) baseLabel = prefix + CustomRelayName;
+                        else if (!string.IsNullOrEmpty(CustomRelayEndpoint)) baseLabel = prefix + CustomRelayEndpoint;
+                        else baseLabel = IsV8DynamicRoom ? "V8 动态房间" : "自建兜底中转";
 
                         if (!CustomRelayHasLoad && !CustomRelayAutoScheduled)
                             return baseLabel;
@@ -140,6 +144,12 @@ namespace DualRemote
             if (Kind != BoBoRouteKind.CustomRelay) return;
             if (udpPort > 0 && udpPort <= 65535) CustomRelayUdpPort = udpPort;
             if (stunPort > 0 && stunPort <= 65535) CustomRelayStunPort = stunPort;
+        }
+
+        internal void SetV8SignalingRoute(string baseUrl, string targetDeviceCode)
+        {
+            V8RelayBaseUrl = (baseUrl ?? "").Trim();
+            V8TargetDeviceCode = (targetDeviceCode ?? "").Replace(" ", "").Trim();
         }
 
         internal static BoBoConnectionRoute CreateCustomRelay(

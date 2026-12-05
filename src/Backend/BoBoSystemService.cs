@@ -1553,6 +1553,7 @@ namespace DualRemote
         private const byte OpGetChallenge = 24;
         private const byte OpAuthenticate = 25;
         private const byte OpRevokeAuth = 26;
+        private const byte OpSetChroma444 = 27;
 
         private const byte OpVideoFrame = 100;
         private const byte OpAudioFrame = 101;
@@ -1566,6 +1567,7 @@ namespace DualRemote
         private const byte OpDisplayScaleReply = 110;
         private const byte OpChallengeReply = 111;
         private const byte OpAuthReply = 112;
+        private const byte OpLossless444Frame = 113;
 
         private static bool WritePipeMessage(Stream stream, object writeLock, byte op, byte[] payload)
         {
@@ -2196,6 +2198,30 @@ namespace DualRemote
                         {
                             lock (hostGate) { if (activeHostHandle != null) activeHostHandle.SetRestoreAudioOnStop(payload[0] != 0); }
                         }
+                        else if (op == OpSetChroma444 && payload != null && payload.Length >= 1)
+                        {
+                            bool enable444 = payload[0] != 0;
+                            long myTok = connSessionToken;
+                            lock (hostGate)
+                            {
+                                if (activeHostHandle != null)
+                                {
+                                    activeHostHandle.SetChroma444(enable444, enable444
+                                        ? (Action<byte[], bool, int, int, uint>)delegate(byte[] data, bool isFull, int vw, int vh, uint ts)
+                                        {
+                                            if (disposed || myTok == 0 || Volatile.Read(ref sessionToken) != myTok || data == null || data.Length == 0) return;
+                                            byte[] pkt = new byte[13 + data.Length];
+                                            pkt[0] = isFull ? (byte)1 : (byte)0;
+                                            WriteInt32LE(pkt, 1, vw);
+                                            WriteInt32LE(pkt, 5, vh);
+                                            WriteUInt32LE(pkt, 9, ts);
+                                            Buffer.BlockCopy(data, 0, pkt, 13, data.Length);
+                                            WritePipeMessage(pipe, writeLock, OpLossless444Frame, pkt);
+                                        }
+                                        : null);
+                                }
+                            }
+                        }
                         else if (op == OpGetActualBitrate)
                         {
                             int actualKbps = 0;
@@ -2694,6 +2720,7 @@ namespace DualRemote
             private volatile bool disconnected;
             private Action<byte[], bool, int, int, uint> videoHandler;
             private Action<byte[], int, int, int> audioHandler;
+            private Action<byte[], bool, int, int, uint> lossless444Handler;
             private volatile int lastVideoCodec = BoBoCoreInterop.VideoCodecH264;
             private volatile int lastAudioCodec = BoBoCoreInterop.AudioCodecAdpcm;
             private volatile string serverVersion = "";
@@ -2870,6 +2897,7 @@ namespace DualRemote
                 SendRpc(OpDestroySession, null, OpAck, 1500);
                 videoHandler = null;
                 audioHandler = null;
+                lossless444Handler = null;
             }
 
             internal bool Reconfigure(int monitorIndex, int width, int height, int fps, int bitrateKbps, bool? preferHevc = null)
@@ -2911,6 +2939,12 @@ namespace DualRemote
             internal void SetCompositeCursor(bool enable)
             {
                 WritePipeMessage(pipe, writeLock, OpSetCompositeCursor, new byte[] { enable ? (byte)1 : (byte)0 });
+            }
+
+            internal void SetChroma444(bool enable, Action<byte[], bool, int, int, uint> onLossless444)
+            {
+                lossless444Handler = enable ? onLossless444 : null;
+                WritePipeMessage(pipe, writeLock, OpSetChroma444, new byte[] { enable ? (byte)1 : (byte)0 });
             }
 
             internal void RequestKeyframe()
@@ -3129,6 +3163,21 @@ namespace DualRemote
                                 try { cb(frame, isKey, w, h, ts); } catch { }
                             }
                         }
+                        else if (op == OpLossless444Frame && payload != null && payload.Length > 13)
+                        {
+                            bool isFull = payload[0] != 0;
+                            int w = ReadInt32LE(payload, 1);
+                            int h = ReadInt32LE(payload, 5);
+                            uint ts = ReadUInt32LE(payload, 9);
+                            int dataLen = payload.Length - 13;
+                            byte[] frame = new byte[dataLen];
+                            Buffer.BlockCopy(payload, 13, frame, 0, dataLen);
+                            Action<byte[], bool, int, int, uint> cb = lossless444Handler;
+                            if (cb != null)
+                            {
+                                try { cb(frame, isFull, w, h, ts); } catch { }
+                            }
+                        }
                         else if (op == OpAudioFrame && payload != null && payload.Length > 13)
                         {
                             int sr = ReadInt32LE(payload, 0);
@@ -3229,8 +3278,10 @@ namespace DualRemote
             private bool cfgCompositeCursor;
             private bool cfgPreferAac;
             private bool cfgPreferHevc;
+            private bool cfgChroma444;
             private Action<byte[], bool, int, int, uint> userOnVideo;
             private Action<byte[], int, int, int> userOnAudio;
+            private Action<byte[], bool, int, int, uint> userOnLossless444;
 
             internal BoBoSecureDesktopBridge(Func<string> pipeNameProvider = null)
             {
@@ -3388,6 +3439,8 @@ namespace DualRemote
                         bool mute, restoreAudio, comp, pAac, pHevc;
                         Action<byte[], bool, int, int, uint> cbV;
                         Action<byte[], int, int, int> cbA;
+                        bool c444;
+                        Action<byte[], bool, int, int, uint> cb444;
                         lock (gate)
                         {
                             if (disposed || !sessionActive) return;
@@ -3401,8 +3454,10 @@ namespace DualRemote
                             comp = cfgCompositeCursor;
                             pAac = cfgPreferAac;
                             pHevc = cfgPreferHevc;
+                            c444 = cfgChroma444;
                             cbV = userOnVideo;
                             cbA = userOnAudio;
+                            cb444 = userOnLossless444;
                         }
 
                         DesktopHelperClient nextClient = TryConnectHelper(true);
@@ -3414,6 +3469,7 @@ namespace DualRemote
                                 cbV, cbA, out helperErr))
                             {
                                 try { nextClient.SetRestoreAudioOnStop(restoreAudio); } catch { }
+                                if (c444 && cb444 != null) { try { nextClient.SetChroma444(true, cb444); } catch { } }
                                 bool attached = false;
                                 lock (gate)
                                 {
@@ -3455,6 +3511,8 @@ namespace DualRemote
                         bool mute, comp, pAac, pHevc;
                         Action<byte[], bool, int, int, uint> cbV;
                         Action<byte[], int, int, int> cbA;
+                        bool c444;
+                        Action<byte[], bool, int, int, uint> cb444;
                         lock (gate)
                         {
                             if (disposed || !sessionActive || localHandle != null || helperClient != null) return;
@@ -3467,14 +3525,17 @@ namespace DualRemote
                             comp = cfgCompositeCursor;
                             pAac = cfgPreferAac;
                             pHevc = cfgPreferHevc;
+                            c444 = cfgChroma444;
                             cbV = userOnVideo;
                             cbA = userOnAudio;
+                            cb444 = userOnLossless444;
                         }
                         string localErr;
                         BoBoCoreInterop.BoBoHostNativeHandle fallbackLocal = BoBoCoreInterop.CreateHostSession(
                             mon, w, h, fps, bps, mute, cbV, cbA, out localErr, comp, pAac, pHevc);
                         if (fallbackLocal != null)
                         {
+                            if (c444 && cb444 != null) { try { fallbackLocal.SetChroma444(true, cb444); } catch { } }
                             lock (gate)
                             {
                                 if (!disposed && sessionActive && helperClient == null && localHandle == null)
@@ -3739,10 +3800,20 @@ namespace DualRemote
                 }
             }
 
-            // shortcut: SYSTEM helper pipe does not yet forward 4:4:4 frames; active in user-session host mode, extend helper IPC when adding service-side 4:4:4
             internal void SetChroma444(bool enable, Action<byte[], bool, int, int, uint> onLossless444)
             {
                 if (disposed) return;
+                lock (gate)
+                {
+                    cfgChroma444 = enable;
+                    userOnLossless444 = enable ? onLossless444 : null;
+                }
+                DesktopHelperClient hc = helperClient;
+                if (hc != null && hc.IsConnected)
+                {
+                    hc.SetChroma444(enable, onLossless444);
+                    return;
+                }
                 BoBoCoreInterop.BoBoHostNativeHandle lh = localHandle;
                 if (lh != null) lh.SetChroma444(enable, onLossless444);
             }
@@ -3947,6 +4018,8 @@ namespace DualRemote
                     helperClient = null;
                     userOnVideo = null;
                     userOnAudio = null;
+                    cfgChroma444 = false;
+                    userOnLossless444 = null;
                 }
                 if (hc != null)
                 {

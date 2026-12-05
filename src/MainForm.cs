@@ -1812,6 +1812,8 @@ namespace DualRemote
                 else
                 {
                     BoBoEmbeddedTailnet.Default.SetForwardTargetPorts(boboHostServer.ListeningPort, boboHostServer.ListeningUdpPort);
+                    if (customRelayStore != null)
+                        boboHostServer.SetV8SignalingRelays(customRelayStore.Relays);
                 }
                 ApplyHostSnapshotToUi();
             }

@@ -23,6 +23,8 @@ namespace DualRemote
         private readonly BoBoIdentityStore identityStore;
         private string pinnedNodeId;
         private string pinnedThumbprint;
+        private readonly string v8RelayBaseUrl;
+        private readonly string v8TargetDeviceCode;
 
         private readonly TextBox pathBox;
         private readonly Button rootBtn;
@@ -52,7 +54,9 @@ namespace DualRemote
             string pinnedNodeId,
             string pinnedThumbprint,
             BoBoIdentityStore identityStore,
-            Icon appIcon)
+            Icon appIcon,
+            string v8RelayBaseUrl = "",
+            string v8TargetDeviceCode = "")
         {
             this.primaryHost = primaryHost ?? "";
             this.primaryPort = primaryPort > 0 ? primaryPort : BoBoProtocol.DefaultTcpPort;
@@ -60,6 +64,8 @@ namespace DualRemote
             this.pinnedNodeId = pinnedNodeId ?? "";
             this.pinnedThumbprint = pinnedThumbprint ?? "";
             this.identityStore = identityStore ?? BoBoIdentityStore.Default;
+            this.v8RelayBaseUrl = v8RelayBaseUrl ?? "";
+            this.v8TargetDeviceCode = v8TargetDeviceCode ?? "";
 
             float dpi = Theme.GetDpiScale(this);
             Text = "从被控端取回文件 — " + (string.IsNullOrEmpty(hostDisplayName) ? this.primaryHost : hostDisplayName);
@@ -334,7 +340,7 @@ namespace DualRemote
             {
                 BoBoRemoteDirListing listing = await BoBoStreamClient.ListRemoteDirectoryWithFailoverAsync(
                     primaryHost, primaryPort, alternateEndpoints, targetPath ?? "",
-                    identityStore, cts.Token, pinnedNodeId, pinnedThumbprint);
+                    identityStore, cts.Token, pinnedNodeId, pinnedThumbprint, v8RelayBaseUrl, v8TargetDeviceCode);
                 if (IsDisposed || cts.IsCancellationRequested) return;
 
                 if (!listing.IdentityConflict)
@@ -529,7 +535,9 @@ namespace DualRemote
                         cts.Token,
                         pinnedNodeId,
                         pinnedThumbprint,
-                        tid);
+                        tid,
+                        v8RelayBaseUrl,
+                        v8TargetDeviceCode);
 
                     if (IsDisposed) return;
                     if (!res.IdentityConflict)

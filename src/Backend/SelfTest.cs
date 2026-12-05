@@ -680,6 +680,7 @@ namespace DualRemote
             RunV781PopTrustAndAccessibilitySelfTests();
             RunV782PacingReconfigAndCompactPopSelfTests();
             RunV800Lossless444SignalingAndBenchmarkSelfTests();
+            RunV810LiveEndToEndWiringSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -7186,6 +7187,297 @@ namespace DualRemote
             Check("V8.0 真 RGB 4:4:4 无损协议与界面 + 多租户 9 位码信令/动态 TCP·UDP 房间 + 24 列帧间隔体检报告",
                 wire444Ok && ui444Ok && sigOk && benchOk,
                 detail444 + " | " + sigDetail + " | benchCols=" + cols.Length + "(" + benchOk + ")");
+        }
+
+        private static void RunV810LiveEndToEndWiringSelfTests()
+        {
+            Log("");
+            Log("—— v8.1.0 SYSTEM 服务管道 4:4:4 转发 + 真实主被控 9 位码信令/BOBOR8 动态房间全链路自检 ——");
+
+            // 1. SYSTEM helper pipe OpSetChroma444 RPC framing + BoBoSecureDesktopBridge 4:4:4 state lifecycle
+            bool sysPipe444Ok = false;
+            string sysDetail = "";
+            try
+            {
+                string pipeName = "BoBoRemote.SelfTest.V810." + Guid.NewGuid().ToString("N");
+                using (var srv = new BoBoSystemService.DesktopHelperServer(pipeName, -1))
+                using (BoBoSystemService.DesktopHelperClient cli = BoBoSystemService.DesktopHelperClient.TryConnect(pipeName, 1800))
+                {
+                    bool p1 = cli != null && cli.Ping();
+                    if (cli != null)
+                    {
+                        cli.SetChroma444(true, delegate(byte[] d, bool f, int w, int h, uint ts) { });
+                        cli.SetChroma444(false, null);
+                    }
+                    bool p2 = cli != null && cli.Ping() && cli.IsConnected;
+                    using (var bridge = new BoBoSystemService.BoBoSecureDesktopBridge(() => pipeName))
+                    {
+                        bridge.SetChroma444(true, delegate(byte[] d, bool f, int w, int h, uint ts) { });
+                        bridge.StopHostSession();
+                    }
+                    sysPipe444Ok = p1 && p2;
+                    sysDetail = "p1=" + p1 + " p2=" + p2;
+                }
+            }
+            catch (Exception ex) { sysDetail = "ex=" + ex.Message; }
+
+            // 2. Real BoBoHostServer <-> In-Process V8 Signaling/Room Server <-> BoBoStreamClient Probe + PIN Pair
+            bool liveV8Ok = false;
+            string liveDetail = "";
+            string tempDir = Path.Combine(Path.GetTempPath(), "bobo-v810-test-" + Guid.NewGuid().ToString("N"));
+            TcpListener httpLn = null;
+            TcpListener roomLn = null;
+            try
+            {
+                Directory.CreateDirectory(tempDir);
+                var hostId = new BoBoIdentityStore(Path.Combine(tempDir, "host-id"));
+                hostId.EnsureLoaded();
+                var ctrlId = new BoBoIdentityStore(Path.Combine(tempDir, "ctrl-id"));
+                ctrlId.EnsureLoaded();
+
+                httpLn = new TcpListener(IPAddress.Loopback, 0);
+                httpLn.Start();
+                int httpPort = ((IPEndPoint)httpLn.LocalEndpoint).Port;
+                string httpBaseUrl = "http://127.0.0.1:" + httpPort;
+
+                roomLn = new TcpListener(IPAddress.Loopback, 0);
+                roomLn.Start();
+                int roomPort = ((IPEndPoint)roomLn.LocalEndpoint).Port;
+
+                object regGate = new object();
+                bool hostRegistered = false;
+                string regCode = "";
+                string regNodeId = "";
+                string regThumb = "";
+                var pendingTokens = new Queue<string>();
+                var pendingSignal = new ManualResetEventSlim(false);
+                var waitingRoomPeers = new Dictionary<string, Tuple<TcpClient, NetworkStream>>(StringComparer.OrdinalIgnoreCase);
+
+                using (var srvCts = new CancellationTokenSource(TimeSpan.FromSeconds(12)))
+                using (var hostSrv = new BoBoHostServer(hostId, 0, false))
+                {
+                    CancellationToken sct = srvCts.Token;
+
+                    // Lightweight in-process V8 signaling HTTP server
+                    Task _httpLoop = Task.Run(async delegate
+                    {
+                        while (!sct.IsCancellationRequested)
+                        {
+                            TcpClient c = null;
+                            try { c = await httpLn.AcceptTcpClientAsync().ConfigureAwait(false); } catch { break; }
+                            Task _one = Task.Run(async delegate
+                            {
+                                using (c)
+                                using (NetworkStream ns = c.GetStream())
+                                {
+                                    var reqBuf = new MemoryStream();
+                                    byte[] tmp = new byte[4096];
+                                    int headerEnd = -1;
+                                    int contentLen = 0;
+                                    while (headerEnd < 0 && reqBuf.Length < 16384)
+                                    {
+                                        int n = await ns.ReadAsync(tmp, 0, tmp.Length, sct).ConfigureAwait(false);
+                                        if (n <= 0) break;
+                                        reqBuf.Write(tmp, 0, n);
+                                        string cur = Encoding.ASCII.GetString(reqBuf.GetBuffer(), 0, (int)reqBuf.Length);
+                                        headerEnd = cur.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                                        if (headerEnd >= 0)
+                                        {
+                                            foreach (string hl in cur.Substring(0, headerEnd).Split(new[] { "\r\n" }, StringSplitOptions.RemoveEmptyEntries))
+                                            {
+                                                if (hl.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                                                    int.TryParse(hl.Substring("Content-Length:".Length).Trim(), out contentLen);
+                                            }
+                                        }
+                                    }
+                                    if (headerEnd >= 0 && contentLen > 0)
+                                    {
+                                        int targetLen = headerEnd + 4 + contentLen;
+                                        while (reqBuf.Length < targetLen)
+                                        {
+                                            int n = await ns.ReadAsync(tmp, 0, tmp.Length, sct).ConfigureAwait(false);
+                                            if (n <= 0) break;
+                                            reqBuf.Write(tmp, 0, n);
+                                        }
+                                    }
+                                    string fullReq = Encoding.UTF8.GetString(reqBuf.GetBuffer(), 0, (int)reqBuf.Length);
+                                    string bodyText = (headerEnd >= 0 && reqBuf.Length > headerEnd + 4)
+                                        ? Encoding.UTF8.GetString(reqBuf.GetBuffer(), headerEnd + 4, (int)reqBuf.Length - (headerEnd + 4))
+                                        : "";
+                                    string respJson = "{\"ok\":false}";
+                                    if (fullReq.StartsWith("POST /v8/register", StringComparison.Ordinal))
+                                    {
+                                        var j = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(bodyText);
+                                        lock (regGate)
+                                        {
+                                            regCode = BoBoProtocol.GetStr(j, "deviceCode", "");
+                                            regNodeId = BoBoProtocol.GetStr(j, "nodeId", "");
+                                            regThumb = BoBoProtocol.GetStr(j, "certThumbprint", "");
+                                            hostRegistered = !string.IsNullOrEmpty(regCode) && !string.IsNullOrEmpty(regNodeId);
+                                        }
+                                        respJson = "{\"ok\":true,\"ttlSec\":90,\"observedIp\":\"127.0.0.1\",\"relayTcpPort\":" + roomPort + ",\"relayUdpPort\":49811,\"stunPort\":49812}";
+                                    }
+                                    else if (fullReq.StartsWith("GET /v8/resolve", StringComparison.Ordinal))
+                                    {
+                                        lock (regGate)
+                                        {
+                                            if (hostRegistered)
+                                            {
+                                                respJson = "{\"ok\":true,\"deviceCode\":\"" + regCode + "\",\"nodeId\":\"" + regNodeId + "\",\"certThumbprint\":\"" + regThumb + "\",\"deviceName\":\"V81Host\",\"platform\":\"windows\",\"endpoints\":[],\"stunEndpoints\":[],\"observedIp\":\"127.0.0.1\",\"hostPort\":" + hostSrv.ListeningPort + ",\"relayTcpPort\":" + roomPort + ",\"relayUdpPort\":49811,\"stunPort\":49812}";
+                                            }
+                                        }
+                                    }
+                                    else if (fullReq.StartsWith("POST /v8/pair-session", StringComparison.Ordinal))
+                                    {
+                                        string tok = Guid.NewGuid().ToString("N");
+                                        lock (regGate)
+                                        {
+                                            pendingTokens.Enqueue(tok);
+                                            pendingSignal.Set();
+                                        }
+                                        respJson = "{\"ok\":true,\"sessionToken\":\"" + tok + "\",\"relayTcpPort\":" + roomPort + ",\"relayUdpPort\":49811,\"stunPort\":49812}";
+                                    }
+                                    else if (fullReq.StartsWith("GET /v8/poll", StringComparison.Ordinal))
+                                    {
+                                        string tok = null;
+                                        lock (regGate)
+                                        {
+                                            if (pendingTokens.Count > 0) tok = pendingTokens.Dequeue();
+                                            else pendingSignal.Reset();
+                                        }
+                                        if (tok == null)
+                                        {
+                                            try { pendingSignal.Wait(150, sct); } catch { }
+                                            lock (regGate)
+                                            {
+                                                if (pendingTokens.Count > 0) tok = pendingTokens.Dequeue();
+                                            }
+                                        }
+                                        if (tok != null)
+                                            respJson = "{\"ok\":true,\"pendingSessions\":[{\"sessionToken\":\"" + tok + "\",\"controllerNodeId\":\"" + ctrlId.NodeId + "\",\"controllerEndpoints\":[],\"createdUnix\":1}]}";
+                                        else
+                                            respJson = "{\"ok\":true,\"pendingSessions\":[]}";
+                                    }
+                                    byte[] rb = Encoding.UTF8.GetBytes(respJson);
+                                    byte[] rh = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + rb.Length + "\r\nConnection: close\r\n\r\n");
+                                    await ns.WriteAsync(rh, 0, rh.Length, sct).ConfigureAwait(false);
+                                    await ns.WriteAsync(rb, 0, rb.Length, sct).ConfigureAwait(false);
+                                    await ns.FlushAsync(sct).ConfigureAwait(false);
+                                }
+                            });
+                        }
+                    });
+
+                    // Lightweight in-process BOBOR8 TCP room splicer
+                    Task _roomLoop = Task.Run(async delegate
+                    {
+                        while (!sct.IsCancellationRequested)
+                        {
+                            TcpClient c = null;
+                            try { c = await roomLn.AcceptTcpClientAsync().ConfigureAwait(false); } catch { break; }
+                            Task _join = Task.Run(async delegate
+                            {
+                                try
+                                {
+                                    NetworkStream ns = c.GetStream();
+                                    var headerBytes = new MemoryStream();
+                                    byte[] b = new byte[1];
+                                    int nlCount = 0;
+                                    while (nlCount < 2 && headerBytes.Length < 512)
+                                    {
+                                        int n = await ns.ReadAsync(b, 0, 1, sct).ConfigureAwait(false);
+                                        if (n <= 0) { c.Close(); return; }
+                                        headerBytes.WriteByte(b[0]);
+                                        if (b[0] == (byte)'\n') nlCount++;
+                                    }
+                                    string txt = Encoding.UTF8.GetString(headerBytes.ToArray());
+                                    if (!txt.StartsWith("BOBOR8\r\n", StringComparison.Ordinal)) { c.Close(); return; }
+                                    string jsonLine = txt.Substring(8).Trim();
+                                    var j = new System.Web.Script.Serialization.JavaScriptSerializer().Deserialize<Dictionary<string, object>>(jsonLine);
+                                    string tok = BoBoProtocol.GetStr(j, "token", "");
+                                    Tuple<TcpClient, NetworkStream> peer = null;
+                                    lock (regGate)
+                                    {
+                                        if (waitingRoomPeers.TryGetValue(tok, out peer))
+                                            waitingRoomPeers.Remove(tok);
+                                        else
+                                            waitingRoomPeers[tok] = Tuple.Create(c, ns);
+                                    }
+                                    if (peer != null)
+                                    {
+                                        byte[] okB = Encoding.ASCII.GetBytes("OK\n");
+                                        await ns.WriteAsync(okB, 0, okB.Length, sct).ConfigureAwait(false);
+                                        await peer.Item2.WriteAsync(okB, 0, okB.Length, sct).ConfigureAwait(false);
+                                        Task t1 = ns.CopyToAsync(peer.Item2, 16384, sct);
+                                        Task t2 = peer.Item2.CopyToAsync(ns, 16384, sct);
+                                        try { await Task.WhenAny(t1, t2).ConfigureAwait(false); } catch { }
+                                        try { c.Close(); } catch { }
+                                        try { peer.Item1.Close(); } catch { }
+                                    }
+                                }
+                                catch { try { c.Close(); } catch { } }
+                            });
+                        }
+                    });
+
+                    string srvErr;
+                    bool started = hostSrv.Start(out srvErr);
+                    hostSrv.SetV8SignalingEndpoints(new List<Tuple<string, int, string>>
+                    {
+                        Tuple.Create("127.0.0.1", roomPort, httpBaseUrl)
+                    });
+
+                    bool regReached = false;
+                    for (int w = 0; w < 60; w++)
+                    {
+                        lock (regGate) { regReached = hostRegistered; }
+                        if (regReached) break;
+                        Thread.Sleep(50);
+                    }
+
+                    BoBoV8ResolvedPeer resolved = BoBoSignalingClient.ResolveByCodeAsync(httpBaseUrl, hostId.DeviceCode, sct).GetAwaiter().GetResult();
+                    BoBoHostProbeResult probe = BoBoStreamClient.ProbeHostAsync(
+                        "127.0.0.1", roomPort, ctrlId, 5000, sct, hostId.NodeId, hostId.CertThumbprint, httpBaseUrl, hostId.DeviceCode).GetAwaiter().GetResult();
+
+                    BoBoLocalPairSession pairSess = hostSrv.BeginPairing(120);
+                    Tuple<bool, string, string> pairRes = BoBoStreamClient.PairWithPinAsync(
+                        "127.0.0.1", roomPort, pairSess.Pin, ctrlId, sct, hostId.NodeId, hostId.CertThumbprint, httpBaseUrl, hostId.DeviceCode).GetAwaiter().GetResult();
+
+                    bool sameEpOk = BoBoSignalingClient.SameEndPoint(
+                        new IPEndPoint(IPAddress.Parse("::ffff:127.0.0.1"), 49811),
+                        new IPEndPoint(IPAddress.Loopback, 49811))
+                        && !BoBoSignalingClient.SameEndPoint(
+                        new IPEndPoint(IPAddress.Loopback, 49811),
+                        new IPEndPoint(IPAddress.Loopback, 49812));
+                    byte[] hdr21 = BoBoSignalingClient.TryBuildBop8Header("0123456789abcdef0123456789abcdef", false);
+                    byte[] wrapped = hdr21 != null ? BoBoSignalingClient.PrependHeader(hdr21, new byte[] { 9, 8 }, 2) : null;
+                    bool bopWrapOk = hdr21 != null && hdr21.Length == 21 && hdr21[20] == 2 && wrapped != null && wrapped.Length == 23 && wrapped[21] == 9 && wrapped[22] == 8;
+                    bool healthV8Ok = BoBoRelayScheduler.ParseV8SignalingFlag("{\"ok\":true,\"v8SignalingEnabled\":true}")
+                        && !BoBoRelayScheduler.ParseV8SignalingFlag("{\"ok\":true}");
+                    var v8Route = BoBoConnectionRoute.CreateCustomRelay(IPAddress.Loopback, IPAddress.Loopback, 12.0, roomPort, "NodeA", "127.0.0.1:" + roomPort);
+                    v8Route.SetV8SignalingRoute(httpBaseUrl, hostId.DeviceCode);
+                    bool routeLabelOk = v8Route.IsV8DynamicRoom && v8Route.Label.Contains("V8 动态房间");
+
+                    liveV8Ok = started && regReached && resolved.Ok && resolved.NodeId == hostId.NodeId
+                        && probe.Reachable && probe.IsBoBoHost && probe.HostNodeId == hostId.NodeId && probe.HostThumbprint == hostId.CertThumbprint
+                        && pairRes.Item1 && sameEpOk && bopWrapOk && healthV8Ok && routeLabelOk;
+                    liveDetail = "start=" + started + " reg=" + regReached + " res=" + resolved.Ok
+                        + " probe=" + (probe.Reachable && probe.IsBoBoHost) + " pair=" + pairRes.Item1
+                        + " ep=" + sameEpOk + " bop=" + bopWrapOk + " hlth=" + healthV8Ok + " route=" + routeLabelOk;
+                    hostSrv.Stop();
+                }
+            }
+            catch (Exception ex) { liveDetail = "ex=" + ex.Message; }
+            finally
+            {
+                try { if (httpLn != null) httpLn.Stop(); } catch { }
+                try { if (roomLn != null) roomLn.Stop(); } catch { }
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+            }
+
+            Check("V8.1 SYSTEM 服务管道 4:4:4 转发 + 真实主被控 9 位码自动注册/BOBOR8 动态房间 TLS 探测与 4 位码配对 + BOP8 封装",
+                sysPipe444Ok && liveV8Ok,
+                "sys444=" + sysPipe444Ok + "(" + sysDetail + ") | liveV8=" + liveV8Ok + "(" + liveDetail + ")");
         }
 
         private static bool IcmpUsable()

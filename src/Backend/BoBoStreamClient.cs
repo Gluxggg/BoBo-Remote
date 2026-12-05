@@ -71,6 +71,8 @@ namespace DualRemote
         internal bool ClientFullscreen;
         internal bool IsCustomRelay = false;
         internal int RelayUdpPort = 0;
+        internal string V8RelayBaseUrl = "";
+        internal string V8TargetDeviceCode = "";
         internal string CustomStunHost = "";
         internal int CustomStunPort = 0;
         internal string ExpectedHostNodeId = "";
@@ -229,6 +231,9 @@ namespace DualRemote
         private volatile bool routedViaEmbeddedTailnet;
         private BoBoStreamStartOptions lastStartOptions;
         private volatile int activeVideoCodecId = BoBoCoreInterop.VideoCodecH264;
+        private volatile IPEndPoint v8UdpRelayEp;
+        private volatile byte[] v8UdpHeader21;
+        private volatile BoBoV8PairTicket activeV8Ticket;
         private volatile string activeUdpPathKind = "";
         private volatile int activeUdpPathRank;
         private volatile uint activeUdpProbeId;
@@ -521,7 +526,9 @@ namespace DualRemote
             int timeoutMs,
             CancellationToken ct,
             string expectedNodeId,
-            string expectedThumbprint)
+            string expectedThumbprint,
+            string v8RelayBaseUrl = null,
+            string v8TargetDeviceCode = null)
         {
             var res = new BoBoHostProbeResult { Host = host ?? "", Port = port > 0 ? port : BoBoProtocol.DefaultTcpPort };
             BoBoIdentityStore id = identityStore ?? BoBoIdentityStore.Default;
@@ -537,7 +544,8 @@ namespace DualRemote
                     {
                         BoBoHostServer.DisableSocketInheritance(client.Client);
                         client.NoDelay = true;
-                        bool viaEmbedded = await ConnectWithCancelAsync(client, res.Host, res.Port, timeoutCts.Token).ConfigureAwait(false);
+                        bool viaEmbedded = await ConnectWithCancelAsync(
+                            client, res.Host, res.Port, timeoutCts.Token, v8RelayBaseUrl, v8TargetDeviceCode, id.NodeId).ConfigureAwait(false);
                         res.Reachable = true;
                         if (viaEmbedded)
                         {
@@ -775,7 +783,9 @@ namespace DualRemote
             BoBoIdentityStore identityStore,
             CancellationToken ct,
             string expectedNodeId,
-            string expectedThumbprint)
+            string expectedThumbprint,
+            string v8RelayBaseUrl = null,
+            string v8TargetDeviceCode = null)
         {
             BoBoIdentityStore id = identityStore ?? BoBoIdentityStore.Default;
             id.EnsureLoaded();
@@ -791,7 +801,7 @@ namespace DualRemote
                     {
                         BoBoHostServer.DisableSocketInheritance(client.Client);
                         client.NoDelay = true;
-                        await ConnectWithCancelAsync(client, host, targetPort, timeoutCts.Token).ConfigureAwait(false);
+                        await ConnectWithCancelAsync(client, host, targetPort, timeoutCts.Token, v8RelayBaseUrl, v8TargetDeviceCode, id.NodeId).ConfigureAwait(false);
                         string serverThumb = "";
                         using (var sslStream = new SslStream(client.GetStream(), false,
                             delegate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errs)
@@ -904,7 +914,9 @@ namespace DualRemote
             CancellationToken ct,
             string expectedNodeId,
             string expectedThumbprint,
-            string transferId)
+            string transferId,
+            string v8RelayBaseUrl = null,
+            string v8TargetDeviceCode = null)
         {
             string effectiveTid = !string.IsNullOrWhiteSpace(transferId)
                 ? transferId.Trim()
@@ -949,7 +961,7 @@ namespace DualRemote
                         {
                         ioCloseCts.CancelAfter(15000);
                         prog.Stage = BoBoFileTransferStage.Connecting;
-                        await ConnectWithCancelAsync(client, host, targetPort, ioCloseCts.Token).ConfigureAwait(false);
+                        await ConnectWithCancelAsync(client, host, targetPort, ioCloseCts.Token, v8RelayBaseUrl, v8TargetDeviceCode, id.NodeId).ConfigureAwait(false);
                         string serverThumb = "";
                         using (var sslStream = new SslStream(client.GetStream(), false,
                             delegate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errs)
@@ -1428,7 +1440,9 @@ namespace DualRemote
             CancellationToken ct,
             string expectedNodeId,
             string expectedThumbprint,
-            string transferId)
+            string transferId,
+            string v8RelayBaseUrl = null,
+            string v8TargetDeviceCode = null)
         {
             string effectiveTid = !string.IsNullOrWhiteSpace(transferId)
                 ? transferId.Trim()
@@ -1439,7 +1453,7 @@ namespace DualRemote
 
             BoBoFileTransferProgress res = await SendFileAsync(
                 primaryHost, primaryPort, localFilePath, identityStore, onProgress, ct,
-                curNodeId, curThumb, effectiveTid).ConfigureAwait(false);
+                curNodeId, curThumb, effectiveTid, v8RelayBaseUrl, v8TargetDeviceCode).ConfigureAwait(false);
             if (res.Completed) return res;
             if (!res.IdentityConflict)
             {
@@ -1487,7 +1501,9 @@ namespace DualRemote
             BoBoIdentityStore identityStore,
             CancellationToken ct,
             string expectedNodeId,
-            string expectedThumbprint)
+            string expectedThumbprint,
+            string v8RelayBaseUrl = null,
+            string v8TargetDeviceCode = null)
         {
             var listing = new BoBoRemoteDirListing();
             BoBoIdentityStore id = identityStore ?? BoBoIdentityStore.Default;
@@ -1506,7 +1522,7 @@ namespace DualRemote
                         try
                         {
                             hsCts.CancelAfter(12000);
-                            await ConnectWithCancelAsync(client, host, targetPort, hsCts.Token).ConfigureAwait(false);
+                            await ConnectWithCancelAsync(client, host, targetPort, hsCts.Token, v8RelayBaseUrl, v8TargetDeviceCode, id.NodeId).ConfigureAwait(false);
                             string serverThumb = "";
                             using (var sslStream = new SslStream(client.GetStream(), false,
                                 delegate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errs)
@@ -1637,12 +1653,14 @@ namespace DualRemote
             BoBoIdentityStore identityStore,
             CancellationToken ct,
             string expectedNodeId,
-            string expectedThumbprint)
+            string expectedThumbprint,
+            string v8RelayBaseUrl = null,
+            string v8TargetDeviceCode = null)
         {
             string curNodeId = expectedNodeId;
             string curThumb = expectedThumbprint;
             BoBoRemoteDirListing res = await ListRemoteDirectoryAsync(
-                primaryHost, primaryPort, remotePath, identityStore, ct, curNodeId, curThumb).ConfigureAwait(false);
+                primaryHost, primaryPort, remotePath, identityStore, ct, curNodeId, curThumb, v8RelayBaseUrl, v8TargetDeviceCode).ConfigureAwait(false);
             if (res.Ok) return res;
             if (!res.IdentityConflict)
             {
@@ -1692,7 +1710,9 @@ namespace DualRemote
             CancellationToken ct,
             string expectedNodeId,
             string expectedThumbprint,
-            string transferId)
+            string transferId,
+            string v8RelayBaseUrl = null,
+            string v8TargetDeviceCode = null)
         {
             string effectiveTid = !string.IsNullOrWhiteSpace(transferId)
                 ? transferId.Trim()
@@ -1765,7 +1785,7 @@ namespace DualRemote
                         try
                         {
                             hsCts.CancelAfter(15000);
-                            await ConnectWithCancelAsync(client, host, targetPort, hsCts.Token).ConfigureAwait(false);
+                            await ConnectWithCancelAsync(client, host, targetPort, hsCts.Token, v8RelayBaseUrl, v8TargetDeviceCode, id.NodeId).ConfigureAwait(false);
                             string serverThumb = "";
                             using (var sslStream = new SslStream(client.GetStream(), false,
                                 delegate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errs)
@@ -2093,7 +2113,9 @@ namespace DualRemote
             CancellationToken ct,
             string expectedNodeId,
             string expectedThumbprint,
-            string transferId)
+            string transferId,
+            string v8RelayBaseUrl = null,
+            string v8TargetDeviceCode = null)
         {
             string effectiveTid = !string.IsNullOrWhiteSpace(transferId)
                 ? transferId.Trim()
@@ -2104,7 +2126,7 @@ namespace DualRemote
 
             BoBoFileTransferProgress res = await PullFileAsync(
                 primaryHost, primaryPort, remoteFilePath, localSaveDir, identityStore, onProgress, ct,
-                curNodeId, curThumb, effectiveTid).ConfigureAwait(false);
+                curNodeId, curThumb, effectiveTid, v8RelayBaseUrl, v8TargetDeviceCode).ConfigureAwait(false);
             if (res.Completed) return res;
             if (!res.IdentityConflict)
             {
@@ -2199,7 +2221,11 @@ namespace DualRemote
                         }
                         activeTimeoutTok = hsCts.Token;
                         hsCts.CancelAfter(hsBudgetMs);
-                        routedViaEmbeddedTailnet = await ConnectWithCancelAsync(tcp, options.Host, targetPort, hsCts.Token).ConfigureAwait(false);
+                        activeV8Ticket = null;
+                        routedViaEmbeddedTailnet = await ConnectWithCancelAsync(
+                            tcp, options.Host, targetPort, hsCts.Token,
+                            options.V8RelayBaseUrl, options.V8TargetDeviceCode, identity.NodeId,
+                            delegate(BoBoV8PairTicket tk) { activeV8Ticket = tk; }).ConfigureAwait(false);
 
                         ssl = new SslStream(tcp.GetStream(), false,
                             delegate(object sender, X509Certificate cert, X509Chain chain, SslPolicyErrors errs)
@@ -3141,13 +3167,23 @@ namespace DualRemote
                 bool useTsNet = routedViaEmbeddedTailnet;
                 if (!useTsNet)
                 {
-                    bool useRelay = lastStartOptions != null && lastStartOptions.IsCustomRelay && lastStartOptions.RelayUdpPort > 0;
+                    BoBoV8PairTicket v8Tk = activeV8Ticket;
+                    int v8RelayUdp = (v8Tk != null && v8Tk.RelayUdpPort > 0)
+                        ? v8Tk.RelayUdpPort
+                        : (lastStartOptions != null ? lastStartOptions.RelayUdpPort : 0);
+                    bool useV8UdpRoom = (v8Tk != null && !string.IsNullOrEmpty(v8Tk.SessionToken) && v8RelayUdp > 0);
+                    bool useRelay = useV8UdpRoom || (lastStartOptions != null && lastStartOptions.IsCustomRelay && lastStartOptions.RelayUdpPort > 0);
                     string initKind;
                     int initPort;
                     if (useRelay)
                     {
                         initKind = BoBoUdpCandidate.KindRelay;
-                        initPort = lastStartOptions.RelayUdpPort;
+                        initPort = useV8UdpRoom ? v8RelayUdp : lastStartOptions.RelayUdpPort;
+                        if (useV8UdpRoom)
+                        {
+                            v8UdpHeader21 = BoBoSignalingClient.TryBuildBop8Header(v8Tk.SessionToken, false);
+                            v8UdpRelayEp = new IPEndPoint(targetIp, initPort);
+                        }
                     }
                     else
                     {
@@ -3833,12 +3869,19 @@ namespace DualRemote
                 // Seal inside udpGate so UDP sequence numbers match exact wire transmission order
                 byte[] sealedPkt = crypto.Seal(type, plain, 0, plain != null ? plain.Length : 0);
                 if (sealedPkt == null) return;
-                try { BoBoNatTraversal.SendDualStack(uc.Client, sealedPkt, sealedPkt.Length, ep); } catch { }
+                byte[] v8Hdr = v8UdpHeader21;
+                IPEndPoint v8Ep = v8UdpRelayEp;
+                byte[] wire = (v8Hdr != null && v8Ep != null && BoBoSignalingClient.SameEndPoint(ep, v8Ep))
+                    ? BoBoSignalingClient.PrependHeader(v8Hdr, sealedPkt, sealedPkt.Length)
+                    : sealedPkt;
+                try { BoBoNatTraversal.SendDualStack(uc.Client, wire, wire.Length, ep); } catch { }
             }
         }
 
         private void DisposeUdpLocked()
         {
+            v8UdpRelayEp = null;
+            v8UdpHeader21 = null;
             udpActive = false;
             udpNackNegotiated = false;
             activeUdpPathKind = "";
@@ -4734,9 +4777,34 @@ namespace DualRemote
             return BoBoProtocol.WriteJsonAsync(sslStream, hello, ct);
         }
 
-        private static async Task<bool> ConnectWithCancelAsync(TcpClient client, string host, int port, CancellationToken ct)
+        private static async Task<bool> ConnectWithCancelAsync(
+            TcpClient client,
+            string host,
+            int port,
+            CancellationToken ct,
+            string v8RelayBaseUrl = null,
+            string v8TargetDeviceCode = null,
+            string controllerNodeId = null,
+            Action<BoBoV8PairTicket> onV8Ticket = null)
         {
             BoBoHostServer.DisableSocketInheritance(client.Client);
+            if (!string.IsNullOrWhiteSpace(v8RelayBaseUrl) && !string.IsNullOrWhiteSpace(v8TargetDeviceCode))
+            {
+                string ctrlId = !string.IsNullOrWhiteSpace(controllerNodeId)
+                    ? controllerNodeId
+                    : BoBoIdentityStore.Default.NodeId;
+                BoBoV8PairTicket ticket = await BoBoSignalingClient.RequestPairSessionAsync(
+                    v8RelayBaseUrl, v8TargetDeviceCode, ctrlId, null, ct).ConfigureAwait(false);
+                if (!ticket.Ok || string.IsNullOrEmpty(ticket.SessionToken))
+                {
+                    throw new IOException(string.IsNullOrEmpty(ticket.Error) ? "V8 中转房间配对失败。" : ticket.Error);
+                }
+                int roomPort = ticket.RelayTcpPort > 0 ? ticket.RelayTcpPort : port;
+                await BoBoSignalingClient.ConnectTcpRoomOnClientAsync(client, host, roomPort, ticket.SessionToken, false, ct).ConfigureAwait(false);
+                BoBoHostServer.DisableSocketInheritance(client.Client);
+                if (onV8Ticket != null) { try { onV8Ticket(ticket); } catch { } }
+                return false;
+            }
             await BoBoEmbeddedTailnet.Default.EnsureReadyForTailnetHostAsync(host, 3500, ct).ConfigureAwait(false);
             if (BoBoEmbeddedTailnet.Default.ShouldRouteHost(host))
             {

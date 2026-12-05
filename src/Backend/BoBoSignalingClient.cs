@@ -10,6 +10,17 @@ using System.Web.Script.Serialization;
 
 namespace DualRemote
 {
+    internal sealed class BoBoV8RegisterResult
+    {
+        internal bool Ok;
+        internal int HttpStatus;
+        internal string ObservedIp = "";
+        internal int RelayTcpPort;
+        internal int RelayUdpPort;
+        internal int StunPort;
+        internal string Error = "";
+    }
+
     internal sealed class BoBoV8ResolvedPeer
     {
         internal bool Ok;
@@ -86,6 +97,23 @@ namespace DualRemote
             int hostPort,
             CancellationToken ct)
         {
+            BoBoV8RegisterResult r = await RegisterHostExAsync(
+                baseUrl, deviceCode, nodeId, certThumbprint, deviceName, endpoints, stunEndpoints, hostPort, ct).ConfigureAwait(false);
+            return Tuple.Create(r.Ok, r.ObservedIp, r.Error);
+        }
+
+        internal static async Task<BoBoV8RegisterResult> RegisterHostExAsync(
+            string baseUrl,
+            string deviceCode,
+            string nodeId,
+            string certThumbprint,
+            string deviceName,
+            List<string> endpoints,
+            List<string> stunEndpoints,
+            int hostPort,
+            CancellationToken ct)
+        {
+            var rr = new BoBoV8RegisterResult();
             string url = NormalizeBaseUrl(baseUrl) + "/v8/register";
             var payload = new Dictionary<string, object>();
             payload["deviceCode"] = (deviceCode ?? "").Replace(" ", "");
@@ -98,12 +126,19 @@ namespace DualRemote
             payload["hostPort"] = hostPort > 0 ? hostPort : BoBoProtocol.DefaultTcpPort;
 
             Tuple<int, Dictionary<string, object>, string> res = await PostJsonAsync(url, payload, 4000, ct).ConfigureAwait(false);
+            rr.HttpStatus = res.Item1;
             if (res.Item1 == 200 && res.Item2 != null && BoBoProtocol.GetBool(res.Item2, "ok", false))
             {
-                return Tuple.Create(true, BoBoProtocol.GetStr(res.Item2, "observedIp", ""), "");
+                rr.Ok = true;
+                rr.ObservedIp = BoBoProtocol.GetStr(res.Item2, "observedIp", "");
+                rr.RelayTcpPort = BoBoProtocol.GetInt(res.Item2, "relayTcpPort", 0);
+                rr.RelayUdpPort = BoBoProtocol.GetInt(res.Item2, "relayUdpPort", 0);
+                rr.StunPort = BoBoProtocol.GetInt(res.Item2, "stunPort", 0);
+                return rr;
             }
             string err = res.Item2 != null ? BoBoProtocol.GetStr(res.Item2, "error", res.Item3) : res.Item3;
-            return Tuple.Create(false, "", string.IsNullOrEmpty(err) ? ("HTTP " + res.Item1) : err);
+            rr.Error = string.IsNullOrEmpty(err) ? ("HTTP " + res.Item1) : err;
+            return rr;
         }
 
         internal static async Task<BoBoV8ResolvedPeer> ResolveByCodeAsync(string baseUrl, string deviceCode, CancellationToken ct)
@@ -210,30 +245,7 @@ namespace DualRemote
             var tcp = new TcpClient();
             try
             {
-                tcp.NoDelay = true;
-                using (ct.Register(delegate { try { tcp.Close(); } catch { } }))
-                {
-                    await tcp.ConnectAsync(relayHost, relayTcpPort).ConfigureAwait(false);
-                    NetworkStream ns = tcp.GetStream();
-                    string line = "{\"token\":\"" + sessionToken + "\",\"role\":\"" + (isHost ? "host" : "client") + "\"}\n";
-                    byte[] lineBytes = Encoding.UTF8.GetBytes(line);
-                    await ns.WriteAsync(TcpRoomMagic, 0, TcpRoomMagic.Length, ct).ConfigureAwait(false);
-                    await ns.WriteAsync(lineBytes, 0, lineBytes.Length, ct).ConfigureAwait(false);
-                    await ns.FlushAsync(ct).ConfigureAwait(false);
-
-                    byte[] ack = new byte[3];
-                    int got = 0;
-                    while (got < 3)
-                    {
-                        int n = await ns.ReadAsync(ack, got, 3 - got, ct).ConfigureAwait(false);
-                        if (n <= 0) throw new IOException("V8 relay room closed before pairing ack");
-                        got += n;
-                    }
-                    if (ack[0] != (byte)'O' || ack[1] != (byte)'K' || ack[2] != (byte)'\n')
-                    {
-                        throw new IOException("V8 relay room rejected token or timed out");
-                    }
-                }
+                await ConnectTcpRoomOnClientAsync(tcp, relayHost, relayTcpPort, sessionToken, isHost, ct).ConfigureAwait(false);
                 return tcp;
             }
             catch
@@ -241,6 +253,67 @@ namespace DualRemote
                 try { tcp.Close(); } catch { }
                 throw;
             }
+        }
+
+        internal static async Task ConnectTcpRoomOnClientAsync(
+            TcpClient tcp, string relayHost, int relayTcpPort, string sessionToken, bool isHost, CancellationToken ct)
+        {
+            tcp.NoDelay = true;
+            using (ct.Register(delegate { try { tcp.Close(); } catch { } }))
+            {
+                await tcp.ConnectAsync(relayHost, relayTcpPort).ConfigureAwait(false);
+                NetworkStream ns = tcp.GetStream();
+                string line = "{\"token\":\"" + sessionToken + "\",\"role\":\"" + (isHost ? "host" : "client") + "\"}\n";
+                byte[] lineBytes = Encoding.UTF8.GetBytes(line);
+                await ns.WriteAsync(TcpRoomMagic, 0, TcpRoomMagic.Length, ct).ConfigureAwait(false);
+                await ns.WriteAsync(lineBytes, 0, lineBytes.Length, ct).ConfigureAwait(false);
+                await ns.FlushAsync(ct).ConfigureAwait(false);
+
+                byte[] ack = new byte[3];
+                int got = 0;
+                while (got < 3)
+                {
+                    int n = await ns.ReadAsync(ack, got, 3 - got, ct).ConfigureAwait(false);
+                    if (n <= 0) throw new IOException("V8 relay room closed before pairing ack");
+                    got += n;
+                }
+                if (ack[0] != (byte)'O' || ack[1] != (byte)'K' || ack[2] != (byte)'\n')
+                {
+                    throw new IOException("V8 relay room rejected token or timed out");
+                }
+            }
+        }
+
+        internal static byte[] TryBuildBop8Header(string sessionTokenHex, bool isHost)
+        {
+            if (string.IsNullOrEmpty(sessionTokenHex) || sessionTokenHex.Length != 32) return null;
+            try
+            {
+                byte[] hdr = new byte[21];
+                Buffer.BlockCopy(UdpRoomMagic, 0, hdr, 0, 4);
+                for (int i = 0; i < 16; i++)
+                    hdr[4 + i] = Convert.ToByte(sessionTokenHex.Substring(i * 2, 2), 16);
+                hdr[20] = (byte)(isHost ? 1 : 2);
+                return hdr;
+            }
+            catch { return null; }
+        }
+
+        internal static byte[] PrependHeader(byte[] header, byte[] payload, int length)
+        {
+            int bodyLen = (payload != null && length > 0) ? Math.Min(length, payload.Length) : 0;
+            byte[] outBuf = new byte[header.Length + bodyLen];
+            Buffer.BlockCopy(header, 0, outBuf, 0, header.Length);
+            if (bodyLen > 0) Buffer.BlockCopy(payload, 0, outBuf, header.Length, bodyLen);
+            return outBuf;
+        }
+
+        internal static bool SameEndPoint(IPEndPoint a, IPEndPoint b)
+        {
+            if (a == null || b == null || a.Port != b.Port) return false;
+            IPAddress ia = a.Address != null && a.Address.IsIPv4MappedToIPv6 ? a.Address.MapToIPv4() : a.Address;
+            IPAddress ib = b.Address != null && b.Address.IsIPv4MappedToIPv6 ? b.Address.MapToIPv4() : b.Address;
+            return ia != null && ib != null && ia.Equals(ib);
         }
 
         internal static byte[] BuildBop8UdpPacket(string sessionTokenHex, bool isHost, byte[] payload)
