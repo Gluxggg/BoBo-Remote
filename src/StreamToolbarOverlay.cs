@@ -1099,9 +1099,6 @@ namespace DualRemote
                     g.DrawPath(bd, cardPath);
             }
 
-            // Dual-direction Fresnel rim highlight (top-left bright specular + bottom-right sky-blue counter-reflection)
-            DrawDualFresnelRim(g, cardRect, cardRadius, 0.6f + 0.4f * activeOptics);
-
             // Centered BoBo cow-cat mascot badge with TileFlipXY anti-aliased edge smoothing
             Bitmap logo = Theme.GetBrandLogoBitmap();
             if (logo != null)
@@ -1135,29 +1132,6 @@ namespace DualRemote
                 g.FillEllipse(aura, dx - 2.4f, dy - 2.4f, dotSize + 4.8f, dotSize + 4.8f);
                 g.FillEllipse(ring, dx - 1.2f, dy - 1.2f, dotSize + 2.4f, dotSize + 2.4f);
                 g.FillEllipse(dot, dx, dy, dotSize, dotSize);
-            }
-        }
-
-        private static void DrawDualFresnelRim(Graphics g, RectangleF outerRect, float radius, float intensity)
-        {
-            if (outerRect.Width < 8f || outerRect.Height < 8f) return;
-            var inner = RectangleF.Inflate(outerRect, -1.0f, -1.0f);
-            float innerR = Math.Max(2f, radius - 1.0f);
-            float clamped = Math.Max(0.15f, Math.Min(1f, intensity));
-            using (var path = Theme.Round(inner, innerR))
-            using (var rimBrush = new LinearGradientBrush(inner, Color.White, Color.White, 135f))
-            {
-                var blend = new ColorBlend(3);
-                blend.Positions = new[] { 0f, 0.48f, 1f };
-                blend.Colors = new[]
-                {
-                    Color.FromArgb((int)Math.Round(215f * clamped), 252, 250, 245),
-                    Color.FromArgb(14, 252, 250, 245),
-                    Color.FromArgb((int)Math.Round(118f * clamped), 184, 174, 154)
-                };
-                rimBrush.InterpolationColors = blend;
-                using (var rimPen = new Pen(rimBrush, 1.15f))
-                    g.DrawPath(rimPen, path);
             }
         }
 

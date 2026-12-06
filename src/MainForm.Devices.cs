@@ -1295,18 +1295,21 @@ namespace DualRemote
             if (devicesGuideSlot != null) devicesGuideSlot.Invalidate(true);
         }
 
-        private async Task HandleCrossNetCardClickAsync()
+        private async Task HandleCrossNetCardClickAsync(Button sourceButton = null)
         {
-            ShowPage(AllDevicesPage);
             EmbeddedTailnetSnapshot snap = BoBoEmbeddedTailnet.Default.LatestSnapshot;
             string st = snap != null ? (snap.BackendState ?? "") : "";
             if (string.Equals(st, "Running", StringComparison.OrdinalIgnoreCase))
             {
                 if (!string.IsNullOrEmpty(snap.SelfIp4))
+                {
                     CopyHostAddress("内置 Tailscale IP", snap.SelfIp4);
+                    Theme.FlashCopiedFeedback(sourceButton ?? inspectorTailnetBtn, "已复制");
+                }
                 await RefreshDashboardAsync();
                 return;
             }
+            ShowPage(AllDevicesPage);
             if (snap != null && !string.IsNullOrEmpty(snap.AuthUrl))
             {
                 OpenEmbeddedAuthUrlInBrowser();

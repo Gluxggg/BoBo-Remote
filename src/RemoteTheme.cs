@@ -2381,6 +2381,12 @@ namespace DualRemote
             if (action != null) action.TriggerCopiedFeedback(copiedCaption);
         }
 
+        internal static void SetButtonInteractiveStateForTest(Button button, bool hovered, bool pressed)
+        {
+            var action = button as ActionButton;
+            if (action != null) action.SetInteractiveStateForTest(hovered, pressed);
+        }
+
         private sealed class InputShell : Panel
         {
             private readonly Control inner;
@@ -3147,35 +3153,56 @@ namespace DualRemote
                         }
                     }
 
-                    // Upper curved caustic meniscus sheen
-                    float sheenH = Math.Max(2f, bounds.Height * 0.48f);
-                    var sheenRect = new RectangleF(bounds.X, bounds.Y, bounds.Width, sheenH);
-                    int sheenAlpha = (int)Math.Round((darkInkBody ? 44f : 118f) * clamped);
-                    if (sheenAlpha > 2)
+                    if (darkInkBody)
                     {
-                        using (var sheenGrad = new LinearGradientBrush(
-                            sheenRect,
-                            Color.FromArgb(sheenAlpha, 255, 253, 248),
-                            Color.FromArgb(0, 255, 253, 248),
-                            LinearGradientMode.Vertical))
+                        // Restrained obsidian satin falloff: preserves deep #1A1A1A tone with zero Vista gray wash
+                        float sheenH = Math.Max(2f, bounds.Height * 0.56f);
+                        var sheenRect = new RectangleF(bounds.X, bounds.Y, bounds.Width, sheenH);
+                        int sheenAlpha = (int)Math.Round(16f * clamped);
+                        if (sheenAlpha > 1)
                         {
-                            g.FillRectangle(sheenGrad, sheenRect);
+                            using (var sheenGrad = new LinearGradientBrush(
+                                sheenRect,
+                                Color.FromArgb(sheenAlpha, 255, 253, 248),
+                                Color.FromArgb(0, 255, 253, 248),
+                                LinearGradientMode.Vertical))
+                            {
+                                g.FillRectangle(sheenGrad, sheenRect);
+                            }
                         }
                     }
-
-                    // Bottom gentle counter-refraction lift
-                    float liftH = Math.Max(2f, bounds.Height * 0.24f);
-                    var liftRect = new RectangleF(bounds.X, bounds.Bottom - liftH, bounds.Width, liftH);
-                    int liftAlpha = (int)Math.Round((darkInkBody ? 24f : 42f) * clamped);
-                    if (liftAlpha > 2)
+                    else
                     {
-                        using (var liftGrad = new LinearGradientBrush(
-                            liftRect,
-                            Color.FromArgb(0, 255, 253, 248),
-                            Color.FromArgb(liftAlpha, darkInkBody ? 240 : 255, darkInkBody ? 236 : 252, darkInkBody ? 226 : 244),
-                            LinearGradientMode.Vertical))
+                        // Feather-soft warm quartz top meniscus
+                        float sheenH = Math.Max(2f, bounds.Height * 0.42f);
+                        var sheenRect = new RectangleF(bounds.X, bounds.Y, bounds.Width, sheenH);
+                        int sheenAlpha = (int)Math.Round(52f * clamped);
+                        if (sheenAlpha > 2)
                         {
-                            g.FillRectangle(liftGrad, liftRect);
+                            using (var sheenGrad = new LinearGradientBrush(
+                                sheenRect,
+                                Color.FromArgb(sheenAlpha, 255, 254, 250),
+                                Color.FromArgb(0, 255, 254, 250),
+                                LinearGradientMode.Vertical))
+                            {
+                                g.FillRectangle(sheenGrad, sheenRect);
+                            }
+                        }
+
+                        // Subtle bottom warm-stone counter-refraction lift
+                        float liftH = Math.Max(2f, bounds.Height * 0.20f);
+                        var liftRect = new RectangleF(bounds.X, bounds.Bottom - liftH, bounds.Width, liftH);
+                        int liftAlpha = (int)Math.Round(18f * clamped);
+                        if (liftAlpha > 2)
+                        {
+                            using (var liftGrad = new LinearGradientBrush(
+                                liftRect,
+                                Color.FromArgb(0, 255, 253, 248),
+                                Color.FromArgb(liftAlpha, 255, 252, 244),
+                                LinearGradientMode.Vertical))
+                            {
+                                g.FillRectangle(liftGrad, liftRect);
+                            }
                         }
                     }
                 }
@@ -3184,30 +3211,31 @@ namespace DualRemote
                     g.Restore(st);
                 }
 
-                // Dual-angle Fresnel refractive inner rim (top-left bright caustic -> subtle stone counter-reflection)
-                RectangleF rimRect = RectangleF.Inflate(bounds, -0.75f, -0.75f);
+                // Hairline Fresnel specular inner rim (razor-fine on dark obsidian, luminous warm ivory on light quartz)
+                float rimInset = darkInkBody ? -0.5f : -0.55f;
+                RectangleF rimRect = RectangleF.Inflate(bounds, rimInset, rimInset);
                 if (rimRect.Width > 3f && rimRect.Height > 3f)
                 {
-                    using (var rimPath = Round(rimRect, Math.Max(1.2f, r - 0.75f)))
+                    using (var rimPath = Round(rimRect, Math.Max(1.2f, r + rimInset)))
                     using (var rimBrush = new LinearGradientBrush(rimRect, Color.White, Color.White, 132f))
                     {
                         var cb = new ColorBlend(3);
-                        cb.Positions = new[] { 0f, 0.48f, 1f };
+                        cb.Positions = darkInkBody ? new[] { 0f, 0.38f, 1f } : new[] { 0f, 0.45f, 1f };
                         cb.Colors = darkInkBody
                             ? new[]
                             {
-                                Color.FromArgb((int)Math.Round(108f * clamped), 255, 252, 245),
-                                Color.FromArgb((int)Math.Round(12f * clamped), 255, 252, 245),
-                                Color.FromArgb((int)Math.Round(64f * clamped), 216, 208, 194)
+                                Color.FromArgb((int)Math.Round(44f * clamped), 255, 252, 246),
+                                Color.FromArgb(0, 255, 252, 246),
+                                Color.FromArgb((int)Math.Round(14f * clamped), 216, 208, 194)
                             }
                             : new[]
                             {
-                                Color.FromArgb((int)Math.Round(218f * clamped), 255, 254, 250),
-                                Color.FromArgb((int)Math.Round(18f * clamped), 255, 254, 250),
-                                Color.FromArgb((int)Math.Round(110f * clamped), 192, 183, 165)
+                                Color.FromArgb((int)Math.Round(156f * clamped), 255, 254, 250),
+                                Color.FromArgb((int)Math.Round(10f * clamped), 255, 254, 250),
+                                Color.FromArgb((int)Math.Round(52f * clamped), 192, 183, 165)
                             };
                         rimBrush.InterpolationColors = cb;
-                        using (var rimPen = new Pen(rimBrush, 1.05f))
+                        using (var rimPen = new Pen(rimBrush, darkInkBody ? 0.85f : 0.95f))
                             g.DrawPath(rimPen, rimPath);
                     }
                 }
@@ -3527,6 +3555,7 @@ namespace DualRemote
                     copiedSavedIcon = Icon;
                     copiedFlashActive = true;
                 }
+                if (Icon == Glyph.None) Icon = Glyph.Check;
                 if (!string.IsNullOrEmpty(copiedCaption))
                     Text = copiedCaption;
                 copiedTransition.RestartFrom(0f, 1f, 340, UiEase.UiMomentsSpring);
@@ -3537,6 +3566,15 @@ namespace DualRemote
                 }
                 copiedRevertTimer.Stop();
                 if (Visible && IsHandleCreated) copiedRevertTimer.Start();
+                Invalidate();
+            }
+
+            internal void SetInteractiveStateForTest(bool isHovered, bool isPressed)
+            {
+                hovered = isHovered;
+                pressed = isPressed;
+                if (hoverTransition != null) hoverTransition.SnapTo(isHovered ? 1f : 0f);
+                if (pressTransition != null) pressTransition.SnapTo(isPressed ? 1f : 0f);
                 Invalidate();
             }
 
@@ -3795,13 +3833,22 @@ namespace DualRemote
                     }
 
                     if (!Enabled && style != ButtonStyle.Primary && style != ButtonStyle.DangerPill) text = Muted;
-                    if (copiedFlashActive && Enabled && style != ButtonStyle.Primary && style != ButtonStyle.DangerPill)
+                    if (copiedFlashActive && Enabled && style != ButtonStyle.DangerPill)
                     {
                         float cp = Math.Max(0f, Math.Min(1f, copiedTransition.Value));
-                        background = Mix(background.A == 0 ? surface : background, SuccessLight, 0.85f * Math.Min(1f, cp + 0.4f));
-                        stroke = Mix(stroke.A == 0 ? Stroke : stroke, SuccessBorder, Math.Min(1f, cp + 0.4f));
-                        text = Mix(text, Success, Math.Min(1f, cp + 0.5f));
-                        glyphColor = text;
+                        if (style == ButtonStyle.Primary)
+                        {
+                            background = Mix(background, Success, 0.85f * Math.Min(1f, cp + 0.4f));
+                            text = Paper;
+                            glyphColor = Paper;
+                        }
+                        else
+                        {
+                            background = Mix(background.A == 0 ? surface : background, SuccessLight, 0.88f * Math.Min(1f, cp + 0.4f));
+                            stroke = Mix(stroke.A == 0 ? Stroke : stroke, SuccessBorder, Math.Min(1f, cp + 0.4f));
+                            text = Mix(text, Success, Math.Min(1f, cp + 0.5f));
+                            glyphColor = text;
+                        }
                     }
                     if (SystemInformation.HighContrast)
                     {
@@ -3823,27 +3870,34 @@ namespace DualRemote
 
                     if (style != ButtonStyle.UnderlineTab && style != ButtonStyle.Link)
                     {
-                        Surface(g, surfaceRect, radius, background, stroke);
+                        // Truthful perceptual luminance check so hovered dark buttons (e.g. CodexInset AccentSoft) never receive light-glass glare
+                        bool darkBody = (background.R * 299 + background.G * 587 + background.B * 114) < 135000;
                         bool glassTactile = !SystemInformation.HighContrast && radius > 2f &&
                             (style == ButtonStyle.Primary || style == ButtonStyle.Secondary || style == ButtonStyle.AccentSoft
                              || style == ButtonStyle.Chip || style == ButtonStyle.DangerPill || style == ButtonStyle.DangerSoft
                              || style == ButtonStyle.WarningSoft);
+                        if (glassTactile && Enabled && hover > 0.02f && press < 0.85f &&
+                            (style == ButtonStyle.Primary || style == ButtonStyle.Secondary || style == ButtonStyle.AccentSoft || style == ButtonStyle.DangerPill))
+                        {
+                            float lift = hover * (1f - press);
+                            var shRect = new RectangleF(surfaceRect.X + 0.25f, surfaceRect.Y + 0.9f * scale, surfaceRect.Width - 0.5f, surfaceRect.Height);
+                            Surface(g, shRect, radius, Color.FromArgb((int)Math.Round((darkBody ? 22f : 14f) * lift), Ink), Color.Transparent);
+                        }
+                        Surface(g, surfaceRect, radius, background, stroke);
                         if (glassTactile && Enabled)
                         {
-                            bool darkBody = style == ButtonStyle.Primary || style == ButtonStyle.DangerPill
-                                || ((style == ButtonStyle.Chip || style == ButtonStyle.AccentSoft) && CurrentMode == UiDesignMode.CodexInset && activeT >= 0.45f);
-                            float glassIntensity = (style == ButtonStyle.Primary || style == ButtonStyle.Chip || style == ButtonStyle.DangerPill)
-                                ? (0.48f + 0.42f * glowT)
-                                : (0.28f + 0.55f * Math.Max(glowT, activeT));
+                            float glassIntensity = darkBody
+                                ? (0.42f + 0.36f * glowT)
+                                : (0.20f + 0.46f * Math.Max(glowT, activeT));
                             DrawLiquidGlassOptics(g, surfaceRect, radius, darkBody, glassIntensity, false);
                         }
                         if (rippleVisible && !SystemInformation.HighContrast && style != ButtonStyle.Caption && style != ButtonStyle.Close)
                         {
-                            Color rippleTint = (style == ButtonStyle.Primary || style == ButtonStyle.DangerPill) ? Paper
+                            Color rippleTint = darkBody ? Paper
                                 : style == ButtonStyle.DangerSoft ? Alert
                                 : style == ButtonStyle.WarningSoft ? Warning
                                 : Accent;
-                            int maxAlpha = (style == ButtonStyle.Primary || style == ButtonStyle.DangerPill) ? 38 : 26;
+                            int maxAlpha = darkBody ? 36 : 24;
                             DrawClickRipple(g, surfaceRect, radius, rippleOrigin, rippleT, rippleTint, maxAlpha);
                         }
                     }
@@ -3936,7 +3990,7 @@ namespace DualRemote
                             : (ShowIndicatorDot ? (int)Math.Round(22 * scale) : (int)Math.Round(10 * scale));
                         Color navTextColor = style == ButtonStyle.NavSection ? Mix(Muted, CaptionInk, glowT) : text;
                         var labelRect = new Rectangle((int)Math.Round(x), 0, Math.Max(8, Width - (int)Math.Round(x) - rightReserve), Height);
-                        TextRenderer.DrawText(g, Text, drawFont, labelRect, navTextColor, background,
+                        TextRenderer.DrawText(g, Text, drawFont, labelRect, navTextColor, Color.Transparent,
                             TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine
                             | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
 
@@ -3980,7 +4034,7 @@ namespace DualRemote
                     {
                         int padX = (int)Math.Round(6 * scale);
                         var centerRect = new Rectangle(padX, textTopOffset, Math.Max(8, Width - padX * 2), Height - textTopOffset);
-                        TextRenderer.DrawText(g, Text, drawFont, centerRect, text, background,
+                        TextRenderer.DrawText(g, Text, drawFont, centerRect, text, Color.Transparent,
                             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine
                             | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                         return;
@@ -4001,7 +4055,7 @@ namespace DualRemote
                         var iconBounds = new RectangleF((float)Math.Round(startX), (float)Math.Round((Height - iconDim) / 2f), iconDim, iconDim);
                         if (copiedFlashActive)
                         {
-                            DrawAnimatedCheck(g, iconBounds, Success, copiedTransition.Value, scale);
+                            DrawAnimatedCheck(g, iconBounds, style == ButtonStyle.Primary ? Paper : Success, copiedTransition.Value, scale);
                         }
                         else if (AnimateGroupChevron && (Icon == Glyph.ChevronRight || Icon == Glyph.ChevronDown))
                         {
@@ -4022,7 +4076,7 @@ namespace DualRemote
                     int rightPad = (style == ButtonStyle.Link) ? 0 : (int)Math.Round(4 * scale);
                     var rect = new Rectangle((int)Math.Round(startX), textTopOffset, Math.Max(8, Width - (int)Math.Round(startX) - rightPad), Height - textTopOffset);
                     Color finalTextColor = (style == ButtonStyle.Quiet && AnimateGroupChevron) ? Mix(CaptionInk, Ink, glowT) : text;
-                    TextRenderer.DrawText(g, Text, drawFont, rect, finalTextColor, background,
+                    TextRenderer.DrawText(g, Text, drawFont, rect, finalTextColor, Color.Transparent,
                         TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine
                         | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                 }
@@ -4887,7 +4941,7 @@ namespace DualRemote
                 if (ShowStateText && x > 22f * scale)
                 {
                     var textRect = new Rectangle(0, 0, (int)Math.Floor(x - 8f * scale), Height);
-                    TextRenderer.DrawText(g, Checked ? "开" : "关", LabelFont, textRect, Enabled ? BodyInk : Muted, parentSurface,
+                    TextRenderer.DrawText(g, Checked ? "开" : "关", LabelFont, textRect, Enabled ? BodyInk : Muted, Color.Transparent,
                         TextFormatFlags.VerticalCenter | TextFormatFlags.Right | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                 }
 
@@ -5322,7 +5376,7 @@ namespace DualRemote
                         contentX += (int)Math.Round(icoDim + 6f * scale);
                     }
                     var txtRect = new Rectangle(contentX, textY, Math.Max(8, itemRect.Right - contentX - (int)Math.Round(8 * scale)), contentH);
-                    TextRenderer.DrawText(g, tabs[i].Title, drawFont, txtRect, fg, itemBg,
+                    TextRenderer.DrawText(g, tabs[i].Title, drawFont, txtRect, fg, Color.Transparent,
                         TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                 }
 

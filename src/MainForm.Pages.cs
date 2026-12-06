@@ -70,7 +70,6 @@ namespace DualRemote
         private Theme.TwoLineText inspectorTailnetText;
         private Button inspectorTailnetBtn;
         private Theme.TwoLineText inspectorServiceText;
-        private Timer copyFlashTimer;
 
         private bool navDevicesExpanded = true;
         private bool navAssistExpanded = true;
@@ -940,7 +939,14 @@ namespace DualRemote
             Theme.FillColumn(list);
 
             settingsCrossNetBtn = Theme.Action("一键登录", Theme.ButtonStyle.AccentSoft, Theme.Glyph.Globe);
-            settingsCrossNetBtn.Click += async delegate { await HandleCrossNetCardClickAsync(); };
+            settingsCrossNetBtn.Click += async delegate
+            {
+                EmbeddedTailnetSnapshot cur = BoBoEmbeddedTailnet.Default.LatestSnapshot;
+                if (cur != null && string.Equals(cur.BackendState ?? "", "Running", StringComparison.OrdinalIgnoreCase))
+                    await CancelOrLogoutEmbeddedTailnetAsync();
+                else
+                    await HandleCrossNetCardClickAsync(settingsCrossNetBtn);
+            };
             settingsCrossNetText = AddGroupedSettingRowWithDesc(list, false, Theme.Glyph.Globe,
                 "内置跨网账号 (Tailscale)",
                 "免装虚拟网卡 · 双端同账号即可异地直连",
@@ -2237,7 +2243,7 @@ namespace DualRemote
             codeGrid.BackColor = Theme.SurfaceSubtle;
             Theme.FillColumn(codeGrid);
             Theme.FixedColumn(codeGrid, 6);
-            Theme.FixedColumn(codeGrid, 64);
+            Theme.FixedColumn(codeGrid, 72);
             inspectorCodeValueLabel = Theme.Text(BoBoIdentityStore.Default.FormattedDeviceCode, Theme.TextSize.CodeBold, Theme.Ink);
             inspectorCodeValueLabel.BackColor = Theme.SurfaceSubtle;
             inspectorCopyCodeBtn = Theme.Action("复制", Theme.ButtonStyle.Secondary, Theme.Glyph.Copy);
@@ -2262,11 +2268,11 @@ namespace DualRemote
             Theme.Row(stack, 6);
             inspectorTailnetText = new Theme.TwoLineText("Tailscale 未登录", "异地组网与跨网直连", Theme.TextSize.Label, Theme.Ink, Theme.Muted);
             inspectorTailnetBtn = Theme.Action("一键登录", Theme.ButtonStyle.AccentSoft);
-            inspectorTailnetBtn.Click += async delegate { await HandleCrossNetCardClickAsync(); };
+            inspectorTailnetBtn.Click += async delegate { await HandleCrossNetCardClickAsync(inspectorTailnetBtn); };
             var tsRow = Theme.Grid(3);
             Theme.FillColumn(tsRow);
             Theme.FixedColumn(tsRow, 8);
-            Theme.FixedColumn(tsRow, 76);
+            Theme.FixedColumn(tsRow, 84);
             Theme.Row(tsRow, 36, inspectorTailnetText, null, inspectorTailnetBtn);
             Theme.Row(stack, 38, tsRow);
             Theme.Row(stack, 12);
@@ -2409,29 +2415,7 @@ namespace DualRemote
         private void TriggerCopyButtonFlash(Button btn, string restoreText)
         {
             if (btn == null || btn.IsDisposed || isHeadlessSelfTest) return;
-            if (copyFlashTimer == null)
-            {
-                copyFlashTimer = new Timer { Interval = 1200 };
-            }
-            copyFlashTimer.Stop();
-            EventHandler resetHandler = null;
-            resetHandler = delegate
-            {
-                if (copyFlashTimer != null)
-                {
-                    copyFlashTimer.Stop();
-                    copyFlashTimer.Tick -= resetHandler;
-                }
-                if (btn != null && !btn.IsDisposed)
-                {
-                    btn.Text = restoreText;
-                    Theme.ChangeGlyph(btn, Theme.Glyph.Copy);
-                }
-            };
-            copyFlashTimer.Tick += resetHandler;
-            btn.Text = "已复制";
-            Theme.ChangeGlyph(btn, Theme.Glyph.Check);
-            copyFlashTimer.Start();
+            Theme.FlashCopiedFeedback(btn, "已复制");
         }
 
         private void SyncCodexInspectorVisibility()

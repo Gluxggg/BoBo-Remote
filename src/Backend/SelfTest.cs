@@ -7992,6 +7992,138 @@ namespace DualRemote
             }
             Check("V8.4.1 Liquid Glass 暖纸半透明悬浮胶囊与折射光学渲染校验（真半透明 Alpha 通道）",
                 glassOk, "translucentPx=" + glassLitPx);
+
+            // 9. V8.4.2: Pixel-level anti-Vista-glare, transparent ClearType text & control-center header alignment checks
+            Log("—— v8.4.2 深色按钮防灰斑/防文字黑框像素自检 + 控制中心头栏防截断与交互细节校验 ——");
+            bool btnPixelOk = false;
+            string btnPixelDetail = "";
+            RemoteTheme.UiDesignMode savedUiMode = RemoteTheme.CurrentMode;
+            try
+            {
+                RemoteTheme.ApplyMode(RemoteTheme.UiDesignMode.CodexInset);
+                using (var btnCheck = RemoteTheme.Action("检查更新", RemoteTheme.ButtonStyle.AccentSoft, RemoteTheme.Glyph.CloudDownload))
+                using (var btnCopy = RemoteTheme.Action("复制 IP", RemoteTheme.ButtonStyle.AccentSoft))
+                {
+                    btnCheck.SetBounds(0, 0, 120, 32);
+                    btnCopy.SetBounds(0, 0, 84, 36);
+                    RemoteTheme.SetButtonInteractiveStateForTest(btnCheck, true, false);
+                    RemoteTheme.SetButtonInteractiveStateForTest(btnCopy, true, false);
+
+                    int maxUpperLumCheck = 0, brightTextCheck = 0;
+                    using (var bmp = new System.Drawing.Bitmap(120, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                    {
+                        btnCheck.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, 120, 32));
+                        for (int y = 3; y <= 6; y++)
+                            for (int x = 14; x < 106; x++)
+                            {
+                                var px = bmp.GetPixel(x, y);
+                                int lum = (px.R * 299 + px.G * 587 + px.B * 114) / 1000;
+                                if (lum > maxUpperLumCheck) maxUpperLumCheck = lum;
+                            }
+                        for (int y = 8; y < 24; y++)
+                            for (int x = 14; x < 106; x++)
+                            {
+                                var px = bmp.GetPixel(x, y);
+                                if ((px.R * 299 + px.G * 587 + px.B * 114) / 1000 >= 170) brightTextCheck++;
+                            }
+                    }
+
+                    int maxUpperLumCopy = 0, brightTextCopy = 0, copyBandDelta = 0;
+                    using (var bmp2 = new System.Drawing.Bitmap(84, 36, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                    {
+                        btnCopy.DrawToBitmap(bmp2, new System.Drawing.Rectangle(0, 0, 84, 36));
+                        for (int y = 3; y <= 7; y++)
+                            for (int x = 10; x < 74; x++)
+                            {
+                                var px = bmp2.GetPixel(x, y);
+                                int lum = (px.R * 299 + px.G * 587 + px.B * 114) / 1000;
+                                if (lum > maxUpperLumCopy) maxUpperLumCopy = lum;
+                            }
+                        var edgeSample = bmp2.GetPixel(10, 6);
+                        var midSample = bmp2.GetPixel(42, 6);
+                        copyBandDelta = Math.Max(Math.Abs(edgeSample.R - midSample.R),
+                            Math.Max(Math.Abs(edgeSample.G - midSample.G), Math.Abs(edgeSample.B - midSample.B)));
+                        for (int y = 9; y < 27; y++)
+                            for (int x = 10; x < 74; x++)
+                            {
+                                var px = bmp2.GetPixel(x, y);
+                                if ((px.R * 299 + px.G * 587 + px.B * 114) / 1000 >= 170) brightTextCopy++;
+                            }
+                    }
+
+                    // Verify icon-less button ("复制 IP") morphs smoothly into soft green check flash
+                    RemoteTheme.FlashCopiedFeedback(btnCopy, "已复制");
+                    bool flashGreenOk = false;
+                    using (var bmpFlash = new System.Drawing.Bitmap(84, 36, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                    {
+                        btnCopy.DrawToBitmap(bmpFlash, new System.Drawing.Rectangle(0, 0, 84, 36));
+                        var bgPx = bmpFlash.GetPixel(8, 6);
+                        flashGreenOk = btnCopy.Text == "已复制" && bgPx.G > bgPx.R && bgPx.G > bgPx.B;
+                    }
+
+                    btnPixelOk = maxUpperLumCheck <= 72 && maxUpperLumCopy <= 72
+                        && copyBandDelta <= 12 && brightTextCheck >= 20 && brightTextCopy >= 16 && flashGreenOk;
+                    btnPixelDetail = "checkUpperLum=" + maxUpperLumCheck + " copyUpperLum=" + maxUpperLumCopy
+                        + " bandDelta=" + copyBandDelta + " txtPx=" + brightTextCheck + "/" + brightTextCopy + " flashGreen=" + flashGreenOk;
+                }
+            }
+            catch (Exception ex) { btnPixelDetail = ex.Message; }
+            finally { RemoteTheme.ApplyMode(savedUiMode); }
+            Check("V8.4.2 深色悬停按钮零灰斑高光与透明 ClearType 渲染校验（检查更新 / 复制 IP + 绿勾动效）", btnPixelOk, btnPixelDetail);
+
+            bool ccPolishOk = false;
+            string ccPolishDetail = "";
+            try
+            {
+                var polishModel = new StreamControlCenterModel
+                {
+                    HostDisplayName = "GLUX-WERRIHT",
+                    CurrentWidth = 1920,
+                    CurrentHeight = 1200,
+                    HostNativeWidth = 1920,
+                    HostNativeHeight = 1200,
+                    LocalDisplayHz = 120,
+                    HasDxgiDisplayStats = true,
+                    DisplayedFps = 5.0,
+                    FrameIntervalP99Ms = 54.0,
+                    LiveRttMs = 42.0,
+                    TrueColor = true,
+                    Fps = 120,
+                    QualityTier = ControlQualityTier.Original,
+                    AutoBitrate = false,
+                    BitrateKbps = 71000
+                };
+                using (var cf = new CodexStreamCommandForm(null, polishModel, 1.0f, new System.Drawing.Rectangle(0, 0, 1920, 1080)))
+                {
+                    string vMsg;
+                    bool layoutOk = cf.ValidateLayoutAndHitTest(out vMsg);
+                    int codecMaxUpperLum = 0;
+                    int codecBrightTxt = 0;
+                    using (var bmp = new System.Drawing.Bitmap(cf.Width, cf.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                    {
+                        cf.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, cf.Width, cf.Height));
+                        // H.265 obsidian badge is located at [w - 16 - 26 - 6 - 56 .. w - 16 - 26 - 6], y = [15 .. 41]
+                        int cx0 = cf.Width - 16 - 26 - 6 - 56;
+                        for (int y = 18; y <= 20; y++)
+                            for (int x = cx0 + 6; x < cx0 + 50; x++)
+                            {
+                                var px = bmp.GetPixel(x, y);
+                                int lum = (px.R * 299 + px.G * 587 + px.B * 114) / 1000;
+                                if (lum > codecMaxUpperLum) codecMaxUpperLum = lum;
+                            }
+                        for (int y = 21; y < 37; y++)
+                            for (int x = cx0 + 6; x < cx0 + 50; x++)
+                            {
+                                var px = bmp.GetPixel(x, y);
+                                if ((px.R * 299 + px.G * 587 + px.B * 114) / 1000 >= 170) codecBrightTxt++;
+                            }
+                    }
+                    ccPolishOk = layoutOk && cf.Width >= 440 && codecMaxUpperLum <= 72 && codecBrightTxt >= 18;
+                    ccPolishDetail = "w=" + cf.Width + " layout=" + layoutOk + " codecUpperLum=" + codecMaxUpperLum + " codecTxtPx=" + codecBrightTxt + " " + vMsg;
+                }
+            }
+            catch (Exception ex) { ccPolishDetail = ex.Message; }
+            Check("V8.4.2 浮窗控制中心头栏防截断与深色胶囊无灰斑/无贴片像素校验（H.265 + 遥测行）", ccPolishOk, ccPolishDetail);
         }
 
         private static void Check(string name, bool passed, string detail)

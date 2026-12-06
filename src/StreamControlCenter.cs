@@ -2577,7 +2577,7 @@ namespace DualRemote
                 if (item.IsHeader)
                 {
                     var header = new Rectangle(row.Left + S(12), row.Top, row.Width - S(24), row.Height);
-                    TextRenderer.DrawText(g, item.Text, headerFont, header, Theme.Muted, Theme.Paper, MenuText);
+                    TextRenderer.DrawText(g, item.Text, headerFont, header, Theme.Muted, Color.Transparent, MenuText);
                     continue;
                 }
 
@@ -2614,11 +2614,11 @@ namespace DualRemote
                 int textLeft = row.Left + S(40);
                 int textWidth = row.Right - TextRightReserve(item, i) - textLeft;
                 var title = new Rectangle(textLeft, row.Top, textWidth, titleHeight);
-                TextRenderer.DrawText(g, item.Text, mainFont, title, foreground, rowBg, MenuText);
+                TextRenderer.DrawText(g, item.Text, mainFont, title, foreground, Color.Transparent, MenuText);
                 if (hasSubtitle)
                 {
                     var subtitle = new Rectangle(textLeft, title.Bottom, row.Right - S(14) - textLeft, row.Bottom - title.Bottom);
-                    TextRenderer.DrawText(g, item.Subtitle, smallFont, subtitle, Theme.Muted, rowBg, SubtitleText);
+                    TextRenderer.DrawText(g, item.Subtitle, smallFont, subtitle, Theme.Muted, Color.Transparent, SubtitleText);
                 }
                 if (keyboardFocusActive && i == focusedIndex)
                 {
@@ -2632,7 +2632,7 @@ namespace DualRemote
                     int width = shortcutWidths[i];
                     int rightEdge = hasSub ? (row.Right - S(26)) : (row.Right - S(12));
                     var shortcut = new Rectangle(rightEdge - width, row.Top, width, titleHeight);
-                    TextRenderer.DrawText(g, item.Shortcut, smallFont, shortcut, Theme.Muted, rowBg, MenuText | TextFormatFlags.Right);
+                    TextRenderer.DrawText(g, item.Shortcut, smallFont, shortcut, Theme.Muted, Color.Transparent, MenuText | TextFormatFlags.Right);
                 }
                 if (hasSub)
                 {
@@ -2660,11 +2660,11 @@ namespace DualRemote
                 muted ? Theme.Accent : Theme.BodyInk);
 
             TextRenderer.DrawText(g, "音量", Theme.GetFont(Theme.TextSize.Label),
-                new Rectangle(S(50), 0, S(44), Height), Theme.Ink, Theme.Paper, MenuText);
+                new Rectangle(S(50), 0, S(44), Height), Theme.Ink, Color.Transparent, MenuText);
             int readoutLeft = sliderTrackRect.Right + S(14);
             var readout = new Rectangle(readoutLeft, 0, Width - readoutLeft - S(12), Height);
             TextRenderer.DrawText(g, volume + "%", Theme.GetFont(Theme.TextSize.Code), readout,
-                Theme.BodyInk, Theme.Paper, MenuText | TextFormatFlags.Right);
+                Theme.BodyInk, Color.Transparent, MenuText | TextFormatFlags.Right);
 
             Theme.Surface(g, sliderTrackRect, sliderTrackRect.Height / 2f, Theme.StrokeStrong, Color.Transparent);
             int thumbX = SliderThumbX(volumePosition.Value);
@@ -2700,12 +2700,12 @@ namespace DualRemote
             var iconRect = new RectangleF(S(16), S(14), iconSize, iconSize);
             Theme.DrawGlyph(g, Theme.Glyph.Sliders, iconRect, Theme.Accent);
             TextRenderer.DrawText(g, "自定义码率", Theme.GetFont(Theme.TextSize.Label),
-                new Rectangle(S(38), S(8), S(168), S(28)), Theme.Ink, Theme.Paper, MenuText);
+                new Rectangle(S(38), S(8), S(168), S(28)), Theme.Ink, Color.Transparent, MenuText);
 
             var badgeRect = new Rectangle(Width - S(94), S(11), S(78), S(22));
             Theme.Surface(g, badgeRect, S(6), Theme.AccentLight, Theme.AccentBorder, 1f);
             TextRenderer.DrawText(g, pendingCustomMbps + " Mbps", Theme.GetFont(Theme.TextSize.LabelBold),
-                badgeRect, Theme.Accent, Theme.AccentLight, SingleLineText | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
+                badgeRect, Theme.Accent, Color.Transparent, SingleLineText | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
 
             Theme.Surface(g, sliderTrackRect, sliderTrackRect.Height / 2f, Theme.StrokeStrong, Color.Transparent);
             int thumbX = SliderThumbX(bitratePosition != null ? bitratePosition.Value : 0f);
@@ -2743,7 +2743,7 @@ namespace DualRemote
                 Color border = selected ? Theme.AccentBorder : Theme.Stroke;
                 Color fg = selected ? Theme.Accent : Theme.BodyInk;
                 Theme.Surface(g, presetRects[i], S(6), bg, border, 1f);
-                TextRenderer.DrawText(g, mbps + "M", chipFont, presetRects[i], fg, bg,
+                TextRenderer.DrawText(g, mbps + "M", chipFont, presetRects[i], fg, Color.Transparent,
                     SingleLineText | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter);
             }
 
@@ -2761,7 +2761,7 @@ namespace DualRemote
                     ? Theme.Warning
                     : Theme.Muted;
                 TextRenderer.DrawText(g, infoLine, chipFont,
-                    new Rectangle(S(16), S(96), Width - S(32), S(20)), infoColor, Theme.Paper,
+                    new Rectangle(S(16), S(96), Width - S(32), S(20)), infoColor, Color.Transparent,
                     SingleLineText | TextFormatFlags.VerticalCenter);
             }
         }
@@ -3109,7 +3109,7 @@ namespace DualRemote
         private void BuildLayout()
         {
             hotspots.Clear();
-            int w = S(424);
+            int w = S(444);
             int padX = S(16);
             int innerW = w - padX * 2;
             var divList = new List<Rectangle>();
@@ -3117,7 +3117,7 @@ namespace DualRemote
             // Header
             int y = S(12);
             headerLogoRect = new Rectangle(padX, y + S(2), S(28), S(28));
-            headerTextLeft = headerLogoRect.Right + S(10);
+            headerTextLeft = headerLogoRect.Right + S(9);
             int closeSize = S(26);
             headerCloseX = w - padX - closeSize;
             hotspots.Add(new CommandHotspot
@@ -3127,12 +3127,12 @@ namespace DualRemote
                 Glyph = Theme.Glyph.Close,
                 CloseOnClick = true
             });
-            int hevcW = S(60);
+            int hevcW = S(56);
             bool codecPending = model.ReconfigurePending && model.PendingTrueColor == model.TrueColor;
             hotspots.Add(new CommandHotspot
             {
                 Id = "hdr_codec",
-                Rect = new Rectangle(headerCloseX - S(6) - hevcW, y + S(3), hevcW, S(24)),
+                Rect = new Rectangle(headerCloseX - S(6) - hevcW, y + S(3), hevcW, closeSize),
                 Label = model.TrueColor ? "H.265" : "H.264",
                 Active = model.TrueColor,
                 Pending = false,
@@ -4115,25 +4115,28 @@ namespace DualRemote
                 }
             }
 
-            // Header: cow-cat badge + host title + complete non-truncated live stats
-            Theme.DrawBrandMark(g, headerLogoRect);
-            int maxTitleW = Math.Max(80, headerCloseX - S(6) - S(60) - S(8) - headerTextLeft);
+            // Header: clipped warm-framed cow-cat badge + host title + complete non-truncated live stats
+            using (var logoClip = Theme.Round(headerLogoRect, S(7)))
+            {
+                GraphicsState logoSt = g.Save();
+                g.SetClip(logoClip);
+                Theme.DrawBrandMark(g, headerLogoRect);
+                g.Restore(logoSt);
+                using (var logoBorder = new Pen(Theme.Stroke, 1f))
+                    g.DrawPath(logoBorder, logoClip);
+            }
+            int maxTitleW = Math.Max(80, headerCloseX - S(6) - S(56) - S(8) - headerTextLeft);
             TextRenderer.DrawText(g, model.HostDisplayName ?? "远程桌面", Theme.GetFont(Theme.TextSize.LabelBold),
-                new Rectangle(headerTextLeft, S(10), maxTitleW, S(18)), Theme.Ink, Theme.Paper, SingleText | TextFormatFlags.EndEllipsis);
+                new Rectangle(headerTextLeft, S(10), maxTitleW, S(18)), Theme.Ink, Color.Transparent, SingleText | TextFormatFlags.EndEllipsis);
 
             double liveFps = model.HasDxgiDisplayStats && model.DisplayedFps >= 1.5
                 ? model.DisplayedFps
                 : model.MeasuredFps;
-            string fpsStat;
-            if (liveFps >= 1.5)
-            {
-                fpsStat = (model.HasDxgiDisplayStats && model.DisplayedFps >= 1.5 ? "出画" : "提交")
-                    + liveFps.ToString("F0", System.Globalization.CultureInfo.InvariantCulture) + "fps";
-            }
-            else
-            {
-                fpsStat = "静止省流(" + (model.ConfirmedFps > 0 ? model.ConfirmedFps : model.Fps) + "Hz)";
-            }
+            string fpsPrefix = (model.HasDxgiDisplayStats && model.DisplayedFps >= 1.5) ? "出画" : "提交";
+            string fpsNum = liveFps >= 1.5
+                ? (liveFps.ToString("F0", System.Globalization.CultureInfo.InvariantCulture) + "fps")
+                : ("静止(" + (model.ConfirmedFps > 0 ? model.ConfirmedFps : model.Fps) + "Hz)");
+            string fpsStat = liveFps >= 1.5 ? (fpsPrefix + fpsNum) : ("静止省流(" + (model.ConfirmedFps > 0 ? model.ConfirmedFps : model.Fps) + "Hz)");
             string localHzTail = model.LocalDisplayHz >= 30 ? ("/" + model.LocalDisplayHz + "Hz") : "";
             string p99Tail = (liveFps >= 1.5 && model.FrameIntervalP99Ms > 0.2)
                 ? (" · P99 " + model.FrameIntervalP99Ms.ToString("F0", System.Globalization.CultureInfo.InvariantCulture) + "ms")
@@ -4141,22 +4144,33 @@ namespace DualRemote
             string rttTail = model.LiveRttMs > 0.1
                 ? (" · " + Math.Round(model.LiveRttMs).ToString(System.Globalization.CultureInfo.InvariantCulture) + "ms")
                 : "";
-            string subStat = (model.CurrentWidth > 0 ? (model.CurrentWidth + "×" + model.CurrentHeight) : "")
-                + " · " + fpsStat + localHzTail + p99Tail + rttTail;
-            TextRenderer.DrawText(g, subStat, Theme.GetFont(Theme.TextSize.Small),
-                new Rectangle(headerTextLeft, S(27), maxTitleW, S(16)), Theme.Muted, Theme.Paper, SingleText | TextFormatFlags.EndEllipsis);
+            string resHead = model.CurrentWidth > 0 ? (model.CurrentWidth + "×" + model.CurrentHeight) : "";
+            string subStat = (resHead.Length > 0 ? (resHead + " · ") : "") + fpsStat + localHzTail + p99Tail + rttTail;
+            Font subFont = Theme.GetFont(Theme.TextSize.Small);
+            if (TextRenderer.MeasureText(g, subStat, subFont, new Size(int.MaxValue, S(16)), SingleText).Width > maxTitleW)
+            {
+                string compactFps = liveFps >= 1.5 ? fpsNum : ("静止" + (model.ConfirmedFps > 0 ? model.ConfirmedFps : model.Fps) + "Hz");
+                string compactP99 = (liveFps >= 1.5 && model.FrameIntervalP99Ms > 0.2)
+                    ? (" · P99 " + model.FrameIntervalP99Ms.ToString("F0", System.Globalization.CultureInfo.InvariantCulture) + "ms")
+                    : "";
+                subStat = (resHead.Length > 0 ? (resHead + " · ") : "") + compactFps + localHzTail + compactP99 + rttTail;
+                if (TextRenderer.MeasureText(g, subStat, subFont, new Size(int.MaxValue, S(16)), SingleText).Width > maxTitleW)
+                    subStat = subStat.Replace(" · ", "·");
+            }
+            TextRenderer.DrawText(g, subStat, subFont,
+                new Rectangle(headerTextLeft, S(27), maxTitleW, S(16)), Theme.Muted, Color.Transparent, SingleText | TextFormatFlags.EndEllipsis);
 
-            // Row captions aligned cleanly from BuildLayout coordinates
+            // Row captions aligned cleanly from BuildLayout coordinates (transparent over panel frosted gradient)
             int padX = S(16);
             int capW = S(64);
             Font labelFont = Theme.GetFont(Theme.TextSize.Label);
-            TextRenderer.DrawText(g, "场景模式", labelFont, new Rectangle(padX, scenarioRowY, capW, S(24)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
-            TextRenderer.DrawText(g, "画质", labelFont, new Rectangle(padX, tierRowY, capW, S(25)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
-            TextRenderer.DrawText(g, "码率", labelFont, new Rectangle(padX, bitrateRowY, capW, S(20)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
-            TextRenderer.DrawText(g, "帧率", labelFont, new Rectangle(padX, fpsRowY, capW, S(24)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
-            TextRenderer.DrawText(g, "系统缩放", labelFont, new Rectangle(padX, scaleRowY, capW, S(24)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
-            TextRenderer.DrawText(g, "画面适配", labelFont, new Rectangle(padX, displayModeRowY, capW, S(24)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
-            TextRenderer.DrawText(g, "画面锐化", labelFont, new Rectangle(padX, sharpnessRowY, capW, S(24)), Theme.BodyInk, Theme.Paper, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "场景模式", labelFont, new Rectangle(padX, scenarioRowY, capW, S(24)), Theme.BodyInk, Color.Transparent, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "画质", labelFont, new Rectangle(padX, tierRowY, capW, S(25)), Theme.BodyInk, Color.Transparent, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "码率", labelFont, new Rectangle(padX, bitrateRowY, capW, S(20)), Theme.BodyInk, Color.Transparent, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "帧率", labelFont, new Rectangle(padX, fpsRowY, capW, S(24)), Theme.BodyInk, Color.Transparent, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "系统缩放", labelFont, new Rectangle(padX, scaleRowY, capW, S(24)), Theme.BodyInk, Color.Transparent, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "画面适配", labelFont, new Rectangle(padX, displayModeRowY, capW, S(24)), Theme.BodyInk, Color.Transparent, SingleText | TextFormatFlags.VerticalCenter);
+            TextRenderer.DrawText(g, "画面锐化", labelFont, new Rectangle(padX, sharpnessRowY, capW, S(24)), Theme.BodyInk, Color.Transparent, SingleText | TextFormatFlags.VerticalCenter);
 
             // Bitrate Slider & Readout
             PaintSlider(g, bitrateTrackRect, bitratePos.Value, bitrateEmphasis.Value, draggingWhich == 1);
@@ -4164,22 +4178,25 @@ namespace DualRemote
                 Theme.Surface(g, Rectangle.Inflate(bitrateTrackRect, S(6), S(7)), S(6), Color.Transparent, Theme.Accent, 1.6f);
             string bpsText = model.AutoBitrate ? ("自动 " + Math.Max(1, (int)Math.Round(model.BitrateKbps / 1000.0)) + "M") : (pendingMbps + " Mbps");
             TextRenderer.DrawText(g, bpsText, Theme.GetFont(Theme.TextSize.CodeBold), bitrateReadoutRect,
-                Theme.Ink, Theme.Paper, SingleText | TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                Theme.Ink, Color.Transparent, SingleText | TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
 
             // Volume Mute + Slider + Readout
             bool muted = EffectiveVolume == 0;
             bool muteFocused = keyboardFocusActive && focusedNavIndex == -3;
             Color muteBg = muted ? Theme.AccentLight : (hoveringMute || pressedMute ? Theme.NavHover : Theme.SurfaceSubtle);
-            Theme.Surface(g, volumeMuteRect, S(6), muteBg, muteFocused ? Theme.Accent : Theme.Stroke, muteFocused ? 1.8f : 1f);
+            RectangleF muteDrawRect = pressedMute ? RectangleF.Inflate(volumeMuteRect, -0.55f * dpiScale, -0.55f * dpiScale) : (RectangleF)volumeMuteRect;
+            Theme.Surface(g, muteDrawRect, S(6), muteBg, muteFocused ? Theme.Accent : Theme.Stroke, muteFocused ? 1.8f : 1f);
+            if (!SystemInformation.HighContrast && (muted || hoveringMute || pressedMute))
+                Theme.DrawLiquidGlassOptics(g, muteDrawRect, S(6), false, pressedMute ? 0.35f : 0.55f, false);
             int spDim = S(14);
             Theme.DrawGlyph(g, muted ? Theme.Glyph.VolumeOff : Theme.Glyph.Volume,
-                new RectangleF(volumeMuteRect.X + (volumeMuteRect.Width - spDim) * 0.5f, volumeMuteRect.Y + (volumeMuteRect.Height - spDim) * 0.5f, spDim, spDim),
+                new RectangleF(muteDrawRect.X + (muteDrawRect.Width - spDim) * 0.5f, muteDrawRect.Y + (muteDrawRect.Height - spDim) * 0.5f, spDim, spDim),
                 muted ? Theme.Alert : Theme.BodyInk);
             PaintSlider(g, volumeTrackRect, volumePos.Value, volumeEmphasis.Value, draggingWhich == 2);
             if (keyboardFocusActive && focusedNavIndex == -4)
                 Theme.Surface(g, Rectangle.Inflate(volumeTrackRect, S(6), S(7)), S(6), Color.Transparent, Theme.Accent, 1.6f);
             TextRenderer.DrawText(g, EffectiveVolume + "%", Theme.GetFont(Theme.TextSize.CodeBold), volumeReadoutRect,
-                Theme.Ink, Theme.Paper, SingleText | TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
+                Theme.Ink, Color.Transparent, SingleText | TextFormatFlags.Right | TextFormatFlags.VerticalCenter);
 
             // All Hotspot Pills
             Font chipRegular = Theme.GetFont(Theme.TextSize.Small);
@@ -4206,18 +4223,21 @@ namespace DualRemote
                     ? (pressed || hot ? Theme.Paper : Theme.Alert)
                     : hs.Active ? Theme.Paper : (hs.Pending ? Theme.Warning : (hot ? Theme.Ink : Theme.BodyInk));
 
-                Theme.Surface(g, hs.Rect, S(7), bg, border, focused ? 1.8f : (hs.Pending ? 1.4f : 1f));
+                RectangleF pillRect = pressed
+                    ? RectangleF.Inflate(hs.Rect, -0.6f * dpiScale, -0.6f * dpiScale)
+                    : (RectangleF)hs.Rect;
+                Theme.Surface(g, pillRect, S(7), bg, border, focused ? 1.8f : (hs.Pending ? 1.4f : 1f));
                 if (!SystemInformation.HighContrast && (hs.Active || hot || hs.Danger))
                 {
-                    bool darkPill = hs.Active || (hs.Danger && (hot || pressed));
-                    Theme.DrawLiquidGlassOptics(g, hs.Rect, S(7), darkPill, hs.Active ? (hot ? 0.86f : 0.64f) : 0.52f, false);
+                    bool darkPill = (bg.R * 299 + bg.G * 587 + bg.B * 114) < 135000;
+                    Theme.DrawLiquidGlassOptics(g, pillRect, S(7), darkPill, hs.Active ? (hot ? 0.78f : 0.56f) : 0.45f, false);
                 }
 
                 if (hs.Glyph != Theme.Glyph.None && string.IsNullOrEmpty(hs.Label))
                 {
                     float gSz = S(13);
                     Theme.DrawGlyph(g, hs.Glyph,
-                        new RectangleF(hs.Rect.X + (hs.Rect.Width - gSz) * 0.5f, hs.Rect.Y + (hs.Rect.Height - gSz) * 0.5f, gSz, gSz), fg);
+                        new RectangleF(pillRect.X + (pillRect.Width - gSz) * 0.5f, pillRect.Y + (pillRect.Height - gSz) * 0.5f, gSz, gSz), fg);
                     continue;
                 }
 
@@ -4228,15 +4248,15 @@ namespace DualRemote
                     Font drawF = hs.Active || hs.Danger ? chipBold : chipRegular;
                     Size txtSz = TextRenderer.MeasureText(g, hs.Label, drawF, new Size(hs.Rect.Width, hs.Rect.Height), SingleText);
                     float totalW = gSz + gap + txtSz.Width;
-                    float sx = Math.Max(hs.Rect.X + S(5), hs.Rect.X + (hs.Rect.Width - totalW) * 0.5f);
-                    Theme.DrawGlyph(g, hs.Glyph, new RectangleF(sx, hs.Rect.Y + (hs.Rect.Height - gSz) * 0.5f, gSz, gSz), fg);
+                    float sx = Math.Max(pillRect.X + S(5), pillRect.X + (pillRect.Width - totalW) * 0.5f);
+                    Theme.DrawGlyph(g, hs.Glyph, new RectangleF(sx, pillRect.Y + (pillRect.Height - gSz) * 0.5f, gSz, gSz), fg);
                     var txtBox = new Rectangle((int)Math.Round(sx + gSz + gap), hs.Rect.Y, Math.Max(8, hs.Rect.Right - (int)Math.Round(sx + gSz + gap) - S(4)), hs.Rect.Height);
-                    TextRenderer.DrawText(g, hs.Label, drawF, txtBox, fg, bg, SingleText | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                    TextRenderer.DrawText(g, hs.Label, drawF, txtBox, fg, Color.Transparent, SingleText | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
                 }
                 else
                 {
                     Font drawF = hs.Active ? chipBold : chipRegular;
-                    TextRenderer.DrawText(g, hs.Label, drawF, hs.Rect, fg, bg, SingleText | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+                    TextRenderer.DrawText(g, hs.Label, drawF, hs.Rect, fg, Color.Transparent, SingleText | TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
                 }
             }
         }

@@ -843,12 +843,6 @@ namespace DualRemote
             remoteGuardTimer.Dispose();
             localPairTimer.Stop();
             localPairTimer.Dispose();
-            if (copyFlashTimer != null)
-            {
-                copyFlashTimer.Stop();
-                copyFlashTimer.Dispose();
-                copyFlashTimer = null;
-            }
             if (onboardingDelayTimer != null)
             {
                 onboardingDelayTimer.Stop();

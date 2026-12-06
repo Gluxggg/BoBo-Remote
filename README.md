@@ -26,7 +26,12 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v8.4.1`）
+### 核心速览（`v8.4.2`）
+
+- **全端深色光学质感重构 + 透明 ClearType 无贴片渲染 + 控制中心与主窗口交互微细节精修（`v8.4.2`）**：
+  - **深色按钮与胶囊去灰斑光学精修**：重构 [RemoteTheme.cs](src/RemoteTheme.cs) `DrawLiquidGlassOptics`（深色黑曜石面收束为克制丝绒微光与极细单层顶缘高光线，彻底消除重灰斑与双层边框），`ActionButton` 与 [StreamControlCenter.cs](src/StreamControlCenter.cs) 改用实际渲染背景色感知亮度实时判定深浅材质，解决悬停 `检查更新`、`复制 IP` 与 `H.265` 等深色控件出现大面积发白反光的问题。
+  - **全端透明文字合成（根治文字黑框/暖纸贴片）**：将 `ActionButton`、`SlidingTabStrip`、`Switch`、`CodexStreamCommandForm`（全 13 处文字绘制）与 `StreamMenuPopupForm` 统一改为 `Color.Transparent` 透明底 ClearType 合成，彻底消除按钮文字、滑动标签透镜与磨砂控制中心面板上的实心矩形贴片，并移除悬浮球 [StreamToolbarOverlay.cs](src/StreamToolbarOverlay.cs) 重复双内描边。
+  - **控制中心头栏防截断与主界面交互微打磨**：`CodexStreamCommandForm` 适度拓宽至 `444px` 并新增自适应紧凑遥测排版（完整显示分辨率、出画帧率/刷新率、P99 与 RTT 不再出现 `...` 截断）、统一 `H.265` 与 `×` 高度对齐并为奶牛猫徽章补齐暖纸圆角裁剪与热按微压；修复设置页已登录跨网按钮「退出账号」点击未退出、右侧栏「复制 IP」点击误跳页与缺失绿勾回弹动效问题，并补齐像素级防回归自测。
 
 - **小浮窗全选项即点即生效 + 透明 Liquid Glass 弱网一键智能适配胶囊 + 全端液态光学微交互与前端极简化（`v8.4.1`）**：
   - **小浮窗全选项零延迟即刻生效**：彻底打通悬浮球 [StreamToolbarOverlay.cs](src/StreamToolbarOverlay.cs) 与顶栏双入口控制中心实时双向同步（[NativeStreamForm.cs](src/NativeStreamForm.cs) `ExternalControlCenterProvider`），补全 `RefreshLiveModel` 全字段回执更新、每 1s 头部实时遥测刷新、禁用双击吞点与捕获丢失恢复，点击防窥/剪贴/画质/帧率/超显/DPI/锐化即刻生效并反馈，彻底告别「关闭重开才刷新」。
@@ -260,7 +265,7 @@
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v8.4.1`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v8.4.2`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转（含时间窗丢包监测）** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端、高速传文件常设会员付费墙 | 缺少防窥、双向文件浏览器或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2.8K/4K @ 240 Hz（最高 200 Mbps + GPU CAS 锐化）**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、**会内双向文件浏览/多选拖拽/跨重启断点续传 (2 GiB)** 全部开放 |
@@ -308,7 +313,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v8.4.1` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v8.4.2` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航、iOS 观看与双向文件浏览器 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（240 Hz / 200M + `GPU CAS` + `CABAC`/静止精修 + 原子防抖双击 + `Per-Monitor v2`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + 会内双向/批量断点续传 + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、统一 `RECONFIGURED` 回滚、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -321,11 +326,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v8.4.1`）
+### 当前已落地架构（`BoBo6.2` · `v8.4.2`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v8.4.1)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v8.4.2)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]
@@ -425,7 +430,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**`v8.4.1` 已验证测试矩阵**：
+**`v8.4.2` 已验证测试矩阵**：
 - **本地 Windows 与纯 Go 全量回归**：
   - 原生 `BoBoCore.dll` 自检 **`33/33`**（解锁桌面 CI 全通过；涵盖 **`v8.0.0`** 真 RGB 4:4:4 脏块无损编解码/畸形包防崩/HLSL BGRA 4:4:4 渲染/Waitable SwapChain `MaxLatency=1` 与 P50–Max 统计、**`v7.8.2`** DXGI 56B 出画与 P99 归因、`v7.7.9` WASAPI 无爆音微淡入与 8000Hz 原生合并，MSVC `/W4 /WX` 零警告）
   - 纯 Go `native/bobo-tsnet` **`12/12`** 单测 + `--self-test` 通过；纯 Go `tools/bobo-relay` **`8/8`** 单测通过（新增 V8 多租户 9 位码注册/防劫持 `409`/解析/配对/鉴权轮询 `403` + `BOBOR8` TCP 拼房 + `BOP8` UDP 房间端到端自检）
