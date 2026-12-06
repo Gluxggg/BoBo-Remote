@@ -154,6 +154,7 @@ namespace DualRemote
         private long lastPresentedFrameCount;
         private long lastPresentedAdvanceTicks;
         private bool stallIdrRequested;
+        private bool secondStallIdrRequested;
         private bool stallWarnShown;
         private bool reconnecting;
         private CancellationTokenSource reconnectCts;
@@ -2510,6 +2511,7 @@ namespace DualRemote
             lastPresentedFrameCount = 0;
             lastPresentedAdvanceTicks = 0;
             stallIdrRequested = false;
+            secondStallIdrRequested = false;
             stallWarnShown = false;
             pendingPolicyAckToast = false;
             lastErrorMessage = "";
@@ -2615,6 +2617,7 @@ namespace DualRemote
                     lastPresentedFrameCount = 0;
                     lastPresentedAdvanceTicks = streamStartedUtcTicks;
                     stallIdrRequested = false;
+                    secondStallIdrRequested = false;
                     stallWarnShown = false;
                     client.SendDisconnectPolicy(lockHostOnDisconnect, restoreHostAudioOnDisconnect);
                     SyncChildViewportSize();
@@ -3328,6 +3331,7 @@ namespace DualRemote
                         lastPresentedFrameCount = stats.TotalPresentedFrames;
                         lastPresentedAdvanceTicks = nowTicks;
                         stallIdrRequested = false;
+                        secondStallIdrRequested = false;
                         stallWarnShown = false;
                         stats.VideoStalled = false;
                     }
@@ -3347,6 +3351,11 @@ namespace DualRemote
                                 stallWarnShown = true;
                                 ShowToastHint("检测到远端画面长时间未刷新，正在请求关键帧恢复…");
                             }
+                        }
+                        if (stalledSec >= 8.5 && !secondStallIdrRequested)
+                        {
+                            secondStallIdrRequested = true;
+                            sc.SendRequestKeyframe();
                         }
                         if (stalledSec >= 12.5 && sc.IsConnected)
                         {
@@ -3408,6 +3417,7 @@ namespace DualRemote
             lastPresentedAdvanceTicks = Stopwatch.GetTimestamp();
             weakNetEval.MarkStreamStarted(lastPresentedAdvanceTicks);
             stallIdrRequested = false;
+            secondStallIdrRequested = false;
             stallWarnShown = false;
             if (statsTimer != null) statsTimer.Interval = 500;
             statusOverlay.SetOverlayVisible(false);
@@ -3604,10 +3614,17 @@ namespace DualRemote
             return list;
         }
 
+        internal static int ComputeReconnectFirstFrameWaitBudgetMs(int remainingTotalMs)
+        {
+            return Math.Min(10000, Math.Max(1500, remainingTotalMs));
+        }
+
         private async Task<bool> WaitForFirstFramePresentedAsync(int expectedGen, int timeoutMs, CancellationToken ct)
         {
             long startTicks = Stopwatch.GetTimestamp();
+            long streamReadyTicks = 0;
             bool idrNudged = false;
+            bool secondIdrNudged = false;
             while (!IsDisposed && !closingIntentionally && expectedGen == sessionGeneration)
             {
                 if (firstFramePresented) return true;
@@ -3622,12 +3639,22 @@ namespace DualRemote
                         return true;
                     }
                 }
-                double elapsedMs = (Stopwatch.GetTimestamp() - startTicks) * 1000.0 / Stopwatch.Frequency;
+                long nowTicks = Stopwatch.GetTimestamp();
+                double elapsedMs = (nowTicks - startTicks) * 1000.0 / Stopwatch.Frequency;
                 if (elapsedMs >= timeoutMs) return false;
                 if (sc != null && !sc.IsConnected && elapsedMs >= 250.0) return false;
-                if (!idrNudged && elapsedMs >= 1800.0 && sc != null && sc.IsConnected)
+                if (remoteSessionConnected && streamReadyTicks == 0) streamReadyTicks = nowTicks;
+                double readyElapsedMs = streamReadyTicks > 0
+                    ? ((nowTicks - streamReadyTicks) * 1000.0 / Stopwatch.Frequency)
+                    : 0.0;
+                if (!idrNudged && streamReadyTicks > 0 && readyElapsedMs >= 1800.0 && sc != null && sc.IsConnected)
                 {
                     idrNudged = true;
+                    sc.SendRequestKeyframe();
+                }
+                else if (!secondIdrNudged && streamReadyTicks > 0 && readyElapsedMs >= 4500.0 && sc != null && sc.IsConnected)
+                {
+                    secondIdrNudged = true;
                     sc.SendRequestKeyframe();
                 }
                 if (ct.IsCancellationRequested) return firstFramePresented && expectedGen == sessionGeneration;
@@ -3731,7 +3758,8 @@ namespace DualRemote
                         if (IsDisposed || closingIntentionally || cts.IsCancellationRequested) return;
                         if (res.Item1)
                         {
-                            int waitBudgetMs = Math.Min(5500, Math.Max(1500, (int)(TotalReconnectTimeoutMs - ((Stopwatch.GetTimestamp() - reconnectStartTicks) * 1000.0 / Stopwatch.Frequency))));
+                            int waitBudgetMs = ComputeReconnectFirstFrameWaitBudgetMs(
+                                (int)(TotalReconnectTimeoutMs - ((Stopwatch.GetTimestamp() - reconnectStartTicks) * 1000.0 / Stopwatch.Frequency)));
                             ShowStatusOverlay("正在验证画面恢复 " + hostDisplayName,
                                 "通道 " + epKey + " 控制已连通，等待真实桌面首帧上屏…",
                                 false);

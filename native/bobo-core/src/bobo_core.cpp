@@ -119,6 +119,7 @@ static LONG MapPixelToMouseAbsolute65536(int targetPx, int vOrigin, int vSpan) {
 }
 
 static constexpr int32_t kMaxHostBitrateKbps = 200000;
+static constexpr ULONG_PTR kBoBoInjectedMagic = 0x424F5636UL;
 
 // ==================== Host Session (In-Process Zero-Copy Capture + H.264 Encode + WASAPI Loopback) ====================
 struct BoBoHostSession {
@@ -155,6 +156,7 @@ struct BoBoHostSession {
     std::atomic<int32_t> actualEncoderBitrateKbps{ 0 };
     std::atomic<bool> encoderAllowZeroCopy{ true };
     std::atomic<bool> encoderResetRequested{ false };
+    std::atomic<bool> encoderNeedsDrainFrame{ false };
     std::atomic<int64_t> sentFrameCount{ 0 };
     std::atomic<int64_t> encodedWarmupCount{ 0 };
     std::atomic<int64_t> lastEncodedMs{ -2000 };
@@ -459,6 +461,7 @@ struct BoBoHostSession {
                     continue;
                 }
                 if (!h264Buf.empty() && onVideo) {
+                    encoderNeedsDrainFrame.store(false, std::memory_order_release);
                     auto nowClock = std::chrono::steady_clock::now();
                     int64_t msSinceStart = std::chrono::duration_cast<std::chrono::milliseconds>(nowClock - startClock).count();
                     lastEncodedMs.store(msSinceStart, std::memory_order_release);
@@ -530,6 +533,9 @@ struct BoBoHostSession {
                         }
                         pendingConfirmSeq = 0;
                     }
+                } else if (h264Buf.empty()) {
+                    // Async hardware MFT buffered the input (e.g. IDR on static lock screen); prompt one drain frame immediately.
+                    encoderNeedsDrainFrame.store(true, std::memory_order_release);
                 }
             } else {
                 if (work.forceKey) keyframePending.store(true, std::memory_order_release);
@@ -632,6 +638,11 @@ struct BoBoHostSession {
         int64_t lastMotionFrameMs = 0;
         int settlePassesSent = 3;
         bool deferredMotionPending = false;
+        bool emittedFrameSinceInit = false;
+        int consecutiveCaptureFailures = 0;
+        int wakeNudgesSent = 0;
+        auto lastDxgiReprobe = std::chrono::steady_clock::now();
+        int dxgiReprobeDelayMs = 600;
         Lossless444Encoder lossless444Enc;
         std::vector<uint8_t> bgra444Buf;
         std::vector<uint8_t> pkt444Buf;
@@ -722,6 +733,13 @@ struct BoBoHostSession {
                     bool capOk = capturer.Initialize(curMon, static_cast<uint32_t>(curW), static_cast<uint32_t>(curH), err);
                     if (capOk) {
                         initialized = true;
+                        emittedFrameSinceInit = false;
+                        consecutiveCaptureFailures = 0;
+                        wakeNudgesSent = 0;
+                        lastDxgiReprobe = std::chrono::steady_clock::now();
+                        if (capturer.UsingDxgi()) {
+                            dxgiReprobeDelayMs = 600;
+                        }
                         lossless444Enc.Reset();
                         chroma444SentForStatic = false;
                         chroma444EmittedForStatic = false;
@@ -783,8 +801,34 @@ struct BoBoHostSession {
             if (activeReconfigSeq != 0 && capWaitMs < 35) {
                 capWaitMs = 35;
             }
+            if (!emittedFrameSinceInit && capturer.UsingDxgi() && capWaitMs < 45) {
+                capWaitMs = 45;
+            }
+
+            // Reclaim DXGI once DWM finishes a Winlogon <-> Default desktop switch if InitDxgi transiently failed.
+            if (initialized && !capturer.UsingDxgi() && activeReconfigSeq == 0) {
+                auto nowReprobe = std::chrono::steady_clock::now();
+                if (nowReprobe - lastDxgiReprobe >= std::chrono::milliseconds(dxgiReprobeDelayMs)) {
+                    lastDxgiReprobe = nowReprobe;
+                    dxgiReprobeDelayMs = std::min(5000, dxgiReprobeDelayMs * 2);
+                    pauseEncodeAndDrain();
+                    capturer.Shutdown();
+                    initialized = false;
+                    bool switchedOk = SyncThreadToInputDesktop(nullptr);
+                    resumeEncode();
+                    if (!running.load(std::memory_order_acquire)) break;
+                    if (!switchedOk || NeedsInputDesktopSwitch()) {
+                        outRespawnRequested = true;
+                        break;
+                    }
+                    keyframePending.store(true, std::memory_order_release);
+                    nextDeadline = std::chrono::steady_clock::now();
+                    continue;
+                }
+            }
 
             bool forceKey = keyframePending.exchange(false, std::memory_order_acq_rel);
+            bool needDrain = encoderNeedsDrainFrame.exchange(false, std::memory_order_acq_rel);
             if (activeReconfigSeq != 0) forceKey = true;
             int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(frameStart - startClock).count();
             bool needKeepalive = hasEmittedAnyRealFrame && (nowMs - lastEncodedMs.load(std::memory_order_acquire) >= 1000);
@@ -804,7 +848,7 @@ struct BoBoHostSession {
                     effBacklogMs = std::max<int32_t>(0, rawBacklogMs - static_cast<int32_t>(ageMs));
                 }
             }
-            if (!forceKey && !needKeepalive && !warmup && activeReconfigSeq == 0 &&
+            if (!forceKey && !needKeepalive && !warmup && !needDrain && activeReconfigSeq == 0 &&
                 hasEmittedAnyRealFrame && effBacklogMs >= 55) {
                 deferredMotionPending = true;
                 int64_t waitUs = std::min<int64_t>(periodUs, 12000LL);
@@ -816,7 +860,7 @@ struct BoBoHostSession {
                 nextDeadline = std::chrono::steady_clock::now();
                 continue;
             }
-            bool forceProduce = forceKey || warmup || needKeepalive || needSettle || deferredMotionPending;
+            bool forceProduce = forceKey || warmup || needKeepalive || needSettle || deferredMotionPending || needDrain;
 
             int chosenSlot = 0;
             {
@@ -855,6 +899,8 @@ struct BoBoHostSession {
             bool hasCpuFrame = capOk && !hasGpuFrame && !nv12Buf.empty();
             if (hasGpuFrame || hasCpuFrame) {
                 hasEmittedAnyRealFrame = true;
+                emittedFrameSinceInit = true;
+                consecutiveCaptureFailures = 0;
                 if (changed) {
                     lastMotionFrameMs = nowMs;
                     settlePassesSent = 0;
@@ -951,7 +997,25 @@ struct BoBoHostSession {
                 }
             }
             if (!hasGpuFrame && !hasCpuFrame) {
+                ++consecutiveCaptureFailures;
                 keyframePending.store(true, std::memory_order_release);
+                // On a completely static Winlogon lock screen before first DXGI frame, nudge 0-net mouse motion to trigger DWM present.
+                if (!emittedFrameSinceInit && capturer.UsingDxgi() && wakeNudgesSent < 4 &&
+                    (consecutiveCaptureFailures == 2 || consecutiveCaptureFailures == 5 || consecutiveCaptureFailures == 9)) {
+                    ++wakeNudgesSent;
+                    INPUT wake[2] = {};
+                    wake[0].type = INPUT_MOUSE;
+                    wake[0].mi.dwFlags = MOUSEEVENTF_MOVE;
+                    wake[0].mi.dx = 1;
+                    wake[0].mi.dy = 0;
+                    wake[0].mi.dwExtraInfo = kBoBoInjectedMagic;
+                    wake[1].type = INPUT_MOUSE;
+                    wake[1].mi.dwFlags = MOUSEEVENTF_MOVE;
+                    wake[1].mi.dx = -1;
+                    wake[1].mi.dy = 0;
+                    wake[1].mi.dwExtraInfo = kBoBoInjectedMagic;
+                    SendInput(2, wake, sizeof(INPUT));
+                }
                 if (activeReconfigSeq != 0) {
                     if (std::chrono::steady_clock::now() < activeReconfigDeadline && running.load(std::memory_order_acquire)) {
                         Sleep(12);
@@ -960,6 +1024,23 @@ struct BoBoHostSession {
                     }
                     CompleteReconfigSeq(activeReconfigSeq, false);
                     activeReconfigSeq = 0;
+                }
+                if (consecutiveCaptureFailures >= 6 && running.load(std::memory_order_acquire)) {
+                    // Repeated capture failures (e.g. GDI failing during Winlogon <-> Default handoff): re-init & re-sync desktop.
+                    consecutiveCaptureFailures = 0;
+                    pauseEncodeAndDrain();
+                    capturer.Shutdown();
+                    initialized = false;
+                    bool switchedOk = SyncThreadToInputDesktop(nullptr);
+                    resumeEncode();
+                    if (!running.load(std::memory_order_acquire)) break;
+                    if (!switchedOk || NeedsInputDesktopSwitch()) {
+                        outRespawnRequested = true;
+                        break;
+                    }
+                    Sleep(60);
+                    nextDeadline = std::chrono::steady_clock::now();
+                    continue;
                 }
                 if (!capOk && running.load(std::memory_order_acquire)) {
                     Sleep(35);
@@ -1065,6 +1146,7 @@ struct BoBoHostSession {
         transportBacklogUpdatedMs.store(0, std::memory_order_release);
         encoderAllowZeroCopy.store(true, std::memory_order_release);
         encoderResetRequested.store(false, std::memory_order_release);
+        encoderNeedsDrainFrame.store(false, std::memory_order_release);
 
         std::thread encodeThread([this]() { RunEncodeLoop(); });
 
@@ -1585,7 +1667,6 @@ static PrivacyCursorMask g_privacyCursorMask;
 #endif
 
 // 32-bit-safe non-zero tag so it survives any 32-bit/64-bit hook chain without upper-bit truncation
-static constexpr ULONG_PTR kBoBoInjectedMagic = 0x424F5636UL;
 
 static std::mutex g_privHookMutex;
 static std::atomic<bool> g_privBlockActive{ false };
@@ -5542,7 +5623,12 @@ BOBO_API int32_t __stdcall BoBoCore_QuerySessionLockState(void) {
 
 BOBO_API int32_t __stdcall BoBoCore_SyncInputDesktop(void) {
     SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-    return SyncThreadToInputDesktop(nullptr) ? 1 : 0;
+    bool switched = false;
+    bool ok = SyncThreadToInputDesktop(&switched);
+    if (ok && switched) {
+        InvalidateHostMonitorCache();
+    }
+    return ok ? 1 : 0;
 }
 
 BOBO_API int32_t __stdcall BoBoCore_IsForegroundUipiBlocked(void) {

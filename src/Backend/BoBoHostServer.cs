@@ -1928,6 +1928,7 @@ namespace DualRemote
                             }
                             if (authedNow && hostStarted && streamNotifiedStarted && nativeHost != null && object.ReferenceEquals(activeStreamConn, conn))
                             {
+                                nativeHost.EnsureHelperIfSecureDesktopLocked();
                                 HostUdpSession uSnap = activeUdpSession;
                                 long curBytes = Interlocked.Read(ref tcpSentMediaBytesTotal)
                                     + (uSnap != null ? uSnap.TotalSentWireBytes : 0L);
@@ -2406,9 +2407,11 @@ namespace DualRemote
                             {
                                 try { hostAutoPrivacy = QueryAutoPrivacyEnabled(); } catch { hostAutoPrivacy = false; }
                             }
+                            bool hostLockedAtStart = BoBoCoreInterop.IsCurrentSessionConfirmedLocked()
+                                || !BoBoCoreInterop.IsInputDesktopAccessible();
                             bool wantPrivacyOnStart = requestPrivacy || hostAutoPrivacy;
                             bool actualPrivacyActive = false;
-                            if (wantPrivacyOnStart && PrivacyStateController != null && !ct.IsCancellationRequested)
+                            if (!hostLockedAtStart && wantPrivacyOnStart && PrivacyStateController != null && !ct.IsCancellationRequested)
                             {
                                 try
                                 {
@@ -2424,7 +2427,7 @@ namespace DualRemote
                                 }
                                 catch { actualPrivacyActive = false; }
                             }
-                            else if (QueryPrivacyState != null)
+                            else if (!hostLockedAtStart && QueryPrivacyState != null)
                             {
                                 try { actualPrivacyActive = QueryPrivacyState(); } catch { }
                             }
@@ -2435,24 +2438,24 @@ namespace DualRemote
                             {
                                 try { sessEv(true, clientName, wantPrivacyOnStart); } catch { }
                             }
-                            if (!actualPrivacyActive && QueryPrivacyState != null)
+                            if (!hostLockedAtStart && !actualPrivacyActive && QueryPrivacyState != null)
                             {
                                 try { actualPrivacyActive = QueryPrivacyState(); } catch { }
                             }
 
-                            bool hostLockedAtStart = BoBoCoreInterop.IsCurrentSessionConfirmedLocked();
+                            List<BoBoMonitorDescriptor> initialMonitors = null;
                             lock (streamOwnerGate)
                             {
                                 if (ct.IsCancellationRequested || !object.ReferenceEquals(activeStreamConn, conn)) break;
                                 // The outgoing connection cannot restore another session's display; skip mode changes while locked on Winlogon.
                                 if (!hostLockedAtStart)
                                     nativeHost.RestoreSuperDisplay();
-                                List<BoBoMonitorDescriptor> currentMonitors = nativeHost.EnumerateMonitors();
-                                activeMonitorIndex = FindMonitorIndex(currentMonitors, reqMon);
+                                initialMonitors = nativeHost.EnumerateMonitors();
+                                activeMonitorIndex = FindMonitorIndex(initialMonitors, reqMon);
                                 display.ViewportProtocol = BoBoProtocol.GetInt(msg, "superDisplayVersion", 0) >= BoBoDisplayState.Version;
                                 display.SetRequestedStream(reqW, reqH);
                                 display.ReadRequest(msg, "superDisplay");
-                                display.UpdateDesktop(activeMonitorIndex, currentMonitors, nativeHost, reqFps, !hostLockedAtStart);
+                                display.UpdateDesktop(activeMonitorIndex, initialMonitors, nativeHost, reqFps, !hostLockedAtStart);
                                 display.GetStreamSize(reqAutoBitrate ? wanPixelBudget : long.MaxValue, out reqW, out reqH);
                             }
                             reqMon = activeMonitorIndex;
@@ -2864,50 +2867,6 @@ namespace DualRemote
                                 }
                             }
 
-                            // Sync cursor shape and dimensions. Refresh UDP state periodically in case both copies are lost.
-                            if (clientNativeCursor)
-                            {
-                                cursorPollCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                                CancellationToken cpCt = cursorPollCts.Token;
-                                Task _cp = Task.Run(async delegate
-                                {
-                                    int lastShape = -1;
-                                    int lastWidth = 0, lastHeight = 0;
-                                    bool sentOverUdp = false;
-                                    long lastSend = 0;
-                                    uint seq = 0;
-                                    while (!cpCt.IsCancellationRequested)
-                                    {
-                                        try
-                                        {
-                                            int width, height;
-                                            bool desktopAccessible = BoBoCoreInterop.IsInputDesktopAccessible();
-                                            int shape = nativeHost.GetHostCursorInfo(activeMonitorIndex, out width, out height);
-                                            if (!cursorMetrics) width = height = 0;
-                                            HostUdpSession uSess = activeUdpSession;
-                                            bool useUdp = uSess != null && uSess.IsActivated;
-                                            long now = Stopwatch.GetTimestamp();
-                                            if (shape != lastShape || width != lastWidth || height != lastHeight || useUdp != sentOverUdp ||
-                                                (useUdp && now - lastSend >= Stopwatch.Frequency))
-                                            {
-                                                lastShape = shape;
-                                                lastWidth = width;
-                                                lastHeight = height;
-                                                sentOverUdp = useUdp;
-                                                lastSend = now;
-                                                byte[] payload = width > 0 && height > 0
-                                                    ? new byte[] { (byte)shape, (byte)width, (byte)height }
-                                                    : new byte[] { (byte)shape };
-                                                if (useUdp) uSess.SendCursorShape(payload);
-                                                else conn.SendFrameFireAndForget(BoBoPacketType.CursorShape, ++seq, payload, true, null);
-                                            }
-                                            await Task.Delay(desktopAccessible ? 12 : 33, cpCt).ConfigureAwait(false);
-                                        }
-                                        catch { break; }
-                                    }
-                                });
-                            }
-
                             // Bidirectional PC-to-PC clipboard watcher (Host -> Client): polls 1-microsecond sequence number
                             // every 350ms with zero clipboard locking until the host user actually presses Ctrl+C.
                             Func<Task<BoBoClipboardSnapshot>> cbSnapQuery = QueryHostClipboardSnapshot;
@@ -2964,7 +2923,9 @@ namespace DualRemote
                                 });
                             }
 
-                            List<BoBoMonitorDescriptor> curMons = nativeHost.EnumerateMonitors();
+                            List<BoBoMonitorDescriptor> curMons = (!hostLockedAtStart && display.Active) || initialMonitors == null || initialMonitors.Count == 0
+                                ? nativeHost.EnumerateMonitors()
+                                : initialMonitors;
                             var started = new Dictionary<string, object>();
                             started["type"] = "STREAM_STARTED";
                             started["width"] = reqW;
@@ -3023,6 +2984,51 @@ namespace DualRemote
                                 }
                             }
                             await conn.SendJsonSafeAsync(started, ct).ConfigureAwait(false);
+                            // Start cursor polling AFTER STREAM_STARTED so startup RPCs never contend on the helper pipe,
+                            // and throttle Winlogon/locked polling to ~8Hz (120ms) instead of 30Hz.
+                            if (clientNativeCursor && !ct.IsCancellationRequested)
+                            {
+                                cursorPollCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                                CancellationToken cpCt = cursorPollCts.Token;
+                                Task _cp = Task.Run(async delegate
+                                {
+                                    int lastShape = -1;
+                                    int lastWidth = 0, lastHeight = 0;
+                                    bool sentOverUdp = false;
+                                    long lastSend = 0;
+                                    uint seq = 0;
+                                    while (!cpCt.IsCancellationRequested)
+                                    {
+                                        try
+                                        {
+                                            int width, height;
+                                            bool desktopAccessible = BoBoCoreInterop.IsInputDesktopAccessible();
+                                            bool sessionLocked = BoBoCoreInterop.IsCurrentSessionConfirmedLocked();
+                                            int shape = nativeHost.GetHostCursorInfo(activeMonitorIndex, out width, out height);
+                                            if (!cursorMetrics) width = height = 0;
+                                            HostUdpSession uSess = activeUdpSession;
+                                            bool useUdp = uSess != null && uSess.IsActivated;
+                                            long now = Stopwatch.GetTimestamp();
+                                            if (shape != lastShape || width != lastWidth || height != lastHeight || useUdp != sentOverUdp ||
+                                                (useUdp && now - lastSend >= Stopwatch.Frequency))
+                                            {
+                                                lastShape = shape;
+                                                lastWidth = width;
+                                                lastHeight = height;
+                                                sentOverUdp = useUdp;
+                                                lastSend = now;
+                                                byte[] payload = width > 0 && height > 0
+                                                    ? new byte[] { (byte)shape, (byte)width, (byte)height }
+                                                    : new byte[] { (byte)shape };
+                                                if (useUdp) uSess.SendCursorShape(payload);
+                                                else conn.SendFrameFireAndForget(BoBoPacketType.CursorShape, ++seq, payload, true, null);
+                                            }
+                                            await Task.Delay((desktopAccessible && !sessionLocked) ? 12 : 120, cpCt).ConfigureAwait(false);
+                                        }
+                                        catch { break; }
+                                    }
+                                });
+                            }
                             if (nativeHost.IsSecureDesktopBlockedWithoutService())
                             {
                                 SendLockedServiceNoticeIfNeeded(conn, nativeHost, ref lastLockNoticeTick,
@@ -3516,6 +3522,14 @@ namespace DualRemote
                             string privReason = "";
                             if (authorized && allowIncomingControl && hostStarted && object.ReferenceEquals(activeStreamConn, conn))
                             {
+                                if (enable && (BoBoCoreInterop.IsCurrentSessionConfirmedLocked() || !BoBoCoreInterop.IsInputDesktopAccessible()))
+                                {
+                                    actualActive = false;
+                                    privOk = false;
+                                    privReason = "被控端当前处于锁屏或安全桌面，解锁后将自动或可手动开启防窥遮罩。";
+                                }
+                                else
+                                {
                                 Func<bool, Task<bool>> privCtrl = PrivacyStateController;
                                 if (privCtrl != null)
                                 {
@@ -3554,6 +3568,7 @@ namespace DualRemote
                                     privReason = enable
                                         ? "被控端未能创建物理防窥遮罩（可能处于锁屏、UAC 或受限桌面）。"
                                         : "被控端防窥遮罩未能关闭，请稍后重试。";
+                                }
                                 }
                             }
                             else
@@ -4267,8 +4282,12 @@ namespace DualRemote
                             {
                                 nativeHost.InjectInput(activeMonitorIndex, new BoBoInputPacket { Kind = 6 });
                                 nativeHost.SetRestoreAudioOnStop(restoreHostAudioOnDisconnect);
-                                nativeHost.RestoreSuperDisplay();
-                                nativeHost.RestoreDisplayScale();
+                                // Avoid display-mode / DPI RPCs while locked on Winlogon to prevent 3s teardown stalls & DXGI resets.
+                                if (!BoBoCoreInterop.IsCurrentSessionConfirmedLocked() && BoBoCoreInterop.IsInputDesktopAccessible())
+                                {
+                                    nativeHost.RestoreSuperDisplay();
+                                    nativeHost.RestoreDisplayScale();
+                                }
                             }
                             activeStreamRunning = false;
                             activePeerName = "";
@@ -4311,6 +4330,24 @@ namespace DualRemote
                 ReleaseTotalSlot(ref holdsTotalSlot);
                 conn.Dispose();
             }
+        }
+
+        internal static bool ShouldAllowUdpHelloSwitch(
+            bool currentlyActivated,
+            bool explicitSwitch,
+            bool forceSelect,
+            bool sameEndpoint,
+            int incomingRank,
+            int activeRank,
+            double activeSilenceMs,
+            double sinceExplicitSelectMs)
+        {
+            if (!currentlyActivated || explicitSwitch || sameEndpoint || activeSilenceMs > 1800.0)
+                return true;
+            // After the client explicitly selected a path, ignore reordered non-explicit probes from other NICs/paths for 2.5s.
+            if (sinceExplicitSelectMs >= 0.0 && sinceExplicitSelectMs < 2500.0 && !forceSelect)
+                return false;
+            return incomingRank > activeRank || (incomingRank == activeRank && forceSelect);
         }
 
         internal static bool ShouldAcceptNonMatchingUdpSender(
@@ -5325,6 +5362,7 @@ namespace DualRemote
             private int nextCursorSeq;
             private long lastPliTicks;
             private long lastOverflowPliTicks;
+            private long lastExplicitSelectTicks;
             private double recentLossPct;
             private double recentRttMs;
             private double recentJitterMs;
@@ -5549,6 +5587,7 @@ namespace DualRemote
                 activated = false;
                 activePathRank = 0;
                 Interlocked.Exchange(ref lastActiveEpRxTicks, 0);
+                Interlocked.Exchange(ref lastExplicitSelectTicks, 0);
                 Volatile.Write(ref recentLossPct, 0.0);
                 Volatile.Write(ref recentRttMs, 0.0);
                 Volatile.Write(ref recentJitterMs, 0.0);
@@ -5780,13 +5819,19 @@ namespace DualRemote
 
                     SendSealed(BoBoUdpPacketType.HelloAck, plain, 0, plain != null ? plain.Length : 0, sender);
 
-                    if (!activated || explicitSwitch || incRank > activePathRank || (incRank == activePathRank && (forceSel || sameEp)) || silentMs > 1800.0)
+                    long prevExplicitTicks = Interlocked.Read(ref lastExplicitSelectTicks);
+                    double sinceExplicitMs = prevExplicitTicks == 0 ? -1.0 : ((nowTicks - prevExplicitTicks) * 1000.0 / Stopwatch.Frequency);
+                    if (ShouldAllowUdpHelloSwitch(activated, explicitSwitch, forceSel, sameEp, incRank, activePathRank, silentMs, sinceExplicitMs))
                     {
                         int prevRank = activated ? activePathRank : 0;
                         bool epChanged = curEp == null || !sameEp;
                         remoteEp = sender;
                         activePathRank = incRank;
                         Interlocked.Exchange(ref lastActiveEpRxTicks, nowTicks);
+                        if (forceSel || explicitSwitch)
+                        {
+                            Interlocked.Exchange(ref lastExplicitSelectTicks, nowTicks);
+                        }
                         bool first = !activated;
                         activated = true;
                         if ((first || (explicitSwitch && epChanged)) && onRequestKeyframe != null)
@@ -5844,6 +5889,10 @@ namespace DualRemote
                     {
                         remoteEp = sender;
                         activeEp = sender;
+                        if (IPAddress.IsLoopback(sender.Address))
+                        {
+                            activePathRank = BoBoUdpCandidate.GetRankForKind(BoBoUdpCandidate.KindTsNet);
+                        }
                         fromActiveEp = true;
                     }
                 }

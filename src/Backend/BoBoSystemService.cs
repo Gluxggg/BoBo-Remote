@@ -171,6 +171,11 @@ namespace DualRemote
         private static long cachedSvcExeLen = -1;
         private static long cachedSvcExeWriteTicks = -1;
         private static string cachedSvcExeSha256 = "";
+        private static readonly object clientExeHashCacheGate = new object();
+        private static string cachedClientExePath = "";
+        private static long cachedClientExeLen = -1;
+        private static long cachedClientExeWriteTicks = -1;
+        private static string cachedClientExeSha256 = "";
 
         private static void RegisterInProcessTestGrant(string pipeName, ServiceAuthGrant grant)
         {
@@ -256,6 +261,44 @@ namespace DualRemote
                         cachedSvcExeLen = len;
                         cachedSvcExeWriteTicks = writeTicks;
                         cachedSvcExeSha256 = hex;
+                    }
+                }
+                return hex;
+            }
+            catch
+            {
+                return "";
+            }
+        }
+
+        private static string GetClientExeSha256Cached(string clientExePath)
+        {
+            if (string.IsNullOrWhiteSpace(clientExePath)) return "";
+            try
+            {
+                string norm = NormalizeCanonicalExePath(clientExePath);
+                var fi = new FileInfo(norm);
+                if (!fi.Exists) return "";
+                long len = fi.Length;
+                long writeTicks = fi.LastWriteTimeUtc.Ticks;
+                lock (clientExeHashCacheGate)
+                {
+                    if (string.Equals(cachedClientExePath, norm, StringComparison.OrdinalIgnoreCase) &&
+                        cachedClientExeLen == len && cachedClientExeWriteTicks == writeTicks &&
+                        !string.IsNullOrEmpty(cachedClientExeSha256))
+                    {
+                        return cachedClientExeSha256;
+                    }
+                }
+                string hex = ComputeFileSha256HexSafe(norm);
+                if (!string.IsNullOrEmpty(hex))
+                {
+                    lock (clientExeHashCacheGate)
+                    {
+                        cachedClientExePath = norm;
+                        cachedClientExeLen = len;
+                        cachedClientExeWriteTicks = writeTicks;
+                        cachedClientExeSha256 = hex;
                     }
                 }
                 return hex;
@@ -1680,12 +1723,16 @@ namespace DualRemote
             private readonly object inputQueueLock = new object();
             private readonly Queue<Action> inputQueue = new Queue<Action>();
             private readonly AutoResetEvent inputWakeEvent = new AutoResetEvent(false);
+            private readonly object queryQueueLock = new object();
+            private readonly Queue<Action> queryQueue = new Queue<Action>();
+            private readonly AutoResetEvent queryWakeEvent = new AutoResetEvent(false);
             private readonly object hostGate = new object();
             private readonly object clientsGate = new object();
             private readonly object grantGate = new object();
             private readonly List<NamedPipeServerStream> activeClientPipes = new List<NamedPipeServerStream>();
             private readonly NamedPipeServerStream[] activeAcceptPipes = new NamedPipeServerStream[2];
             private Thread inputThread;
+            private Thread queryThread;
             private readonly Thread serverThread;
             private Thread auxServerThread;
 
@@ -1697,6 +1744,8 @@ namespace DualRemote
             private long sessionToken;
             private long lastInputDesktopSyncTicks;
             private long lastInputThreadRespawnTicks;
+            private long lastQueryThreadRespawnTicks;
+            private int pendingCursorQueryCount;
             private ServiceAuthGrant inMemoryGrant;
             private volatile bool runtimeAuthRevoked;
 
@@ -1742,6 +1791,12 @@ namespace DualRemote
                     Name = "BoBoHelperInputThread"
                 };
                 inputThread.Start();
+                queryThread = new Thread(new ThreadStart(delegate { QueryWorkerLoop(null); }))
+                {
+                    IsBackground = true,
+                    Name = "BoBoHelperQueryThread"
+                };
+                queryThread.Start();
             }
 
             private ServiceAuthGrant ResolveActiveGrant()
@@ -2257,7 +2312,7 @@ namespace DualRemote
                                     {
                                         BoBoCoreInterop.InjectInput(monIdx, pkt);
                                         Interlocked.Increment(ref injectedPackets);
-                                    }))
+                                    }, !isHighFreqPointer))
                                     {
                                         return;
                                     }
@@ -2277,7 +2332,7 @@ namespace DualRemote
                                     {
                                         BoBoCoreInterop.InjectUnicodeText(text);
                                         Interlocked.Increment(ref injectedPackets);
-                                    }))
+                                    }, true))
                                     {
                                         return;
                                     }
@@ -2294,7 +2349,7 @@ namespace DualRemote
                                 {
                                     BoBoCoreInterop.SendSAS();
                                     Interlocked.Increment(ref sasCalls);
-                                }))
+                                }, true))
                                 {
                                     return;
                                 }
@@ -2367,50 +2422,60 @@ namespace DualRemote
                         }
                         else if (op == OpEnumerateMonitors)
                         {
-                            List<BoBoMonitorDescriptor> mons = null;
-                            using (var done = new ManualResetEventSlim(false))
+                            // Dispatch off pipe reader & off BoBoHelperInputThread so monitor queries never stall input or pollute the input thread.
+                            bool enqueued = EnqueueQueryAction(delegate
                             {
-                                EnqueueInputAction(delegate
+                                Action runEnum = delegate
                                 {
-                                    try
-                                    {
-                                        BoBoCoreInterop.SyncInputDesktop();
-                                        mons = BoBoCoreInterop.EnumerateMonitors();
-                                    }
-                                    finally
-                                    {
-                                        try { done.Set(); } catch { }
-                                    }
-                                });
-                                done.Wait(1200);
+                                    List<BoBoMonitorDescriptor> mons = BoBoCoreInterop.EnumerateMonitors();
+                                    WritePipeMessage(pipe, writeLock, OpMonitorsReply, SerializeMonitorListReply(mons));
+                                };
+                                if (!EnsureQueryDesktopSyncedForAction(runEnum)) return;
+                                runEnum();
+                            });
+                            if (!enqueued)
+                            {
+                                WritePipeMessage(pipe, writeLock, OpMonitorsReply, SerializeMonitorListReply(BoBoCoreInterop.EnumerateMonitors()));
                             }
-                            WritePipeMessage(pipe, writeLock, OpMonitorsReply, SerializeMonitorListReply(mons));
                         }
                         else if (op == OpGetCursorInfo && payload != null && payload.Length >= 4)
                         {
                             int monIdx = ReadInt32LE(payload, 0);
-                            int shape = 1, cw = 0, ch = 0;
-                            using (var done = new ManualResetEventSlim(false))
+                            // Never block the pipe reader or touch BoBoHelperInputThread for cursor queries; coalesce burst backlog.
+                            if (Interlocked.Increment(ref pendingCursorQueryCount) > 2)
                             {
-                                EnqueueInputAction(delegate
-                                {
-                                    try
-                                    {
-                                        BoBoCoreInterop.SyncInputDesktop();
-                                        shape = BoBoCoreInterop.GetHostCursorInfo(monIdx, out cw, out ch);
-                                    }
-                                    finally
-                                    {
-                                        try { done.Set(); } catch { }
-                                    }
-                                });
-                                done.Wait(450);
+                                Interlocked.Decrement(ref pendingCursorQueryCount);
+                                byte[] quickRep = new byte[12];
+                                WriteInt32LE(quickRep, 0, 1);
+                                WritePipeMessage(pipe, writeLock, OpCursorInfoReply, quickRep);
                             }
-                            byte[] rep = new byte[12];
-                            WriteInt32LE(rep, 0, shape);
-                            WriteInt32LE(rep, 4, cw);
-                            WriteInt32LE(rep, 8, ch);
-                            WritePipeMessage(pipe, writeLock, OpCursorInfoReply, rep);
+                            else
+                            {
+                                bool enqueued = EnqueueQueryAction(delegate
+                                {
+                                    Action runCursor = delegate
+                                    {
+                                        int shape = 1, cw = 0, ch = 0;
+                                        try { shape = BoBoCoreInterop.GetHostCursorInfo(monIdx, out cw, out ch); }
+                                        catch { shape = 1; cw = 0; ch = 0; }
+                                        finally { Interlocked.Decrement(ref pendingCursorQueryCount); }
+                                        byte[] rep = new byte[12];
+                                        WriteInt32LE(rep, 0, shape);
+                                        WriteInt32LE(rep, 4, cw);
+                                        WriteInt32LE(rep, 8, ch);
+                                        WritePipeMessage(pipe, writeLock, OpCursorInfoReply, rep);
+                                    };
+                                    if (!EnsureQueryDesktopSyncedForAction(runCursor)) return;
+                                    runCursor();
+                                });
+                                if (!enqueued)
+                                {
+                                    Interlocked.Decrement(ref pendingCursorQueryCount);
+                                    byte[] quickRep = new byte[12];
+                                    WriteInt32LE(quickRep, 0, 1);
+                                    WritePipeMessage(pipe, writeLock, OpCursorInfoReply, quickRep);
+                                }
+                            }
                         }
                     }
                 }
@@ -2491,10 +2556,82 @@ namespace DualRemote
                 inputWakeEvent.Set();
             }
 
-            private bool EnsureInputDesktopSyncedForAction(Action retryAction)
+            private bool EnqueueQueryAction(Action action)
+            {
+                if (disposed || action == null) return false;
+                lock (queryQueueLock)
+                {
+                    if (disposed || queryQueue.Count > 64) return false;
+                    queryQueue.Enqueue(action);
+                }
+                queryWakeEvent.Set();
+                return true;
+            }
+
+            private bool EnsureQueryDesktopSyncedForAction(Action retryAction)
             {
                 if (BoBoCoreInterop.SyncInputDesktop()) return true;
                 if (disposed || stopEvent.IsSet) return true;
+                long nowTicks = Stopwatch.GetTimestamp();
+                Thread replacement = null;
+                lock (queryQueueLock)
+                {
+                    if (!disposed && !stopEvent.IsSet &&
+                        object.ReferenceEquals(Thread.CurrentThread, queryThread) &&
+                        (lastQueryThreadRespawnTicks == 0 ||
+                         ((nowTicks - lastQueryThreadRespawnTicks) * 1000.0 / Stopwatch.Frequency) >= 250.0))
+                    {
+                        lastQueryThreadRespawnTicks = nowTicks;
+                        replacement = new Thread(new ThreadStart(delegate { QueryWorkerLoop(retryAction); }))
+                        {
+                            IsBackground = true,
+                            Name = "BoBoHelperQueryThread"
+                        };
+                        queryThread = replacement;
+                    }
+                }
+                if (replacement != null)
+                {
+                    replacement.Start();
+                    queryWakeEvent.Set();
+                    return false;
+                }
+                return true;
+            }
+
+            private void QueryWorkerLoop(Action initialAction)
+            {
+                if (initialAction != null && !disposed && !stopEvent.IsSet)
+                {
+                    try
+                    {
+                        BoBoCoreInterop.SyncInputDesktop();
+                        initialAction();
+                    }
+                    catch { }
+                }
+                while (!disposed && !stopEvent.IsSet)
+                {
+                    Action next = null;
+                    lock (queryQueueLock)
+                    {
+                        if (!object.ReferenceEquals(Thread.CurrentThread, queryThread)) return;
+                        if (queryQueue.Count > 0) next = queryQueue.Dequeue();
+                    }
+                    if (next != null)
+                    {
+                        try { next(); } catch { }
+                        continue;
+                    }
+                    queryWakeEvent.WaitOne(120);
+                }
+            }
+
+            private bool EnsureInputDesktopSyncedForAction(Action retryAction, bool isDiscrete = false)
+            {
+                if (BoBoCoreInterop.SyncInputDesktop()) return true;
+                if (disposed || stopEvent.IsSet) return true;
+                double cooldownMs = isDiscrete ? 80.0 : 500.0;
                 long nowTicks = Stopwatch.GetTimestamp();
                 Thread replacement = null;
                 lock (inputQueueLock)
@@ -2502,7 +2639,7 @@ namespace DualRemote
                     if (!disposed && !stopEvent.IsSet &&
                         object.ReferenceEquals(Thread.CurrentThread, inputThread) &&
                         (lastInputThreadRespawnTicks == 0 ||
-                         ((nowTicks - lastInputThreadRespawnTicks) * 1000.0 / Stopwatch.Frequency) >= 500.0))
+                         ((nowTicks - lastInputThreadRespawnTicks) * 1000.0 / Stopwatch.Frequency) >= cooldownMs))
                     {
                         lastInputThreadRespawnTicks = nowTicks;
                         replacement = new Thread(new ThreadStart(delegate { InputWorkerLoop(retryAction); }))
@@ -2518,6 +2655,27 @@ namespace DualRemote
                     // Old thread hit SetThreadDesktop ERROR_BUSY (e.g. driver attached a hidden HWND); hand off to a fresh HWND-free thread.
                     replacement.Start();
                     inputWakeEvent.Set();
+                    return false;
+                }
+                if (isDiscrete && retryAction != null)
+                {
+                    // Never silently inject clicks, keys, or SAS onto the wrong desktop during cooldown.
+                    Thread.Sleep(15);
+                    if (BoBoCoreInterop.SyncInputDesktop()) return true;
+                    var oneShot = new Thread(new ThreadStart(delegate
+                    {
+                        try
+                        {
+                            BoBoCoreInterop.SyncInputDesktop();
+                            retryAction();
+                        }
+                        catch { }
+                    }))
+                    {
+                        IsBackground = true,
+                        Name = "BoBoHelperInputFallback"
+                    };
+                    oneShot.Start();
                     return false;
                 }
                 return true;
@@ -2563,6 +2721,7 @@ namespace DualRemote
                 try { stopEvent.Set(); } catch { }
                 try { listenerReady.Set(); } catch { }
                 try { inputWakeEvent.Set(); } catch { }
+                try { queryWakeEvent.Set(); } catch { }
                 for (int i = 0; i < activeAcceptPipes.Length; i++)
                 {
                     NamedPipeServerStream p = activeAcceptPipes[i];
@@ -2605,10 +2764,17 @@ namespace DualRemote
                 {
                     try { activeInputThread.Join(1200); } catch { }
                 }
+                Thread activeQueryThread;
+                lock (queryQueueLock) { activeQueryThread = queryThread; }
+                if (activeQueryThread != null && activeQueryThread.IsAlive)
+                {
+                    try { activeQueryThread.Join(1200); } catch { }
+                }
                 try { stopEvent.Dispose(); } catch { }
                 try { listenerReady.Dispose(); } catch { }
                 try { handlersDrained.Dispose(); } catch { }
                 try { inputWakeEvent.Dispose(); } catch { }
+                try { queryWakeEvent.Dispose(); } catch { }
             }
         }
 
@@ -2700,7 +2866,7 @@ namespace DualRemote
                 if (!QueryFullProcessImageNameW(hProc, 0, sb, ref cap) || cap == 0) return false;
                 string imgPath = ResolveFinalFilePath(sb.ToString());
                 if (string.IsNullOrEmpty(imgPath) || !File.Exists(imgPath)) return false;
-                string actualSha = ComputeFileSha256HexSafe(imgPath);
+                string actualSha = GetClientExeSha256Cached(imgPath);
                 return IsAuthorizedHelperClientImage(
                     imgPath,
                     clientSid,
@@ -3452,7 +3618,9 @@ namespace DualRemote
                 DesktopHelperClient client = DesktopHelperClient.TryConnect(targetPipe, ConnectTimeoutMs);
                 if (client != null)
                 {
-                    bool secureBlocked = !BoBoCoreInterop.IsInputDesktopAccessible() || BoBoCoreInterop.IsForegroundUipiBlocked();
+                    bool secureBlocked = !BoBoCoreInterop.IsInputDesktopAccessible()
+                        || BoBoCoreInterop.IsCurrentSessionConfirmedLocked()
+                        || BoBoCoreInterop.IsForegroundUipiBlocked();
                     if (ShouldBypassHelperForLocalDesktop(client.ServerVersion, AppUpdater.CurrentVersion, customPipeNameProvider != null, secureBlocked))
                     {
                         try { client.Dispose(); } catch { }
@@ -3716,15 +3884,21 @@ namespace DualRemote
                     lastHelperProbeTicks = 0;
                 }
 
-                // Prefer SYSTEM Helper when available so capture survives Winlogon/UAC switches seamlessly
-                DesktopHelperClient client = TryConnectHelper(true);
-                if (client == null && customPipeNameProvider == null && IsServiceRunning())
+                // Prefer SYSTEM Helper when available so capture survives Winlogon/UAC switches seamlessly.
+                // When already on Winlogon/secure desktop, retry helper connection briefly before falling back to local capture.
+                bool secureNow = customPipeNameProvider == null &&
+                    (!BoBoCoreInterop.IsInputDesktopAccessible() || BoBoCoreInterop.IsCurrentSessionConfirmedLocked());
+                int maxHelperAttempts = (secureNow && IsServiceRunning()) ? 3 : 2;
+                int[] helperRetryDelays = new int[] { 150, 300 };
+                for (int hAttempt = 0; hAttempt < maxHelperAttempts; hAttempt++)
                 {
-                    try { Thread.Sleep(150); } catch { }
-                    client = TryConnectHelper(true);
-                }
-                if (client != null)
-                {
+                    if (hAttempt > 0)
+                    {
+                        if (customPipeNameProvider != null || !IsServiceRunning()) break;
+                        try { Thread.Sleep(helperRetryDelays[Math.Min(hAttempt - 1, helperRetryDelays.Length - 1)]); } catch { }
+                    }
+                    DesktopHelperClient client = TryConnectHelper(true);
+                    if (client == null) continue;
                     string helperErr;
                     if (client.CreateHostSession(
                         monitorIndex, targetWidth, targetHeight, fps, bitrateKbps,
@@ -3748,6 +3922,7 @@ namespace DualRemote
                         try { client.DestroyHostSession(); } catch { }
                     }
                     try { client.Dispose(); } catch { }
+                    if (!secureNow) break;
                 }
 
                 if (customPipeNameProvider != null)
@@ -4147,10 +4322,34 @@ namespace DualRemote
                 return BoBoCoreInterop.EnumerateMonitors();
             }
 
+            internal void EnsureHelperIfSecureDesktopLocked()
+            {
+                if (disposed || customPipeNameProvider != null || IsRunningAsSystem()) return;
+                if (helperClient != null && helperClient.IsConnected) return;
+                if (!BoBoCoreInterop.IsCurrentSessionConfirmedLocked() && BoBoCoreInterop.IsInputDesktopAccessible()) return;
+                bool startPromote = false;
+                lock (gate)
+                {
+                    if (disposed || !sessionActive || recovering || (helperClient != null && helperClient.IsConnected)) return;
+                    long now = Stopwatch.GetTimestamp();
+                    if (lastHelperProbeTicks != 0 && ((now - lastHelperProbeTicks) * 1000.0 / Stopwatch.Frequency) < 1500.0)
+                        return;
+                    lastHelperProbeTicks = now;
+                    recovering = true;
+                    startPromote = true;
+                }
+                if (startPromote)
+                {
+                    Task.Run(delegate { RecoverHelperSessionLoop(); });
+                }
+            }
+
             internal bool IsSecureDesktopBlockedWithoutService()
             {
                 if (IsUsingSystemHelper || IsRunningAsSystem()) return false;
-                return !BoBoCoreInterop.IsInputDesktopAccessible() || BoBoCoreInterop.IsForegroundUipiBlocked();
+                return !BoBoCoreInterop.IsInputDesktopAccessible()
+                    || BoBoCoreInterop.IsCurrentSessionConfirmedLocked()
+                    || BoBoCoreInterop.IsForegroundUipiBlocked();
             }
 
             internal void StopHostSession()

@@ -220,6 +220,27 @@ namespace DualRemote
             return replyProbeId != 0 && replyProbeId == currentActiveProbeId;
         }
 
+        internal static bool ShouldTriggerUdpZeroVideoFallback(
+            bool isUdpActive,
+            long activatedAtTicks,
+            long lastVideoFrameTicks,
+            long nowTicks,
+            long tickFrequency,
+            out bool shouldNudgePli)
+        {
+            shouldNudgePli = false;
+            if (!isUdpActive || tickFrequency <= 0 || activatedAtTicks <= 0) return false;
+            if (lastVideoFrameTicks <= 0)
+            {
+                double waitMs = (nowTicks - activatedAtTicks) * 1000.0 / tickFrequency;
+                shouldNudgePli = waitMs >= 1000.0 && waitMs < 2800.0;
+                return waitMs >= 2800.0;
+            }
+            double silentVideoMs = (nowTicks - lastVideoFrameTicks) * 1000.0 / tickFrequency;
+            shouldNudgePli = silentVideoMs >= 2500.0 && silentVideoMs < 5000.0;
+            return silentVideoMs >= 5000.0;
+        }
+
         // Optional V6.3 Encrypted UDP+FEC low-latency transport channel (auto-upgrades from TCP+TLS when reachable)
         private readonly object udpGate = new object();
         private UdpClient udpClient;
@@ -255,6 +276,9 @@ namespace DualRemote
         private int nextUdpProbeId;
         private volatile bool udpCandidatesUpdated;
         private long lastUdpRxTicks;
+        private long udpActivatedAtTicks;
+        private long lastUdpVideoFrameRxTicks;
+        private long lastUdpVideoPliTicks;
         private long lastRecoveryPollTicks;
         private long udpFallbackSuppressUntilTicks;
         private long lastUdpMoveSentTicks;
@@ -3034,6 +3058,12 @@ namespace DualRemote
             activeUdpPathKind = cand.Kind;
             activeUdpPathRank = cand.Rank;
             Interlocked.Exchange(ref lastUdpRxTicks, nowTicks);
+            if (switchedEp)
+            {
+                Interlocked.Exchange(ref udpActivatedAtTicks, nowTicks);
+                Interlocked.Exchange(ref lastUdpVideoFrameRxTicks, 0);
+                Interlocked.Exchange(ref lastUdpVideoPliTicks, 0);
+            }
             udpBlocked = false;
             Interlocked.Exchange(ref udpEverActivated, 1);
             udpActive = true;
@@ -3213,6 +3243,9 @@ namespace DualRemote
                     latestJitterMs = 0.0;
                     prevUdpRttMs = 0.0;
                     lastUdpRxTicks = 0;
+                    Interlocked.Exchange(ref udpActivatedAtTicks, 0);
+                    Interlocked.Exchange(ref lastUdpVideoFrameRxTicks, 0);
+                    Interlocked.Exchange(ref lastUdpVideoPliTicks, 0);
                     Interlocked.Exchange(ref lastRecoveryPollTicks, 0);
                     Interlocked.Exchange(ref udpFallbackSuppressUntilTicks, 0);
                     lastCursorSeq = 0;
@@ -3323,7 +3356,8 @@ namespace DualRemote
                         if (bridgeCand != null)
                         {
                             if (udpRemoteEp == null) udpRemoteEp = bridgeCand.EndPoint;
-                            SendUdpRaw(uc, crypto, BoBoUdpPacketType.Hello, bridgeCand.HelloPayload, bridgeCand.EndPoint);
+                            byte bridgeFlags = (udpActive && hostSupportsQualityRouting) ? (byte)0x02 : (byte)0x00;
+                            SendUdpHelloProbe(uc, crypto, bridgeCand, bridgeFlags);
                         }
                     });
                 }
@@ -3567,6 +3601,9 @@ namespace DualRemote
                                 }
                                 if (!udpActive)
                                 {
+                                    Interlocked.Exchange(ref udpActivatedAtTicks, rxNow);
+                                    Interlocked.Exchange(ref lastUdpVideoFrameRxTicks, 0);
+                                    Interlocked.Exchange(ref lastUdpVideoPliTicks, 0);
                                     assembler.ResetForRecovery(rxNow);
                                     lastRecoveryPollTicks = rxNow;
                                 }
@@ -3581,7 +3618,48 @@ namespace DualRemote
 
                     IPEndPoint curActiveEp = udpRemoteEp;
                     bool fromActivePath = IsPacketFromActiveUdpPath(activeUdpPathKind, curActiveEp, pktSender);
-                    if (!fromActivePath) continue;
+                    if (!fromActivePath)
+                    {
+                        // Self-heal host/client UDP endpoint split-brain: if authenticated VideoShard arrives from another registered
+                        // non-demoted candidate while current activeEp has delivered no video for >=900ms, re-align instead of blackholing.
+                        if (ptype == BoBoUdpPacketType.VideoShard && pktSender != null &&
+                            !(lastStartOptions != null && lastStartOptions.StrictUdpProxyOnly))
+                        {
+                            long refTicks = Interlocked.Read(ref lastUdpVideoFrameRxTicks);
+                            if (refTicks <= 0) refTicks = Interlocked.Read(ref udpActivatedAtTicks);
+                            double noVidMs = refTicks <= 0 ? 1000.0 : ((rxNow - refTicks) * 1000.0 / Stopwatch.Frequency);
+                            if (noVidMs >= 900.0)
+                            {
+                                bool senderLoopback = IPAddress.IsLoopback(pktSender.Address);
+                                UdpProbeCandidate alignCand = null;
+                                foreach (UdpProbeCandidate c in udpProbeTable.Values)
+                                {
+                                    if (c == null || c.EndPoint == null || udpPathSelector.IsCandidateDemoted(c.ProbeId, rxNow)) continue;
+                                    bool matched = senderLoopback
+                                        ? string.Equals(c.Kind, BoBoUdpCandidate.KindTsNet, StringComparison.OrdinalIgnoreCase)
+                                        : c.EndPoint.Equals(pktSender);
+                                    if (matched)
+                                    {
+                                        alignCand = c;
+                                        break;
+                                    }
+                                }
+                                if (alignCand != null)
+                                {
+                                    IPEndPoint alignEp = senderLoopback ? alignCand.EndPoint : pktSender;
+                                    udpRemoteEp = alignEp;
+                                    activeUdpProbeId = alignCand.ProbeId;
+                                    activeUdpPathKind = alignCand.Kind;
+                                    activeUdpPathRank = alignCand.Rank;
+                                    udpPathSelector.SetActivePath(alignCand.ProbeId, alignCand.Kind, alignCand.Rank, rxNow,
+                                        Interlocked.Read(ref videoFramesReceived),
+                                        assembler != null ? assembler.DroppedIncompleteFrames : 0);
+                                    fromActivePath = true;
+                                }
+                            }
+                        }
+                        if (!fromActivePath) continue;
+                    }
 
                     Interlocked.Exchange(ref lastUdpRxTicks, rxNow);
                     assembler.RecordReceivedUdpSeq(seq);
@@ -3594,6 +3672,7 @@ namespace DualRemote
                         bool decodeQueueNeedPli = false;
                         for (int i = 0; i < readyFrames.Count; i++)
                         {
+                            Interlocked.Exchange(ref lastUdpVideoFrameRxTicks, rxNow);
                             BoBoReassembledVideoFrame doneFrame = readyFrames[i];
                             int vCodec = doneFrame.IsHevc ? BoBoCoreInterop.VideoCodecHevc : BoBoCoreInterop.VideoCodecH264;
                             activeVideoCodecId = vCodec;
@@ -3766,16 +3845,34 @@ namespace DualRemote
                         long nowTicks = Stopwatch.GetTimestamp();
                         long rxTicks = Interlocked.Read(ref lastUdpRxTicks);
                         double silenceMs = rxTicks == 0 ? 0.0 : ((nowTicks - rxTicks) * 1000.0 / Stopwatch.Frequency);
-                        if (silenceMs > 3200.0)
+                        bool nudgeZeroVideoPli = false;
+                        bool zeroVideoFallback = ShouldTriggerUdpZeroVideoFallback(
+                            true,
+                            Interlocked.Read(ref udpActivatedAtTicks),
+                            Interlocked.Read(ref lastUdpVideoFrameRxTicks),
+                            nowTicks,
+                            Stopwatch.Frequency,
+                            out nudgeZeroVideoPli);
+                        if (nudgeZeroVideoPli)
                         {
-                            // UDP path dropped completely: gracefully fall back to TCP+TLS without disconnecting!
+                            long prevPli = Interlocked.Read(ref lastUdpVideoPliTicks);
+                            if (prevPli == 0 || ((nowTicks - prevPli) * 1000.0 / Stopwatch.Frequency) >= 900.0)
+                            {
+                                Interlocked.Exchange(ref lastUdpVideoPliTicks, nowTicks);
+                                SendUdpFeedback(uc, crypto, assembler, true);
+                                SendRequestKeyframe();
+                            }
+                        }
+                        if (silenceMs > 3200.0 || zeroVideoFallback)
+                        {
+                            // UDP path dropped or blackholed large video shards while Pong kept flowing: gracefully fall back to TCP+TLS!
                             udpPathSelector.DemotePath(activeUdpProbeId, nowTicks);
                             Interlocked.Exchange(ref udpFallbackSuppressUntilTicks,
-                                nowTicks + (long)(Stopwatch.Frequency * 2.5));
+                                nowTicks + (long)(Stopwatch.Frequency * (zeroVideoFallback ? 8.0 : 2.5)));
                             udpActive = false;
-                            udpBlocked = true;
+                            if (silenceMs > 3200.0) udpBlocked = true;
                             Interlocked.Increment(ref transportFallbackCount);
-                            ConnectionTelemetry.RecordFlightEvent("transport_fallback", "udp-silence-3.2s");
+                            ConnectionTelemetry.RecordFlightEvent("transport_fallback", zeroVideoFallback ? "udp-zero-video-fallback" : "udp-silence-3.2s");
                             activeUdpProbeId = 0;
                             activeUdpPathKind = "";
                             activeUdpPathRank = 0;
@@ -3787,6 +3884,7 @@ namespace DualRemote
                             var fb = new Dictionary<string, object>();
                             fb["type"] = "TRANSPORT_FALLBACK";
                             SendJsonFireAndForget(fb);
+                            SendRequestKeyframe();
                         }
                         else
                         {
@@ -3978,6 +4076,9 @@ namespace DualRemote
             activeUdpPathKind = "";
             activeUdpPathRank = 0;
             activeUdpProbeId = 0;
+            Interlocked.Exchange(ref udpActivatedAtTicks, 0);
+            Interlocked.Exchange(ref lastUdpVideoFrameRxTicks, 0);
+            Interlocked.Exchange(ref lastUdpVideoPliTicks, 0);
             hostSupportsQualityRouting = false;
             udpPathSelector.Reset();
             udpCandidatesUpdated = false;

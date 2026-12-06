@@ -685,6 +685,7 @@ namespace DualRemote
             RunV860RelayIntelligenceSelfTests();
             RunV861ReconnectAndLockscreenSelfTests();
             RunV900FrontendArchitectureAndPerfSelfTests();
+            RunV901ReconnectAndLockScreenRootFixSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -9253,6 +9254,109 @@ namespace DualRemote
             }
             catch (Exception ex) { layoutDetail = ex.Message; }
             Check("V9.0.0 主窗口 1/2/3 列设备网格、一键直连栏、状态横幅挂载与零空转高精时钟自检", layoutOk, layoutDetail);
+        }
+
+        private static void RunV901ReconnectAndLockScreenRootFixSelfTests()
+        {
+            Log("—— v9.0.1 反复重连与锁屏卡死根因修复回归自检 ——");
+
+            // 1. DesktopHelper non-blocking query thread vs input thread concurrency
+            bool helperPipeOk = false;
+            string helperDetail = "";
+            try
+            {
+                string pipeName = "BoBoRemote.SelfTest.V901Pipe." + Guid.NewGuid().ToString("N");
+                using (var srv = new BoBoSystemService.DesktopHelperServer(pipeName, -1))
+                using (BoBoSystemService.DesktopHelperClient cli = BoBoSystemService.DesktopHelperClient.TryConnect(pipeName, 2000))
+                {
+                    if (cli != null)
+                    {
+                        int cursorHits = 0;
+                        var cursorSw = Stopwatch.StartNew();
+                        Task queryTask = Task.Run(delegate
+                        {
+                            for (int i = 0; i < 6; i++)
+                            {
+                                int sh, cw, ch;
+                                if (cli.TryGetHostCursorInfo(0, out sh, out cw, out ch, true))
+                                    Interlocked.Increment(ref cursorHits);
+                            }
+                        });
+                        // Interleave harmless relative-0 mouse packets while cursor queries run; pipe reader must never block!
+                        for (int k = 0; k < 10; k++)
+                        {
+                            cli.InjectInput(0, new BoBoInputPacket { Kind = 2, Flags = 0, A = 0, B = 0 });
+                        }
+                        bool qDone = queryTask.Wait(3000);
+                        cursorSw.Stop();
+                        List<BoBoMonitorDescriptor> mons = cli.EnumerateMonitors();
+                        bool inputDrained = false;
+                        for (int w = 0; w < 40; w++)
+                        {
+                            if (srv.InjectedPacketCount >= 10) { inputDrained = true; break; }
+                            Thread.Sleep(25);
+                        }
+                        helperPipeOk = qDone && cursorHits >= 6 && inputDrained && mons != null && mons.Count > 0;
+                        helperDetail = "qDone=" + qDone + " cursorHits=" + cursorHits + " injected=" + srv.InjectedPacketCount
+                            + " mons=" + (mons != null ? mons.Count : -1) + " ms=" + cursorSw.ElapsedMilliseconds;
+                    }
+                    else
+                    {
+                        helperDetail = "TryConnect=null";
+                    }
+                }
+            }
+            catch (Exception ex) { helperDetail = ex.Message; }
+            Check("V9.0.1 DesktopHelper 查询线程与输入线程解耦及非阻塞管道并发自检", helperPipeOk, helperDetail);
+
+            // 2. HostUdpSession Hello switch anti-hijack protection after explicit client path selection
+            bool blockReorderedNonExplicit = !BoBoHostServer.ShouldAllowUdpHelloSwitch(
+                currentlyActivated: true, explicitSwitch: false, forceSelect: false, sameEndpoint: false,
+                incomingRank: 60, activeRank: 30, activeSilenceMs: 120.0, sinceExplicitSelectMs: 400.0);
+            bool allowExplicitSwitch = BoBoHostServer.ShouldAllowUdpHelloSwitch(
+                currentlyActivated: true, explicitSwitch: true, forceSelect: true, sameEndpoint: false,
+                incomingRank: 30, activeRank: 60, activeSilenceMs: 120.0, sinceExplicitSelectMs: 400.0);
+            bool allowPostWindowHigherRank = BoBoHostServer.ShouldAllowUdpHelloSwitch(
+                currentlyActivated: true, explicitSwitch: false, forceSelect: false, sameEndpoint: false,
+                incomingRank: 60, activeRank: 30, activeSilenceMs: 120.0, sinceExplicitSelectMs: 3000.0);
+            bool allowStaleRecovery = BoBoHostServer.ShouldAllowUdpHelloSwitch(
+                currentlyActivated: true, explicitSwitch: false, forceSelect: false, sameEndpoint: false,
+                incomingRank: 30, activeRank: 60, activeSilenceMs: 2200.0, sinceExplicitSelectMs: 400.0);
+            bool helloGuardOk = blockReorderedNonExplicit && allowExplicitSwitch && allowPostWindowHigherRank && allowStaleRecovery;
+            Check("V9.0.1 UDP 显式选路防乱序劫持与抗双端分裂自检", helloGuardOk,
+                "blockReordered=" + blockReorderedNonExplicit + " explicit=" + allowExplicitSwitch
+                + " postWin=" + allowPostWindowHigherRank + " stale=" + allowStaleRecovery);
+
+            // 3. Client zero-video UDP blackhole detection (Pong alive but 0 video frames -> PLI then TCP fallback)
+            long freq = Stopwatch.Frequency;
+            long t0 = Stopwatch.GetTimestamp();
+            bool pli1, pli2, pli3, pli4, pli5, pli6, pliOff;
+            bool fbEarly = BoBoStreamClient.ShouldTriggerUdpZeroVideoFallback(true, t0, 0, t0 + (freq * 500L / 1000L), freq, out pli1);
+            bool fbPliWin = BoBoStreamClient.ShouldTriggerUdpZeroVideoFallback(true, t0, 0, t0 + (freq * 1500L / 1000L), freq, out pli2);
+            bool fbInitZero = BoBoStreamClient.ShouldTriggerUdpZeroVideoFallback(true, t0, 0, t0 + (freq * 3000L / 1000L), freq, out pli3);
+            bool fbActiveOk = BoBoStreamClient.ShouldTriggerUdpZeroVideoFallback(true, t0, t0 + (freq * 500L / 1000L), t0 + (freq * 1500L / 1000L), freq, out pli4);
+            bool fbMidPli = BoBoStreamClient.ShouldTriggerUdpZeroVideoFallback(true, t0, t0 + (freq * 500L / 1000L), t0 + (freq * 3500L / 1000L), freq, out pli5);
+            bool fbMidStall = BoBoStreamClient.ShouldTriggerUdpZeroVideoFallback(true, t0, t0 + (freq * 500L / 1000L), t0 + (freq * 5800L / 1000L), freq, out pli6);
+            bool fbInactive = BoBoStreamClient.ShouldTriggerUdpZeroVideoFallback(false, t0, 0, t0 + (freq * 6000L / 1000L), freq, out pliOff);
+            bool zeroVidOk = !fbEarly && !pli1
+                && !fbPliWin && pli2
+                && fbInitZero && !pli3
+                && !fbActiveOk && !pli4
+                && !fbMidPli && pli5
+                && fbMidStall && !pli6
+                && !fbInactive && !pliOff;
+            Check("V9.0.1 UDP 心跳存活但零视频帧黑洞主动触发关键帧与 TCP 回落自检", zeroVidOk,
+                "early=" + fbEarly + "/" + pli1 + " pli=" + fbPliWin + "/" + pli2 + " initFb=" + fbInitZero
+                + " midPli=" + fbMidPli + "/" + pli5 + " midFb=" + fbMidStall);
+
+            // 4. Reconnect first-frame wait budget (raised from 5.5s to 10s without breaking 45s cap or 1.5s floor)
+            bool budgetOk = NativeStreamForm.ComputeReconnectFirstFrameWaitBudgetMs(35000) == 10000
+                && NativeStreamForm.ComputeReconnectFirstFrameWaitBudgetMs(6500) == 6500
+                && NativeStreamForm.ComputeReconnectFirstFrameWaitBudgetMs(800) == 1500;
+            Check("V9.0.1 自动重连首帧等待预算防过早断链循环自检", budgetOk,
+                "35s=" + NativeStreamForm.ComputeReconnectFirstFrameWaitBudgetMs(35000)
+                + " 6.5s=" + NativeStreamForm.ComputeReconnectFirstFrameWaitBudgetMs(6500)
+                + " 0.8s=" + NativeStreamForm.ComputeReconnectFirstFrameWaitBudgetMs(800));
         }
 
         private static void Check(string name, bool passed, string detail)
