@@ -289,9 +289,9 @@ namespace DualRemote
             BuildWallpaperSplitContainer(false, 1f);
             wallpaperSplitRow = root.RowCount;
             Theme.Row(root, 270, wallpaperSplitHost);
-            Theme.Row(root, 14);
+            Theme.Row(root, 8);
             Theme.Row(root, 1, Theme.Rule());
-            Theme.Row(root, 10);
+            Theme.Row(root, 8);
 
             customImageHint = Theme.Text(DescribeWallpaperSource(), Theme.TextSize.Small, Theme.Muted);
             Theme.Row(root, 24, customImageHint);
@@ -395,10 +395,10 @@ namespace DualRemote
         private string DescribeWallpaperSource()
         {
             if (privacyConfig.Preset == PrivacyWallpaperConfig.PresetCustomImage && !string.IsNullOrEmpty(privacyConfig.CustomImagePath))
-                return "当前自定义壁纸：" + Path.GetFileName(privacyConfig.CustomImagePath) + "  ·  全局快捷键 Ctrl+Alt+Shift+P";
+                return "当前自定义壁纸：" + Path.GetFileName(privacyConfig.CustomImagePath) + " · 全局快捷键 Ctrl+Alt+Shift+P";
             string[] names = { "深空星盾（内置）", "极简磨砂（内置）", "纯黑零光（内置）", "自定义图片", "长虹棱镜（内置）", "磁力点阵（内置）" };
             int idx = Math.Max(0, Math.Min(names.Length - 1, privacyConfig.Preset));
-            return "当前壁纸：" + names[idx] + "  ·  全局快捷键 Ctrl+Alt+Shift+P 随时开关";
+            return "当前壁纸：" + names[idx] + " · 全局快捷键 Ctrl+Alt+Shift+P 随时开关";
         }
 
         private void ChooseCustomWallpaper()

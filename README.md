@@ -26,7 +26,12 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v9.0.1`）
+### 核心速览（`v9.0.2`）
+
+- **全链路音频采集/传输/播放深度重构 + 原创顶栏工作室布局与自动更新中心（`v9.0.2` 体验大更新）**：
+  - **高保真低卡顿全链路音频引擎（[wasapi_loopback.cpp](native/bobo-core/src/wasapi_loopback.cpp) · [mf_audio_aac.cpp](native/bobo-core/src/mf_audio_aac.cpp) · [ima_adpcm.h](native/bobo-core/src/ima_adpcm.h)）**：修复 5.1/7.1 环绕及空间音频设备采集丢弃中置人声（Center）导致“听不清说话”的问题（按 ITU-R BS.775 软限幅混音）；补齐 24/32-bit 整型 PCM 采集与 24-bit 渲染输出；内置抗混叠重采样器将 96k/192k/32k 声卡统一规整至 48kHz 确保稳定启用 192kbps AAC-LC；扩大环回缓冲至 60ms 并新增 240ms 静音尾帧防吞字/MDCT 拼接爆音；客户端改用独立 `Pro Audio` 播放线程 + 自适应抖动缓冲（50–160ms）+ 100ms 硬件 DMA 缓冲 + 连续相位微调漂移控制与 6ms 欠载柔和淡出，彻底根除 40ms 缓冲反复丢包卡顿与采样率错配变调。
+  - **TCP 高优音频通道 + UDP RFC 2198 单帧 RED 抗丢包冗余（[BoBoUdpTransport.cs](src/Backend/BoBoUdpTransport.cs) · [BoBoHostServer.cs](src/Backend/BoBoHostServer.cs) · [BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs)）**：将 TCP 音频移入高优先级队列并放宽队列上限至 12 包，防止大视频关键帧阻塞语音；双端协商 `udpAudioRed` 后在单包内捎带上一帧冗余（严格 ≤1160B 零分片），单次随机丢包与乱序均零卡顿恢复且 100% 兼容旧端与移动端。
+  - **原创顶栏胶囊导航布局与全自动静默更新中心（[RemoteTheme.cs](src/RemoteTheme.cs) · [MainForm.Pages.cs](src/MainForm.Pages.cs) · [MainForm.Devices.cs](src/MainForm.Devices.cs) · [AppUpdater.cs](src/Backend/AppUpdater.cs)）**：重构为极简 54px 顶栏胶囊导航 + 设备工作台（一键速连命令栏、实时筛选搜索与 Bento 卡片）+ 双栏协助/设置工作室，去除旧侧栏冗余；新增 4 档自动更新策略（手动/仅提醒/自动下载校验/空闲自动热更新）、实时下载速率/校验进度条与防重启循环保护。
 
 - **根除反复连接与锁屏/解锁页卡死全链路修复（`v9.0.1` 稳定性热修，零架构改动）**：
   - **SYSTEM 管道查询/输入彻底解耦与离散输入零丢桌面（[BoBoSystemService.cs](src/Backend/BoBoSystemService.cs) · [BoBoHostServer.cs](src/Backend/BoBoHostServer.cs)）**：将 `OpGetCursorInfo` 与 `OpEnumerateMonitors` 从 `BoBoHelperInputThread` 迁出到独立无窗口 `BoBoHelperQueryThread` 并彻底解除管道读循环 `done.Wait()` 阻塞，缓存客户端镜像 SHA-256 消除建连磁盘重哈希；推迟光标轮询至 `STREAM_STARTED` 之后并将锁屏轮询由 30Hz 降至 ~8Hz；修复锁屏/安全桌面下 `START_STREAM`/`SET_PRIVACY` 2.5s 防窥阻塞与断连 `RestoreSuperDisplay` 3s 阻塞；缩短离散键鼠/SAS 切桌面自愈冷却并在冷却期兜底独立线程注入，锁屏时自动重试并中途自动升格至 SYSTEM 辅助进程。
@@ -306,7 +311,7 @@
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v9.0.1`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v9.0.2`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转（含时间窗丢包监测）** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端、高速传文件常设会员付费墙 | 缺少防窥、双向文件浏览器或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2.8K/4K @ 240 Hz（最高 200 Mbps + GPU CAS 锐化）**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、**会内双向文件浏览/多选拖拽/跨重启断点续传 (2 GiB)** 全部开放 |
@@ -354,7 +359,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v9.0.1` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v9.0.2` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航、iOS 观看与双向文件浏览器 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（240 Hz / 200M + `GPU CAS` + `CABAC`/静止精修 + 原子防抖双击 + `Per-Monitor v2`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + 会内双向/批量断点续传 + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、统一 `RECONFIGURED` 回滚、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -367,11 +372,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v9.0.1`）
+### 当前已落地架构（`BoBo6.2` · `v9.0.2`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v9.0.1)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v9.0.2)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]

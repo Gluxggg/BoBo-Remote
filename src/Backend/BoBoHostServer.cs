@@ -2333,6 +2333,7 @@ namespace DualRemote
                             bool interleavedFec = BoBoProtocol.GetBool(msg, "udpInterleavedFec", false);
                             bool rsFecNegotiated = BoBoProtocol.GetBool(msg, "udpRsFec", false);
                             bool udpNack = BoBoProtocol.GetBool(msg, "udpNack", false);
+                            bool udpAudioRed = BoBoProtocol.GetBool(msg, "udpAudioRed", false);
                             List<string> reqAudioCodecs = BoBoProtocol.ParseStringList(msg, "audioCodecs");
                             bool clientAcceptsAac = false;
                             for (int ac = 0; ac < reqAudioCodecs.Count; ac++)
@@ -2649,6 +2650,7 @@ namespace DualRemote
                                         if (h != null && hostStarted) h.SetTransportBacklogMs(backlogMs);
                                     });
                                 uSess.ConfigureRsFec(rsFecNegotiated);
+                                uSess.ConfigureAudioRed(udpAudioRed);
                                 uSess.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, uSess, startBps), abrController.CurrentSignal, out startEncBps);
                                 lastReportedCapKbps = startEncBps;
                                 activeUdpSession = uSess;
@@ -2782,9 +2784,9 @@ namespace DualRemote
                                         uSess.SendAudioFrame(sr, ch, samples, audioBytes, isAac);
                                         return;
                                     }
-                                    // Bound TCP audio queue to <= 4 packets (40ms) so audio never clogs video/control
+                                    // Prioritize tiny TCP audio ahead of bulk video keyframes & allow 12-pkt burst absorption
                                     int aDepth = Interlocked.Increment(ref audioQueueDepth);
-                                    if (aDepth > 4)
+                                    if (aDepth > 12)
                                     {
                                         Interlocked.Decrement(ref audioQueueDepth);
                                         return;
@@ -2792,7 +2794,7 @@ namespace DualRemote
                                     byte[] payload = BoBoProtocol.BuildAudioPayload(sr, ch, samples, audioBytes);
                                     conn.SendFrameFireAndForget(
                                         isAac ? BoBoPacketType.AudioAac : BoBoPacketType.AudioAdpcm,
-                                        0, payload, false, delegate
+                                        0, payload, true, delegate
                                     {
                                         Interlocked.Decrement(ref audioQueueDepth);
                                     });
@@ -5360,6 +5362,15 @@ namespace DualRemote
             private bool dropUntilKeyframe;
             private int nextFrameId;
             private int nextCursorSeq;
+            private volatile bool audioRedEnabled;
+            private readonly object audioRedGate = new object();
+            private uint nextAudioSeq;
+            private byte[] prevAudioData;
+            private int prevAudioRate;
+            private int prevAudioCh;
+            private int prevAudioSamples;
+            private bool prevAudioIsAac;
+            private long prevAudioTicks;
             private long lastPliTicks;
             private long lastOverflowPliTicks;
             private long lastExplicitSelectTicks;
@@ -6168,10 +6179,43 @@ namespace DualRemote
                 }
             }
 
+            internal void ConfigureAudioRed(bool enable)
+            {
+                audioRedEnabled = enable;
+            }
+
             internal void SendAudioFrame(int sr, int ch, int samples, byte[] audioData, bool isAac = false)
             {
                 IPEndPoint ep = remoteEp;
                 if (!activated || disposed || ep == null || audioData == null || audioData.Length == 0) return;
+                if (audioRedEnabled)
+                {
+                    byte[] redPayload;
+                    long nowTicks = Stopwatch.GetTimestamp();
+                    lock (audioRedGate)
+                    {
+                        uint seq = ++nextAudioSeq;
+                        bool canAttachPrev = prevAudioData != null &&
+                            prevAudioRate == sr &&
+                            prevAudioCh == ch &&
+                            prevAudioIsAac == isAac &&
+                            (nowTicks - prevAudioTicks) <= (Stopwatch.Frequency * 180L / 1000L);
+                        redPayload = BoBoUdpAudioRedReceiver.BuildRedPayload(
+                            seq, isAac, sr, ch, samples, audioData,
+                            canAttachPrev, prevAudioSamples, prevAudioData);
+                        prevAudioData = audioData;
+                        prevAudioRate = sr;
+                        prevAudioCh = ch;
+                        prevAudioSamples = samples;
+                        prevAudioIsAac = isAac;
+                        prevAudioTicks = nowTicks;
+                    }
+                    if (redPayload != null)
+                    {
+                        SendSealed(BoBoUdpPacketType.AudioRed, redPayload, 0, redPayload.Length, ep);
+                        return;
+                    }
+                }
                 byte[] payload = BoBoProtocol.BuildAudioPayload(sr, ch, samples, audioData);
                 SendSealed(isAac ? BoBoUdpPacketType.AudioAac : BoBoUdpPacketType.Audio, payload, 0, payload.Length, ep);
             }

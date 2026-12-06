@@ -198,7 +198,7 @@ bool MfAacEncoder::Open(int sampleRate, int channels, int bitrateBps) {
 
     sampleRate_ = sampleRate;
     channels_ = channels;
-    nextPtsHns_ = 0;
+    totalInputFrames_ = 0;
     pcmAccum_.clear();
     open_ = true;
     return true;
@@ -214,7 +214,6 @@ bool MfAacEncoder::PushPcm(const int16_t* stereoInterleaved, int frameCount, std
     constexpr int kAacFrameSamples = 1024;
     const size_t chunkSamples = static_cast<size_t>(kAacFrameSamples) * static_cast<size_t>(channels_);
     const DWORD chunkBytes = static_cast<DWORD>(chunkSamples * sizeof(int16_t));
-    const int64_t frameDurHns = (10000000LL * kAacFrameSamples) / sampleRate_;
     auto* mft = AsMft(mftRaw_);
 
     while (pcmAccum_.size() >= chunkSamples) {
@@ -230,9 +229,11 @@ bool MfAacEncoder::PushPcm(const int16_t* stereoInterleaved, int frameCount, std
         buf->Unlock();
         buf->SetCurrentLength(chunkBytes);
         samp->AddBuffer(buf.Get());
-        samp->SetSampleTime(nextPtsHns_);
-        samp->SetSampleDuration(frameDurHns);
-        nextPtsHns_ += frameDurHns;
+        const int64_t ptsHns = (totalInputFrames_ * 10000000LL) / sampleRate_;
+        const int64_t nextPtsHns = ((totalInputFrames_ + kAacFrameSamples) * 10000000LL) / sampleRate_;
+        samp->SetSampleTime(ptsHns);
+        samp->SetSampleDuration(nextPtsHns - ptsHns);
+        totalInputFrames_ += kAacFrameSamples;
 
         pcmAccum_.erase(pcmAccum_.begin(), pcmAccum_.begin() + static_cast<ptrdiff_t>(chunkSamples));
 
@@ -375,7 +376,7 @@ bool MfAacDecoder::Open(int sampleRate, int channels) {
         return false;
     }
 
-    nextPtsHns_ = 0;
+    totalDecodedFrames_ = 0;
     open_ = true;
     return true;
 }
@@ -427,6 +428,8 @@ bool MfAacDecoder::ConfigureOutputType() {
 bool MfAacDecoder::DecodeAdts(const uint8_t* adtsData, int len, std::vector<int16_t>& outPcm) {
     outPcm.clear();
     if (!open_ || !mftRaw_ || !adtsData || len < 7) return false;
+    // Reject non-ADTS frames early before feeding corrupted data into the MF decoder MFT.
+    if (adtsData[0] != 0xFF || (adtsData[1] & 0xF0) != 0xF0) return false;
 
     Microsoft::WRL::ComPtr<IMFMediaBuffer> buf;
     Microsoft::WRL::ComPtr<IMFSample> samp;
@@ -440,10 +443,11 @@ bool MfAacDecoder::DecodeAdts(const uint8_t* adtsData, int len, std::vector<int1
     buf->Unlock();
     buf->SetCurrentLength(static_cast<DWORD>(len));
     samp->AddBuffer(buf.Get());
-    const int64_t frameDurHns = (10000000LL * 1024LL) / sampleRate_;
-    samp->SetSampleTime(nextPtsHns_);
-    samp->SetSampleDuration(frameDurHns);
-    nextPtsHns_ += frameDurHns;
+    const int64_t ptsHns = (totalDecodedFrames_ * 10000000LL) / sampleRate_;
+    const int64_t nextPtsHns = ((totalDecodedFrames_ + 1024LL) * 10000000LL) / sampleRate_;
+    samp->SetSampleTime(ptsHns);
+    samp->SetSampleDuration(nextPtsHns - ptsHns);
+    totalDecodedFrames_ += 1024LL;
 
     auto* mft = AsMft(mftRaw_);
     HRESULT hrIn = mft->ProcessInput(0, samp.Get(), 0);

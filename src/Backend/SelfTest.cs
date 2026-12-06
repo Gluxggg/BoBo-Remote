@@ -686,6 +686,8 @@ namespace DualRemote
             RunV861ReconnectAndLockscreenSelfTests();
             RunV900FrontendArchitectureAndPerfSelfTests();
             RunV901ReconnectAndLockScreenRootFixSelfTests();
+            RunOriginalStudioUiAndAutoUpdateSelfTests();
+            RunV902AudioPipelineAndRedSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -9357,6 +9359,198 @@ namespace DualRemote
                 "35s=" + NativeStreamForm.ComputeReconnectFirstFrameWaitBudgetMs(35000)
                 + " 6.5s=" + NativeStreamForm.ComputeReconnectFirstFrameWaitBudgetMs(6500)
                 + " 0.8s=" + NativeStreamForm.ComputeReconnectFirstFrameWaitBudgetMs(800));
+        }
+
+        private static void RunOriginalStudioUiAndAutoUpdateSelfTests()
+        {
+            Log("—— 原创顶栏 Studio 架构布局、新交互组件与智能自动更新引擎自检 ——");
+
+            // 1. Auto-update silent eligibility, session deferral & anti-loop guard
+            bool updPolicyOk = false;
+            string updDetail = "";
+            string tempGuard = Path.Combine(Path.GetTempPath(), "bobo-upd-guard-" + Guid.NewGuid().ToString("N") + ".txt");
+            try
+            {
+                string validSha = new string('a', 64);
+                var lightOk = new UpdateCheckResult
+                {
+                    Checked = true, HasUpdate = true, ReleaseTag = "v9.2.0",
+                    PackageKind = UpdatePackageKind.LightZip,
+                    DownloadUrl = "https://github.com/Gluxggg/BoBo-Remote/releases/download/v9.2.0/BoBoRemote-Update-x64.zip",
+                    ExpectedSha256 = validSha
+                };
+                var fullSetup = new UpdateCheckResult
+                {
+                    Checked = true, HasUpdate = true, ReleaseTag = "v9.2.0",
+                    PackageKind = UpdatePackageKind.FullSetup,
+                    DownloadUrl = "https://github.com/Gluxggg/BoBo-Remote/releases/download/v9.2.0/BoBoRemote-Setup-x64.exe",
+                    ExpectedSha256 = validSha
+                };
+                var badUrl = new UpdateCheckResult
+                {
+                    Checked = true, HasUpdate = true, ReleaseTag = "v9.2.0",
+                    PackageKind = UpdatePackageKind.LightZip,
+                    DownloadUrl = "https://evil.example.com/update.zip",
+                    ExpectedSha256 = validSha
+                };
+                bool canLight = AppUpdater.CanAutoInstallSilently(lightOk);
+                bool rejectFull = !AppUpdater.CanAutoInstallSilently(fullSetup);
+                bool rejectBadUrl = !AppUpdater.CanAutoInstallSilently(badUrl);
+
+                bool deferCtrl = AppUpdater.ShouldDeferAutoInstall(true, false, false, false);
+                bool deferHost = AppUpdater.ShouldDeferAutoInstall(false, true, false, false);
+                bool deferFile = AppUpdater.ShouldDeferAutoInstall(false, false, true, false);
+                bool deferPair = AppUpdater.ShouldDeferAutoInstall(false, false, false, true);
+                bool allowIdle = !AppUpdater.ShouldDeferAutoInstall(false, false, false, false);
+
+                bool beforeGuard = !AppUpdater.WasAutoApplyRecentlyAttempted("v9.2.0", tempGuard);
+                AppUpdater.RecordAutoApplyAttempt("v9.2.0", tempGuard);
+                bool afterGuardSame = AppUpdater.WasAutoApplyRecentlyAttempted("v9.2.0", tempGuard);
+                bool afterGuardOther = !AppUpdater.WasAutoApplyRecentlyAttempted("v9.2.1", tempGuard);
+
+                bool fmtOk = AppUpdater.FormatSpeed(2.5 * 1024 * 1024).Contains("MB/s")
+                    && AppUpdater.FormatSpeed(512 * 1024).Contains("KB/s")
+                    && AppUpdater.FormatRelativeCheckTime(DateTime.MinValue) == "尚未检查"
+                    && AppUpdater.FormatRelativeCheckTime(DateTime.UtcNow) == "刚刚检查";
+
+                updPolicyOk = canLight && rejectFull && rejectBadUrl
+                    && deferCtrl && deferHost && deferFile && deferPair && allowIdle
+                    && beforeGuard && afterGuardSame && afterGuardOther && fmtOk;
+                updDetail = "canLight=" + canLight + " defer=" + (deferCtrl && deferHost && allowIdle)
+                    + " guard=" + (beforeGuard && afterGuardSame && afterGuardOther) + " fmt=" + fmtOk;
+            }
+            catch (Exception ex) { updDetail = ex.Message; }
+            finally { try { if (File.Exists(tempGuard)) File.Delete(tempGuard); } catch { } }
+            Check("智能自动更新静默准入、活跃会话防打断延迟与防循环重启守卫自检", updPolicyOk, updDetail);
+
+            // 2. Original Studio controls render & zero-size safety + MainForm top-nav & Auto-Update Center integration
+            bool studioUiOk = false;
+            string studioDetail = "";
+            try
+            {
+                using (var topNav = new RemoteTheme.StudioTopNav(
+                    new RemoteTheme.TabEntry("工作台", RemoteTheme.Glyph.BentoGrid),
+                    new RemoteTheme.TabEntry("互助连控", RemoteTheme.Glyph.Link),
+                    new RemoteTheme.TabEntry("偏好设置", RemoteTheme.Glyph.Sliders)))
+                using (var filterBar = new RemoteTheme.FilterPillBar("全部", "在线", "收藏", "电脑", "移动"))
+                using (var pinStrip = new RemoteTheme.PinCodeTileStrip())
+                using (var updProg = new RemoteTheme.UpdateProgressBar())
+                using (var bmp = new System.Drawing.Bitmap(420, 64))
+                using (var tiny = new System.Drawing.Bitmap(2, 2))
+                {
+                    topNav.Size = new System.Drawing.Size(420, 54);
+                    topNav.SetItemBadgeDot(2, true, RemoteTheme.SuccessDot);
+                    topNav.SelectItem(1, true);
+                    topNav.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, 420, 54));
+
+                    filterBar.Size = new System.Drawing.Size(420, 36);
+                    filterBar.UpdateCounts(new[] { 3, 2, 1, 3, 0 }, new[] { true, true, true, true, false });
+                    filterBar.SelectIndex(4, true); // hidden mobile pill must safely fall back to 0
+                    bool filterFallbackOk = filterBar.SelectedIndex == 0;
+                    filterBar.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, 420, 36));
+
+                    pinStrip.Size = new System.Drawing.Size(280, 64);
+                    pinStrip.SetPinState("4829", true, 0.75f, false);
+                    pinStrip.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, 280, 64));
+
+                    updProg.Size = new System.Drawing.Size(320, 14);
+                    updProg.SetState(62, false, RemoteTheme.PillTone.Info);
+                    updProg.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, 320, 14));
+
+                    // Tiny 1x1 safety
+                    topNav.Size = new System.Drawing.Size(1, 1);
+                    topNav.DrawToBitmap(tiny, new System.Drawing.Rectangle(0, 0, 1, 1));
+                    pinStrip.Size = new System.Drawing.Size(1, 1);
+                    pinStrip.DrawToBitmap(tiny, new System.Drawing.Rectangle(0, 0, 1, 1));
+                    updProg.Size = new System.Drawing.Size(1, 1);
+                    updProg.DrawToBitmap(tiny, new System.Drawing.Rectangle(0, 0, 1, 1));
+
+                    using (var mf = new MainForm(false, null, false, true))
+                    {
+                        bool topNavMounted = mf.UsesTopSegmentedNavForTest;
+                        bool updCenterMounted = mf.HasAutoUpdateCenterForTest;
+                        bool filterMounted = mf.HasWorkspaceFilterAndSearchForTest;
+                        bool zeroHiRes = UiTransition.ActiveHighResCount == 0;
+                        studioUiOk = filterFallbackOk && topNavMounted && updCenterMounted && filterMounted && zeroHiRes;
+                        studioDetail = "topNav=" + topNavMounted + " updCenter=" + updCenterMounted
+                            + " filter=" + filterMounted + " fallback=" + filterFallbackOk + " hiRes=" + UiTransition.ActiveHighResCount;
+                    }
+                }
+            }
+            catch (Exception ex) { studioDetail = ex.Message; }
+            Check("原创顶栏胶囊导航、工作台筛选搜索、4位配对方块与自动更新中心集成自检", studioUiOk, studioDetail);
+        }
+
+        private static void RunV902AudioPipelineAndRedSelfTests()
+        {
+            Log("");
+            Log("—— v9.0.2 音频采集/播放与 UDP RED 抗丢包回归自检 ——");
+
+            bool redOk = false;
+            string redDetail = "";
+            try
+            {
+                byte[] f1 = new byte[] { 0xFF, 0xF1, 0x01, 0x11 };
+                byte[] f2 = new byte[] { 0xFF, 0xF1, 0x02, 0x22 };
+                byte[] f3 = new byte[] { 0xFF, 0xF1, 0x03, 0x33 };
+                byte[] f4 = new byte[] { 0xFF, 0xF1, 0x04, 0x44 };
+
+                byte[] p1 = BoBoUdpAudioRedReceiver.BuildRedPayload(1u, true, 48000, 2, 1024, f1, false, 0, null);
+                byte[] p2 = BoBoUdpAudioRedReceiver.BuildRedPayload(2u, true, 48000, 2, 1024, f2, true, 1024, f1);
+                byte[] p3 = BoBoUdpAudioRedReceiver.BuildRedPayload(3u, true, 48000, 2, 1024, f3, true, 1024, f2);
+                byte[] p4 = BoBoUdpAudioRedReceiver.BuildRedPayload(4u, true, 48000, 2, 1024, f4, true, 1024, f3);
+
+                var rx = new BoBoUdpAudioRedReceiver();
+                var order = new List<byte>();
+                int lastCodec = -1;
+                Action<byte[], int, int, int, int> sink = delegate(byte[] data, int sr, int ch, int samples, int codec)
+                {
+                    if (sr == 48000 && ch == 2 && samples == 1024 && data != null && data.Length >= 3)
+                    {
+                        order.Add(data[2]);
+                        lastCodec = codec;
+                    }
+                };
+
+                // Deliver #1, drop #2, deliver #3 (must recover #2 then #3), then late duplicate #2 (must ignore), then #4.
+                int d1 = rx.ProcessPacket(p1, sink);
+                int d3 = rx.ProcessPacket(p3, sink);
+                int d2Late = rx.ProcessPacket(p2, sink);
+                int d4 = rx.ProcessPacket(p4, sink);
+
+                bool seqOk = d1 == 1 && d3 == 2 && d2Late == 0 && d4 == 1
+                    && order.Count == 4 && order[0] == 1 && order[1] == 2 && order[2] == 3 && order[3] == 4
+                    && rx.RecoveredFrames == 1 && rx.DuplicateDroppedFrames == 1
+                    && lastCodec == BoBoCoreInterop.AudioCodecAac;
+
+                // MTU guard: oversized prev+cur must omit prev instead of exceeding MaxRedPayloadBytes
+                byte[] bigCur = new byte[700];
+                byte[] bigPrev = new byte[700];
+                byte[] pMtu = BoBoUdpAudioRedReceiver.BuildRedPayload(5u, true, 48000, 2, 1024, bigCur, true, 1024, bigPrev);
+                bool mtuOk = pMtu != null && pMtu.Length <= BoBoUdpAudioRedReceiver.MaxRedPayloadBytes
+                    && (pMtu[4] & BoBoUdpAudioRedReceiver.FlagHasPrev) == 0;
+
+                // AEAD GCM wire round-trip with BoBoUdpPacketType.AudioRed
+                byte[] key32 = new byte[32];
+                for (int i = 0; i < 32; i++) key32[i] = (byte)(i + 7);
+                bool cryptoOk = false;
+                using (var hostC = new BoBoUdpCrypto(0x12345678u, key32, true, BoBoUdpCipherMode.Aes128Gcm))
+                using (var cliC = new BoBoUdpCrypto(0x12345678u, key32, false, BoBoUdpCipherMode.Aes128Gcm))
+                {
+                    byte[] sealedPkt = hostC.Seal(BoBoUdpPacketType.AudioRed, p3, 0, p3.Length);
+                    BoBoUdpPacketType rt;
+                    uint rSeq;
+                    byte[] rPlain;
+                    cryptoOk = sealedPkt != null && cliC.TryOpen(sealedPkt, sealedPkt.Length, out rt, out rSeq, out rPlain)
+                        && rt == BoBoUdpPacketType.AudioRed && rPlain != null && rPlain.Length == p3.Length;
+                }
+
+                redOk = seqOk && mtuOk && cryptoOk;
+                redDetail = "seq=" + seqOk + " mtu=" + mtuOk + " crypto=" + cryptoOk
+                    + " recovered=" + rx.RecoveredFrames + " dupDrop=" + rx.DuplicateDroppedFrames;
+            }
+            catch (Exception ex) { redDetail = ex.Message; }
+            Check("V9.0.2 UDP RFC2198 单帧 RED 音频抗丢包恢复、乱序去重与 MTU 边界自检", redOk, redDetail);
         }
 
         private static void Check(string name, bool passed, string detail)

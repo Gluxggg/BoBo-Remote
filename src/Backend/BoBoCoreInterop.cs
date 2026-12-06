@@ -931,7 +931,7 @@ namespace DualRemote
                 return false;
             }
 
-            byte[] buf = new byte[4096];
+            byte[] buf = new byte[8192];
             int rc = fnSelfTest(buf, buf.Length);
             int len = 0;
             while (len < buf.Length && buf[len] != 0) len++;

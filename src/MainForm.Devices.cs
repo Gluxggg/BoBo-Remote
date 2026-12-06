@@ -12,6 +12,12 @@ namespace DualRemote
 {
     internal sealed partial class MainForm
     {
+        private const int WorkspaceFilterAll = 0;
+        private const int WorkspaceFilterOnline = 1;
+        private const int WorkspaceFilterFavorites = 2;
+        private const int WorkspaceFilterComputers = 3;
+        private const int WorkspaceFilterMobiles = 4;
+
         private readonly Theme.StatusBanner deviceBanner = new Theme.StatusBanner("正在检查本机与同网设备…");
         private readonly List<SavedDevice> favorites = new List<SavedDevice>();
         private readonly List<TsPeer> cachedPeers = new List<TsPeer>();
@@ -35,7 +41,7 @@ namespace DualRemote
         private int deviceBannerRow = -1;
         private int deviceBannerGapRow = -1;
         private bool deviceBannerEverUpdated;
-        private int currentPeerGridCols = 1;
+        private int currentPeerGridCols = 2;
         private string lastPeerGridSignature = "";
         private GuideActionsStrip devicesGuideActionsHost;
         private Button devicesGuideLoginBtn;
@@ -53,23 +59,21 @@ namespace DualRemote
         private string lastEmbeddedBackendState = "";
         private bool embeddedTsBusy;
 
-        private Button computersGroupBtn;
-        private bool computersExpanded = true;
+        // Unified Workspace Filter & Instant Search Toolbar
+        private Theme.FilterPillBar workspaceFilterBar;
+        private int activeWorkspaceFilter = WorkspaceFilterAll;
+        private TextBox deviceSearchInput;
+        private string deviceSearchQuery = "";
+        private Button restoreCrossNetBtn;
+        private TableLayoutPanel workspaceToolbarGrid;
+        private int restoreCrossNetCol = -1;
+        private int restoreCrossNetGapCol = -1;
         private TableLayoutPanel peerListHost;
         private int peerListRow = -1;
-
-        private Button mobilesGroupBtn;
-        private bool mobilesExpanded = true;
-        private TableLayoutPanel mobileListHost;
-        private int mobileSpacerRow = -1;
-        private int mobileGroupRow = -1;
-        private int mobileGroupGapRow = -1;
-        private int mobileListRow = -1;
-        private bool hasMobilePeers;
         private Label devicesHintLabel;
         private int deviceRefreshGeneration;
 
-        // Quick-access sidebar device & Detail Page state
+        // Quick-access & Detail Studio state
         private string quickDeviceName = "";
         private string quickDeviceAddress = "";
         private bool quickDeviceOnline;
@@ -91,25 +95,18 @@ namespace DualRemote
         private Theme.Badge detailStatusBadge;
         private Label detailTitleLabel;
         private Button detailFavButton;
+        private Button detailRenameButton;
         private Button detailRemoveButton;
         private DevicePreviewCanvas detailPreviewCanvas;
-        private TableLayoutPanel detailPreviewCardLayout;
-        private int detailPreviewRow = -1;
-        private int detailHeroCardRow = -1;
-        private Control detailHeroCard;
-
-        // Favorites Page state
-        private TableLayoutPanel favoritesDesk;
-        private Control addFavoriteCard;
-        private int addFavoriteRow = -1;
-        private bool addFavoriteOpen;
-        private ComboBox addFavoriteKind;
-        private TextBox addFavoriteInput;
-        private TableLayoutPanel favoritesListHost;
-        private int favoritesListRow = -1;
-        private TableLayoutPanel recentListHost;
-        private int recentListRow = -1;
-        private readonly Theme.StatusBanner favoritesBanner = new Theme.StatusBanner("常用电脑加入收藏后，可一键发起高清低延迟串流。");
+        private Label detailSpecAddressVal;
+        private Label detailSpecRouteVal;
+        private Label detailSpecAuthVal;
+        private Button detailWolBtn;
+        private Panel detailSplitHost;
+        private Control detailLeftCard;
+        private Control detailRightCard;
+        private int detailSplitRow = -1;
+        private bool detailStackedMode;
 
         private Control BuildDevicesPage()
         {
@@ -119,23 +116,11 @@ namespace DualRemote
             devicesDesk = desk;
             LoadFavorites();
 
-            var headActions = Theme.Grid(3);
-            Theme.FixedColumn(headActions, 108);
-            Theme.FixedColumn(headActions, 8);
-            Theme.FixedColumn(headActions, 84);
-            addDeviceBtn = Theme.Action("添加设备", Theme.ButtonStyle.Secondary, Theme.Glyph.Plus);
-            addDeviceBtn.Click += delegate { ShowAddDeviceDialog(); };
-            refreshDevices = Theme.Action("刷新", Theme.ButtonStyle.Secondary, Theme.Glyph.Refresh);
-            refreshDevices.Click += async delegate { await RefreshDashboardAsync(); };
-            Theme.Row(headActions, 34, addDeviceBtn, null, refreshDevices);
-            AddPageHeader(desk, "全部设备", null, headActions, 200);
-            Theme.Row(desk, 12);
-
-            // Quick-Connect Command Strip: 9-digit BoBo code / LAN IP / Tailnet IP instant connect right on the main fleet canvas
-            Theme.Row(desk, 52, BuildQuickConnectBar());
+            // Row 0: Unified Quick-Connect Command Dock (no redundant page title — Top Bar already shows 工作台)
+            Theme.Row(desk, 54, BuildQuickConnectBar());
             Theme.Row(desk, 10);
 
-            // Mounted status banner (zero-height until updated with actionable feedback)
+            // Row 1: Actionable status banner (0px until updated)
             deviceBanner.Visible = false;
             deviceBanner.MessageUpdated += delegate
             {
@@ -147,61 +132,24 @@ namespace DualRemote
             deviceBannerGapRow = desk.RowCount;
             Theme.Row(desk, 0);
 
-            // Single dismissible onboarding / cross-net banner card
+            // Row 2: Dismissible Cross-Net strip (preserves perched sleeping cow-cat delight)
             var guideCard = BuildDevicesGuideCard();
             devicesGuideRow = desk.RowCount;
             Theme.Row(desk, DevicesGuideCardHeight(), guideCard);
             devicesGuideSpacerRow = desk.RowCount;
             Theme.Row(desk, 14);
 
-            // Collapsible "电脑 N" section header
-            var groupRow = Theme.Grid(2);
-            Theme.FixedColumn(groupRow, 168);
-            Theme.FillColumn(groupRow);
-            computersGroupBtn = Theme.Action("电脑 1", Theme.ButtonStyle.Quiet, Theme.Glyph.ChevronRight);
-            Theme.SetChevronExpanded(computersGroupBtn, computersExpanded);
-            computersGroupBtn.Click += delegate
-            {
-                computersExpanded = !computersExpanded;
-                Theme.SetChevronExpanded(computersGroupBtn, computersExpanded);
-                SyncPeerListLayout();
-            };
-            Theme.Row(groupRow, 28, computersGroupBtn, null);
-            Theme.Row(desk, 28, groupRow);
-            Theme.Row(desk, 8);
+            // Row 3: Unified Filter Pills (全部 / 在线 / 收藏 / 电脑 / 移动) + Instant Search Box
+            Theme.Row(desk, 36, BuildWorkspaceFilterToolbar());
+            Theme.Row(desk, 12);
 
+            // Row 4: Full-width responsive Bento Device Grid
             peerListHost = Theme.Grid(1);
             Theme.FillColumn(peerListHost);
             peerListRow = desk.RowCount;
-            Theme.Row(desk, 64, peerListHost);
+            Theme.Row(desk, 140, peerListHost);
 
-            // Collapsible "手机/平板 M" section (shown automatically whenever mobile peers exist)
-            mobileSpacerRow = desk.RowCount;
-            Theme.Row(desk, 0);
-            var mobileHeadRow = Theme.Grid(2);
-            Theme.FixedColumn(mobileHeadRow, 180);
-            Theme.FillColumn(mobileHeadRow);
-            mobilesGroupBtn = Theme.Action("手机/平板 0", Theme.ButtonStyle.Quiet, Theme.Glyph.ChevronRight);
-            Theme.SetChevronExpanded(mobilesGroupBtn, mobilesExpanded);
-            mobilesGroupBtn.Click += delegate
-            {
-                mobilesExpanded = !mobilesExpanded;
-                Theme.SetChevronExpanded(mobilesGroupBtn, mobilesExpanded);
-                SyncPeerListLayout();
-            };
-            Theme.Row(mobileHeadRow, 28, mobilesGroupBtn, null);
-            mobileGroupRow = desk.RowCount;
-            Theme.Row(desk, 0, mobileHeadRow);
-            mobileGroupGapRow = desk.RowCount;
-            Theme.Row(desk, 0);
-
-            mobileListHost = Theme.Grid(1);
-            Theme.FillColumn(mobileListHost);
-            mobileListHost.Visible = false;
-            mobileListRow = desk.RowCount;
-            Theme.Row(desk, 0, mobileListHost);
-
-            Theme.Row(desk, 10);
+            Theme.Row(desk, 12);
             devicesHintLabel = Theme.Text("", Theme.TextSize.Small, Theme.Muted);
             devicesHintLabel.AutoEllipsis = true;
             Theme.Row(desk, 22, devicesHintLabel);
@@ -223,32 +171,59 @@ namespace DualRemote
 
         internal bool IsDeviceBannerMountedForTest { get { return deviceBanner != null && deviceBanner.Parent != null; } }
         internal bool HasQuickConnectBarForTest { get { return quickConnectInput != null && quickConnectInput.Parent != null; } }
+        internal bool HasWorkspaceFilterAndSearchForTest { get { return workspaceFilterBar != null && deviceSearchInput != null; } }
+
+        internal void SelectWorkspaceFilter(int filterIndex)
+        {
+            if (workspaceFilterBar != null)
+                workspaceFilterBar.SelectIndex(filterIndex, false);
+            else
+            {
+                activeWorkspaceFilter = filterIndex;
+                lastPeerGridSignature = "";
+                DrawPeerRows(cachedPeers);
+            }
+        }
+
+        internal void FocusQuickConnectInput()
+        {
+            ShowPage(AllDevicesPage);
+            if (quickConnectInput != null && !quickConnectInput.IsDisposed)
+            {
+                quickConnectInput.Focus();
+                quickConnectInput.SelectAll();
+            }
+        }
 
         private Control BuildQuickConnectBar()
         {
-            var card = new Theme.Card { Padding = new Padding(12, 7, 10, 7) };
-            var bar = Theme.Grid(7);
+            var card = new Theme.Card { Padding = new Padding(12, 8, 10, 8) };
+            var bar = Theme.Grid(11);
             Theme.FixedColumn(bar, 32);
             Theme.FixedColumn(bar, 10);
             Theme.FillColumn(bar);
             Theme.FixedColumn(bar, 10);
-            Theme.FixedColumn(bar, 106);
+            Theme.FixedColumn(bar, 104);
             Theme.FixedColumn(bar, 8);
-            Theme.FixedColumn(bar, 88);
+            Theme.FixedColumn(bar, 92);
+            Theme.FixedColumn(bar, 8);
+            Theme.FixedColumn(bar, 86);
+            Theme.FixedColumn(bar, 6);
+            Theme.FixedColumn(bar, 36);
 
-            var boltTile = new Theme.IconTile(Theme.Glyph.Bolt, true, Theme.AccentLight, Theme.Accent, 7f);
+            var boltTile = new Theme.IconTile(Theme.Glyph.Bolt, true, Theme.AccentLight, Theme.Accent, 8f);
             quickConnectInput = Theme.InputBox("快速连接设备码或 IP", "");
-            quickConnectInput.MaxLength = 256;
-            Theme.Cue(quickConnectInput, "输入 9 位设备码、局域网/跨网 IP 或邀请口令，回车一键直连…");
+            quickConnectInput.MaxLength = 512;
+            Theme.Cue(quickConnectInput, "输入 9 位设备码、局域网/跨网 IP 或邀请口令，回车极速直连…  (Ctrl+K)");
 
-            quickConnectBtn = Theme.Action("一键连接", Theme.ButtonStyle.Primary, Theme.Glyph.Arrow);
+            quickConnectBtn = Theme.Action("立即连接", Theme.ButtonStyle.Primary, Theme.Glyph.Arrow);
             Action submitQuickConnect = async delegate
             {
                 string target = (quickConnectInput.Text ?? "").Trim();
                 if (string.IsNullOrEmpty(target))
                 {
                     Theme.TriggerCodeShake(quickConnectInput.Parent);
-                    SetDeviceBanner("请先输入对方的 9 位 BoBo 设备码或 IP 地址。", Theme.PillTone.Warning);
+                    SetDeviceBanner("请先输入对方的 9 位 BoBo 设备码、IP 或粘贴完整邀请口令。", Theme.PillTone.Warning);
                     quickConnectInput.Focus();
                     return;
                 }
@@ -267,9 +242,81 @@ namespace DualRemote
             var pairAssistBtn = Theme.Action("配对协助", Theme.ButtonStyle.Secondary, Theme.Glyph.Key);
             pairAssistBtn.Click += delegate { ShowPage(AssistPage); };
 
-            Theme.Row(bar, 36, boltTile, null, Theme.WrapInput(quickConnectInput), null, quickConnectBtn, null, pairAssistBtn);
+            addDeviceBtn = Theme.Action("添加", Theme.ButtonStyle.Secondary, Theme.Glyph.Plus);
+            addDeviceBtn.AccessibleName = "手动添加设备";
+            addDeviceBtn.Click += delegate { ShowAddDeviceDialog(); };
+
+            refreshDevices = Theme.Action("", Theme.ButtonStyle.Secondary, Theme.Glyph.Refresh);
+            refreshDevices.AccessibleName = "刷新设备列表";
+            deviceCardToolTip.SetToolTip(refreshDevices, "刷新局域网与跨网设备列表 (F5)");
+            refreshDevices.Click += async delegate { await RefreshDashboardAsync(); };
+
+            Theme.Row(bar, 36, boltTile, null, Theme.WrapInput(quickConnectInput), null,
+                quickConnectBtn, null, pairAssistBtn, null, addDeviceBtn, null, refreshDevices);
             card.Controls.Add(bar);
             return card;
+        }
+
+        private Control BuildWorkspaceFilterToolbar()
+        {
+            var bar = Theme.Grid(5);
+            workspaceToolbarGrid = bar;
+            bar.BackColor = Theme.Workspace;
+            Theme.FillColumn(bar);
+            restoreCrossNetCol = bar.ColumnStyles.Count;
+            Theme.FixedColumn(bar, 0);
+            restoreCrossNetGapCol = bar.ColumnStyles.Count;
+            Theme.FixedColumn(bar, 0);
+            Theme.FixedColumn(bar, 10);
+            Theme.FixedColumn(bar, 204);
+
+            workspaceFilterBar = new Theme.FilterPillBar("全部", "在线", "收藏", "电脑", "移动");
+            workspaceFilterBar.SelectedIndexChanged += delegate
+            {
+                activeWorkspaceFilter = workspaceFilterBar.SelectedIndex;
+                lastPeerGridSignature = "";
+                DrawPeerRows(cachedPeers);
+            };
+
+            restoreCrossNetBtn = Theme.Action("跨网状态", Theme.ButtonStyle.Secondary, Theme.Glyph.Globe);
+            restoreCrossNetBtn.Visible = false;
+            restoreCrossNetBtn.Margin = new Padding(0, 2, 0, 2);
+            restoreCrossNetBtn.Click += delegate { RestoreDevicesGuideCard(); };
+
+            deviceSearchInput = Theme.InputBox("搜索筛选设备", "");
+            deviceSearchInput.MaxLength = 64;
+            Theme.Cue(deviceSearchInput, "筛选名称 / IP / 设备码…");
+            deviceSearchInput.TextChanged += delegate
+            {
+                string nextQ = (deviceSearchInput.Text ?? "").Trim();
+                if (!string.Equals(nextQ, deviceSearchQuery, StringComparison.OrdinalIgnoreCase))
+                {
+                    deviceSearchQuery = nextQ;
+                    lastPeerGridSignature = "";
+                    DrawPeerRows(cachedPeers);
+                }
+            };
+            deviceSearchInput.KeyDown += delegate(object s, KeyEventArgs ke)
+            {
+                if (ke.KeyCode == Keys.Escape && !string.IsNullOrEmpty(deviceSearchInput.Text))
+                {
+                    ke.SuppressKeyPress = true;
+                    deviceSearchInput.Text = "";
+                }
+            };
+
+            Theme.Row(bar, 36, workspaceFilterBar, restoreCrossNetBtn, null, null, Theme.WrapInput(deviceSearchInput, Theme.Glyph.Search));
+            return bar;
+        }
+
+        private void SyncRestoreCrossNetButton()
+        {
+            if (workspaceToolbarGrid == null || restoreCrossNetBtn == null || restoreCrossNetCol < 0 || restoreCrossNetGapCol < 0) return;
+            float scale = initialScaleApplied ? CurrentDpiScale() : 1f;
+            bool show = devicesGuideDismissed;
+            restoreCrossNetBtn.Visible = show;
+            workspaceToolbarGrid.ColumnStyles[restoreCrossNetCol].Width = show ? (float)Math.Round(96f * scale) : 0f;
+            workspaceToolbarGrid.ColumnStyles[restoreCrossNetGapCol].Width = show ? (float)Math.Round(6f * scale) : 0f;
         }
 
         private void SetDeviceBanner(string text, Theme.PillTone tone)
@@ -408,6 +455,7 @@ namespace DualRemote
                 devicesGuideSlot.Visible = false;
             }
             if (devicesGuideCard != null) devicesGuideCard.Visible = false;
+            SyncRestoreCrossNetButton();
             if (devicesDesk != null)
             {
                 if (devicesGuideRow >= 0) devicesDesk.RowStyles[devicesGuideRow].Height = 0;
@@ -423,6 +471,7 @@ namespace DualRemote
             devicesGuideDismissed = false;
             if (devicesGuideCard != null) devicesGuideCard.Visible = true;
             if (devicesGuideSlot != null) devicesGuideSlot.Visible = true;
+            SyncRestoreCrossNetButton();
             if (devicesDesk != null)
             {
                 float scale = initialScaleApplied ? CurrentDpiScale() : 1f;
@@ -1337,18 +1386,8 @@ namespace DualRemote
                 || string.Equals(state, "Starting", StringComparison.OrdinalIgnoreCase)
                 || string.Equals(state, "NeedsMachineAuth", StringComparison.OrdinalIgnoreCase));
 
-            if (topStatusBtn != null)
-            {
-                bool hostFail = boboHostServer == null || !boboHostServer.IsRunning;
-                if (hostFail)
-                    Theme.SetIndicatorDot(topStatusBtn, true, Theme.WarningDot);
-                else if (isRunning)
-                    Theme.SetIndicatorDot(topStatusBtn, true, Theme.SuccessDot);
-                else if (isWaiting)
-                    Theme.SetIndicatorDot(topStatusBtn, true, Theme.WarningDot);
-                else
-                    Theme.SetIndicatorDot(topStatusBtn, false, Theme.Accent);
-            }
+            if (restoreCrossNetBtn != null)
+                restoreCrossNetBtn.Text = isRunning ? "跨网在线" : "跨网状态";
 
             if (devicesGuideCard == null) return;
 
@@ -1409,7 +1448,7 @@ namespace DualRemote
                 else
                 {
                     devicesGuideSubLabel.ForeColor = Theme.Muted;
-                    devicesGuideSubLabel.Text = "登录同一 Tailscale 账号或点右上角「添加设备」，异地即可直接远控。";
+                    devicesGuideSubLabel.Text = "登录同一 Tailscale 账号或点击上方「+ 添加」，异地即可直接远控。";
                 }
                 if (actions != null) actions.SetMode(0, embeddedTsBusy, false);
                 if (devicesGuideHost != null) devicesGuideHost.SetMode(0);
@@ -1429,7 +1468,7 @@ namespace DualRemote
                 if (!string.IsNullOrEmpty(snap.SelfIp4))
                 {
                     CopyHostAddress("内置 Tailscale IP", snap.SelfIp4);
-                    Theme.FlashCopiedFeedback(sourceButton ?? inspectorTailnetBtn, "已复制");
+                    if (sourceButton != null) Theme.FlashCopiedFeedback(sourceButton, "已复制");
                 }
                 await RefreshDashboardAsync();
                 return;
@@ -1544,7 +1583,7 @@ namespace DualRemote
                 var tip1 = Theme.Text("1. 浏览器提示 accounts.google.com 无法访问 (ERR_CONNECTION_CLOSED)", Theme.TextSize.LabelBold, Theme.Ink);
                 var body1 = Theme.Text("Tailscale 登录页本身在国内可直接打开，但 Google 账号登录受网络限制。请在 Tailscale 登录页改选 Microsoft / Apple / 邮箱（Passkey）登录；若其他设备已用 Google 登录，请临时开启代理完成本次授权（成功后远控直连无需一直开代理）。", Theme.TextSize.Small, Theme.Muted);
                 var tip2 = Theme.Text("2. 不登录跨网账号也能直接远控", Theme.TextSize.LabelBold, Theme.Ink);
-                var body2 = Theme.Text("同局域网设备直接点设备列表的「验证连接」即可高速直连；跨网也可在左侧「开始协助」使用邀请口令、公网 IPv6 或自建中转连接。", Theme.TextSize.Small, Theme.Muted);
+                var body2 = Theme.Text("同局域网设备直接点设备卡片的「验证连接」即可高速直连；跨网也可在顶栏「互助连控」使用邀请口令、公网 IPv6 或自建中转连接。", Theme.TextSize.Small, Theme.Muted);
 
                 Theme.Row(root, 22, tip1);
                 Theme.Row(root, 4);
@@ -2460,26 +2499,53 @@ namespace DualRemote
                 quickDevicePeer = null;
             }
 
-            if (navQuickDevice != null)
-            {
-                navQuickDevice.Text = string.IsNullOrEmpty(quickDeviceName) ? "暂无设备" : quickDeviceName;
-                navQuickDevice.AccessibleName = navQuickDevice.Text;
-                Theme.ChangeGlyph(navQuickDevice, best != null ? PeerOsGlyph(best) : Theme.Glyph.WindowsTile);
-                Theme.SetQuickDeviceIndicator(navQuickDevice, !string.IsNullOrEmpty(quickDeviceAddress), quickDeviceOnline);
-            }
             SyncNavigationSectionVisibility();
         }
 
-        private string BuildPeerGridSignature(List<TsPeer> pcPeers, List<TsPeer> mobPeers, int cols, float scale)
+        private bool IsPeerFavorited(TsPeer peer)
+        {
+            if (peer == null) return false;
+            string ep = peer.PrimaryEndpoint;
+            for (int i = 0; i < favorites.Count; i++)
+            {
+                if (string.Equals(favorites[i].Address, ep, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(favorites[i].Address, peer.Ip, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        private void TogglePeerFavorite(TsPeer peer)
+        {
+            if (peer == null) return;
+            string ep = peer.PrimaryEndpoint;
+            bool exists = IsPeerFavorited(peer);
+            if (exists)
+                favorites.RemoveAll(f => string.Equals(f.Address, ep, StringComparison.OrdinalIgnoreCase) || string.Equals(f.Address, peer.Ip, StringComparison.OrdinalIgnoreCase));
+            else
+                favorites.Insert(0, new SavedDevice(true, ep));
+            SaveFavorites();
+        }
+
+        private bool MatchesSearchQuery(string name, string endpoint, string code, string link)
+        {
+            if (string.IsNullOrWhiteSpace(deviceSearchQuery)) return true;
+            string q = deviceSearchQuery.Trim();
+            if (!string.IsNullOrEmpty(name) && name.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (!string.IsNullOrEmpty(endpoint) && endpoint.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (!string.IsNullOrEmpty(code) && code.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            if (!string.IsNullOrEmpty(link) && link.IndexOf(q, StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        private string BuildPeerGridSignature(List<TsPeer> allPeers, int cols, float scale)
         {
             var sb = new System.Text.StringBuilder(256);
-            bool hostReady = allowIncomingControl && boboHostServer != null && boboHostServer.IsRunning;
-            sb.Append(cols).Append('|').Append((int)Math.Round(scale * 100f)).Append('|')
-              .Append(allowIncomingControl ? '1' : '0').Append(hostReady ? '1' : '0')
-              .Append('|').Append((int)Theme.CurrentMode);
-            for (int i = 0; i < pcPeers.Count; i++) AppendPeerSig(sb, pcPeers[i]);
-            sb.Append("#M#");
-            for (int i = 0; i < mobPeers.Count; i++) AppendPeerSig(sb, mobPeers[i]);
+            sb.Append(cols).Append('|').Append((int)Math.Round(scale * 100f))
+              .Append('|').Append(activeWorkspaceFilter).Append('|').Append(deviceSearchQuery ?? "")
+              .Append('|').Append((int)Theme.CurrentMode).Append('|').Append(favorites.Count);
+            for (int i = 0; i < allPeers.Count; i++) AppendPeerSig(sb, allPeers[i]);
+            for (int i = 0; i < favorites.Count; i++) sb.Append("*F*").Append(favorites[i].Address);
             return sb.ToString();
         }
 
@@ -2491,6 +2557,7 @@ namespace DualRemote
             sb.Append(';').Append(p.PrimaryEndpoint).Append('|').Append(dn).Append('|')
               .Append((int)p.EffectivePresence).Append('|')
               .Append(p.IsDirectConnectReady ? '1' : '0').Append(p.IsOnlineNeedsVerification ? '1' : '0')
+              .Append('|').Append(IsPeerFavorited(p) ? '1' : '0')
               .Append('|').Append(p.LinkText ?? "");
         }
 
@@ -2511,7 +2578,7 @@ namespace DualRemote
                     Theme.FillColumn(host);
                     for (int i = 0; i < cards.Count; i++)
                     {
-                        if (i > 0) Theme.Row(host, 8f * scale);
+                        if (i > 0) Theme.Row(host, 10f * scale);
                         if (scale != 1f) cards[i].Scale(new SizeF(scale, scale));
                         Theme.Row(host, cardHeightDp * scale, cards[i]);
                     }
@@ -2529,7 +2596,7 @@ namespace DualRemote
                 int rows = (cards.Count + cCount - 1) / cCount;
                 for (int r = 0; r < rows; r++)
                 {
-                    if (r > 0) Theme.Row(host, 10f * scale);
+                    if (r > 0) Theme.Row(host, 12f * scale);
                     int rowIdx = host.RowCount;
                     host.RowCount = rowIdx + 1;
                     host.RowStyles.Add(new RowStyle(SizeType.Absolute, cardHeightDp * scale));
@@ -2552,117 +2619,126 @@ namespace DualRemote
         private void DrawPeerRows(List<TsPeer> peers, string issue = null)
         {
             if (peerListHost == null) return;
-            var pcPeers = new List<TsPeer>();
-            var mobPeers = new List<TsPeer>();
+            var allPeers = new List<TsPeer>();
             if (peers != null)
             {
                 for (int i = 0; i < peers.Count; i++)
                 {
                     TsPeer p = peers[i];
-                    if (string.IsNullOrWhiteSpace(p.Ip)) continue;
-                    if (IsMobilePeer(p)) mobPeers.Add(p);
-                    else pcPeers.Add(p);
+                    if (p == null || string.IsNullOrWhiteSpace(p.Ip)) continue;
+                    allPeers.Add(p);
                 }
             }
-            Comparison<TsPeer> peerSorter = delegate(TsPeer a, TsPeer b)
+            allPeers.Sort(delegate(TsPeer a, TsPeer b)
             {
+                bool fa = IsPeerFavorited(a);
+                bool fb = IsPeerFavorited(b);
+                if (fa != fb) return fa ? -1 : 1;
                 int cmp = PeerSortRank(a).CompareTo(PeerSortRank(b));
                 if (cmp != 0) return cmp;
                 return StringComparer.OrdinalIgnoreCase.Compare(PeerName(a), PeerName(b));
-            };
-            pcPeers.Sort(peerSorter);
-            mobPeers.Sort(peerSorter);
+            });
+
+            int onlineCount = 0;
+            int pcCount = 0;
+            int mobCount = 0;
+            var matchedFavAddrs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < allPeers.Count; i++)
+            {
+                TsPeer p = allPeers[i];
+                if (p.EffectivePresence == DevicePresenceState.Online) onlineCount++;
+                if (IsMobilePeer(p)) mobCount++;
+                else pcCount++;
+                if (IsPeerFavorited(p))
+                {
+                    matchedFavAddrs.Add(p.PrimaryEndpoint);
+                    matchedFavAddrs.Add(p.Ip);
+                }
+            }
+            var standaloneFavs = new List<SavedDevice>();
+            for (int i = 0; i < favorites.Count; i++)
+            {
+                if (!matchedFavAddrs.Contains(favorites[i].Address))
+                    standaloneFavs.Add(favorites[i]);
+            }
+            if (workspaceFilterBar != null)
+            {
+                workspaceFilterBar.UpdateCounts(
+                    new[] { allPeers.Count, onlineCount, favorites.Count, pcCount, mobCount },
+                    new[] { true, true, true, true, mobCount > 0 });
+            }
 
             float scale = CurrentDpiScale();
             int availLogicalW = devicesDesk != null && devicesDesk.ClientSize.Width > 80
                 ? (int)Math.Round((devicesDesk.ClientSize.Width - devicesDesk.Padding.Horizontal) / Math.Max(1f, scale))
-                : (int)Math.Round(Math.Max(640, ClientSize.Width - 260) / Math.Max(1f, scale));
+                : (int)Math.Round(Math.Max(780, ClientSize.Width - 80) / Math.Max(1f, scale));
             int cols = CalculateDeviceGridColumns(availLogicalW);
             currentPeerGridCols = cols;
 
-            string sig = BuildPeerGridSignature(pcPeers, mobPeers, cols, scale);
+            string sig = BuildPeerGridSignature(allPeers, cols, scale);
             if (string.Equals(sig, lastPeerGridSignature, StringComparison.Ordinal) && peerListHost.Controls.Count > 0)
             {
                 return;
             }
             lastPeerGridSignature = sig;
 
-            bool gridMode = cols >= 2;
-            float cardHeightDp = gridMode ? 104f : 60f;
-
-            var pcCards = new List<Control>(1 + pcPeers.Count);
-            pcCards.Add(gridMode ? BuildThisPcGridCard() : BuildThisPcCard());
-            for (int i = 0; i < pcPeers.Count; i++)
-                pcCards.Add(gridMode ? BuildPeerGridCard(pcPeers[i]) : BuildPeerDeviceCard(pcPeers[i]));
-            PopulatePeerGrid(peerListHost, pcCards, cols, cardHeightDp, scale);
-
-            if (computersGroupBtn != null)
-                computersGroupBtn.Text = "电脑 " + (1 + pcPeers.Count);
-
-            hasMobilePeers = mobPeers.Count > 0;
-            if (mobileListHost != null)
+            var cards = new List<Control>();
+            for (int i = 0; i < allPeers.Count; i++)
             {
-                var mobCards = new List<Control>(mobPeers.Count);
-                for (int i = 0; i < mobPeers.Count; i++)
-                    mobCards.Add(gridMode ? BuildPeerGridCard(mobPeers[i]) : BuildPeerDeviceCard(mobPeers[i]));
-                PopulatePeerGrid(mobileListHost, mobCards, cols, cardHeightDp, scale);
-                if (mobilesGroupBtn != null)
-                    mobilesGroupBtn.Text = "手机/平板 " + mobPeers.Count;
+                TsPeer p = allPeers[i];
+                bool isMob = IsMobilePeer(p);
+                bool isOn = p.EffectivePresence == DevicePresenceState.Online;
+                bool isFav = IsPeerFavorited(p);
+                if (activeWorkspaceFilter == WorkspaceFilterOnline && !isOn) continue;
+                if (activeWorkspaceFilter == WorkspaceFilterFavorites && !isFav) continue;
+                if (activeWorkspaceFilter == WorkspaceFilterComputers && isMob) continue;
+                if (activeWorkspaceFilter == WorkspaceFilterMobiles && !isMob) continue;
+
+                string dn = deviceCatalog != null
+                    ? deviceCatalog.ResolveDisplayName(p.Ip, p.HostName, PeerName(p))
+                    : PeerName(p);
+                if (!MatchesSearchQuery(dn, p.PrimaryEndpoint, p.DeviceCode, p.LinkText)) continue;
+                cards.Add(BuildBentoDeviceCard(p));
+            }
+
+            if (activeWorkspaceFilter == WorkspaceFilterFavorites)
+            {
+                for (int i = 0; i < standaloneFavs.Count; i++)
+                {
+                    SavedDevice fav = standaloneFavs[i];
+                    if (!MatchesSearchQuery(fav.Address, fav.Address, "", "")) continue;
+                    cards.Add(BuildSavedFavoriteBentoCard(fav));
+                }
+            }
+
+            if (cards.Count == 0)
+            {
+                peerListHost.SuspendLayout();
+                try
+                {
+                    for (int i = peerListHost.Controls.Count - 1; i >= 0; i--) peerListHost.Controls[i].Dispose();
+                    peerListHost.RowStyles.Clear();
+                    peerListHost.ColumnStyles.Clear();
+                    peerListHost.RowCount = 0;
+                    peerListHost.ColumnCount = 1;
+                    Theme.FillColumn(peerListHost);
+                    Control emptyCard = BuildEmptyWorkspaceCard(allPeers.Count > 0);
+                    if (scale != 1f) emptyCard.Scale(new SizeF(scale, scale));
+                    Theme.Row(peerListHost, 174f * scale, emptyCard);
+                }
+                finally { peerListHost.ResumeLayout(true); }
+            }
+            else
+            {
+                PopulatePeerGrid(peerListHost, cards, cols, 128f, scale);
             }
 
             SyncPeerListLayout();
         }
 
-        private Control BuildThisPcGridCard()
+        private Control BuildBentoDeviceCard(TsPeer peer)
         {
-            var card = new Theme.Card { Padding = new Padding(14, 10, 12, 10), Interactive = true };
-            var stack = Theme.Grid(1);
-            Theme.FillColumn(stack);
-
-            bool hostReady = allowIncomingControl && boboHostServer != null && boboHostServer.IsRunning;
-            var icon = new Theme.IconTile(Theme.Glyph.WindowsTile, false, Theme.Accent, Theme.Paper, 8f)
-            {
-                Status = hostReady ? Theme.TileStatus.Online : Theme.TileStatus.None
-            };
-            var nameLbl = Theme.Text(Environment.MachineName, Theme.TextSize.LabelBold, Theme.Ink);
-            nameLbl.AutoEllipsis = true;
-            nameLbl.Cursor = Cursors.Hand;
-            nameLbl.Click += delegate { ShowPage(AssistPage); };
-
-            var infoBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Info);
-            infoBtn.AccessibleName = "查看本机网络与隐藏设备管理";
-            infoBtn.Click += delegate { ShowThisPcMenu(infoBtn); };
-
-            var top = Theme.Grid(5);
-            Theme.FixedColumn(top, 36);
-            Theme.FixedColumn(top, 10);
-            Theme.FillColumn(top);
-            Theme.FixedColumn(top, 4);
-            Theme.FixedColumn(top, 30);
-            Theme.Row(top, 36, icon, null, nameLbl, null, infoBtn);
-
-            string tag = !allowIncomingControl ? "已暂停被控" : (hostReady ? "本机 · 就绪" : "本机 · 初始化");
-            var badge = new Theme.Badge(tag, hostReady ? Theme.PillTone.Success : Theme.PillTone.Neutral);
-            var assistBtn = Theme.Action("配对码", Theme.ButtonStyle.Secondary, Theme.Glyph.Key);
-            assistBtn.Click += delegate { ShowPage(AssistPage); };
-
-            var bot = Theme.Grid(3);
-            Theme.FillColumn(bot);
-            Theme.FixedColumn(bot, 8);
-            Theme.FixedColumn(bot, 88);
-            Theme.Row(bot, 32, badge, null, assistBtn);
-
-            Theme.Row(stack, 36, top);
-            Theme.Row(stack, 10);
-            Theme.Row(stack, 32, bot);
-            card.Controls.Add(stack);
-            card.AttachInteractiveHover(stack);
-            return card;
-        }
-
-        private Control BuildPeerGridCard(TsPeer peer)
-        {
-            var card = new Theme.Card { Padding = new Padding(14, 10, 12, 10), Interactive = true };
+            var card = new Theme.Card { Padding = new Padding(16, 12, 14, 12), Interactive = true };
             string displayName = deviceCatalog != null
                 ? deviceCatalog.ResolveDisplayName(peer.Ip, peer.HostName, PeerName(peer))
                 : PeerName(peer);
@@ -2672,6 +2748,8 @@ namespace DualRemote
             bool isUnverified = presence == DevicePresenceState.Unverified;
             bool canConnect = isOnline || isUnverified || isHostNotReady;
             string endpoint = peer.PrimaryEndpoint;
+            bool hasLanTag = !string.IsNullOrEmpty(peer.LinkText) && peer.LinkText.IndexOf("局域网", StringComparison.Ordinal) >= 0;
+            bool isFav = IsPeerFavorited(peer);
 
             string primaryPill;
             Theme.PillTone stateTone;
@@ -2683,30 +2761,59 @@ namespace DualRemote
             Color tileBg = directReady ? Theme.Accent : (needsVerify ? Theme.WarningLight : Theme.SurfaceSubtle);
             Color tileFg = directReady ? Theme.Paper : (needsVerify ? Theme.Warning : Theme.Muted);
 
-            var icon = new Theme.IconTile(PeerOsGlyph(peer), !directReady, tileBg, tileFg, 8f) { Status = tileStatus };
-            var titleBlock = new Theme.TwoLineText(displayName, endpoint, Theme.TextSize.LabelBold, Theme.Ink, Theme.Muted);
+            var icon = new Theme.IconTile(PeerOsGlyph(peer), !directReady, tileBg, tileFg, 9f) { Status = tileStatus };
+
+            string routeSub = endpoint
+                + (!string.IsNullOrEmpty(peer.DeviceCode) ? (" · " + BoBoIdentityStore.FormatDeviceCode(peer.DeviceCode)) : "")
+                + (hasLanTag ? " · 局域网" : (peer.TailscaleOnline ? " · 跨网" : ""));
+            var titleBlock = new Theme.TwoLineText(displayName, routeSub, Theme.TextSize.LabelBold, Theme.Ink, Theme.Muted);
             titleBlock.Cursor = Cursors.Hand;
             titleBlock.Click += delegate { OpenDeviceDetail(displayName, endpoint, presence, peer.LinkText, true, peer); };
             titleBlock.DoubleClick += async delegate { if (canConnect) await ConnectToDeviceAsync(endpoint, displayName, peer); };
             deviceCardToolTip.SetToolTip(titleBlock, primaryPill + " · " + endpoint + " · " + peer.LinkText);
 
-            var infoBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Info);
-            infoBtn.AccessibleName = "管理此设备";
-            infoBtn.Click += delegate { ShowPeerActionMenu(infoBtn, peer, displayName); };
+            var favBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, isFav ? Theme.Glyph.StarFilled : Theme.Glyph.Star);
+            favBtn.AccessibleName = isFav ? "取消收藏" : "加入收藏";
+            Theme.SetGlyphTint(favBtn, isFav ? Theme.WarningDot : Theme.Muted);
+            deviceCardToolTip.SetToolTip(favBtn, isFav ? "移出收藏" : "收藏此设备");
+            favBtn.Click += delegate { TogglePeerFavorite(peer); };
 
-            var top = Theme.Grid(5);
+            var moreBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.MoreDots);
+            moreBtn.AccessibleName = "管理此设备";
+            moreBtn.Click += delegate { ShowPeerActionMenu(moreBtn, peer, displayName); };
+
+            var top = Theme.Grid(7);
             Theme.FixedColumn(top, 36);
             Theme.FixedColumn(top, 10);
             Theme.FillColumn(top);
             Theme.FixedColumn(top, 4);
-            Theme.FixedColumn(top, 30);
-            Theme.Row(top, 38, icon, null, titleBlock, null, infoBtn);
+            Theme.FixedColumn(top, 28);
+            Theme.FixedColumn(top, 2);
+            Theme.FixedColumn(top, 28);
+            Theme.Row(top, 40, icon, null, titleBlock, null, favBtn, null, moreBtn);
 
             var badge = new Theme.Badge(primaryPill, stateTone);
+
+            var sendFileBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Send);
+            sendFileBtn.AccessibleName = "发送文件到此设备";
+            sendFileBtn.Enabled = canConnect;
+            deviceCardToolTip.SetToolTip(sendFileBtn, canConnect ? "加密发送文件" : "设备离线，暂无法传文件");
+            sendFileBtn.Click += delegate
+            {
+                remoteId.Text = endpoint;
+                ShowPage(AssistPage);
+                SelectAssistMode(1);
+            };
+
+            var detailBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Sliders);
+            detailBtn.AccessibleName = "打开设备控制台";
+            deviceCardToolTip.SetToolTip(detailBtn, "打开设备控制台与画质档位");
+            detailBtn.Click += delegate { OpenDeviceDetail(displayName, endpoint, presence, peer.LinkText, true, peer); };
+
             string peerMac = ResolvePeerMacAddress(peer);
             bool canWake = !canConnect && !string.IsNullOrEmpty(peerMac);
             string btnText = directReady ? "连接" : (needsVerify ? "验证连接" : (isHostNotReady ? "重试" : (isUnverified ? "连接" : (canWake ? "唤醒" : "离线"))));
-            Theme.ButtonStyle btnStyle = directReady ? Theme.ButtonStyle.AccentSoft
+            Theme.ButtonStyle btnStyle = directReady ? Theme.ButtonStyle.Primary
                 : (needsVerify ? Theme.ButtonStyle.WarningSoft : Theme.ButtonStyle.Secondary);
             Theme.Glyph btnGlyph = needsVerify ? Theme.Glyph.Key : (canConnect ? Theme.Glyph.Arrow : (canWake ? Theme.Glyph.Power : Theme.Glyph.None));
 
@@ -2718,17 +2825,23 @@ namespace DualRemote
                 await ConnectToDeviceAsync(endpoint, displayName, peer);
             };
 
-            var bot = Theme.Grid(3);
+            var bot = Theme.Grid(7);
             Theme.FillColumn(bot);
-            Theme.FixedColumn(bot, 8);
-            Theme.FixedColumn(bot, 96);
-            Theme.Row(bot, 32, badge, null, connectBtn);
+            Theme.FixedColumn(bot, 6);
+            Theme.FixedColumn(bot, 30);
+            Theme.FixedColumn(bot, 2);
+            Theme.FixedColumn(bot, 30);
+            Theme.FixedColumn(bot, 6);
+            Theme.FixedColumn(bot, 92);
+            Theme.Row(bot, 34, badge, null, sendFileBtn, null, detailBtn, null, connectBtn);
 
             var stack = Theme.Grid(1);
             Theme.FillColumn(stack);
-            Theme.Row(stack, 38, top);
+            Theme.Row(stack, 40, top);
             Theme.Row(stack, 10);
-            Theme.Row(stack, 32, bot);
+            Theme.Row(stack, 1, Theme.Rule());
+            Theme.Row(stack, 10);
+            Theme.Row(stack, 34, bot);
             card.Controls.Add(stack);
             card.AttachInteractiveHover(stack);
             icon.MouseUp += delegate(object s, MouseEventArgs me) { if (me.Button == MouseButtons.Right) ShowPeerActionMenu(card, peer, displayName); };
@@ -2736,201 +2849,124 @@ namespace DualRemote
             return card;
         }
 
+        private Control BuildSavedFavoriteBentoCard(SavedDevice fav)
+        {
+            var card = new Theme.Card { Padding = new Padding(16, 12, 14, 12), Interactive = true };
+            var icon = new Theme.IconTile(fav.Stream ? Theme.Glyph.Desktop : Theme.Glyph.Send, true, Theme.AccentLight, Theme.Accent, 9f);
+            var titleBlock = new Theme.TwoLineText(
+                fav.Address,
+                fav.Stream ? "已收藏串流地址" : "已收藏协助设备码",
+                Theme.TextSize.LabelBold,
+                Theme.Ink,
+                Theme.Muted);
+
+            var unfavBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.StarFilled);
+            Theme.SetGlyphTint(unfavBtn, Theme.WarningDot);
+            unfavBtn.AccessibleName = "移出收藏";
+            unfavBtn.Click += delegate
+            {
+                favorites.RemoveAll(f => f.SameAs(fav));
+                SaveFavorites();
+            };
+
+            var top = Theme.Grid(5);
+            Theme.FixedColumn(top, 36);
+            Theme.FixedColumn(top, 10);
+            Theme.FillColumn(top);
+            Theme.FixedColumn(top, 4);
+            Theme.FixedColumn(top, 28);
+            Theme.Row(top, 40, icon, null, titleBlock, null, unfavBtn);
+
+            var badge = new Theme.Badge("收藏设备", Theme.PillTone.Info);
+            var connectBtn = Theme.Action("连接", Theme.ButtonStyle.Primary, Theme.Glyph.Arrow);
+            connectBtn.Click += async delegate { await ConnectSavedDeviceAsync(fav); };
+
+            var bot = Theme.Grid(3);
+            Theme.FillColumn(bot);
+            Theme.FixedColumn(bot, 8);
+            Theme.FixedColumn(bot, 92);
+            Theme.Row(bot, 34, badge, null, connectBtn);
+
+            var stack = Theme.Grid(1);
+            Theme.FillColumn(stack);
+            Theme.Row(stack, 40, top);
+            Theme.Row(stack, 10);
+            Theme.Row(stack, 1, Theme.Rule());
+            Theme.Row(stack, 10);
+            Theme.Row(stack, 34, bot);
+            card.Controls.Add(stack);
+            card.AttachInteractiveHover(stack);
+            return card;
+        }
+
+        private Control BuildEmptyWorkspaceCard(bool hasAnyDevices)
+        {
+            var card = new Theme.Card { Padding = new Padding(24, 22, 24, 22) };
+            var stack = Theme.Grid(1);
+            Theme.FillColumn(stack);
+
+            bool filtered = !string.IsNullOrEmpty(deviceSearchQuery) || activeWorkspaceFilter != WorkspaceFilterAll;
+            string title = filtered
+                ? (activeWorkspaceFilter == WorkspaceFilterFavorites ? "还没有收藏的常用设备" : "当前筛选条件下暂无匹配设备")
+                : "工作台已就绪 · 等待发现其他设备";
+            string sub = filtered
+                ? (activeWorkspaceFilter == WorkspaceFilterFavorites
+                    ? "点击任意设备卡片右上角的星标即可收藏，或手动添加常用 IP / 9 位设备码。"
+                    : "清空搜索关键词或切换回「全部」查看全部在线与历史设备。")
+                : "在另一台电脑或手机打开 BoBo远程（或上方输入对方 9 位设备码/邀请口令），即可一键高清连控。";
+
+            var titleLbl = Theme.Text(title, Theme.TextSize.Section, Theme.Ink);
+            titleLbl.TextAlign = ContentAlignment.MiddleCenter;
+            var subLbl = Theme.Text(sub, Theme.TextSize.Small, Theme.Muted);
+            subLbl.TextAlign = ContentAlignment.MiddleCenter;
+
+            var btnRow = Theme.Grid(5);
+            Theme.FillColumn(btnRow);
+            Theme.FixedColumn(btnRow, 126);
+            Theme.FixedColumn(btnRow, 10);
+            Theme.FixedColumn(btnRow, 126);
+            Theme.FillColumn(btnRow);
+
+            Button leftBtn;
+            Button rightBtn;
+            if (filtered)
+            {
+                leftBtn = Theme.Action("查看全部设备", Theme.ButtonStyle.Primary, Theme.Glyph.BentoGrid);
+                leftBtn.Click += delegate
+                {
+                    if (deviceSearchInput != null) deviceSearchInput.Text = "";
+                    SelectWorkspaceFilter(WorkspaceFilterAll);
+                };
+                rightBtn = Theme.Action("手动添加设备", Theme.ButtonStyle.Secondary, Theme.Glyph.Plus);
+                rightBtn.Click += delegate { ShowAddDeviceDialog(); };
+            }
+            else
+            {
+                leftBtn = Theme.Action("手动添加设备", Theme.ButtonStyle.Primary, Theme.Glyph.Plus);
+                leftBtn.Click += delegate { ShowAddDeviceDialog(); };
+                rightBtn = Theme.Action("前往互助连控", Theme.ButtonStyle.Secondary, Theme.Glyph.Key);
+                rightBtn.Click += delegate { ShowPage(AssistPage); };
+            }
+
+            Theme.Row(btnRow, 36, null, leftBtn, null, rightBtn, null);
+
+            Theme.Row(stack, 14);
+            Theme.Row(stack, 28, titleLbl);
+            Theme.Row(stack, 6);
+            Theme.Row(stack, 24, subLbl);
+            Theme.Row(stack, 18);
+            Theme.Row(stack, 36, btnRow);
+            card.Controls.Add(stack);
+            return card;
+        }
+
         private void SyncPeerListLayout()
         {
             if (devicesDesk == null || peerListHost == null || peerListRow < 0) return;
-            float scale = CurrentDpiScale();
-            peerListHost.Visible = computersExpanded;
-            devicesDesk.RowStyles[peerListRow].Height = computersExpanded ? SumRows(peerListHost) : 0;
-
-            if (mobileSpacerRow >= 0 && mobileGroupRow >= 0 && mobileGroupGapRow >= 0 && mobileListRow >= 0 && mobileListHost != null)
-            {
-                if (mobilesGroupBtn != null && mobilesGroupBtn.Parent != null)
-                    mobilesGroupBtn.Parent.Visible = hasMobilePeers;
-                mobileListHost.Visible = hasMobilePeers && mobilesExpanded;
-                devicesDesk.RowStyles[mobileSpacerRow].Height = hasMobilePeers ? 14f * scale : 0f;
-                devicesDesk.RowStyles[mobileGroupRow].Height = hasMobilePeers ? 28f * scale : 0f;
-                devicesDesk.RowStyles[mobileGroupGapRow].Height = (hasMobilePeers && mobilesExpanded) ? 8f * scale : 0f;
-                devicesDesk.RowStyles[mobileListRow].Height = (hasMobilePeers && mobilesExpanded) ? SumRows(mobileListHost) : 0f;
-            }
-
+            devicesDesk.RowStyles[peerListRow].Height = SumRows(peerListHost);
             RecalculateDevicesDeskHeight();
             if (devicesViewport != null) devicesViewport.RefreshLayout();
             NotifyOnboardingLayoutChanged();
-        }
-
-        private Control BuildThisPcCard()
-        {
-            var card = new Theme.Card { Padding = new Padding(16, 10, 14, 10), Interactive = true };
-            var row = Theme.Grid(6);
-            Theme.FixedColumn(row, 38);
-            Theme.FixedColumn(row, 14);
-            Theme.FillColumn(row);
-            Theme.FixedColumn(row, 8);
-            Theme.FixedColumn(row, 32);
-            Theme.FixedColumn(row, 28);
-
-            bool hostReady = allowIncomingControl && boboHostServer != null && boboHostServer.IsRunning;
-            var icon = new Theme.IconTile(Theme.Glyph.WindowsTile, false, Theme.Accent, Theme.Paper, 8f)
-            {
-                Status = hostReady ? Theme.TileStatus.Online : Theme.TileStatus.None
-            };
-            string tag = "本机";
-            if (!allowIncomingControl) tag = "本机 · 已暂停被控";
-            else if (boboHostServer == null || !boboHostServer.IsRunning) tag = "本机 · 端口未就绪";
-            var selfTitle = new Theme.SelfDeviceTitle(Environment.MachineName, tag, Theme.PillTone.Info);
-
-            var infoBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Info);
-            infoBtn.AccessibleName = "查看本机网络与隐藏设备管理";
-            infoBtn.Margin = new Padding(0, 4, 0, 4);
-            infoBtn.Click += delegate { ShowThisPcMenu(infoBtn); };
-
-            var openBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.ChevronRight);
-            openBtn.AccessibleName = "前往本机远程协助与配对";
-            openBtn.Margin = new Padding(0, 4, 0, 4);
-            openBtn.Click += delegate { ShowPage(AssistPage); };
-
-            Theme.Row(row, 38, icon, null, selfTitle, null, infoBtn, openBtn);
-            card.Controls.Add(row);
-            card.AttachInteractiveHover(row);
-            selfTitle.Cursor = Cursors.Hand;
-            selfTitle.Click += delegate { ShowPage(AssistPage); };
-            return card;
-        }
-
-        private Control BuildPeerDeviceCard(TsPeer peer)
-        {
-            var card = new Theme.Card { Padding = new Padding(16, 10, 14, 10), Interactive = true };
-            string displayName = deviceCatalog != null
-                ? deviceCatalog.ResolveDisplayName(peer.Ip, peer.HostName, PeerName(peer))
-                : PeerName(peer);
-            bool hasLanTag = !string.IsNullOrEmpty(peer.LinkText) && peer.LinkText.IndexOf("局域网", StringComparison.Ordinal) >= 0;
-            DevicePresenceState presence = peer.EffectivePresence;
-            bool isOnline = presence == DevicePresenceState.Online;
-            bool isHostNotReady = presence == DevicePresenceState.HostNotReady;
-            bool isUnverified = presence == DevicePresenceState.Unverified;
-            bool canConnect = isOnline || isUnverified || isHostNotReady;
-            string endpoint = peer.PrimaryEndpoint;
-
-            var row = Theme.Grid(9);
-            Theme.FixedColumn(row, 38);
-            Theme.FixedColumn(row, 14);
-            Theme.FillColumn(row);
-            Theme.FixedColumn(row, 10);
-            Theme.FixedColumn(row, 96);
-            Theme.FixedColumn(row, 6);
-            Theme.FixedColumn(row, 32);
-            Theme.FixedColumn(row, 2);
-            Theme.FixedColumn(row, 28);
-
-            string primaryPill;
-            Theme.PillTone stateTone;
-            Theme.TileStatus tileStatus;
-            TsPeer.ResolveCardBadge(peer, out primaryPill, out stateTone, out tileStatus);
-
-            bool directReady = peer.IsDirectConnectReady;
-            bool needsVerify = peer.IsOnlineNeedsVerification;
-            Color tileBg = directReady ? Theme.Accent : (needsVerify ? Theme.WarningLight : Theme.SurfaceSubtle);
-            Color tileFg = directReady ? Theme.Paper : (needsVerify ? Theme.Warning : Theme.Muted);
-
-            var icon = new Theme.IconTile(
-                PeerOsGlyph(peer),
-                !directReady,
-                tileBg,
-                tileFg,
-                8f);
-            icon.Status = tileStatus;
-
-            string secondaryPill = (isOnline && hasLanTag) ? "局域网" : null;
-            var titleCtrl = new Theme.SelfDeviceTitle(displayName, primaryPill, stateTone, secondaryPill);
-            titleCtrl.Cursor = Cursors.Hand;
-            titleCtrl.Click += delegate { OpenDeviceDetail(displayName, endpoint, presence, peer.LinkText, true, peer); };
-            titleCtrl.DoubleClick += async delegate
-            {
-                if (canConnect) await ConnectToDeviceAsync(endpoint, displayName, peer);
-            };
-            deviceCardToolTip.SetToolTip(titleCtrl, primaryPill + " · " + endpoint + " · " + peer.LinkText);
-
-            string peerMac = ResolvePeerMacAddress(peer);
-            bool canWake = !canConnect && !string.IsNullOrEmpty(peerMac);
-            string btnText = directReady ? "连接" : (needsVerify ? "验证连接" : (isHostNotReady ? "重试" : (isUnverified ? "连接" : (canWake ? "唤醒" : "离线"))));
-            Theme.ButtonStyle btnStyle = directReady ? Theme.ButtonStyle.AccentSoft
-                : (needsVerify ? Theme.ButtonStyle.WarningSoft : Theme.ButtonStyle.Secondary);
-            Theme.Glyph btnGlyph = needsVerify ? Theme.Glyph.Key : (canConnect ? Theme.Glyph.Arrow : (canWake ? Theme.Glyph.Power : Theme.Glyph.None));
-
-            var connectBtn = Theme.Action(btnText, btnStyle, btnGlyph);
-            connectBtn.Enabled = canConnect || canWake;
-            connectBtn.Margin = new Padding(0, 3, 0, 3);
-            connectBtn.Click += async delegate
-            {
-                if (canWake)
-                {
-                    TriggerWakeOnLan(displayName, peerMac);
-                    return;
-                }
-                await ConnectToDeviceAsync(endpoint, displayName, peer);
-            };
-
-            var infoBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Info);
-            infoBtn.AccessibleName = "管理此设备";
-            infoBtn.Margin = new Padding(0, 4, 0, 4);
-            infoBtn.Click += delegate { ShowPeerActionMenu(infoBtn, peer, displayName); };
-
-            var detailBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.ChevronRight);
-            detailBtn.AccessibleName = "查看设备详情";
-            detailBtn.Margin = new Padding(0, 4, 0, 4);
-            detailBtn.Click += delegate { OpenDeviceDetail(displayName, endpoint, presence, peer.LinkText, true, peer); };
-
-            Theme.Row(row, 38, icon, null, titleCtrl, null, connectBtn, null, infoBtn, null, detailBtn);
-            card.Controls.Add(row);
-            card.AttachInteractiveHover(row);
-            icon.MouseUp += delegate(object sender, MouseEventArgs me)
-            {
-                if (me.Button == MouseButtons.Right) ShowPeerActionMenu(card, peer, displayName);
-            };
-            titleCtrl.MouseUp += delegate(object sender, MouseEventArgs me)
-            {
-                if (me.Button == MouseButtons.Right) ShowPeerActionMenu(card, peer, displayName);
-            };
-            return card;
-        }
-
-        private void ShowThisPcMenu(Control anchor)
-        {
-            var menu = CreateCleanPopupMenu();
-            bool serverUp = boboHostServer != null && boboHostServer.IsRunning;
-            string portText = serverUp ? ("端口 " + boboHostServer.ListeningPort + (boboHostServer.IsUsingFallbackPort ? " (备用)" : "")) : "未启动";
-            var header = new ToolStripMenuItem("本机：" + Environment.MachineName + " · " + portText)
-            {
-                Enabled = false,
-                ShowShortcutKeys = false,
-                Padding = new Padding(DevicePixels(10), DevicePixels(5), DevicePixels(14), DevicePixels(5))
-            };
-            menu.Items.Add(header);
-            menu.Items.Add(new ToolStripSeparator());
-
-            string code = BoBoIdentityStore.Default.FormattedDeviceCode;
-            AddPopupItem(menu, "复制本机设备码：" + code, delegate { CopyHostAddress("本机设备码", code); }, Theme.Glyph.Copy);
-            if (!string.IsNullOrEmpty(hostSnapshot.LanIpv4))
-                AddPopupItem(menu, "复制局域网 IP：" + hostSnapshot.LanIpv4, delegate { CopyHostAddress("局域网 IP", hostSnapshot.LanIpv4); }, Theme.Glyph.Copy);
-            if (!string.IsNullOrEmpty(hostSnapshot.TailscaleIpv4))
-                AddPopupItem(menu, "复制跨网 IP：" + hostSnapshot.TailscaleIpv4, delegate { CopyHostAddress("跨网 IP", hostSnapshot.TailscaleIpv4); }, Theme.Glyph.Copy);
-            AddPopupItem(menu, "前往「开始协助」生成 4 位配对码", delegate { ShowPage(AssistPage); }, Theme.Glyph.Key);
-
-            int hiddenCount = deviceCatalog != null ? deviceCatalog.HiddenKeys.Count : 0;
-            if (hiddenCount > 0)
-            {
-                menu.Items.Add(new ToolStripSeparator());
-                AddPopupItem(menu, "恢复已隐藏的设备（" + hiddenCount + " 条规则）", async delegate
-                {
-                    deviceCatalog.UnhideAll();
-                    deviceCatalog.Save();
-                    SetDevicesHint("已恢复所有此前隐藏的设备，正在刷新列表…", Theme.Success);
-                    await RefreshNetworkDevices();
-                }, Theme.Glyph.Refresh);
-            }
-
-            ShowMenuAnchored(menu, anchor);
         }
 
         private void ShowPeerActionMenu(Control anchor, TsPeer peer, string displayName)
@@ -3011,7 +3047,7 @@ namespace DualRemote
             cachedPeers.RemoveAll(p => string.Equals(p.Ip, peer.Ip, StringComparison.OrdinalIgnoreCase));
             DrawPeerRows(cachedPeers);
             UpdateQuickDeviceShortcut();
-            SetDevicesHint("已移除「" + displayName + "」（在本机 (i) 菜单中可随时恢复）。", Theme.Muted);
+            SetDevicesHint("已移除「" + displayName + "」（在右上角本机状态胶囊菜单中可随时恢复）。", Theme.Muted);
         }
 
         private string ResolvePeerMacAddress(TsPeer peer)
@@ -3170,29 +3206,46 @@ namespace DualRemote
             }
         }
 
-        // ==================== DEVICE DETAIL PAGE ====================
+        // ==================== ORIGINAL 2-COLUMN DEVICE CONSOLE STUDIO ====================
 
         private Control BuildDeviceDetailPage()
         {
             TableLayoutPanel desk;
-            detailViewport = CreatePage(640, out desk);
+            detailViewport = CreatePage(620, out desk);
             detailDesk = desk;
 
-            // Header: [可远控/远控未就绪/待验证/离线] DEVICE-NAME  ...  [收藏] [移除]
-            var head = Theme.Grid(7);
-            Theme.FixedColumn(head, 146);
+            var head = Theme.Grid(11);
+            Theme.FixedColumn(head, 114);
             Theme.FixedColumn(head, 12);
             Theme.FillColumn(head);
+            Theme.FixedColumn(head, 10);
+            Theme.FixedColumn(head, 126);
             Theme.FixedColumn(head, 12);
-            Theme.FixedColumn(head, 92);
-            Theme.FixedColumn(head, 8);
-            Theme.FixedColumn(head, 76);
+            Theme.FixedColumn(head, 86);
+            Theme.FixedColumn(head, 6);
+            Theme.FixedColumn(head, 78);
+            Theme.FixedColumn(head, 6);
+            Theme.FixedColumn(head, 74);
 
-            detailStatusBadge = new Theme.Badge("可远控", Theme.PillTone.Success);
+            var backBtn = Theme.Action("返回工作台", Theme.ButtonStyle.Secondary, Theme.Glyph.ChevronLeft);
+            backBtn.Margin = new Padding(0, 4, 0, 4);
+            backBtn.Click += delegate { ShowPage(AllDevicesPage); };
+
             detailTitleLabel = Theme.Text("未选择设备", Theme.TextSize.Title, Theme.Ink);
+            detailTitleLabel.AutoEllipsis = true;
+            detailStatusBadge = new Theme.Badge("可远控", Theme.PillTone.Success);
+            detailStatusBadge.AlignRight = true;
+
             detailFavButton = Theme.Action("收藏", Theme.ButtonStyle.Secondary, Theme.Glyph.Star);
             detailFavButton.Margin = new Padding(0, 4, 0, 4);
             detailFavButton.Click += delegate { ToggleDetailDeviceFavorite(); };
+
+            detailRenameButton = Theme.Action("备注", Theme.ButtonStyle.Secondary, Theme.Glyph.Edit);
+            detailRenameButton.Margin = new Padding(0, 4, 0, 4);
+            detailRenameButton.Click += delegate
+            {
+                if (detailDevicePeer != null) ShowRenameDeviceDialog(detailDevicePeer, detailDeviceName);
+            };
 
             detailRemoveButton = Theme.Action("移除", Theme.ButtonStyle.DangerSoft);
             detailRemoveButton.Margin = new Padding(0, 4, 0, 4);
@@ -3202,22 +3255,21 @@ namespace DualRemote
                 deviceCatalog.HideDevice(detailDeviceAddress, detailDeviceName);
                 deviceCatalog.Save();
                 cachedPeers.RemoveAll(p => string.Equals(p.Ip, detailDeviceAddress, StringComparison.OrdinalIgnoreCase));
+                lastPeerGridSignature = "";
                 DrawPeerRows(cachedPeers);
                 UpdateQuickDeviceShortcut();
                 ShowPage(AllDevicesPage);
                 SetDevicesHint("已移除「" + detailDeviceName + "」。", Theme.Muted);
             };
 
-            Theme.Row(head, 44, detailStatusBadge, null, detailTitleLabel, null, detailFavButton, null, detailRemoveButton);
-            Theme.Row(desk, 44, head);
-            Theme.Row(desk, 18);
+            Theme.Row(head, 42, backBtn, null, detailTitleLabel, null, detailStatusBadge, null, detailFavButton, null, detailRenameButton, null, detailRemoveButton);
+            Theme.Row(desk, 42, head);
+            Theme.Row(desk, 16);
 
-            // Hero Preview Card with attached bottom toolbar
-            var heroCard = new Theme.Card { Padding = new Padding(0) };
-            detailHeroCard = heroCard;
-            var hc = Theme.Grid(1);
-            Theme.FillColumn(hc);
-            detailPreviewCardLayout = hc;
+            var leftCard = new Theme.Card { Padding = new Padding(1, 1, 1, 8) };
+            detailLeftCard = leftCard;
+            var lc = Theme.Grid(1);
+            Theme.FillColumn(lc);
 
             detailPreviewCanvas = new DevicePreviewCanvas();
             detailPreviewCanvas.ConnectRequested += async delegate
@@ -3225,95 +3277,156 @@ namespace DualRemote
                 if (!string.IsNullOrEmpty(detailDeviceAddress))
                     await ConnectToDeviceAsync(detailDeviceAddress, detailDeviceName, detailDevicePeer);
             };
-            detailPreviewCanvas.DisconnectRequested += delegate
-            {
-                DisconnectActiveStreamSession();
-            };
-            detailPreviewRow = hc.RowCount;
-            Theme.Row(hc, 228, detailPreviewCanvas);
-            Theme.Row(hc, 1, Theme.Rule());
+            detailPreviewCanvas.DisconnectRequested += delegate { DisconnectActiveStreamSession(); };
+            Theme.Row(lc, 224, detailPreviewCanvas);
+            Theme.Row(lc, 1, Theme.Rule());
 
-            // Attached 4-slot action strip: 低延迟串流 | 通用桌面 | 文件传输 | 画质设置
-            var strip = Theme.Grid(7);
-            Theme.FillColumn(strip);
-            Theme.FixedColumn(strip, 1);
-            Theme.FillColumn(strip);
-            Theme.FixedColumn(strip, 1);
-            Theme.FillColumn(strip);
-            Theme.FixedColumn(strip, 1);
-            Theme.FillColumn(strip);
+            var quickActions = Theme.Grid(3);
+            quickActions.Padding = new Padding(16, 14, 16, 6);
+            Theme.FillColumn(quickActions);
+            Theme.FixedColumn(quickActions, 10);
+            Theme.FillColumn(quickActions);
 
-            var actStream = Theme.Action("低延迟串流", Theme.ButtonStyle.ToolbarAction, Theme.Glyph.Bolt);
-            Theme.SetGlyphTint(actStream, Theme.Accent);
-            actStream.Click += async delegate
-            {
-                if (!string.IsNullOrEmpty(detailDeviceAddress))
-                    await ConnectToDeviceAsync(detailDeviceAddress, detailDeviceName, detailDevicePeer);
-            };
-
-            var actDesktop = Theme.Action("发送文件", Theme.ButtonStyle.ToolbarAction, Theme.Glyph.Send);
-            actDesktop.Click += delegate
+            var actSend = Theme.Action("加密发送文件", Theme.ButtonStyle.Secondary, Theme.Glyph.Send);
+            actSend.Click += delegate
             {
                 if (!string.IsNullOrEmpty(detailDeviceAddress)) remoteId.Text = detailDeviceAddress;
                 ShowPage(AssistPage);
                 SelectAssistMode(1);
             };
 
-            var actFile = Theme.Action("管理授权", Theme.ButtonStyle.ToolbarAction, Theme.Glyph.Shield);
-            actFile.Click += delegate
+            detailWolBtn = Theme.Action("远程唤醒 (WoL)", Theme.ButtonStyle.Secondary, Theme.Glyph.Power);
+            detailWolBtn.Click += delegate
             {
-                ShowAuthorizedPeersDialog();
+                string mac = ResolvePeerMacAddress(detailDevicePeer);
+                if (!string.IsNullOrEmpty(mac)) TriggerWakeOnLan(detailDeviceName, mac);
+                else SetDeviceBanner("该设备尚未记录网卡 MAC，成功连控一次后自动保存用于局域网唤醒。", Theme.PillTone.Info);
             };
 
-            var actSettings = Theme.Action("画质与抗丢包", Theme.ButtonStyle.ToolbarAction, Theme.Glyph.Sliders);
-            actSettings.Click += delegate
+            var actAuth = Theme.Action("管理授权名单", Theme.ButtonStyle.Secondary, Theme.Glyph.Shield);
+            actAuth.Click += delegate { ShowAuthorizedPeersDialog(); };
+
+            var actCopy = Theme.Action("复制设备地址", Theme.ButtonStyle.Secondary, Theme.Glyph.Copy);
+            actCopy.Click += delegate
             {
-                ShowPage(SettingsPage);
-                SelectSettingsTab(2);
+                if (!string.IsNullOrEmpty(detailDeviceAddress))
+                {
+                    CopyHostAddress("设备地址", detailDeviceAddress);
+                    TriggerCopyButtonFlash(actCopy, "复制设备地址");
+                }
             };
 
-            Theme.Row(strip, 52, actStream, MakeToolbarDivider(), actDesktop, MakeToolbarDivider(), actFile, MakeToolbarDivider(), actSettings);
-            Theme.Row(hc, 52, strip);
-            heroCard.Controls.Add(hc);
+            Theme.Row(quickActions, 38, actSend, null, detailWolBtn);
+            Theme.Row(quickActions, 10);
+            Theme.Row(quickActions, 38, actAuth, null, actCopy);
+            Theme.FillRow(quickActions);
+            Theme.Row(lc, 114, quickActions);
+            Theme.FillRow(lc);
+            leftCard.Controls.Add(lc);
 
-            detailHeroCardRow = desk.RowCount;
-            Theme.Row(desk, 282, heroCard);
-            Theme.Row(desk, 24);
+            var rightCard = new Theme.Card { Padding = new Padding(20, 16, 20, 16) };
+            detailRightCard = rightCard;
+            var rc = Theme.Grid(1);
+            Theme.FillColumn(rc);
 
-            // Quick-launch quality presets section
-            Theme.Row(desk, 26, Theme.Text("快速启动画质档位", Theme.TextSize.Caption, Theme.CaptionInk));
-            Theme.Row(desk, 10);
+            Theme.Row(rc, 22, Theme.Text("设备档案", Theme.TextSize.Caption, Theme.CaptionInk));
+            Theme.Row(rc, 8);
 
-            var quickCard = new Theme.Card { Padding = new Padding(18, 18, 18, 18), DashedBorder = true };
-            var qGrid = Theme.Grid(5);
+            detailSpecAddressVal = Theme.Text("—", Theme.TextSize.CodeBold, Theme.Ink);
+            detailSpecRouteVal = Theme.Text("—", Theme.TextSize.Small, Theme.BodyInk);
+            detailSpecAuthVal = Theme.Text("—", Theme.TextSize.Small, Theme.BodyInk);
+            AddDetailSpecRow(rc, "连接地址", detailSpecAddressVal);
+            AddDetailSpecRow(rc, "线路详情", detailSpecRouteVal);
+            AddDetailSpecRow(rc, "信任状态", detailSpecAuthVal);
+
+            Theme.Row(rc, 12);
+            Theme.Row(rc, 1, Theme.Rule());
+            Theme.Row(rc, 14);
+
+            var qHead = Theme.Grid(3);
+            Theme.FillColumn(qHead);
+            Theme.FixedColumn(qHead, 8);
+            Theme.FixedColumn(qHead, 112);
+            var moreQLink = Theme.Action("更多画质设置", Theme.ButtonStyle.Link, Theme.Glyph.Sliders);
+            moreQLink.Click += delegate { ShowPage(SettingsPage); SelectSettingsTab(2); };
+            Theme.Row(qHead, 24, Theme.Text("一键画质直达", Theme.TextSize.Caption, Theme.CaptionInk), null, moreQLink);
+            Theme.Row(rc, 24, qHead);
+            Theme.Row(rc, 10);
+
+            var qGrid = Theme.Grid(3);
             Theme.FillColumn(qGrid);
-            Theme.FixedColumn(qGrid, 12);
-            Theme.FillColumn(qGrid);
-            Theme.FixedColumn(qGrid, 12);
+            Theme.FixedColumn(qGrid, 10);
             Theme.FillColumn(qGrid);
 
-            Theme.Row(qGrid, 44,
-                MakeQuickPresetButton("外网流畅 1080p60", WanWideProfile), null,
-                MakeQuickPresetButton("外网高清 2K60", 2), null,
-                MakeQuickPresetButton("弱网抗丢包 720p30", WeakNetProfile));
-            Theme.Row(qGrid, 12);
-            Theme.Row(qGrid, 44,
-                MakeQuickPresetButton("局域网 2K120 高刷", 6), null,
-                MakeQuickPresetButton("电竞高刷 2K144", 7), null,
-                MakeQuickPresetButton("4K60 超清办公", 8));
-            quickCard.Controls.Add(qGrid);
-            Theme.Row(desk, 136, quickCard);
+            Theme.Row(qGrid, 40, MakeQuickPresetButton("自动推荐 · 自适应", AutoQualityProfile), null, MakeQuickPresetButton("外网流畅 1080p60", WanWideProfile));
+            Theme.Row(qGrid, 8);
+            Theme.Row(qGrid, 40, MakeQuickPresetButton("外网高清 2K60", 2), null, MakeQuickPresetButton("局域网 2K120 高刷", 6));
+            Theme.Row(qGrid, 8);
+            Theme.Row(qGrid, 40, MakeQuickPresetButton("电竞高刷 2K144", 7), null, MakeQuickPresetButton("4K60 超清办公", 8));
+            Theme.FillRow(qGrid);
+            Theme.Row(rc, 140, qGrid);
+            Theme.FillRow(rc);
+            rightCard.Controls.Add(rc);
+
+            detailSplitHost = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Theme.Workspace };
+            RebuildDetailSplitLayout(false);
+            detailSplitRow = desk.RowCount;
+            Theme.Row(desk, 354, detailSplitHost);
 
             detailViewport.ContentWidthChanged += delegate(int contentW) { AdjustDetailPreviewAspect(contentW); };
             RecalculateDetailDeskHeight();
             return detailViewport;
         }
 
-        private static Control MakeToolbarDivider()
+        private static void AddDetailSpecRow(TableLayoutPanel parent, string label, Label valLabel)
         {
-            var wrap = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Paper, Padding = new Padding(0, 14, 0, 14), Margin = Padding.Empty };
-            wrap.Controls.Add(new Panel { Dock = DockStyle.Fill, BackColor = Theme.Divider });
-            return wrap;
+            valLabel.AutoEllipsis = true;
+            var r = Theme.Grid(3);
+            Theme.FixedColumn(r, 72);
+            Theme.FixedColumn(r, 8);
+            Theme.FillColumn(r);
+            Theme.Row(r, 24, Theme.Text(label, Theme.TextSize.Small, Theme.Muted), null, valLabel);
+            Theme.Row(parent, 26, r);
+        }
+
+        private void RebuildDetailSplitLayout(bool stacked)
+        {
+            if (detailSplitHost == null || detailLeftCard == null || detailRightCard == null) return;
+            detailStackedMode = stacked;
+            detailSplitHost.SuspendLayout();
+            try
+            {
+                if (detailLeftCard.Parent != null) detailLeftCard.Parent.Controls.Remove(detailLeftCard);
+                if (detailRightCard.Parent != null) detailRightCard.Parent.Controls.Remove(detailRightCard);
+                for (int i = detailSplitHost.Controls.Count - 1; i >= 0; i--)
+                    detailSplitHost.Controls[i].Dispose();
+
+                float scale = initialScaleApplied ? CurrentDpiScale() : 1f;
+                int gap = (int)Math.Round(16f * scale);
+                int cardH = (int)Math.Round(352f * scale);
+
+                if (stacked)
+                {
+                    var g = Theme.Grid(1);
+                    g.BackColor = Theme.Workspace;
+                    Theme.FillColumn(g);
+                    Theme.Row(g, cardH, detailLeftCard);
+                    Theme.Row(g, gap);
+                    Theme.Row(g, cardH, detailRightCard);
+                    detailSplitHost.Controls.Add(g);
+                }
+                else
+                {
+                    var g = Theme.Grid(3);
+                    g.BackColor = Theme.Workspace;
+                    g.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54f));
+                    Theme.FixedColumn(g, gap);
+                    g.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46f));
+                    Theme.Row(g, cardH, detailLeftCard, null, detailRightCard);
+                    detailSplitHost.Controls.Add(g);
+                }
+            }
+            finally { detailSplitHost.ResumeLayout(true); }
         }
 
         private Button MakeQuickPresetButton(string caption, int presetIndex)
@@ -3324,7 +3437,7 @@ namespace DualRemote
                 if (presetIndex >= 0 && presetIndex < quality.Items.Count)
                     quality.SelectedIndex = presetIndex;
                 if (!string.IsNullOrEmpty(detailDeviceAddress))
-                    await ConnectToDeviceAsync(detailDeviceAddress, detailDeviceName);
+                    await ConnectToDeviceAsync(detailDeviceAddress, detailDeviceName, detailDevicePeer);
                 else
                     ShowPage(AssistPage);
             };
@@ -3333,17 +3446,17 @@ namespace DualRemote
 
         private void AdjustDetailPreviewAspect(int contentWidth)
         {
-            if (!initialScaleApplied || detailPreviewCardLayout == null || detailDesk == null || detailPreviewRow < 0 || detailHeroCardRow < 0) return;
+            if (!initialScaleApplied || detailDesk == null || detailSplitRow < 0 || contentWidth <= 0) return;
             float scale = CurrentDpiScale();
-            int innerW = Math.Max(320, contentWidth - detailDesk.Padding.Horizontal);
-            int targetPreviewH = (int)Math.Round(innerW * 0.28f);
-            int minH = (int)Math.Round(196 * scale);
-            int maxH = (int)Math.Round(268 * scale);
-            targetPreviewH = Math.Max(minH, Math.Min(maxH, targetPreviewH));
-
-            detailPreviewCardLayout.RowStyles[detailPreviewRow].Height = targetPreviewH;
-            detailDesk.RowStyles[detailHeroCardRow].Height = SumRows(detailPreviewCardLayout) + (detailHeroCard == null ? 0 : detailHeroCard.Padding.Vertical);
-            RecalculateDetailDeskHeight();
+            int logicalW = (int)Math.Round(contentWidth / Math.Max(1f, scale));
+            bool wantStacked = logicalW < 820;
+            if (wantStacked != detailStackedMode)
+            {
+                RebuildDetailSplitLayout(wantStacked);
+                detailDesk.RowStyles[detailSplitRow].Height = wantStacked ? (int)Math.Round(720f * scale) : (int)Math.Round(354f * scale);
+                RecalculateDetailDeskHeight();
+                if (detailViewport != null) detailViewport.RefreshLayout();
+            }
         }
 
         private void RecalculateDetailDeskHeight()
@@ -3391,6 +3504,20 @@ namespace DualRemote
             detailDeviceIsStream = isStream;
 
             if (detailTitleLabel != null) detailTitleLabel.Text = detailDeviceName;
+            if (detailRenameButton != null) detailRenameButton.Enabled = sourcePeer != null;
+            if (detailSpecAddressVal != null) detailSpecAddressVal.Text = string.IsNullOrEmpty(detailDeviceAddress) ? "—" : detailDeviceAddress;
+            if (detailSpecRouteVal != null) detailSpecRouteVal.Text = string.IsNullOrEmpty(detailDeviceLink) ? "自动选择最优路径" : detailDeviceLink;
+            if (detailSpecAuthVal != null)
+            {
+                detailSpecAuthVal.Text = sourcePeer != null && sourcePeer.IsDirectConnectReady
+                    ? "已双向信任（免配对码直连）"
+                    : (sourcePeer != null && sourcePeer.IsOnlineNeedsVerification ? "首次连接需验证 4 位配对码" : "按连接时实时握手核验");
+            }
+            if (detailWolBtn != null)
+            {
+                string mac = ResolvePeerMacAddress(sourcePeer);
+                detailWolBtn.Enabled = !string.IsNullOrEmpty(mac);
+            }
             if (detailStatusBadge != null)
             {
                 if (sourcePeer != null)
@@ -3702,7 +3829,7 @@ namespace DualRemote
                     }
 
                     // Bottom-left crisp frosted address & path chip
-                    string meta = string.IsNullOrEmpty(deviceAddress) ? "请选择一台设备" : (deviceAddress + (string.IsNullOrEmpty(linkText) ? "" : "  ·  " + linkText));
+                    string meta = string.IsNullOrEmpty(deviceAddress) ? "请选择一台设备" : (deviceAddress + (string.IsNullOrEmpty(linkText) ? "" : " · " + linkText));
                     {
                         Size sz = TextRenderer.MeasureText(g, meta, CachedMetaFont, new Size((int)(w - 40), 26),
                             TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
@@ -3727,319 +3854,19 @@ namespace DualRemote
             }
         }
 
-        // ==================== FAVORITES PAGE ====================
-
-        private Control BuildFavoritesPage()
-        {
-            TableLayoutPanel desk;
-            var viewport = CreatePage(640, out desk);
-            favoritesDesk = desk;
-
-            var addBtn = Theme.Action("添加收藏设备", Theme.ButtonStyle.Secondary);
-            addBtn.Click += delegate { ToggleAddFavoriteBar(); };
-            AddPageHeader(desk, "收藏设备", null, addBtn, 138);
-            Theme.Row(desk, 18);
-
-            addFavoriteCard = BuildAddFavoriteCard();
-            addFavoriteCard.Visible = false;
-            addFavoriteRow = desk.RowCount;
-            Theme.Row(desk, 0, addFavoriteCard);
-
-            favoritesListHost = Theme.Grid(1);
-            Theme.FillColumn(favoritesListHost);
-            favoritesListRow = desk.RowCount;
-            Theme.Row(desk, 190, favoritesListHost);
-            Theme.Row(desk, 20);
-
-            Theme.Row(desk, 28, Theme.Text("最近连接", Theme.TextSize.Caption, Theme.CaptionInk));
-            Theme.Row(desk, 10);
-
-            recentListHost = Theme.Grid(1);
-            Theme.FillColumn(recentListHost);
-            recentListRow = desk.RowCount;
-            Theme.Row(desk, 90, recentListHost);
-            Theme.Row(desk, 16);
-            Theme.Row(desk, 42, favoritesBanner);
-
-            RefreshSavedDevices();
-            return viewport;
-        }
-
-        private Control BuildAddFavoriteCard()
-        {
-            var card = new Theme.Card { Padding = new Padding(20, 16, 20, 16) };
-            var grid = Theme.Grid(1);
-            Theme.FillColumn(grid);
-            Theme.Row(grid, 26, Theme.Text("添加新的收藏设备", Theme.TextSize.LabelBold, Theme.Ink));
-            Theme.Row(grid, 10);
-
-            var row = Theme.Grid(7);
-            Theme.FixedColumn(row, 158);
-            Theme.FixedColumn(row, 10);
-            Theme.FillColumn(row);
-            Theme.FixedColumn(row, 10);
-            Theme.FixedColumn(row, 88);
-            Theme.FixedColumn(row, 8);
-            Theme.FixedColumn(row, 76);
-
-            addFavoriteKind = Theme.Choice("收藏类型", false);
-            addFavoriteKind.Items.Add("高速串流主机");
-            addFavoriteKind.Items.Add("临时协助设备码");
-            addFavoriteKind.SelectedIndex = 0;
-
-            addFavoriteInput = Theme.InputBox("设备地址或设备码", "");
-            Theme.Cue(addFavoriteInput, "输入主机 IP / Tailscale IP 或 9 位设备码");
-
-            var saveBtn = Theme.Action("保存", Theme.ButtonStyle.Primary);
-            saveBtn.Click += delegate { SaveNewFavoriteFromBar(); };
-            var cancelBtn = Theme.Action("取消", Theme.ButtonStyle.Secondary);
-            cancelBtn.Click += delegate { ToggleAddFavoriteBar(false); };
-
-            Theme.Row(row, 38, Theme.WrapInput(addFavoriteKind), null, Theme.WrapInput(addFavoriteInput), null, saveBtn, null, cancelBtn);
-            Theme.Row(grid, 38, row);
-            card.Controls.Add(grid);
-            return card;
-        }
-
-        private void ToggleAddFavoriteBar(bool? forceOpen = null)
-        {
-            addFavoriteOpen = forceOpen.HasValue ? forceOpen.Value : !addFavoriteOpen;
-            if (addFavoriteCard != null) addFavoriteCard.Visible = addFavoriteOpen;
-            if (favoritesDesk != null && addFavoriteRow >= 0)
-            {
-                int openH = DevicePixels(120);
-                if (addFavoriteCard != null && addFavoriteCard.Controls.Count > 0)
-                {
-                    int inner = SumRows(addFavoriteCard.Controls[0]);
-                    if (inner > 0) openH = inner + addFavoriteCard.Padding.Vertical + DevicePixels(12);
-                }
-                favoritesDesk.RowStyles[addFavoriteRow].Height = addFavoriteOpen ? openH : 0;
-                RecalculateFavoritesDeskHeight();
-            }
-            if (addFavoriteOpen && addFavoriteInput != null) addFavoriteInput.Focus();
-        }
-
-        private void SaveNewFavoriteFromBar()
-        {
-            bool isStream = addFavoriteKind != null && addFavoriteKind.SelectedIndex == 0;
-            string raw = addFavoriteInput == null ? "" : (addFavoriteInput.Text ?? "").Trim();
-            string error;
-            string clean = NormalizeFavoriteTarget(raw, out error);
-            if (clean == null)
-            {
-                favoritesBanner.Set(error ?? "请输入有效的设备地址或设备码。", Theme.PillTone.Warning);
-                return;
-            }
-            var item = new SavedDevice(isStream, clean);
-            if (!favorites.Exists(f => f.SameAs(item))) favorites.Insert(0, item);
-            if (addFavoriteInput != null) addFavoriteInput.Text = "";
-            ToggleAddFavoriteBar(false);
-            SaveFavorites();
-        }
+        // ==================== UNIFIED FAVORITES SYNC ====================
 
         private void RefreshSavedDevices()
         {
-            RenderFavoritesList();
-            RenderRecentsList();
+            lastPeerGridSignature = "";
+            DrawPeerRows(cachedPeers);
             UpdateQuickDeviceShortcut();
-        }
-
-        private void RenderFavoritesList()
-        {
-            if (favoritesListHost == null) return;
-            favoritesListHost.SuspendLayout();
-            try
-            {
-                for (int i = favoritesListHost.Controls.Count - 1; i >= 0; i--) favoritesListHost.Controls[i].Dispose();
-                favoritesListHost.RowStyles.Clear();
-                favoritesListHost.RowCount = 0;
-
-                float scale = CurrentDpiScale();
-                if (favorites.Count == 0)
-                {
-                    var empty = new EmptyFavoritesCanvas();
-                    Theme.Row(favoritesListHost, 180f * scale, empty);
-                }
-                else
-                {
-                    foreach (var fav in favorites)
-                    {
-                        var item = fav;
-                        var card = BuildSavedDeviceCard(item, true);
-                        if (scale != 1f) card.Scale(new SizeF(scale, scale));
-                        Theme.Row(favoritesListHost, 76f * scale, card);
-                        Theme.Row(favoritesListHost, 10f * scale);
-                    }
-                }
-            }
-            finally { favoritesListHost.ResumeLayout(true); }
-            RecalculateFavoritesDeskHeight();
-        }
-
-        private void RenderRecentsList()
-        {
-            if (recentListHost == null) return;
-            recentListHost.SuspendLayout();
-            try
-            {
-                for (int i = recentListHost.Controls.Count - 1; i >= 0; i--) recentListHost.Controls[i].Dispose();
-                recentListHost.RowStyles.Clear();
-                recentListHost.RowCount = 0;
-
-                float scale = CurrentDpiScale();
-                var all = new List<SavedDevice>();
-                foreach (string h in recent.MoonlightHosts) all.Add(new SavedDevice(true, h));
-                foreach (string r in recent.RustDeskIds) all.Add(new SavedDevice(false, r));
-
-                if (all.Count == 0)
-                {
-                    var card = new Theme.Card { Padding = new Padding(18, 12, 18, 12), DashedBorder = true };
-                    card.Controls.Add(Theme.Text("暂无最近连接记录，完成一次远程连接后会自动记录在这里。", Theme.TextSize.Small, Theme.Muted));
-                    if (scale != 1f) card.Scale(new SizeF(scale, scale));
-                    Theme.Row(recentListHost, 58f * scale, card);
-                }
-                else
-                {
-                    foreach (var rec in all)
-                    {
-                        var card = BuildSavedDeviceCard(rec, false);
-                        if (scale != 1f) card.Scale(new SizeF(scale, scale));
-                        Theme.Row(recentListHost, 76f * scale, card);
-                        Theme.Row(recentListHost, 10f * scale);
-                    }
-                }
-            }
-            finally { recentListHost.ResumeLayout(true); }
-            RecalculateFavoritesDeskHeight();
-        }
-
-        private Control BuildSavedDeviceCard(SavedDevice device, bool isFavoriteList)
-        {
-            var card = new Theme.Card { Padding = new Padding(18, 12, 18, 12) };
-            var row = Theme.Grid(7);
-            Theme.FixedColumn(row, 42);
-            Theme.FixedColumn(row, 14);
-            Theme.FillColumn(row);
-            Theme.FixedColumn(row, 14);
-            Theme.FixedColumn(row, 86);
-            Theme.FixedColumn(row, 8);
-            Theme.FixedColumn(row, 88);
-
-            var icon = new Theme.IconTile(device.Stream ? Theme.Glyph.WindowsTile : Theme.Glyph.Send,
-                true, Theme.AccentLight, Theme.Accent, 8f);
-
-            var info = new Theme.TwoLineText(
-                device.Address,
-                device.Stream ? "低延迟高速串流主机" : "临时协助 / 文件传输设备码",
-                Theme.TextSize.Label,
-                Theme.Ink,
-                Theme.Muted);
-
-            var connect = Theme.Action("连接", Theme.ButtonStyle.Primary);
-            connect.Margin = new Padding(0, 8, 0, 8);
-            connect.Click += async delegate { await ConnectSavedDeviceAsync(device); };
-
-            Button second;
-            if (isFavoriteList)
-            {
-                second = Theme.Action("移出", Theme.ButtonStyle.Secondary);
-                second.Click += delegate { favorites.RemoveAll(f => f.SameAs(device)); SaveFavorites(); };
-            }
-            else
-            {
-                bool alreadyFav = favorites.Exists(f => f.SameAs(device));
-                second = Theme.Action(alreadyFav ? "已收藏" : "收藏", Theme.ButtonStyle.Secondary);
-                second.Enabled = !alreadyFav;
-                second.Click += delegate
-                {
-                    if (!favorites.Exists(f => f.SameAs(device)))
-                    {
-                        favorites.Insert(0, device);
-                        SaveFavorites();
-                    }
-                };
-            }
-            second.Margin = new Padding(0, 8, 0, 8);
-
-            Theme.Row(row, 52, icon, null, info, null, connect, null, second);
-            card.Controls.Add(row);
-            return card;
+            RefreshAssistRecentChips();
         }
 
         private void RecalculateFavoritesDeskHeight()
         {
-            if (favoritesDesk == null) return;
-            if (favoritesListRow >= 0 && favoritesListHost != null)
-                favoritesDesk.RowStyles[favoritesListRow].Height = Math.Max(DevicePixels(76), SumRows(favoritesListHost));
-            if (recentListRow >= 0 && recentListHost != null)
-                favoritesDesk.RowStyles[recentListRow].Height = Math.Max(DevicePixels(58), SumRows(recentListHost));
-            favoritesDesk.Height = SumRows(favoritesDesk);
-            favoritesDesk.PerformLayout();
-        }
-
-        /// <summary>「暂无收藏」轻蓝简约空态插画。</summary>
-        private sealed class EmptyFavoritesCanvas : Control
-        {
-            private static readonly Font CachedCaptionFont = new Font("Microsoft YaHei UI", 9.5f);
-
-            internal EmptyFavoritesCanvas()
-            {
-                Dock = DockStyle.Fill;
-                Margin = Padding.Empty;
-                BackColor = Theme.Workspace;
-                DoubleBuffered = true;
-                ResizeRedraw = true;
-            }
-
-            protected override void OnPaint(PaintEventArgs e)
-            {
-                Graphics g = e.Graphics;
-                g.Clear(Theme.Workspace);
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-                float scale = g.DpiX / 96f;
-                float cx = Width / 2f;
-                float cy = Height / 2f - 14f * scale;
-
-                float bw = 64f * scale;
-                float bh = 46f * scale;
-                var box = new RectangleF(cx - bw / 2f, cy - bh / 2f + 8f * scale, bw, bh);
-
-                // Open box back flap
-                PointF[] backFlap = new[]
-                {
-                    new PointF(box.Left + 6 * scale, box.Top),
-                    new PointF(box.Left + 16 * scale, box.Top - 14 * scale),
-                    new PointF(box.Right - 4 * scale, box.Top - 16 * scale),
-                    new PointF(box.Right - 10 * scale, box.Top)
-                };
-                using (var b = new SolidBrush(Color.FromArgb(168, 212, 250))) g.FillPolygon(b, backFlap);
-
-                // Box front body
-                Theme.Surface(g, box, 5f * scale, Color.FromArgb(196, 228, 255), Color.Transparent);
-
-                // Top lid shading
-                var lid = new RectangleF(box.X, box.Y, box.Width, 8f * scale);
-                using (var b = new SolidBrush(Color.FromArgb(158, 206, 248))) g.FillRectangle(b, lid);
-
-                // White star centered on box
-                PointF[] star = new PointF[10];
-                float sx = cx;
-                float sy = box.Y + box.Height * 0.56f;
-                for (int i = 0; i < 10; i++)
-                {
-                    double a = -Math.PI / 2 + i * Math.PI / 5;
-                    float r = (i % 2 == 0) ? 11f * scale : 5f * scale;
-                    star[i] = new PointF(sx + (float)(r * Math.Cos(a)), sy + (float)(r * Math.Sin(a)));
-                }
-                using (var sb = new SolidBrush(Theme.Paper)) g.FillPolygon(sb, star);
-
-                // Caption below
-                TextRenderer.DrawText(g, "暂无收藏", CachedCaptionFont,
-                    new Rectangle(0, (int)(box.Bottom + 14f * scale), Width, (int)(26f * scale)),
-                    Theme.BodyInk, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
-            }
+            // Favorites are integrated as a first-class filter pill inside the main Workspace.
         }
 
         private static Theme.Glyph PeerOsGlyph(TsPeer peer)
@@ -4130,7 +3957,6 @@ namespace DualRemote
                 Directory.CreateDirectory(RecentStore.DirPath);
                 File.WriteAllLines(FavoritesPath, favorites.ConvertAll(item => (item.Stream ? "S\t" : "R\t") + item.Address));
                 deviceBanner.Set("收藏列表已保存到本机。", Theme.PillTone.Success);
-                favoritesBanner.Set("收藏列表已保存到本机。", Theme.PillTone.Success);
             }
             catch (IOException) { FavoriteError(); }
             catch (UnauthorizedAccessException) { FavoriteError(); }
@@ -4139,7 +3965,6 @@ namespace DualRemote
         private void FavoriteError()
         {
             deviceBanner.Set("无法保存收藏，本次改动仅在窗口打开期间生效。", Theme.PillTone.Warning);
-            favoritesBanner.Set("无法保存收藏，本次改动仅在窗口打开期间生效。", Theme.PillTone.Warning);
         }
 
         private sealed class SavedDevice

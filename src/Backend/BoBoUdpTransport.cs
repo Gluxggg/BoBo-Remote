@@ -23,7 +23,8 @@ namespace DualRemote
         CursorShape = 8,
         Feedback = 9,
         Nack = 10,
-        AudioAac = 11
+        AudioAac = 11,
+        AudioRed = 12
     }
 
     internal enum BoBoUdpCipherMode : byte
@@ -3537,6 +3538,137 @@ namespace DualRemote
                 }
             }
             return evaluated >= 3 ? (lost * 100.0 / evaluated) : 0.0;
+        }
+    }
+
+    /// <summary>
+    /// RFC 2198 风格单帧 RED 音频打包与接收去重恢复器（仅在双端协商 udpAudioRed 后启用，保持旧端与移动端完全兼容）。
+    /// 每包携带 [seq + 当前音频帧 + 可选上一帧冗余]，单次随机丢包或乱序均可零卡顿恢复且总包长严格 ≤1160B 防止分片。
+    /// </summary>
+    internal sealed class BoBoUdpAudioRedReceiver
+    {
+        internal const int MaxRedPayloadBytes = 1160;
+        internal const byte FlagIsAac = 0x01;
+        internal const byte FlagHasPrev = 0x02;
+
+        private bool initialized;
+        private uint lastDeliveredSeq;
+        private int recoveredFrames;
+        private int duplicateDroppedFrames;
+
+        internal int RecoveredFrames { get { return recoveredFrames; } }
+        internal int DuplicateDroppedFrames { get { return duplicateDroppedFrames; } }
+
+        internal void Reset()
+        {
+            initialized = false;
+            lastDeliveredSeq = 0;
+            recoveredFrames = 0;
+            duplicateDroppedFrames = 0;
+        }
+
+        internal static byte[] BuildRedPayload(
+            uint seq,
+            bool isAac,
+            int sampleRate,
+            int channels,
+            int sampleCount,
+            byte[] curData,
+            bool includePrev,
+            int prevSampleCount,
+            byte[] prevData)
+        {
+            if (curData == null || curData.Length == 0 || curData.Length > 65535) return null;
+            bool attachPrev = includePrev &&
+                prevData != null &&
+                prevData.Length > 0 &&
+                prevData.Length <= 65535 &&
+                (18 + curData.Length + prevData.Length) <= MaxRedPayloadBytes;
+
+            int totalLen = attachPrev ? (18 + curData.Length + prevData.Length) : (14 + curData.Length);
+            byte[] buf = new byte[totalLen];
+            BoBoUdpCrypto.WriteUInt32LE(buf, 0, seq);
+            buf[4] = (byte)((isAac ? FlagIsAac : 0) | (attachPrev ? FlagHasPrev : 0));
+            BoBoUdpCrypto.WriteUInt32LE(buf, 5, unchecked((uint)sampleRate));
+            buf[9] = (byte)(channels & 0xFF);
+            buf[10] = (byte)(sampleCount & 0xFF);
+            buf[11] = (byte)((sampleCount >> 8) & 0xFF);
+            buf[12] = (byte)(curData.Length & 0xFF);
+            buf[13] = (byte)((curData.Length >> 8) & 0xFF);
+            Buffer.BlockCopy(curData, 0, buf, 14, curData.Length);
+
+            if (attachPrev)
+            {
+                int off = 14 + curData.Length;
+                buf[off] = (byte)(prevSampleCount & 0xFF);
+                buf[off + 1] = (byte)((prevSampleCount >> 8) & 0xFF);
+                buf[off + 2] = (byte)(prevData.Length & 0xFF);
+                buf[off + 3] = (byte)((prevData.Length >> 8) & 0xFF);
+                Buffer.BlockCopy(prevData, 0, buf, off + 4, prevData.Length);
+            }
+            return buf;
+        }
+
+        internal int ProcessPacket(byte[] plain, Action<byte[], int, int, int, int> onAudioFrame)
+        {
+            if (plain == null || plain.Length < 15) return 0;
+            uint seq = BoBoUdpCrypto.ReadUInt32LE(plain, 0);
+            byte flags = plain[4];
+            int sr = unchecked((int)BoBoUdpCrypto.ReadUInt32LE(plain, 5));
+            int ch = plain[9];
+            int curSamples = plain[10] | (plain[11] << 8);
+            int curLen = plain[12] | (plain[13] << 8);
+            if (curLen <= 0 || 14 + curLen > plain.Length) return 0;
+
+            int codecId = (flags & FlagIsAac) != 0 ? BoBoCoreInterop.AudioCodecAac : BoBoCoreInterop.AudioCodecAdpcm;
+            byte[] curData = new byte[curLen];
+            Buffer.BlockCopy(plain, 14, curData, 0, curLen);
+
+            bool hasPrev = false;
+            int prevSamples = 0;
+            byte[] prevData = null;
+            if ((flags & FlagHasPrev) != 0)
+            {
+                int prevOff = 14 + curLen;
+                if (prevOff + 4 <= plain.Length)
+                {
+                    prevSamples = plain[prevOff] | (plain[prevOff + 1] << 8);
+                    int prevLen = plain[prevOff + 2] | (plain[prevOff + 3] << 8);
+                    if (prevLen > 0 && prevOff + 4 + prevLen <= plain.Length)
+                    {
+                        prevData = new byte[prevLen];
+                        Buffer.BlockCopy(plain, prevOff + 4, prevData, 0, prevLen);
+                        hasPrev = true;
+                    }
+                }
+            }
+
+            if (!initialized)
+            {
+                initialized = true;
+                lastDeliveredSeq = seq;
+                if (onAudioFrame != null) onAudioFrame(curData, sr, ch, curSamples, codecId);
+                return 1;
+            }
+
+            int diff = unchecked((int)(seq - lastDeliveredSeq));
+            if (diff <= 0)
+            {
+                duplicateDroppedFrames++;
+                return 0;
+            }
+
+            int delivered = 0;
+            if (diff >= 2 && hasPrev && prevData != null)
+            {
+                recoveredFrames++;
+                if (onAudioFrame != null) onAudioFrame(prevData, sr, ch, prevSamples, codecId);
+                delivered++;
+            }
+            lastDeliveredSeq = seq;
+            if (onAudioFrame != null) onAudioFrame(curData, sr, ch, curSamples, codecId);
+            delivered++;
+            return delivered;
         }
     }
 }

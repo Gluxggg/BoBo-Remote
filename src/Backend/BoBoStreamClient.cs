@@ -2488,6 +2488,7 @@ namespace DualRemote
                     startReq["udpInterleavedFec"] = true;
                     startReq["udpRsFec"] = true;
                     startReq["udpNack"] = true;
+                    startReq["udpAudioRed"] = true;
                     startReq["audioCodecs"] = options.PreferCompressedAudio
                         ? new string[] { "aac", "adpcm" }
                         : new string[] { "adpcm" };
@@ -3443,6 +3444,7 @@ namespace DualRemote
                 sock.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
             var readyFrames = new List<BoBoReassembledVideoFrame>(4);
             var nackRequests = new List<BoBoUdpNackRequest>(16);
+            var audioRedRx = new BoBoUdpAudioRedReceiver();
             Interlocked.Exchange(ref lastRecoveryPollTicks, 0);
 
             try
@@ -3712,6 +3714,16 @@ namespace DualRemote
                         {
                             SendUdpFeedback(uc, crypto, assembler, true);
                         }
+                        continue;
+                    }
+
+                    if (ptype == BoBoUdpPacketType.AudioRed)
+                    {
+                        audioRedRx.ProcessPacket(plain, delegate(byte[] audioBytes, int sr, int ch, int samples, int codecId)
+                        {
+                            BoBoCoreInterop.BoBoClientNativeHandle nc = nativeClient;
+                            if (nc != null) nc.PushAudioEx(audioBytes, audioBytes.Length, sr, ch, samples, codecId);
+                        });
                         continue;
                     }
 

@@ -30,7 +30,7 @@ private:
     bool mfStarted_ = false;
     int sampleRate_ = 48000;
     int channels_ = 2;
-    int64_t nextPtsHns_ = 0;
+    int64_t totalInputFrames_ = 0;
     uint32_t outStreamMinBytes_ = 8192;
     bool providerAllocatesOut_ = false;
     void* mftRaw_ = nullptr;
@@ -65,7 +65,7 @@ private:
     int outChannels_ = 2;
     uint32_t outStreamMinBytes_ = 16384;
     bool providerAllocatesOut_ = false;
-    int64_t nextPtsHns_ = 0;
+    int64_t totalDecodedFrames_ = 0;
     uint32_t lastHr_ = 0;
     void* mftRaw_ = nullptr;
 };

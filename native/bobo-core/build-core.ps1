@@ -168,7 +168,7 @@ public static class BoBoCoreSelfTestRunner {
         IntPtr proc = GetProcAddress(mod, "BoBoCore_SelfTest");
         if (proc == IntPtr.Zero) { report = "GetProcAddress(BoBoCore_SelfTest) failed"; return 3; }
         var fn = (SelfTestFn)Marshal.GetDelegateForFunctionPointer(proc, typeof(SelfTestFn));
-        var sb = new StringBuilder(4096);
+        var sb = new StringBuilder(8192);
         int rc = fn(sb, sb.Capacity);
         report = sb.ToString();
         return rc;

@@ -14,7 +14,8 @@ public:
         if (!pcmInterleaved || sampleFrames <= 0) return;
 
         int pred[2] = { pcmInterleaved[0], pcmInterleaved[1] };
-        int idx[2] = { 0, 0 };
+        int idx[2] = { EstimateInitialStepIndex(pcmInterleaved, sampleFrames, 0),
+                       EstimateInitialStepIndex(pcmInterleaved, sampleFrames, 1) };
 
         // 8-byte header (4 bytes per channel) + sampleFrames bytes (2 nibbles = 1 byte per stereo frame)
         outPacket.resize(8 + static_cast<size_t>(sampleFrames));
@@ -58,6 +59,27 @@ public:
     }
 
 private:
+    static int EstimateInitialStepIndex(const int16_t* pcmInterleaved, int sampleFrames, int ch) {
+        if (!pcmInterleaved || sampleFrames < 2) return 0;
+        const int probe = sampleFrames < 8 ? sampleFrames : 8;
+        int maxDiff = 0;
+        int prev = pcmInterleaved[ch];
+        for (int i = 1; i < probe; ++i) {
+            int cur = pcmInterleaved[i * 2 + ch];
+            int d = cur - prev;
+            if (d < 0) d = -d;
+            if (d > maxDiff) maxDiff = d;
+            prev = cur;
+        }
+        if (maxDiff <= 14) return 0;
+        const int targetStep = maxDiff / 2;
+        const int* steps = StepTable();
+        for (int idx = 0; idx < 89; ++idx) {
+            if (steps[idx] >= targetStep) return idx;
+        }
+        return 88;
+    }
+
     static const int* StepTable() {
         static const int kStepTable[89] = {
             7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31,

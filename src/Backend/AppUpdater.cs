@@ -23,6 +23,37 @@ namespace DualRemote
         FullSetup
     }
 
+    internal enum AutoUpdateMode
+    {
+        Manual = 0,
+        NotifyOnly = 1,
+        AutoDownload = 2,
+        AutoInstallWhenIdle = 3
+    }
+
+    internal enum AutoUpdateStage
+    {
+        Idle = 0,
+        Checking = 1,
+        UpToDate = 2,
+        Available = 3,
+        Downloading = 4,
+        Verifying = 5,
+        ReadyToRestart = 6,
+        Installing = 7,
+        Error = 8
+    }
+
+    internal sealed class UpdateDownloadProgress
+    {
+        internal int Percent;
+        internal long BytesReceived;
+        internal long TotalBytes;
+        internal double BytesPerSecond;
+        internal string StageText = "";
+        internal bool IsIndeterminate;
+    }
+
     internal sealed class UpdateCheckResult
     {
         internal bool Checked;
@@ -32,6 +63,7 @@ namespace DualRemote
         internal string ReleaseTag = "";
         internal string ReleasePageUrl = "";
         internal string ReleaseNotesSummary = "";
+        internal string ReleaseNotesFull = "";
         internal UpdatePackageKind PackageKind = UpdatePackageKind.None;
         internal string AssetName = "";
         internal string DownloadUrl = "";
@@ -67,7 +99,7 @@ namespace DualRemote
         internal const string FullSetupAssetName = "BoBoRemote-Setup-x64.exe";
         internal const string Sha256SumsAssetName = "SHA256SUMS.txt";
         internal const string VersionResourceName = "DualRemote.app-version.txt";
-        internal const string FallbackVersion = "9.0.1";
+        internal const string FallbackVersion = "9.0.2";
 
         /// <summary>当前内嵌架构指纹；与发布流水线写入 SHA256SUMS.txt 的 # engines= 对齐。从 V5 升级至 V6 时强制走完整安装包以彻底清理旧外置引擎。</summary>
         internal const string CurrentEnginesStamp = "bobo-v6-allinone-inproc";
@@ -568,6 +600,7 @@ namespace DualRemote
                     TryEnrichReleaseNotesBestEffort(release);
                 }
                 result.ReleaseNotesSummary = SummarizeReleaseNotes(release.Body);
+                result.ReleaseNotesFull = FormatReleaseNotesLines(release.Body);
 
                 if (!string.IsNullOrEmpty(release.Sha256SumsUrl))
                 {
@@ -594,9 +627,123 @@ namespace DualRemote
             }
         }
 
+        internal static string GetCachedVerifiedPackagePath(UpdateCheckResult update)
+        {
+            if (update == null || update.PackageKind == UpdatePackageKind.None
+                || string.IsNullOrEmpty(update.AssetName) || !IsHex64(update.ExpectedSha256))
+                return null;
+            try
+            {
+                string safeTag = SanitizePathSegment(update.ReleaseTag);
+                string destPath = Path.Combine(Path.Combine(UpdatesCacheRoot, safeTag), update.AssetName);
+                if (!File.Exists(destPath)) return null;
+                if (string.Equals(ComputeFileSha256(destPath), update.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
+                    return destPath;
+            }
+            catch { }
+            return null;
+        }
+
+        internal static bool CanAutoInstallSilently(UpdateCheckResult update)
+        {
+            return update != null
+                && update.HasUpdate
+                && update.PackageKind == UpdatePackageKind.LightZip
+                && IsTrustedDownloadUrl(update.DownloadUrl)
+                && IsHex64(update.ExpectedSha256)
+                && CanWriteDirectory(Engines.AppDir);
+        }
+
+        internal static bool ShouldDeferAutoInstall(
+            bool activelyControlling,
+            bool beingControlled,
+            bool fileTransferBusy,
+            bool localPairingActive)
+        {
+            return activelyControlling || beingControlled || fileTransferBusy || localPairingActive;
+        }
+
+        private static string AutoApplyGuardPath
+        {
+            get { return Path.Combine(UpdatesCacheRoot, ".last-auto-apply.txt"); }
+        }
+
+        internal static bool WasAutoApplyRecentlyAttempted(string releaseTag, string guardPathOverride = null)
+        {
+            if (string.IsNullOrWhiteSpace(releaseTag)) return false;
+            try
+            {
+                string path = string.IsNullOrEmpty(guardPathOverride) ? AutoApplyGuardPath : guardPathOverride;
+                if (!File.Exists(path)) return false;
+                string[] lines = File.ReadAllLines(path, Encoding.UTF8);
+                if (lines.Length < 2) return false;
+                if (!string.Equals(lines[0].Trim(), releaseTag.Trim(), StringComparison.OrdinalIgnoreCase))
+                    return false;
+                long ticks;
+                if (!long.TryParse(lines[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out ticks))
+                    return false;
+                DateTime recordedUtc = new DateTime(ticks, DateTimeKind.Utc);
+                return (DateTime.UtcNow - recordedUtc).TotalHours < 12.0;
+            }
+            catch { return false; }
+        }
+
+        internal static void RecordAutoApplyAttempt(string releaseTag, string guardPathOverride = null)
+        {
+            if (string.IsNullOrWhiteSpace(releaseTag)) return;
+            try
+            {
+                string path = string.IsNullOrEmpty(guardPathOverride) ? AutoApplyGuardPath : guardPathOverride;
+                string dir = Path.GetDirectoryName(path);
+                if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                File.WriteAllLines(path, new[]
+                {
+                    releaseTag.Trim(),
+                    DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture)
+                }, new UTF8Encoding(false));
+            }
+            catch { }
+        }
+
+        internal static string FormatRelativeCheckTime(DateTime utcTime)
+        {
+            if (utcTime == DateTime.MinValue) return "尚未检查";
+            TimeSpan diff = DateTime.UtcNow - utcTime;
+            if (diff.TotalSeconds < 60) return "刚刚检查";
+            if (diff.TotalMinutes < 60) return ((int)Math.Floor(diff.TotalMinutes)).ToString(CultureInfo.InvariantCulture) + " 分钟前检查";
+            if (diff.TotalHours < 24) return ((int)Math.Floor(diff.TotalHours)).ToString(CultureInfo.InvariantCulture) + " 小时前检查";
+            return utcTime.ToLocalTime().ToString("MM-dd HH:mm", CultureInfo.InvariantCulture) + " 检查";
+        }
+
+        internal static string FormatSpeed(double bytesPerSec)
+        {
+            if (bytesPerSec <= 1.0) return "";
+            if (bytesPerSec >= 1024.0 * 1024.0)
+                return (bytesPerSec / (1024.0 * 1024.0)).ToString("0.0", CultureInfo.InvariantCulture) + " MB/s";
+            if (bytesPerSec >= 1024.0)
+                return (bytesPerSec / 1024.0).ToString("0", CultureInfo.InvariantCulture) + " KB/s";
+            return ((int)bytesPerSec).ToString(CultureInfo.InvariantCulture) + " B/s";
+        }
+
+        internal static string FormatSizeText(long bytes)
+        {
+            return FormatSize(bytes);
+        }
+
         internal static Task<string> DownloadAndVerifyAsync(
             UpdateCheckResult update,
             Action<int, string> onProgress,
+            CancellationToken cancellationToken)
+        {
+            return DownloadAndVerifyDetailedAsync(update, delegate(UpdateDownloadProgress p)
+            {
+                if (onProgress != null && p != null) onProgress(p.Percent, p.StageText);
+            }, cancellationToken);
+        }
+
+        internal static Task<string> DownloadAndVerifyDetailedAsync(
+            UpdateCheckResult update,
+            Action<UpdateDownloadProgress> onProgress,
             CancellationToken cancellationToken)
         {
             return Task.Run(delegate { return DownloadAndVerifySync(update, onProgress, cancellationToken); }, cancellationToken);
@@ -604,7 +751,7 @@ namespace DualRemote
 
         private static string DownloadAndVerifySync(
             UpdateCheckResult update,
-            Action<int, string> onProgress,
+            Action<UpdateDownloadProgress> onProgress,
             CancellationToken ct)
         {
             if (update == null || update.PackageKind == UpdatePackageKind.None)
@@ -623,7 +770,16 @@ namespace DualRemote
             {
                 if (string.Equals(ComputeFileSha256(destPath), update.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
                 {
-                    if (onProgress != null) onProgress(100, "已校验本地缓存更新包，准备安装…");
+                    long cachedLen = 0;
+                    try { cachedLen = new FileInfo(destPath).Length; } catch { }
+                    if (onProgress != null)
+                        onProgress(new UpdateDownloadProgress
+                        {
+                            Percent = 100,
+                            BytesReceived = cachedLen,
+                            TotalBytes = cachedLen > 0 ? cachedLen : update.AssetSizeBytes,
+                            StageText = "已校验本地缓存更新包，准备就绪"
+                        });
                     return destPath;
                 }
                 TryDeleteFile(destPath);
@@ -649,6 +805,11 @@ namespace DualRemote
                     long total = resp.ContentLength > 0 ? resp.ContentLength : update.AssetSizeBytes;
                     long received = 0;
                     int lastReportedPct = -1;
+                    long lastEmitMs = -1000;
+                    var dlWatch = Stopwatch.StartNew();
+                    double smoothedSpeed = 0.0;
+                    long lastSpeedBytes = 0;
+                    long lastSpeedMs = 0;
 
                     using (var sha = SHA256.Create())
                     using (var output = new FileStream(partPath, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -662,14 +823,50 @@ namespace DualRemote
                             sha.TransformBlock(buf, 0, n, null, 0);
                             received += n;
 
+                            long nowMs = dlWatch.ElapsedMilliseconds;
+                            if (nowMs - lastSpeedMs >= 280)
+                            {
+                                double dtSec = Math.Max(0.05, (nowMs - lastSpeedMs) / 1000.0);
+                                double inst = (received - lastSpeedBytes) / dtSec;
+                                smoothedSpeed = smoothedSpeed <= 1.0 ? inst : (smoothedSpeed * 0.6 + inst * 0.4);
+                                lastSpeedBytes = received;
+                                lastSpeedMs = nowMs;
+                            }
+
                             int pct = total > 0 ? (int)Math.Min(99, (received * 100L) / total) : 50;
-                            if (pct != lastReportedPct)
+                            if (pct != lastReportedPct || (nowMs - lastEmitMs) >= 220)
                             {
                                 lastReportedPct = pct;
+                                lastEmitMs = nowMs;
                                 if (onProgress != null)
-                                    onProgress(pct, "正在下载 " + update.ReleaseTag + "（" + FormatSize(received)
-                                        + (total > 0 ? " / " + FormatSize(total) : "") + "）…");
+                                {
+                                    string spText = FormatSpeed(smoothedSpeed);
+                                    string detail = "正在下载 " + update.ReleaseTag + "（" + FormatSize(received)
+                                        + (total > 0 ? " / " + FormatSize(total) : "")
+                                        + (string.IsNullOrEmpty(spText) ? "" : " · " + spText) + "）";
+                                    onProgress(new UpdateDownloadProgress
+                                    {
+                                        Percent = pct,
+                                        BytesReceived = received,
+                                        TotalBytes = total,
+                                        BytesPerSecond = smoothedSpeed,
+                                        StageText = detail,
+                                        IsIndeterminate = total <= 0
+                                    });
+                                }
                             }
+                        }
+                        if (onProgress != null)
+                        {
+                            onProgress(new UpdateDownloadProgress
+                            {
+                                Percent = 99,
+                                BytesReceived = received,
+                                TotalBytes = total > 0 ? total : received,
+                                BytesPerSecond = smoothedSpeed,
+                                StageText = "正在校验 SHA-256 完整性…",
+                                IsIndeterminate = true
+                            });
                         }
                         sha.TransformFinalBlock(new byte[0], 0, 0);
                         string actual = BytesToHex(sha.Hash);
@@ -688,7 +885,14 @@ namespace DualRemote
 
             if (File.Exists(destPath)) TryDeleteFile(destPath);
             File.Move(partPath, destPath);
-            if (onProgress != null) onProgress(100, "SHA-256 校验通过，正在启动更新…");
+            if (onProgress != null)
+                onProgress(new UpdateDownloadProgress
+                {
+                    Percent = 100,
+                    BytesReceived = update.AssetSizeBytes,
+                    TotalBytes = update.AssetSizeBytes,
+                    StageText = "SHA-256 校验通过，新版本已就绪"
+                });
             return destPath;
         }
 
@@ -1340,6 +1544,31 @@ namespace DualRemote
             }
             string summary = string.Join("；", kept.ToArray());
             return summary.Length > 180 ? summary.Substring(0, 180) + "…" : summary;
+        }
+
+        private static string FormatReleaseNotesLines(string body)
+        {
+            if (string.IsNullOrWhiteSpace(body)) return "";
+            string[] lines = body.Replace("\r\n", "\n").Split('\n');
+            var kept = new List<string>();
+            foreach (string raw in lines)
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line.StartsWith("```", StringComparison.Ordinal))
+                    continue;
+                if (line.StartsWith("#", StringComparison.Ordinal))
+                {
+                    string h = line.TrimStart('#', ' ').Trim();
+                    if (h.Length > 0) kept.Add("【" + h + "】");
+                }
+                else
+                {
+                    kept.Add("• " + line.TrimStart('-', '*', ' '));
+                }
+                if (kept.Count >= 14) break;
+            }
+            string full = string.Join("\r\n", kept.ToArray());
+            return full.Length > 1200 ? full.Substring(0, 1200) + "…" : full;
         }
 
         private static string FormatSize(long bytes)

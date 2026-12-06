@@ -291,8 +291,10 @@ namespace DualRemote
             Send,
             Arrow,
             ChevronRight,
+            ChevronLeft,
             ChevronDown,
             ChevronUp,
+            Edit,
             Plus,
             Pin,
             Tray,
@@ -734,11 +736,11 @@ namespace DualRemote
             };
         }
 
-        internal static void Highlight(Button button, bool active)
+        internal static void Highlight(Button button, bool active, bool instant = false)
         {
             var action = button as ActionButton;
             if (action == null) return;
-            action.SetActive(active);
+            action.SetActive(active, instant);
         }
 
         internal static void SetGlyphTint(Button button, Color tint)
@@ -2337,9 +2339,9 @@ namespace DualRemote
             };
         }
 
-        internal static Panel WrapInput(Control inner)
+        internal static Panel WrapInput(Control inner, Glyph leadingGlyph = Glyph.None)
         {
-            return new InputShell(inner);
+            return new InputShell(inner, leadingGlyph);
         }
 
         internal static void TriggerCodeShake(Control target)
@@ -2363,6 +2365,7 @@ namespace DualRemote
         private sealed class InputShell : Panel
         {
             private readonly Control inner;
+            private readonly Glyph leadingGlyph;
             private readonly Panel comboClip;
             private readonly UiTransition hoverTransition;
             private readonly UiTransition focusTransition;
@@ -2372,9 +2375,10 @@ namespace DualRemote
             private bool dropped;
             private bool shaking;
 
-            internal InputShell(Control inner)
+            internal InputShell(Control inner, Glyph leadingGlyph = Glyph.None)
             {
                 this.inner = inner;
+                this.leadingGlyph = leadingGlyph;
                 hoverTransition = new UiTransition(this);
                 focusTransition = new UiTransition(this);
                 shakeTransition = new UiTransition(this, 1f, HandleShakeTick);
@@ -2506,10 +2510,25 @@ namespace DualRemote
                 }
                 else
                 {
+                    int leftPad = leadingGlyph != Glyph.None ? Math.Max(26, (int)Math.Round(30 * scale)) : padX;
+                    int innerW = Math.Max(16, ClientSize.Width - leftPad - padX);
                     int y = Math.Max(2, (ClientSize.Height - h) / 2);
                     int shakeDx = ComputeShakeOffsetPx();
-                    inner.Bounds = new Rectangle(padX + shakeDx, y, w, h);
+                    inner.Bounds = new Rectangle(leftPad + shakeDx, y, innerW, h);
                 }
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                base.OnPaint(e);
+                if (leadingGlyph == Glyph.None || Width < 24 || Height < 16) return;
+                float scale = Math.Max(1f, e.Graphics.DpiX / 96f);
+                float dim = (float)Math.Round(13.5f * scale);
+                float ix = (float)Math.Round(10f * scale);
+                float iy = (Height - dim) * 0.5f;
+                e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                DrawGlyph(e.Graphics, leadingGlyph, new RectangleF(ix, iy, dim, dim), focused ? Accent : Muted);
             }
 
             protected override void OnPaintBackground(PaintEventArgs e)
@@ -3504,7 +3523,7 @@ namespace DualRemote
             }
         }
 
-        private static Color Mix(Color from, Color to, float amount)
+        internal static Color Mix(Color from, Color to, float amount)
         {
             if (amount <= 0f) return from;
             if (amount >= 1f) return to;
@@ -3617,12 +3636,13 @@ namespace DualRemote
                 if (CurrentMode == UiDesignMode.CodexInset)
                 {
                     float scale = GetDpiScale(this);
-                    int outer = Math.Max(6, (int)Math.Round(8f * scale));
-                    Padding = new Padding(4, 4, outer + 4, outer + 4);
+                    int outer = Math.Max(6, (int)Math.Round(10f * scale));
+                    int inner = Math.Max(2, (int)Math.Round(3f * scale));
+                    Padding = new Padding(outer + inner, inner + 1, outer + inner, outer + inner);
                 }
                 else
                 {
-                    Padding = new Padding(1, 1, 0, 0);
+                    Padding = new Padding(0, 1, 0, 0);
                 }
                 BackColor = Workspace;
                 PerformLayout();
@@ -3637,11 +3657,11 @@ namespace DualRemote
                 g.SmoothingMode = SmoothingMode.AntiAlias;
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 float scale = g.DpiX / 96f;
-                float radius = 10f * scale;
+                float radius = 12f * scale;
                 if (CurrentMode == UiDesignMode.CodexInset)
                 {
-                    float outer = (float)Math.Round(8f * scale);
-                    var rect = new RectangleF(0.5f, 0.5f, Math.Max(8f, Width - outer - 1f), Math.Max(8f, Height - outer - 1f));
+                    float outer = (float)Math.Round(10f * scale);
+                    var rect = new RectangleF(outer, 0.5f, Math.Max(8f, Width - outer * 2f - 1f), Math.Max(8f, Height - outer - 1f));
                     using (var path = Round(rect, radius))
                     {
                         using (var fill = new SolidBrush(Workspace)) g.FillPath(fill, path);
@@ -3649,12 +3669,10 @@ namespace DualRemote
                     }
                     return;
                 }
-                var classicRect = new RectangleF(0.5f, 0.5f, Width, Height);
-                using (var path = RoundTopLeft(classicRect, radius))
-                {
-                    using (var fill = new SolidBrush(Workspace)) g.FillPath(fill, path);
-                    using (var pen = new Pen(Stroke, 1f)) g.DrawPath(pen, path);
-                }
+                using (var fill = new SolidBrush(Workspace))
+                    g.FillRectangle(fill, 0, 1, Width, Math.Max(1, Height - 1));
+                using (var pen = new Pen(Stroke, 1f))
+                    g.DrawLine(pen, 0, 0, Width, 0);
             }
         }
 
@@ -3711,12 +3729,17 @@ namespace DualRemote
                 Cursor = Cursors.Hand;
             }
 
-            internal void SetActive(bool next)
+            internal void SetActive(bool next, bool instant = false)
             {
                 if (active == next) return;
                 active = next;
                 if (activeTransition != null)
-                    activeTransition.AnimateTo(next ? 1f : 0f, 195, UiEase.EaseOutQuint);
+                {
+                    if (instant || !Visible || !IsHandleCreated)
+                        activeTransition.SnapTo(next ? 1f : 0f);
+                    else
+                        activeTransition.AnimateTo(next ? 1f : 0f, 195, UiEase.EaseOutQuint);
+                }
                 Invalidate();
             }
 
@@ -3957,7 +3980,7 @@ namespace DualRemote
                         text = warning ? Warning : Alert;
                         Color softBase = warning ? WarningLight : AlertLight;
                         background = Mix(softBase, warning ? Color.FromArgb(245, 229, 198) : Color.FromArgb(245, 217, 222), press * 0.7f);
-                        stroke = Mix(Color.Transparent, text, glowT);
+                        stroke = Mix(warning ? WarningBorder : AlertBorder, text, glowT * 0.72f);
                     }
                     else if (style == ButtonStyle.Chip)
                     {
@@ -4332,7 +4355,7 @@ namespace DualRemote
             private readonly UiTransition hoverTransition;
             private bool hovered;
             private int lastChildSurfaceArgb;
-            internal bool DashedBorder;
+            internal bool DashedBorder { get; set; }
             internal bool Interactive;
 
             internal Card()
@@ -6125,6 +6148,13 @@ namespace DualRemote
                     case Glyph.ChevronRight:
                         g.DrawLines(p, new[] { new PointF(9.2f, 6.2f), new PointF(15f, 12f), new PointF(9.2f, 17.8f) });
                         break;
+                    case Glyph.ChevronLeft:
+                        g.DrawLines(p, new[] { new PointF(14.8f, 6.2f), new PointF(9f, 12f), new PointF(14.8f, 17.8f) });
+                        break;
+                    case Glyph.Edit:
+                        g.DrawLine(p, 15.2f, 4.8f, 19.2f, 8.8f);
+                        g.DrawPolygon(p, new[] { new PointF(5f, 19f), new PointF(5.6f, 14.6f), new PointF(15.2f, 4.8f), new PointF(19.2f, 8.8f), new PointF(9.4f, 18.4f) });
+                        break;
                     case Glyph.ChevronDown:
                         g.DrawLines(p, new[] { new PointF(6.2f, 9.2f), new PointF(12f, 15f), new PointF(17.8f, 9.2f) });
                         break;
@@ -6439,12 +6469,10 @@ namespace DualRemote
                         g.DrawBezier(p, 12.2f, 6.4f, 12.6f, 4.2f, 14.8f, 3.4f, 16f, 3.8f);
                         break;
                     case Glyph.Linux:
-                        using (var head = Round(new RectangleF(7f, 3.8f, 10f, 10.2f), 4.8f))
-                            g.DrawPath(p, head);
-                        g.FillEllipse(fill, 9.6f, 7.2f, 1.6f, 1.8f);
-                        g.FillEllipse(fill, 12.8f, 7.2f, 1.6f, 1.8f);
-                        g.DrawArc(p, 5.2f, 12.2f, 13.6f, 7.6f, 180f, 180f);
-                        g.DrawLine(p, 6.4f, 19.6f, 17.6f, 19.6f);
+                        using (var term = Round(new RectangleF(3.6f, 4.4f, 16.8f, 15.2f), 2.4f))
+                            g.DrawPath(p, term);
+                        g.DrawLines(p, new[] { new PointF(7.4f, 9.2f), new PointF(10.8f, 12f), new PointF(7.4f, 14.8f) });
+                        g.DrawLine(p, 12.2f, 14.8f, 16.6f, 14.8f);
                         break;
                     case Glyph.Privacy:
                         g.DrawPolygon(p, new[] { new PointF(12f, 3.4f), new PointF(19.4f, 6.5f), new PointF(18.5f, 13.8f), new PointF(12f, 20.6f), new PointF(5.5f, 13.8f), new PointF(4.6f, 6.5f) });
@@ -6641,6 +6669,712 @@ namespace DualRemote
                 base.OnPaint(e);
                 if (Width <= 2 || Height <= 2) return;
                 e.Graphics.DrawRectangle(GetCachedPen(StrokeStrong, 1f), 0, 0, Width - 1, Height - 1);
+            }
+        }
+
+        /// <summary>BoBo 原创顶部居中胶囊分段主导航（彻底替代传统侧边折叠树，留白区域自动透传窗口拖拽）。</summary>
+        internal sealed class StudioTopNav : Control
+        {
+            private const int WmNcHitTest = 0x0084;
+            private const int HtTransparent = -1;
+
+            private readonly TabEntry[] items;
+            private readonly bool[] badgeDots;
+            private readonly Color[] badgeColors;
+            private readonly UiTransition pillX;
+            private readonly UiTransition pillW;
+            private Rectangle[] itemRects;
+            private Rectangle trackRect = Rectangle.Empty;
+            private int selectedIndex;
+            private int hoveredIndex = -1;
+            private bool layoutDirty = true;
+            private int lastW = -1;
+            private int lastH = -1;
+            private int lastDpiQ = -1;
+
+            internal event EventHandler SelectedIndexChanged;
+
+            internal StudioTopNav(params TabEntry[] entries)
+            {
+                items = entries ?? new TabEntry[0];
+                badgeDots = new bool[items.Length];
+                badgeColors = new Color[items.Length];
+                itemRects = new Rectangle[items.Length];
+                pillX = new UiTransition(this);
+                pillW = new UiTransition(this);
+                Dock = DockStyle.Fill;
+                Margin = Padding.Empty;
+                BackColor = ChromeBg;
+                Cursor = Cursors.Default;
+                TabStop = true;
+                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                    | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            }
+
+            internal int SelectedIndex
+            {
+                get { return selectedIndex; }
+                set { SelectItem(value, false); }
+            }
+
+            internal int ItemCount { get { return items.Length; } }
+
+            internal Rectangle TrackBoundsForTest
+            {
+                get
+                {
+                    EnsureLayout(null);
+                    return trackRect;
+                }
+            }
+
+            internal void SelectItem(int index, bool silent = false)
+            {
+                if (items.Length == 0) return;
+                int next = Math.Max(0, Math.Min(items.Length - 1, index));
+                bool changed = selectedIndex != next;
+                selectedIndex = next;
+                EnsureLayout(null);
+                SyncPill(changed && !silent);
+                Invalidate();
+                if (changed && !silent && SelectedIndexChanged != null)
+                    SelectedIndexChanged(this, EventArgs.Empty);
+            }
+
+            internal void SetItemBadgeDot(int index, bool visible, Color color)
+            {
+                if (index < 0 || index >= badgeDots.Length) return;
+                if (badgeDots[index] == visible && badgeColors[index] == color) return;
+                badgeDots[index] = visible;
+                badgeColors[index] = color;
+                layoutDirty = true;
+                Invalidate();
+            }
+
+            private static Point UnpackPoint(IntPtr lParam)
+            {
+                int raw = unchecked((int)lParam.ToInt64());
+                return new Point((short)(raw & 0xFFFF), (short)((raw >> 16) & 0xFFFF));
+            }
+
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == WmNcHitTest)
+                {
+                    EnsureLayout(null);
+                    Point pt = PointToClient(UnpackPoint(m.LParam));
+                    if (trackRect.IsEmpty || !trackRect.Contains(pt))
+                    {
+                        m.Result = new IntPtr(HtTransparent);
+                        return;
+                    }
+                }
+                base.WndProc(ref m);
+            }
+
+            private void EnsureLayout(Graphics g)
+            {
+                int dpiQ = g != null ? (int)Math.Round(g.DpiX) : (IsHandleCreated ? (int)Math.Round(GetDpiScale(this) * 96f) : 96);
+                if (!layoutDirty && lastW == Width && lastH == Height && lastDpiQ == dpiQ) return;
+                bool ownsG = g == null;
+                if (ownsG)
+                {
+                    if (!IsHandleCreated) return;
+                    g = CreateGraphics();
+                    dpiQ = (int)Math.Round(g.DpiX);
+                }
+                try
+                {
+                    float scale = Math.Max(1f, g.DpiX / 96f);
+                    int padOuter = (int)Math.Round(3f * scale);
+                    int itemGap = (int)Math.Round(2f * scale);
+                    int trackH = Math.Max(28, Math.Min(Height - (int)Math.Round(10f * scale), (int)Math.Round(36f * scale)));
+                    int trackY = Math.Max(2, (Height - trackH) / 2);
+                    int itemH = Math.Max(22, trackH - padOuter * 2);
+                    TextFormatFlags mf = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+
+                    int[] widths = new int[items.Length];
+                    int totalW = padOuter * 2;
+                    for (int i = 0; i < items.Length; i++)
+                    {
+                        Size sz = TextRenderer.MeasureText(g, items[i].Title, LabelBoldFont, new Size(int.MaxValue, itemH), mf);
+                        int iconW = items[i].Icon == Glyph.None ? 0 : (int)Math.Round(14.5f * scale) + (int)Math.Round(6f * scale);
+                        int padX = (int)Math.Round(15f * scale);
+                        int dotReserve = badgeDots[i] ? (int)Math.Round(10f * scale) : 0;
+                        widths[i] = Math.Max((int)Math.Round(78f * scale), padX * 2 + iconW + sz.Width + dotReserve);
+                        totalW += widths[i];
+                        if (i > 0) totalW += itemGap;
+                    }
+                    if (Width > 20 && totalW > Width - 8)
+                    {
+                        float shrink = (float)(Width - 8 - padOuter * 2 - itemGap * Math.Max(0, items.Length - 1))
+                            / Math.Max(1, totalW - padOuter * 2 - itemGap * Math.Max(0, items.Length - 1));
+                        totalW = padOuter * 2;
+                        for (int i = 0; i < items.Length; i++)
+                        {
+                            widths[i] = Math.Max((int)Math.Round(56f * scale), (int)Math.Floor(widths[i] * shrink));
+                            totalW += widths[i];
+                            if (i > 0) totalW += itemGap;
+                        }
+                    }
+
+                    int trackX = Math.Max(2, (Width - totalW) / 2);
+                    trackRect = new Rectangle(trackX, trackY, totalW, trackH);
+                    int cx = trackX + padOuter;
+                    for (int i = 0; i < items.Length; i++)
+                    {
+                        itemRects[i] = new Rectangle(cx, trackY + padOuter, widths[i], itemH);
+                        cx += widths[i] + itemGap;
+                    }
+                    lastW = Width;
+                    lastH = Height;
+                    lastDpiQ = dpiQ;
+                    layoutDirty = false;
+                }
+                finally
+                {
+                    if (ownsG && g != null) g.Dispose();
+                }
+            }
+
+            private void SyncPill(bool animate)
+            {
+                if (selectedIndex < 0 || selectedIndex >= itemRects.Length) return;
+                Rectangle b = itemRects[selectedIndex];
+                if (b.Width <= 0) return;
+                if (!animate || !Visible || !IsHandleCreated)
+                {
+                    pillX.SnapTo(b.Left);
+                    pillW.SnapTo(b.Width);
+                }
+                else
+                {
+                    pillX.AnimateTo(b.Left, 220, UiEase.SpringSmooth);
+                    pillW.AnimateTo(b.Width, 220, UiEase.SpringSmooth);
+                }
+            }
+
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                layoutDirty = true;
+                EnsureLayout(null);
+                SyncPill(false);
+            }
+
+            protected override void OnSizeChanged(EventArgs e)
+            {
+                base.OnSizeChanged(e);
+                layoutDirty = true;
+                EnsureLayout(null);
+                SyncPill(false);
+            }
+
+            private int HitItem(Point pt)
+            {
+                for (int i = 0; i < itemRects.Length; i++)
+                    if (itemRects[i].Contains(pt)) return i;
+                return -1;
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                int hit = HitItem(e.Location);
+                if (hit != hoveredIndex)
+                {
+                    hoveredIndex = hit;
+                    Cursor = hit >= 0 ? Cursors.Hand : Cursors.Default;
+                    Invalidate();
+                }
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                base.OnMouseLeave(e);
+                if (hoveredIndex != -1)
+                {
+                    hoveredIndex = -1;
+                    Cursor = Cursors.Default;
+                    Invalidate();
+                }
+            }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                if (e.Button != MouseButtons.Left) return;
+                int hit = HitItem(e.Location);
+                if (hit >= 0) SelectItem(hit, false);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                g.Clear(ChromeBg);
+                if (Width < 16 || Height < 16 || items.Length == 0) return;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+                EnsureLayout(g);
+                if (trackRect.Width <= 4 || trackRect.Height <= 4) return;
+                float scale = Math.Max(1f, g.DpiX / 96f);
+                if (pillW.Value <= 1f && selectedIndex >= 0 && selectedIndex < itemRects.Length && itemRects[selectedIndex].Width > 0)
+                    SyncPill(false);
+
+                // Recessed warm linen capsule track
+                var tr = new RectangleF(trackRect.X + 0.5f, trackRect.Y + 0.5f, trackRect.Width - 1f, trackRect.Height - 1f);
+                float trackR = tr.Height * 0.5f;
+                Color trackFill = Mix(ChromeBg, Stroke, 0.34f);
+                Surface(g, tr, trackR, trackFill, Stroke, 1f);
+
+                // Traveling elevated ivory pill
+                float pw = pillW.Value;
+                if (pw > 2f && selectedIndex >= 0 && selectedIndex < itemRects.Length)
+                {
+                    var pr = new RectangleF(pillX.Value, itemRects[selectedIndex].Y, pw, itemRects[selectedIndex].Height);
+                    float prR = pr.Height * 0.5f;
+                    if (!SystemInformation.HighContrast)
+                    {
+                        var sh = new RectangleF(pr.X, pr.Y + 1.2f * scale, pr.Width, pr.Height);
+                        Surface(g, sh, prR, Color.FromArgb(24, Ink), Color.Transparent);
+                    }
+                    Surface(g, pr, prR, Paper, StrokeStrong, 1f);
+                    DrawLiquidGlassOptics(g, pr, prR, false, 0.55f, false);
+                }
+
+                for (int i = 0; i < items.Length; i++)
+                {
+                    Rectangle r = itemRects[i];
+                    if (r.Width <= 4 || r.Height <= 4) continue;
+                    bool active = i == selectedIndex;
+                    bool hot = i == hoveredIndex && !active;
+                    if (hot)
+                    {
+                        var hr = new RectangleF(r.X + 1f, r.Y + 1f, r.Width - 2f, r.Height - 2f);
+                        Surface(g, hr, hr.Height * 0.5f, Color.FromArgb(115, Paper), Color.Transparent);
+                    }
+                    Color fg = active ? Ink : (hot ? BodyInk : Muted);
+                    Font drawFont = active ? LabelBoldFont : LabelFont;
+                    TextFormatFlags mf = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+                    Size tsz = TextRenderer.MeasureText(g, items[i].Title, drawFont, new Size(r.Width, r.Height), mf);
+                    float icoDim = items[i].Icon == Glyph.None ? 0f : (float)Math.Round(13.5f * scale);
+                    float gap = items[i].Icon == Glyph.None ? 0f : (float)Math.Round(6f * scale);
+                    float contentW = icoDim + gap + tsz.Width;
+                    float dotShift = badgeDots[i] ? (4f * scale) : 0f;
+                    float sx = r.X + Math.Max(4f, (r.Width - contentW - dotShift) * 0.5f);
+                    if (items[i].Icon != Glyph.None)
+                    {
+                        DrawGlyph(g, items[i].Icon, new RectangleF(sx, r.Y + (r.Height - icoDim) * 0.5f, icoDim, icoDim), active ? Accent : fg);
+                        sx += icoDim + gap;
+                    }
+                    var trText = new Rectangle((int)Math.Round(sx), r.Y, Math.Max(8, r.Right - (int)Math.Round(sx) - 4), r.Height);
+                    TextRenderer.DrawText(g, items[i].Title, drawFont, trText, fg, Color.Transparent,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+
+                    if (badgeDots[i])
+                    {
+                        float dotD = Math.Max(5.5f, 6f * scale);
+                        float dx = r.Right - dotD - 8f * scale;
+                        float dy = r.Y + (r.Height - dotD) * 0.5f;
+                        Color dc = badgeColors[i].IsEmpty ? SuccessDot : badgeColors[i];
+                        using (var br = new SolidBrush(dc))
+                            g.FillEllipse(br, dx, dy, dotD, dotD);
+                    }
+                }
+            }
+        }
+
+        /// <summary>工作台水平筛选胶囊栏（支持实时计数与动态隐藏空分类）。</summary>
+        internal sealed class FilterPillBar : Control
+        {
+            private readonly string[] labels;
+            private readonly int[] counts;
+            private readonly bool[] itemVisible;
+            private Rectangle[] rects;
+            private int selectedIndex;
+            private int hoveredIndex = -1;
+            private bool layoutDirty = true;
+            private int lastW = -1;
+            private int lastH = -1;
+
+            internal event EventHandler SelectedIndexChanged;
+
+            internal FilterPillBar(params string[] titles)
+            {
+                labels = titles ?? new string[0];
+                counts = new int[labels.Length];
+                itemVisible = new bool[labels.Length];
+                for (int i = 0; i < itemVisible.Length; i++)
+                {
+                    counts[i] = -1;
+                    itemVisible[i] = true;
+                }
+                rects = new Rectangle[labels.Length];
+                Dock = DockStyle.Fill;
+                Margin = Padding.Empty;
+                BackColor = Workspace;
+                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                    | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            }
+
+            internal int SelectedIndex
+            {
+                get { return selectedIndex; }
+                set { SelectIndex(value, false); }
+            }
+
+            internal void SelectIndex(int index, bool silent = false)
+            {
+                if (labels.Length == 0) return;
+                int next = Math.Max(0, Math.Min(labels.Length - 1, index));
+                if (!itemVisible[next]) next = 0;
+                bool changed = selectedIndex != next;
+                selectedIndex = next;
+                Invalidate();
+                if (changed && !silent && SelectedIndexChanged != null)
+                    SelectedIndexChanged(this, EventArgs.Empty);
+            }
+
+            internal void UpdateCounts(int[] nextCounts, bool[] nextVisible = null)
+            {
+                bool changed = false;
+                for (int i = 0; i < labels.Length; i++)
+                {
+                    int nc = (nextCounts != null && i < nextCounts.Length) ? nextCounts[i] : -1;
+                    bool nv = (nextVisible != null && i < nextVisible.Length) ? nextVisible[i] : true;
+                    if (counts[i] != nc || itemVisible[i] != nv)
+                    {
+                        counts[i] = nc;
+                        itemVisible[i] = nv;
+                        changed = true;
+                    }
+                }
+                if (selectedIndex >= 0 && selectedIndex < itemVisible.Length && !itemVisible[selectedIndex])
+                {
+                    selectedIndex = 0;
+                    changed = true;
+                    if (SelectedIndexChanged != null) SelectedIndexChanged(this, EventArgs.Empty);
+                }
+                if (changed)
+                {
+                    layoutDirty = true;
+                    Invalidate();
+                }
+            }
+
+            private string FormatItem(int i)
+            {
+                return counts[i] >= 0 ? (labels[i] + " " + counts[i]) : labels[i];
+            }
+
+            private void EnsureLayout(Graphics g)
+            {
+                if (!layoutDirty && lastW == Width && lastH == Height) return;
+                float scale = Math.Max(1f, g.DpiX / 96f);
+                int gap = (int)Math.Round(6f * scale);
+                int pillH = Math.Max(24, Math.Min(Height - 2, (int)Math.Round(30f * scale)));
+                int py = Math.Max(0, (Height - pillH) / 2);
+                int cx = 0;
+                TextFormatFlags mf = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+                for (int i = 0; i < labels.Length; i++)
+                {
+                    if (!itemVisible[i])
+                    {
+                        rects[i] = Rectangle.Empty;
+                        continue;
+                    }
+                    Size sz = TextRenderer.MeasureText(g, FormatItem(i), LabelBoldFont, new Size(int.MaxValue, pillH), mf);
+                    int pw = sz.Width + (int)Math.Round(22f * scale);
+                    rects[i] = new Rectangle(cx, py, pw, pillH);
+                    cx += pw + gap;
+                }
+                lastW = Width;
+                lastH = Height;
+                layoutDirty = false;
+            }
+
+            private int HitTest(Point pt)
+            {
+                for (int i = 0; i < rects.Length; i++)
+                    if (itemVisible[i] && !rects[i].IsEmpty && rects[i].Contains(pt)) return i;
+                return -1;
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                int hit = HitTest(e.Location);
+                if (hit != hoveredIndex)
+                {
+                    hoveredIndex = hit;
+                    Cursor = hit >= 0 ? Cursors.Hand : Cursors.Default;
+                    Invalidate();
+                }
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                base.OnMouseLeave(e);
+                if (hoveredIndex != -1)
+                {
+                    hoveredIndex = -1;
+                    Cursor = Cursors.Default;
+                    Invalidate();
+                }
+            }
+
+            protected override void OnMouseDown(MouseEventArgs e)
+            {
+                base.OnMouseDown(e);
+                if (e.Button != MouseButtons.Left) return;
+                int hit = HitTest(e.Location);
+                if (hit >= 0) SelectIndex(hit, false);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                Color bg = ResolveSurface(this, Workspace);
+                g.Clear(bg);
+                if (Width < 12 || Height < 12) return;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+                EnsureLayout(g);
+
+                for (int i = 0; i < labels.Length; i++)
+                {
+                    if (!itemVisible[i] || rects[i].Width <= 2 || rects[i].Height <= 2) continue;
+                    Rectangle r = rects[i];
+                    if (r.Left >= Width) break;
+                    bool active = i == selectedIndex;
+                    bool hot = i == hoveredIndex && !active;
+                    var rf = new RectangleF(r.X + 0.5f, r.Y + 0.5f, r.Width - 1f, r.Height - 1f);
+                    float rad = rf.Height * 0.5f;
+                    Color fill = active ? Accent : (hot ? SurfaceSubtle : Paper);
+                    Color bd = active ? Accent : (hot ? StrokeStrong : Stroke);
+                    Color fg = active ? Paper : (hot ? Ink : BodyInk);
+                    Surface(g, rf, rad, fill, bd, 1f);
+                    TextRenderer.DrawText(g, FormatItem(i), active ? LabelBoldFont : SmallFont, r, fg, Color.Transparent,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                }
+            }
+        }
+
+        /// <summary>原创 4 位分段配对码方块阵列 + 底部倒计时细进度条（点击直接生成或显隐）。</summary>
+        internal sealed class PinCodeTileStrip : Control
+        {
+            private readonly UiTransition flashTransition;
+            private string pinValue = "";
+            private bool revealed = true;
+            private float remainingRatio = 0f;
+            private bool hovered;
+
+            internal event EventHandler TileClicked;
+
+            internal PinCodeTileStrip()
+            {
+                flashTransition = new UiTransition(this, 0f);
+                Dock = DockStyle.Fill;
+                Margin = Padding.Empty;
+                BackColor = Paper;
+                Cursor = Cursors.Hand;
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                    | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            }
+
+            internal void SetPinState(string pin, bool visible, float ratio01, bool triggerPulse)
+            {
+                pinValue = pin ?? "";
+                revealed = visible;
+                remainingRatio = Math.Max(0f, Math.Min(1f, ratio01));
+                if (triggerPulse && pinValue.Length > 0)
+                    flashTransition.RestartFrom(1f, 0f, 520, UiEase.EaseOutQuart);
+                Invalidate();
+            }
+
+            protected override void OnMouseEnter(EventArgs e)
+            {
+                hovered = true;
+                Invalidate();
+                base.OnMouseEnter(e);
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                hovered = false;
+                Invalidate();
+                base.OnMouseLeave(e);
+            }
+
+            protected override void OnMouseClick(MouseEventArgs e)
+            {
+                base.OnMouseClick(e);
+                if (e.Button == MouseButtons.Left && TileClicked != null)
+                    TileClicked(this, EventArgs.Empty);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                Color bg = ResolveSurface(this, Paper);
+                g.Clear(bg);
+                if (Width < 32 || Height < 24) return;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+
+                float scale = Math.Max(1f, g.DpiX / 96f);
+                bool hasPin = pinValue.Length >= 4;
+                float pulse = flashTransition.Value;
+
+                int barH = Math.Max(4, (int)Math.Round(4.5f * scale));
+                int barGap = (int)Math.Round(8f * scale);
+                int tileH = Math.Max(30, Height - barH - barGap - 2);
+                int gap = (int)Math.Round(10f * scale);
+                int tileW = Math.Max(36, (Width - gap * 3 - 2) / 4);
+                int totalW = tileW * 4 + gap * 3;
+                int startX = Math.Max(1, (Width - totalW) / 2);
+
+                Color tileFill = hasPin
+                    ? Mix(Paper, SuccessLight, 0.45f * pulse)
+                    : (hovered ? SurfaceSubtle : Mix(Paper, SurfaceSubtle, 0.72f));
+                Color tileBorder = hasPin
+                    ? Mix(hovered ? Accent : StrokeStrong, SuccessBorder, pulse)
+                    : (hovered ? StrokeStrong : Stroke);
+                Color digitFg = hasPin ? Mix(Ink, Success, pulse) : Muted;
+
+                for (int i = 0; i < 4; i++)
+                {
+                    var rc = new RectangleF(startX + i * (tileW + gap), 1f, tileW, tileH);
+                    Surface(g, rc, 10f * scale, tileFill, tileBorder, hasPin ? 1.2f : 1f);
+                    string ch = hasPin ? (revealed ? pinValue[i].ToString() : "•") : "·";
+                    TextRenderer.DrawText(g, ch, BigCodeFont, Rectangle.Round(rc), digitFg, Color.Transparent,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                }
+
+                var trackRect = new RectangleF(startX, tileH + barGap, totalW, barH);
+                Surface(g, trackRect, barH * 0.5f, SurfaceSubtle, Color.Transparent, 0f);
+                if (hasPin && remainingRatio > 0.005f)
+                {
+                    float fillW = Math.Max(barH, totalW * remainingRatio);
+                    Color fillCol = remainingRatio <= 0.22f ? WarningDot : SuccessDot;
+                    Surface(g, new RectangleF(trackRect.X, trackRect.Y, fillW, barH), barH * 0.5f, fillCol, Color.Transparent, 0f);
+                }
+            }
+        }
+
+        /// <summary>极简平滑动效更新进度条（支持确定百分比与不定态检查/校验流动高光，空闲零计时器）。</summary>
+        internal sealed class UpdateProgressBar : Control
+        {
+            private readonly UiTransition fillTransition;
+            private readonly Timer shimmerTimer;
+            private float shimmerPhase;
+            private bool indeterminate;
+            private PillTone tone = PillTone.Info;
+
+            internal UpdateProgressBar()
+            {
+                fillTransition = new UiTransition(this, 0f);
+                shimmerTimer = new Timer { Interval = 33 };
+                shimmerTimer.Tick += delegate
+                {
+                    if (IsDisposed || !Visible || !indeterminate || !UiTransition.AreAnimationsEnabled())
+                    {
+                        shimmerTimer.Stop();
+                        return;
+                    }
+                    shimmerPhase += 0.035f;
+                    if (shimmerPhase > 1.4f) shimmerPhase -= 1.4f;
+                    Invalidate();
+                };
+                Dock = DockStyle.Fill;
+                Margin = Padding.Empty;
+                BackColor = Paper;
+                DoubleBuffered = true;
+                SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint
+                    | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+            }
+
+            internal void SetState(int percent0To100, bool isIndeterminate, PillTone nextTone)
+            {
+                tone = nextTone;
+                indeterminate = isIndeterminate;
+                float target = Math.Max(0f, Math.Min(1f, percent0To100 / 100f));
+                if (Visible && IsHandleCreated && !isIndeterminate)
+                    fillTransition.AnimateTo(target, 160, UiEase.EaseOutCubic);
+                else
+                    fillTransition.SnapTo(target);
+                SyncTimer();
+                Invalidate();
+            }
+
+            private void SyncTimer()
+            {
+                bool run = !IsDisposed && Visible && IsHandleCreated && indeterminate && UiTransition.AreAnimationsEnabled();
+                if (run && !shimmerTimer.Enabled) shimmerTimer.Start();
+                else if (!run && shimmerTimer.Enabled) shimmerTimer.Stop();
+            }
+
+            protected override void OnVisibleChanged(EventArgs e)
+            {
+                base.OnVisibleChanged(e);
+                SyncTimer();
+            }
+
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                SyncTimer();
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    try { shimmerTimer.Stop(); shimmerTimer.Dispose(); } catch { }
+                }
+                base.Dispose(disposing);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                Color bg = ResolveSurface(this, Paper);
+                g.Clear(bg);
+                if (Width < 12 || Height < 4) return;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                float scale = Math.Max(1f, g.DpiX / 96f);
+                float h = Math.Min(Height - 1f, Math.Max(4f, 6f * scale));
+                float y = (Height - h) * 0.5f;
+                var track = new RectangleF(0.5f, y, Width - 1f, h);
+                Surface(g, track, h * 0.5f, SurfaceSubtle, Color.Transparent, 0f);
+
+                Color fillCol = tone == PillTone.Success ? SuccessDot
+                    : (tone == PillTone.Warning ? WarningDot
+                    : (tone == PillTone.Alert ? AlertDot : Accent));
+                if (indeterminate)
+                {
+                    float segW = Math.Max(h * 3f, track.Width * 0.34f);
+                    float x = track.X + (shimmerPhase - 0.35f) * (track.Width + segW);
+                    float clipLeft = Math.Max(track.X, x);
+                    float clipRight = Math.Min(track.Right, x + segW);
+                    if (clipRight - clipLeft > 2f)
+                        Surface(g, new RectangleF(clipLeft, y, clipRight - clipLeft, h), h * 0.5f, fillCol, Color.Transparent, 0f);
+                }
+                else
+                {
+                    float v = fillTransition.Value;
+                    if (v > 0.005f)
+                    {
+                        float fw = Math.Max(h, track.Width * v);
+                        Surface(g, new RectangleF(track.X, y, Math.Min(track.Width, fw), h), h * 0.5f, fillCol, Color.Transparent, 0f);
+                    }
+                }
             }
         }
 

@@ -23,7 +23,68 @@
 
 namespace bobo {
 
-// Host-side WASAPI Loopback system audio capture -> stereo 48kHz AAC-LC (ADTS) or IMA-ADPCM + safe host speaker mute/restore.
+// Phase-continuous anti-aliased stereo resampler (normalizes 96kHz/192kHz/32kHz loopback devices to canonical 48kHz).
+class StereoResampler {
+public:
+    void Reset(int srcRate, int dstRate);
+    void Process(const int16_t* inStereo, uint32_t inFrames, std::vector<int16_t>& outStereo);
+
+private:
+    int srcRate_ = 48000;
+    int dstRate_ = 48000;
+    double srcPos_ = 0.0;
+    std::vector<int16_t> hist_;
+};
+
+// Adaptive stereo PCM jitter buffer with continuous-phase drift/rate resampling & click-free fade-in/fade-out PLC.
+class AudioJitterBuffer {
+public:
+    explicit AudioJitterBuffer(int inputRate = 48000);
+
+    void Reset(int inputRate);
+    void PushStereo(const int16_t* pcmStereo, uint32_t frames, int inputRate, double nowMs);
+    void PullRenderStereo(float* outStereoFloat, uint32_t outFrames, int renderRate, double nowMs);
+
+    int InputRate() const { return inputRate_; }
+    uint32_t BufferedFrames() const { return count_; }
+    double BufferedMs() const { return inputRate_ > 0 ? (static_cast<double>(count_) * 1000.0 / static_cast<double>(inputRate_)) : 0.0; }
+    double TargetBufferMs() const { return ringTargetMs_; }
+    double JitterMs() const { return jitterMs_; }
+    uint64_t OverflowTrims() const { return overflowTrims_; }
+    uint64_t UnderrunCount() const { return underrunCount_; }
+    bool IsPriming() const { return priming_; }
+
+private:
+    void ReadFrameAt(uint32_t offset, float& outL, float& outR) const;
+
+    int inputRate_ = 48000;
+    uint32_t capacity_ = 24000; // 500ms @ 48kHz
+    std::vector<int16_t> ring_;
+    uint32_t readIdx_ = 0;
+    uint32_t writeIdx_ = 0;
+    uint32_t count_ = 0;
+
+    bool priming_ = true;
+    bool needFadeIn_ = true;
+    double fracPos_ = 0.0;
+    double driftRatio_ = 1.0;
+    double jitterMs_ = 0.0;
+    double ringTargetMs_ = 28.0; // + ~22ms WASAPI HW cushion => ~50ms clean LAN, up to ~160ms jittery WAN
+    double lastPushMs_ = 0.0;
+    double firstPrimingPushMs_ = 0.0;
+
+    uint32_t fadeInPos_ = 0;
+    uint32_t fadeInTotal_ = 0;
+    uint32_t underrunFadePos_ = 0;
+    uint32_t underrunFadeTotal_ = 0;
+    float lastL_ = 0.0f;
+    float lastR_ = 0.0f;
+
+    uint64_t overflowTrims_ = 0;
+    uint64_t underrunCount_ = 0;
+};
+
+// Host-side WASAPI Loopback system audio capture -> stereo 44.1/48kHz AAC-LC (ADTS) or IMA-ADPCM + safe host speaker mute/restore.
 class WasapiLoopbackCapturer {
 public:
     WasapiLoopbackCapturer() = default;
@@ -36,6 +97,16 @@ public:
     bool RestoreMuteOnStop() const;
     void Stop();
     int ActiveCodec() const { return activeCodec_.load(std::memory_order_acquire); }
+
+    // Converts float/16/24/32-bit mono/stereo/5.1/7.1 WASAPI mix frames to stereo 16-bit PCM with dialogue-preserving downmix.
+    static void ConvertMixFramesToStereoPcm16(
+        const uint8_t* rawData,
+        uint32_t frameCount,
+        int channels,
+        int bitsPerSample,
+        bool isFloat,
+        uint32_t channelMask,
+        std::vector<int16_t>& outStereo);
 
 private:
     void CaptureLoop();
@@ -58,7 +129,7 @@ private:
     std::thread worker_;
 };
 
-// Client-side WASAPI low-latency audio player for IMA-ADPCM & AAC-LC (ADTS) 48kHz stereo packets + live volume slider gain.
+// Client-side WASAPI low-latency audio player with dedicated Pro Audio playout thread & adaptive jitter buffer.
 class WasapiAdpcmPlayer {
 public:
     WasapiAdpcmPlayer() = default;
@@ -74,31 +145,34 @@ public:
     static void ApplyFadeInRampStereo(int16_t* pcmStereo, uint32_t frames, uint32_t rampFrames);
 
 private:
-    bool InitializeLocked(int sampleRate, int channels);
-    void RenderPcmStereoLocked(const int16_t* pcmStereo, uint32_t frames);
-    void ShutdownLocked();
+    void EnsurePlayoutThreadStarted();
+    void PushDecodedStereo(const int16_t* pcmStereo, uint32_t frames, int sampleRate, int channels);
+    void PlayoutLoop();
 
-    std::mutex mutex_;
-    Microsoft::WRL::ComPtr<IMMDeviceEnumerator> deviceEnum_;
-    Microsoft::WRL::ComPtr<IMMDevice> device_;
-    Microsoft::WRL::ComPtr<IAudioClient> audioClient_;
-    Microsoft::WRL::ComPtr<IAudioRenderClient> renderClient_;
+    // Decode-side state (network caller thread, never touches WASAPI COM)
+    std::mutex decodeMutex_;
     MfAacDecoder aacDec_;
-
-    uint32_t bufferFrameCount_ = 0;
-    int activeRate_ = 0;
-    int outputChannels_ = 2;
-    int outputBitsPerSample_ = 16;
-    bool outputFloat_ = false;
-    bool active_ = false;
-    std::wstring activeDeviceId_;
-    std::atomic<bool> defaultRenderChanged_{ false };
-    IMMNotificationClient* notifyClient_ = nullptr;
-    std::atomic<float> volumeGain_{ 1.0f };
-    bool hadDiscontinuity_ = true;
-    int highWaterStreak_ = 0;
+    int aacErrorStreak_ = 0;
     std::vector<int16_t> pcmBuf_;
-    std::vector<int16_t> smoothBuf_;
+    std::vector<int16_t> monoScratch_;
+
+    // Thread lifecycle coordination
+    std::mutex threadMutex_;
+    std::thread playoutThread_;
+
+    // Shared ring & control state between network ingress and dedicated WASAPI playout thread
+    std::mutex ringMutex_;
+    std::condition_variable ringCv_;
+    std::condition_variable initCv_;
+    AudioJitterBuffer jitterBuf_;
+    bool running_ = false;
+    int desiredInputRate_ = 48000;
+    int desiredChannels_ = 2;
+    uint64_t reinitGen_ = 0;
+    uint64_t doneGen_ = 0;
+    bool lastInitOk_ = false;
+
+    std::atomic<float> volumeGain_{ 1.0f };
 };
 
 } // namespace bobo

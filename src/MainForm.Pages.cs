@@ -17,37 +17,32 @@ namespace DualRemote
         private const int PrivacyPage = 4;
         private const int SettingsPage = 5;
 
-        private readonly Button[] navigation = new Button[6];
+        private const int TopBarLogicalHeight = 54;
+
         private readonly Control[] pages = new Control[6];
         private readonly Theme.StatusBanner settingsBanner = new Theme.StatusBanner("设置变更会自动保存到本机。");
         private readonly Theme.Badge diagStatusBadge = new Theme.Badge("检测本机宿主中…", Theme.PillTone.Neutral);
         private readonly Label diagVersionLabel = Theme.Text("正在检查本机 BoBo V6 状态…", Theme.TextSize.Small, Theme.Muted);
         private readonly Label diagDetailsLabel = Theme.Text("", Theme.TextSize.Small, Theme.BodyInk);
 
-        private Button navQuickDevice;
-        private int navQuickDeviceRow = -1;
-        private TableLayoutPanel navRail;
         private TableLayoutPanel topBarGrid;
         private BorderFramePanel borderFrame;
         private Theme.WorkspaceFrame workspaceFrame;
-        private TableLayoutPanel bodySplitGrid;
-        private int codexInspectorCol = -1;
-        private Control codexInspectorPanel;
-        private LocalHostNavPill navHostCard;
-        private int navHostCardRow = -1;
+        private Theme.StudioTopNav studioTopNav;
+        private TopHostStatusPill topHostPill;
+        private Button topUpdatePillBtn;
+        private int topUpdateCol = -1;
+        private int topUpdateGapCol = -1;
         private Button topDisconnectBtn;
         private int topDisconnectCol = -1;
         private int topDisconnectGapCol = -1;
         private ComboBox settingsUiModeCombo;
         private Button topPrivacyBtn;
-        private Button topStatusBtn;
         private Button topMenuBtn;
         private Button maxRestoreBtn;
         private Control perfDiagCard;
         private Theme.TwoLineText settingsCrossNetText;
         private Button settingsCrossNetBtn;
-        private Theme.TwoLineText updateStatusCardText;
-        private Button updateActionButton;
         private OnboardingOverlayForm activeOnboardingTour;
         private bool forceOnboardingOnLaunch;
         private bool onboardingScheduled;
@@ -59,32 +54,43 @@ namespace DualRemote
         private CheckBox settingsFileReadSwitch;
         private CheckBox settingsFileWriteSwitch;
         private CheckBox settingsFullDriveSwitch;
-        private CheckBox inspectorIncomingSwitch;
-        private CheckBox inspectorFileReadSwitch;
-        private CheckBox inspectorFileWriteSwitch;
-        private CheckBox inspectorFullDriveSwitch;
-        private Theme.Badge inspectorHostBadge;
-        private Label inspectorCodeValueLabel;
-        private Button inspectorCopyCodeBtn;
-        private Label inspectorPortLabel;
-        private Theme.TwoLineText inspectorTailnetText;
-        private Button inspectorTailnetBtn;
-        private Theme.TwoLineText inspectorServiceText;
 
-        private bool navDevicesExpanded = true;
-        private bool navAssistExpanded = true;
-        private int navAllDevicesRow = -1;
-        private int navStartAssistRow = -1;
-        private int navFavoritesRow = -1;
-
+        // Settings Two-Pane Master-Detail state
+        private Panel settingsRootPane;
+        private Panel settingsNavPane;
+        private readonly Button[] settingsCategoryButtons = new Button[4];
+        private Label settingsCategoryHeading;
+        private Label settingsCategorySubtitle;
         private Theme.SlimScrollViewport settingsViewport;
         private TableLayoutPanel settingsDesk;
         private Panel settingsTabHost;
         private int settingsTabRow = -1;
         private Control[] settingsTabPanels;
-        private Theme.SlidingTabStrip settingsTabs;
         private int activeSettingsTab = 0;
 
+        // Auto-Update Center UI & state
+        private Theme.Card updateCenterCard;
+        private TableLayoutPanel updateCenterLayout;
+        private Theme.IconTile updateCenterIcon;
+        private Label updateCenterTitleLabel;
+        private Theme.Badge updateCenterBadge;
+        private Label updateCenterDetailLabel;
+        private Theme.UpdateProgressBar updateProgressBar;
+        private int updateProgressRowIndex = -1;
+        private Button updateActionButton;
+        private Button updateSecondaryButton;
+        private ComboBox autoUpdateModeCombo;
+        private Theme.TwoLineText autoUpdatePolicyText;
+        private Label updateMetaFooterLabel;
+        private bool suppressAutoUpdateModeSync;
+        private AutoUpdateStage updateStage = AutoUpdateStage.Idle;
+        private string stagedUpdatePath = "";
+        private DateTime lastUpdateCheckUtc = DateTime.MinValue;
+        private Timer periodicUpdateTimer;
+        private Timer autoApplyIdleTimer;
+        private int autoApplyIdleTicks;
+
+        // Persisted preferences
         private int defaultQuality = AutoQualityProfile;
         private bool fillLastTarget = true;
         private bool showStreamStats = false;
@@ -97,6 +103,7 @@ namespace DualRemote
         private bool allowBackgroundIncoming = false;
         private bool keepThisComputerAwake = false;
         private bool autoCheckUpdates = true;
+        private AutoUpdateMode autoUpdateMode = AutoUpdateMode.AutoDownload;
         private bool autoRemotePrivacyOnConnect = false;
         private ControlResolutionMode defaultResolutionMode = ControlResolutionMode.FollowHost;
         private ComboBox defaultResolutionModeCombo;
@@ -111,6 +118,10 @@ namespace DualRemote
         private bool autoClipboardSync = true;
         private int streamVolumePercent = 100;
 
+        internal bool UsesTopSegmentedNavForTest { get { return studioTopNav != null && studioTopNav.Parent != null && studioTopNav.ItemCount == 3; } }
+        internal bool HasAutoUpdateCenterForTest { get { return updateCenterCard != null && autoUpdateModeCombo != null && updateProgressBar != null; } }
+        internal AutoUpdateMode CurrentAutoUpdateModeForTest { get { return autoUpdateMode; } }
+
         private Control BuildChrome()
         {
             var outer = new BorderFramePanel();
@@ -119,26 +130,16 @@ namespace DualRemote
             Theme.FillColumn(frame);
             frame.BackColor = Theme.ChromeBg;
 
-            Theme.Row(frame, 48, BuildTopBar());
-
-            var body = Theme.Grid(3);
-            bodySplitGrid = body;
-            Theme.FixedColumn(body, 212);
-            Theme.FillColumn(body);
-            codexInspectorCol = body.ColumnStyles.Count;
-            Theme.FixedColumn(body, 0);
-            Theme.FillRow(body);
-            body.BackColor = Theme.ChromeBg;
-            body.Controls.Add(BuildNavigation(), 0, 0);
+            Theme.Row(frame, TopBarLogicalHeight, BuildTopBar());
 
             var workspace = new Theme.WorkspaceFrame();
             workspaceFrame = workspace;
             pages[AllDevicesPage] = BuildDevicesPage();
             pages[DeviceDetailPage] = BuildDeviceDetailPage();
             pages[AssistPage] = BuildWorkspace();
-            pages[FavoritesPage] = BuildFavoritesPage();
-            pages[SettingsPage] = BuildSettingsPage();
+            pages[FavoritesPage] = null;
             pages[PrivacyPage] = null;
+            pages[SettingsPage] = BuildSettingsPage();
             for (int i = 0; i < pages.Length; i++)
             {
                 if (pages[i] == null) continue;
@@ -146,13 +147,8 @@ namespace DualRemote
                 workspace.Controls.Add(pages[i]);
             }
             ShowPage(AllDevicesPage);
-            body.Controls.Add(workspace, 1, 0);
 
-            codexInspectorPanel = BuildCodexInspectorPanel();
-            codexInspectorPanel.Visible = false;
-            body.Controls.Add(codexInspectorPanel, 2, 0);
-
-            Theme.FillRow(frame, body);
+            Theme.FillRow(frame, workspace);
             outer.Controls.Add(frame);
             return outer;
         }
@@ -185,7 +181,7 @@ namespace DualRemote
                     {
                         var mf = FindForm() as MainForm;
                         float s = mf != null ? mf.CurrentDpiScale() : Theme.GetDpiScale(this);
-                        cachedTopBarBottom = (int)Math.Round(49f * s);
+                        cachedTopBarBottom = (int)Math.Round((TopBarLogicalHeight + 1f) * s);
                     }
                     Point pt = PointToClient(UnpackPointLParam(m.LParam));
                     if (pt.Y <= cachedTopBarBottom)
@@ -225,7 +221,7 @@ namespace DualRemote
                     {
                         var mf = FindForm() as MainForm;
                         float s = mf != null ? mf.CurrentDpiScale() : Theme.GetDpiScale(this);
-                        cachedTopBarBottom = (int)Math.Round(49f * s);
+                        cachedTopBarBottom = (int)Math.Round((TopBarLogicalHeight + 1f) * s);
                     }
                     Point pt = PointToClient(UnpackPointLParam(m.LParam));
                     if (pt.Y <= cachedTopBarBottom)
@@ -240,51 +236,75 @@ namespace DualRemote
 
         private Control BuildTopBar()
         {
-            var bar = new CaptionPassThroughGrid { ColumnCount = 13, RowCount = 0, Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = Padding.Empty };
+            var bar = new CaptionPassThroughGrid { ColumnCount = 15, RowCount = 0, Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = Padding.Empty };
             topBarGrid = bar;
-            Theme.FixedColumn(bar, 212);
-            Theme.FillColumn(bar);
+            Theme.FixedColumn(bar, 204);           // 0: Brand + Version pill
+            Theme.FillColumn(bar);                 // 1: Centered StudioTopNav (passes drag on empty margins)
+            topUpdateCol = bar.ColumnStyles.Count;
+            Theme.FixedColumn(bar, 0);             // 2: Conditional Update Ready Pill
+            topUpdateGapCol = bar.ColumnStyles.Count;
+            Theme.FixedColumn(bar, 0);             // 3: Gap
             topDisconnectCol = bar.ColumnStyles.Count;
-            Theme.FixedColumn(bar, 0);
+            Theme.FixedColumn(bar, 0);             // 4: Conditional Exit Control Pill
             topDisconnectGapCol = bar.ColumnStyles.Count;
-            Theme.FixedColumn(bar, 0);
-            Theme.FixedColumn(bar, 36);
-            Theme.FixedColumn(bar, 4);
-            Theme.FixedColumn(bar, 36);
-            Theme.FixedColumn(bar, 4);
-            Theme.FixedColumn(bar, 36);
-            Theme.FixedColumn(bar, 17);
-            Theme.FixedColumn(bar, 40);
-            Theme.FixedColumn(bar, 40);
-            Theme.FixedColumn(bar, 42);
+            Theme.FixedColumn(bar, 0);             // 5: Gap
+            Theme.FixedColumn(bar, 152);           // 6: Compact Live Host Identity Pill (copy code / popover)
+            Theme.FixedColumn(bar, 6);             // 7: Gap
+            Theme.FixedColumn(bar, 34);            // 8: Privacy Shield Quick Toggle
+            Theme.FixedColumn(bar, 4);             // 9: Gap
+            Theme.FixedColumn(bar, 34);            // 10: More Menu (...)
+            Theme.FixedColumn(bar, 15);            // 11: Hairline divider
+            Theme.FixedColumn(bar, 38);            // 12: Minimize
+            Theme.FixedColumn(bar, 38);            // 13: Maximize/Restore
+            Theme.FixedColumn(bar, 40);            // 14: Close
             bar.BackColor = Theme.ChromeBg;
 
             var brand = new BrandHeaderControl();
 
-            var dragSpace = new CaptionPassThroughPanel { Dock = DockStyle.Fill, BackColor = Theme.ChromeBg, Margin = Padding.Empty };
+            studioTopNav = new Theme.StudioTopNav(
+                new Theme.TabEntry("工作台", Theme.Glyph.BentoGrid),
+                new Theme.TabEntry("互助连控", Theme.Glyph.Link),
+                new Theme.TabEntry("偏好设置", Theme.Glyph.Sliders));
+            studioTopNav.SelectedIndexChanged += delegate
+            {
+                int idx = studioTopNav.SelectedIndex;
+                if (idx == 0) ShowPage(AllDevicesPage);
+                else if (idx == 1) ShowPage(AssistPage);
+                else if (idx == 2) ShowPage(SettingsPage);
+            };
+
+            topUpdatePillBtn = Theme.Action("重启升级", Theme.ButtonStyle.AccentSoft, Theme.Glyph.CloudDownload);
+            topUpdatePillBtn.AccessibleName = "应用已就绪的新版本更新";
+            topUpdatePillBtn.Margin = new Padding(0, 10, 0, 10);
+            topUpdatePillBtn.Visible = false;
+            topUpdatePillBtn.Click += async delegate { await HandleTopUpdatePillClickAsync(); };
 
             topDisconnectBtn = Theme.Action("退出控制", Theme.ButtonStyle.DangerPill, Theme.Glyph.Close);
             topDisconnectBtn.AccessibleName = "退出当前远控控制";
-            topDisconnectBtn.Margin = new Padding(0, 9, 0, 9);
+            topDisconnectBtn.Margin = new Padding(0, 10, 0, 10);
             topDisconnectBtn.Visible = false;
             topDisconnectBtn.Click += delegate { DisconnectAllRemoteSessionsFromUi(); };
 
+            topHostPill = new TopHostStatusPill();
+            topHostPill.Margin = new Padding(0, 10, 0, 10);
+            topHostPill.CopyClicked += delegate
+            {
+                topHostPill.TriggerCopiedFeedback();
+                CopyHostAddress("本机 BoBo 设备码", BoBoIdentityStore.Default.FormattedDeviceCode);
+            };
+            topHostPill.DetailsClicked += delegate { ShowHostStatusPopover(); };
+
             topPrivacyBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Privacy);
             topPrivacyBtn.AccessibleName = "防窥壁纸快捷开关";
-            topPrivacyBtn.Margin = new Padding(0, 7, 0, 7);
+            topPrivacyBtn.Margin = new Padding(0, 10, 0, 10);
             BindPrivacyToggleButton(topPrivacyBtn);
 
-            topStatusBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Bell);
-            topStatusBtn.AccessibleName = "本机状态与网络地址";
-            topStatusBtn.Margin = new Padding(0, 7, 0, 7);
-            topStatusBtn.Click += delegate { ShowHostStatusPopover(); };
-
-            topMenuBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Menu);
+            topMenuBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.MoreDots);
             topMenuBtn.AccessibleName = "更多功能菜单";
-            topMenuBtn.Margin = new Padding(0, 7, 0, 7);
+            topMenuBtn.Margin = new Padding(0, 10, 0, 10);
             topMenuBtn.Click += delegate { ShowTopMenuPopover(); };
 
-            var sepWrap = new CaptionPassThroughPanel { Dock = DockStyle.Fill, BackColor = Theme.ChromeBg, Padding = new Padding(8, 15, 8, 15), Margin = Padding.Empty };
+            var sepWrap = new CaptionPassThroughPanel { Dock = DockStyle.Fill, BackColor = Theme.ChromeBg, Padding = new Padding(7, 17, 7, 17), Margin = Padding.Empty };
             sepWrap.Controls.Add(new CaptionPassThroughPanel { Dock = DockStyle.Fill, BackColor = Theme.StrokeStrong });
 
             var minBtn = Theme.Action("", Theme.ButtonStyle.Caption, Theme.Glyph.Minus);
@@ -299,7 +319,14 @@ namespace DualRemote
             closeBtn.AccessibleName = "关闭";
             closeBtn.Click += delegate { Close(); };
 
-            Theme.Row(bar, 48, brand, dragSpace, topDisconnectBtn, null, topPrivacyBtn, null, topStatusBtn, null, topMenuBtn, sepWrap, minBtn, maxRestoreBtn, closeBtn);
+            Theme.Row(bar, TopBarLogicalHeight,
+                brand, studioTopNav,
+                topUpdatePillBtn, null,
+                topDisconnectBtn, null,
+                topHostPill, null,
+                topPrivacyBtn, null,
+                topMenuBtn, sepWrap,
+                minBtn, maxRestoreBtn, closeBtn);
             return bar;
         }
 
@@ -334,172 +361,266 @@ namespace DualRemote
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
                 float scale = g.DpiX / 96f;
-                float catW = (float)Math.Round(30f * scale);
-                float catH = (float)Math.Round(27f * scale);
-                float left = (float)Math.Round(13f * scale);
+                float catW = (float)Math.Round(29f * scale);
+                float catH = (float)Math.Round(26f * scale);
+                float left = (float)Math.Round(14f * scale);
                 float top = (float)Math.Round((Height - catH) / 2f);
                 var catRect = new RectangleF(left, top, catW, catH);
-                // 左上角直接使用抠图后的透明底奶牛猫站在标题左侧，去除外框白卡
                 Theme.DrawBrandCatCutout(g, catRect, false, true);
 
                 int textLeft = (int)Math.Round(left + catW + 8f * scale);
-                var titleTextRect = new Rectangle(textLeft, 0, Math.Max(10, Width - textLeft - 8), Height);
-                Font titleFont = CachedTitleFont;
-                TextRenderer.DrawText(g, "BoBo远程", titleFont, titleTextRect, Theme.Ink, Theme.ChromeBg,
+                var titleTextRect = new Rectangle(textLeft, 0, Math.Max(10, Width - textLeft - 4), Height);
+                TextRenderer.DrawText(g, "BoBo远程", CachedTitleFont, titleTextRect, Theme.Ink, Theme.ChromeBg,
                     TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                if (Theme.CurrentMode == Theme.UiDesignMode.CodexInset)
+
+                Size titleSz = TextRenderer.MeasureText(g, "BoBo远程", CachedTitleFont, new Size(int.MaxValue, Height),
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                string ver = "v" + AppUpdater.CurrentVersion;
+                Font verFont = Theme.GetFont(Theme.TextSize.Code);
+                Size verSz = TextRenderer.MeasureText(g, ver, verFont, new Size(int.MaxValue, Height),
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                int pillW = verSz.Width + (int)Math.Round(9 * scale);
+                int pillH = Math.Max((int)Math.Round(17 * scale), verSz.Height + (int)Math.Round(2 * scale));
+                int pillX = textLeft + titleSz.Width + (int)Math.Round(6 * scale);
+                if (pillX + pillW + 2 < Width)
                 {
-                    Size titleSz = TextRenderer.MeasureText(g, "BoBo远程", titleFont, new Size(int.MaxValue, Height),
-                        TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                    string ver = "v" + AppUpdater.CurrentVersion;
-                    Font verFont = Theme.GetFont(Theme.TextSize.Code);
-                    Size verSz = TextRenderer.MeasureText(g, ver, verFont, new Size(int.MaxValue, Height),
-                        TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                    int pillW = verSz.Width + (int)Math.Round(10 * scale);
-                    int pillH = Math.Max((int)Math.Round(18 * scale), verSz.Height + (int)Math.Round(2 * scale));
-                    int pillX = textLeft + titleSz.Width + (int)Math.Round(7 * scale);
-                    if (pillX + pillW + 4 < Width)
-                    {
-                        var pillBox = new RectangleF(pillX, (Height - pillH) * 0.5f, pillW, pillH);
-                        Theme.Surface(g, pillBox, 5f * scale, Theme.SurfaceSubtle, Theme.Stroke, 1f);
-                        TextRenderer.DrawText(g, ver, verFont, Rectangle.Round(pillBox), Theme.Muted, Theme.SurfaceSubtle,
-                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                    }
+                    var pillBox = new RectangleF(pillX, (Height - pillH) * 0.5f, pillW, pillH);
+                    Theme.Surface(g, pillBox, 5f * scale, Theme.SurfaceSubtle, Theme.Stroke, 1f);
+                    TextRenderer.DrawText(g, ver, verFont, Rectangle.Round(pillBox), Theme.Muted, Theme.SurfaceSubtle,
+                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                 }
             }
         }
 
-        private Control BuildNavigation()
+        /// <summary>顶栏本机身份胶囊（左侧绿点 + 9位设备码点击即复制，右侧下拉箭头展开本机地址与状态浮层）。</summary>
+        private sealed class TopHostStatusPill : Control
         {
-            var rail = Theme.Grid(1);
-            Theme.FillColumn(rail);
-            rail.BackColor = Theme.Rail;
-            rail.Padding = new Padding(10, 6, 10, 10);
-            navRail = rail;
+            private readonly UiTransition hoverTransition;
+            private readonly UiTransition copiedTransition;
+            private readonly Timer breathTimer;
+            private readonly Timer copiedResetTimer;
+            private readonly ToolTip tip;
+            private bool hovered;
+            private bool overChevron;
+            private bool copiedActive;
+            private float breathPhaseSec;
+            private string codeText = BoBoIdentityStore.Default.FormattedDeviceCode;
+            private bool hostReady = true;
+            private string statusHint = "被控就绪";
+            private Rectangle chevronRect = Rectangle.Empty;
 
-            navHostCard = new LocalHostNavPill();
-            navHostCard.Click += delegate
+            internal event EventHandler CopyClicked;
+            internal event EventHandler DetailsClicked;
+
+            internal TopHostStatusPill()
             {
-                navHostCard.TriggerCopiedFeedback();
-                CopyHostAddress("本机 BoBo 设备码", BoBoIdentityStore.Default.FormattedDeviceCode);
-            };
-            navHostCard.DoubleClick += delegate { ShowPage(AssistPage); };
-            navHostCardRow = rail.RowCount;
-            Theme.Row(rail, Theme.CurrentMode == Theme.UiDesignMode.CodexInset ? 58 : 0, navHostCard);
-            navHostCard.Visible = Theme.CurrentMode == Theme.UiDesignMode.CodexInset;
+                hoverTransition = new UiTransition(this);
+                copiedTransition = new UiTransition(this);
+                breathTimer = new Timer { Interval = 50 };
+                breathTimer.Tick += delegate
+                {
+                    if (IsDisposed || !Visible || !hostReady || !UiTransition.AreAnimationsEnabled())
+                    {
+                        breathTimer.Stop();
+                        return;
+                    }
+                    Form host = FindForm();
+                    if (host != null && (host.WindowState == FormWindowState.Minimized || !host.Visible)) return;
+                    if (Theme.AnyViewportScrolling) return;
+                    breathPhaseSec += 0.05f;
+                    if (breathPhaseSec >= 4.2f) breathPhaseSec -= 4.2f;
+                    Invalidate();
+                };
+                copiedResetTimer = new Timer { Interval = 1400 };
+                copiedResetTimer.Tick += delegate
+                {
+                    copiedResetTimer.Stop();
+                    if (copiedActive)
+                    {
+                        copiedActive = false;
+                        copiedTransition.SnapTo(0f);
+                        Invalidate();
+                    }
+                };
+                tip = new ToolTip();
+                Dock = DockStyle.Fill;
+                Cursor = Cursors.Hand;
+                DoubleBuffered = true;
+                ResizeRedraw = true;
+                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+                AccessibleName = "本机设备码与被控状态";
+                SyncTooltip();
+            }
 
-            // Group 1: 我的设备
-            var devicesGroup = Theme.Action("我的设备", Theme.ButtonStyle.NavSection, Theme.Glyph.Devices);
-            Theme.Highlight(devicesGroup, true);
-            devicesGroup.Click += delegate
+            internal void UpdateState(string code, bool ready, string hint)
             {
-                navDevicesExpanded = !navDevicesExpanded;
-                Theme.Highlight(devicesGroup, navDevicesExpanded);
-                SyncNavigationSectionVisibility();
-            };
-            Theme.Row(rail, 36, devicesGroup);
+                codeText = code ?? "";
+                hostReady = ready;
+                statusHint = hint ?? "";
+                SyncTooltip();
+                SyncBreathTimer();
+                Invalidate();
+            }
 
-            // Quick device shortcut (dynamically shown when a peer/favorite exists)
-            navQuickDevice = MakePageButton(DeviceDetailPage, Theme.Glyph.WindowsTile, "暂无远端设备");
-            Theme.SetNavIndent(navQuickDevice, 14);
-            Theme.SetGlyphTint(navQuickDevice, Theme.Muted);
-            navQuickDevice.Visible = false;
-            navQuickDeviceRow = rail.RowCount;
-            Theme.Row(rail, 0, navQuickDevice);
-
-            var allDevicesBtn = MakePageButton(AllDevicesPage, Theme.Glyph.BentoGrid, "全部设备");
-            Theme.SetNavIndent(allDevicesBtn, 14);
-            Theme.SetGlyphTint(allDevicesBtn, Theme.Accent);
-            navAllDevicesRow = rail.RowCount;
-            Theme.Row(rail, 38, allDevicesBtn);
-
-            Theme.Row(rail, 10);
-
-            // Group 2: 远程协助
-            var assistGroup = Theme.Action("远程协助", Theme.ButtonStyle.NavSection, Theme.Glyph.Link);
-            Theme.Highlight(assistGroup, true);
-            assistGroup.Click += delegate
+            internal void TriggerCopiedFeedback()
             {
-                navAssistExpanded = !navAssistExpanded;
-                Theme.Highlight(assistGroup, navAssistExpanded);
-                SyncNavigationSectionVisibility();
-            };
-            Theme.Row(rail, 36, assistGroup);
+                if (IsDisposed || Disposing) return;
+                copiedActive = true;
+                copiedTransition.RestartFrom(0f, 1f, 340, UiEase.UiMomentsSpring);
+                copiedResetTimer.Stop();
+                if (Visible && IsHandleCreated) copiedResetTimer.Start();
+                Invalidate();
+            }
 
-            var startAssistBtn = MakePageButton(AssistPage, Theme.Glyph.Assist, "开始协助");
-            Theme.SetNavIndent(startAssistBtn, 14);
-            Theme.SetGlyphTint(startAssistBtn, Theme.Accent);
-            navStartAssistRow = rail.RowCount;
-            Theme.Row(rail, 36, startAssistBtn);
+            private void SyncTooltip()
+            {
+                try
+                {
+                    tip.SetToolTip(this, "本机 " + Environment.MachineName + " · " + statusHint + "（点击复制设备码，点右侧箭头查看全部地址）");
+                }
+                catch { }
+            }
 
-            var favoritesBtn = MakePageButton(FavoritesPage, Theme.Glyph.Star, "收藏设备");
-            Theme.SetNavIndent(favoritesBtn, 14);
-            Theme.SetGlyphTint(favoritesBtn, Theme.Accent);
-            navFavoritesRow = rail.RowCount;
-            Theme.Row(rail, 36, favoritesBtn);
+            private void SyncBreathTimer()
+            {
+                if (IsDisposed) return;
+                bool shouldRun = Visible && IsHandleCreated && hostReady && UiTransition.AreAnimationsEnabled();
+                if (shouldRun && !breathTimer.Enabled) breathTimer.Start();
+                else if (!shouldRun && breathTimer.Enabled) breathTimer.Stop();
+            }
 
-            Theme.FillRow(rail);
+            protected override void OnVisibleChanged(EventArgs e)
+            {
+                base.OnVisibleChanged(e);
+                if (!Visible) { breathTimer.Stop(); copiedResetTimer.Stop(); copiedActive = false; }
+                else SyncBreathTimer();
+            }
 
-            // Bottom pinned divider + clean Settings entry
-            Theme.Row(rail, 1, Theme.Rule());
-            Theme.Row(rail, 8);
-            var settingsBtn = MakePageButton(SettingsPage, Theme.Glyph.Gear, "设置");
-            Theme.SetNavIndent(settingsBtn, 0);
-            Theme.SetGlyphTint(settingsBtn, Theme.BodyInk);
-            Theme.Row(rail, 38, settingsBtn);
-            return rail;
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                SyncBreathTimer();
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    try { breathTimer.Stop(); breathTimer.Dispose(); } catch { }
+                    try { copiedResetTimer.Stop(); copiedResetTimer.Dispose(); } catch { }
+                    try { tip.Dispose(); } catch { }
+                }
+                base.Dispose(disposing);
+            }
+
+            protected override void OnMouseEnter(EventArgs e)
+            {
+                hovered = true;
+                hoverTransition.AnimateTo(1f, 120, UiEase.EaseOutExpo);
+                Invalidate();
+                base.OnMouseEnter(e);
+            }
+
+            protected override void OnMouseMove(MouseEventArgs e)
+            {
+                base.OnMouseMove(e);
+                bool chev = !chevronRect.IsEmpty && chevronRect.Contains(e.Location);
+                if (chev != overChevron)
+                {
+                    overChevron = chev;
+                    Invalidate();
+                }
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                hovered = false;
+                overChevron = false;
+                hoverTransition.AnimateTo(0f, 140, UiEase.EaseOutExpo);
+                Invalidate();
+                base.OnMouseLeave(e);
+            }
+
+            protected override void OnMouseClick(MouseEventArgs e)
+            {
+                base.OnMouseClick(e);
+                if (e.Button == MouseButtons.Right || (e.Button == MouseButtons.Left && !chevronRect.IsEmpty && chevronRect.Contains(e.Location)))
+                {
+                    if (DetailsClicked != null) DetailsClicked(this, EventArgs.Empty);
+                    return;
+                }
+                if (e.Button == MouseButtons.Left && CopyClicked != null)
+                    CopyClicked(this, EventArgs.Empty);
+            }
+
+            protected override void OnPaint(PaintEventArgs e)
+            {
+                Graphics g = e.Graphics;
+                g.Clear(Theme.ChromeBg);
+                if (Width < 24 || Height < 16) return;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+                float scale = Math.Max(1f, g.DpiX / 96f);
+                float hT = hovered || hoverTransition.IsRunning ? hoverTransition.Value : 0f;
+                float cT = copiedActive ? Math.Max(0f, Math.Min(1f, copiedTransition.Value)) : 0f;
+
+                var rect = new RectangleF(0.5f, 0.5f, Width - 1f, Height - 1f);
+                float rad = rect.Height * 0.5f;
+                Color bg = copiedActive ? Theme.SuccessLight : Theme.Mix(Theme.Paper, Theme.SurfaceSubtle, 0.25f * (1f - hT));
+                Color bd = copiedActive ? Theme.SuccessBorder : Theme.Mix(Theme.Stroke, Theme.StrokeStrong, hT);
+                Theme.Surface(g, rect, rad, bg, bd, 1f);
+
+                int chevW = (int)Math.Round(26f * scale);
+                chevronRect = new Rectangle(Width - chevW, 0, chevW, Height);
+                if (overChevron && !copiedActive)
+                {
+                    var chevBg = new RectangleF(chevronRect.X + 1f, 2f, chevronRect.Width - 3f, Height - 4f);
+                    Theme.Surface(g, chevBg, chevBg.Height * 0.5f, Theme.SurfaceSubtle, Color.Transparent, 0f);
+                }
+
+                // Subtle divider before chevron
+                using (var divPen = new Pen(copiedActive ? Theme.SuccessBorder : Theme.Divider, 1f))
+                    g.DrawLine(divPen, chevronRect.X, (int)Math.Round(7f * scale), chevronRect.X, Height - (int)Math.Round(7f * scale));
+
+                float orbR = Math.Max(3.0f, 3.1f * scale);
+                float orbCx = 13f * scale;
+                float orbCy = Height * 0.5f;
+                Theme.DrawBreathOrb(g, new PointF(orbCx, orbCy), orbR, hostReady ? Theme.SuccessDot : Theme.WarningDot, breathPhaseSec, hostReady);
+
+                int textLeft = (int)Math.Round(orbCx + orbR + 7f * scale);
+                int textRight = chevronRect.X - (int)Math.Round(4f * scale);
+                if (copiedActive)
+                {
+                    float chkDim = 12f * scale;
+                    Theme.DrawAnimatedCheck(g, new RectangleF(textLeft, (Height - chkDim) * 0.5f, chkDim, chkDim), Theme.Success, cT, scale);
+                    var tr = new Rectangle(textLeft + (int)Math.Round(chkDim + 4f * scale), 0, Math.Max(10, textRight - textLeft - (int)Math.Round(chkDim + 4f * scale)), Height);
+                    TextRenderer.DrawText(g, "已复制", Theme.GetFont(Theme.TextSize.Small), tr, Theme.Success, Color.Transparent,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                }
+                else
+                {
+                    var tr = new Rectangle(textLeft, 0, Math.Max(10, textRight - textLeft), Height);
+                    TextRenderer.DrawText(g, codeText, Theme.GetFont(Theme.TextSize.CodeBold), tr, Theme.Ink, Color.Transparent,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                }
+
+                float icoSz = 11.5f * scale;
+                Theme.DrawGlyph(g, Theme.Glyph.ChevronDown,
+                    new RectangleF(chevronRect.X + (chevronRect.Width - icoSz) * 0.5f - 1f, (Height - icoSz) * 0.5f, icoSz, icoSz),
+                    overChevron ? Theme.Ink : Theme.Muted);
+            }
         }
 
         private void SyncNavigationSectionVisibility()
         {
-            if (navRail == null) return;
-            float scale = CurrentDpiScale();
-            float itemH = 38f * scale;
-            bool showQuick = navDevicesExpanded && !string.IsNullOrEmpty(quickDeviceAddress);
-            bool showHostCard = Theme.CurrentMode == Theme.UiDesignMode.CodexInset;
-
-            navRail.SuspendLayout();
-            if (navHostCardRow >= 0 && navHostCard != null)
-            {
-                navRail.RowStyles[navHostCardRow].Height = showHostCard ? (58f * scale) : 0f;
-                navHostCard.Visible = showHostCard;
-            }
-            if (navQuickDeviceRow >= 0)
-            {
-                navRail.RowStyles[navQuickDeviceRow].Height = showQuick ? itemH : 0;
-                navQuickDevice.Visible = showQuick;
-            }
-            if (navAllDevicesRow >= 0)
-            {
-                navRail.RowStyles[navAllDevicesRow].Height = navDevicesExpanded ? itemH : 0;
-                navigation[AllDevicesPage].Visible = navDevicesExpanded;
-            }
-            if (navStartAssistRow >= 0)
-            {
-                navRail.RowStyles[navStartAssistRow].Height = navAssistExpanded ? itemH : 0;
-                navigation[AssistPage].Visible = navAssistExpanded;
-            }
-            if (navFavoritesRow >= 0)
-            {
-                navRail.RowStyles[navFavoritesRow].Height = navAssistExpanded ? itemH : 0;
-                navigation[FavoritesPage].Visible = navAssistExpanded;
-            }
-            navRail.ResumeLayout(true);
             NotifyOnboardingLayoutChanged();
         }
 
-        private Button MakePageButton(int page, Theme.Glyph glyph, string title)
+        private void SyncCodexInspectorVisibility()
         {
-            var button = Theme.Action(title, Theme.ButtonStyle.Navigation, glyph);
-            button.Click += delegate
-            {
-                if (page == DeviceDetailPage && string.IsNullOrEmpty(detailDeviceAddress) && !string.IsNullOrEmpty(quickDeviceAddress))
-                    OpenDeviceDetail(quickDeviceName, quickDeviceAddress, quickDeviceOnline, quickDeviceLink, quickDeviceIsStream);
-                else
-                    ShowPage(page);
-            };
-            navigation[page] = button;
-            return button;
+            // Replaced legacy 3-pane right inspector with single-source TopHostStatusPill & full-width workspace.
         }
 
         internal void OpenPrivacySettings()
@@ -516,13 +637,24 @@ namespace DualRemote
                 OpenPrivacySettings();
                 return;
             }
+            if (selected == FavoritesPage)
+            {
+                ShowPage(AllDevicesPage);
+                SelectWorkspaceFilter(WorkspaceFilterFavorites);
+                return;
+            }
             if (selected < 0 || selected >= pages.Length) return;
             bool switched = pages[selected] != null && !pages[selected].Visible;
             for (int i = 0; i < pages.Length; i++)
             {
                 bool active = i == selected;
                 if (pages[i] != null) pages[i].Visible = active;
-                if (navigation[i] != null) Theme.Highlight(navigation[i], active);
+            }
+            if (studioTopNav != null)
+            {
+                int navIdx = (selected == AllDevicesPage || selected == DeviceDetailPage) ? 0
+                    : (selected == AssistPage ? 1 : (selected == SettingsPage ? 2 : 0));
+                studioTopNav.SelectItem(navIdx, true);
             }
             if (pages[selected] != null)
             {
@@ -533,14 +665,22 @@ namespace DualRemote
                     vp.RefreshLayout();
                     if (switched) vp.AnimateEntrance();
                 }
+                else if (selected == SettingsPage && settingsViewport != null)
+                {
+                    RecalculateSettingsDeskHeight();
+                    if (switched) settingsViewport.AnimateEntrance();
+                }
             }
             if (selected == AssistPage)
             {
                 if (streamHost != null && streamHost.IsHandleCreated && !streamHost.Focused) streamHost.SelectionLength = 0;
                 if (remoteId != null && remoteId.IsHandleCreated && !remoteId.Focused) remoteId.SelectionLength = 0;
+                RefreshAssistRecentChips();
             }
-            if (selected == FavoritesPage) RefreshSavedDevices();
-            else if (selected == AllDevicesPage) UpdateQuickDeviceShortcut();
+            else if (selected == AllDevicesPage)
+            {
+                UpdateQuickDeviceShortcut();
+            }
         }
 
         private Theme.SlimScrollViewport CreatePage(int initialHeight, out TableLayoutPanel desk)
@@ -550,17 +690,17 @@ namespace DualRemote
             Theme.FillColumn(pageDesk);
             pageDesk.Dock = DockStyle.None;
             pageDesk.Height = initialHeight;
-            pageDesk.Padding = new Padding(32, 26, 32, 28);
+            pageDesk.Padding = new Padding(28, 20, 28, 24);
             pageDesk.BackColor = Theme.Workspace;
             viewport.ContentWidthChanged += delegate(int contentW)
             {
                 if (!initialScaleApplied) return;
                 float scale = CurrentDpiScale();
                 float logicalW = contentW / Math.Max(1f, scale);
-                int hPadLogical = logicalW < 720f ? 22 : (logicalW < 1100f ? 30 : 38);
+                int hPadLogical = logicalW < 760f ? 18 : (logicalW < 1180f ? 26 : 36);
                 int hPad = (int)Math.Round(hPadLogical * scale);
-                int topPad = (int)Math.Round(26 * scale);
-                int botPad = (int)Math.Round(28 * scale);
+                int topPad = (int)Math.Round(20 * scale);
+                int botPad = (int)Math.Round(24 * scale);
                 Padding next = new Padding(hPad, topPad, hPad, botPad);
                 if (pageDesk.Padding != next)
                     pageDesk.Padding = next;
@@ -573,10 +713,10 @@ namespace DualRemote
         private static void AddPageHeader(TableLayoutPanel grid, string title, string subtitle, Control trailing = null, int actionWidth = 122)
         {
             bool hasSub = !string.IsNullOrEmpty(subtitle);
-            int headerH = hasSub ? 64 : 44;
+            int headerH = hasSub ? 58 : 40;
             var titles = Theme.Grid(1);
             Theme.FillColumn(titles);
-            Theme.Row(titles, 42, Theme.Text(title, Theme.TextSize.Title, Theme.Ink));
+            Theme.Row(titles, 36, Theme.Text(title, Theme.TextSize.Title, Theme.Ink));
             if (hasSub) Theme.Row(titles, 22, Theme.Text(subtitle, Theme.TextSize.Small, Theme.Muted));
 
             if (trailing == null)
@@ -588,34 +728,96 @@ namespace DualRemote
             Theme.FillColumn(heading);
             Theme.FixedColumn(heading, 12);
             Theme.FixedColumn(heading, actionWidth);
-            int vPad = hasSub ? 14 : 4;
+            int vPad = hasSub ? 11 : 3;
             trailing.Margin = new Padding(0, vPad, 0, vPad);
             Theme.Row(heading, headerH, titles, null, trailing);
             Theme.Row(grid, headerH, heading);
         }
 
-        // ==================== SETTINGS PAGE (SINGLE-COLUMN GROUPED STYLE) ====================
+        // ==================== TWO-PANE MASTER-DETAIL SETTINGS & AUTO-UPDATE CENTER ====================
+
+        private static readonly string[] SettingsCategoryTitles =
+        {
+            "常规与更新",
+            "防窥与显示",
+            "画质与操控",
+            "安全与跨网"
+        };
+
+        private static readonly string[] SettingsCategorySubtitles =
+        {
+            "自动更新策略、启动行为与桌面视觉风格",
+            "物理屏防窥壁纸、快捷键保护与断开后安全动作",
+            "硬件编码、超级屏分辨率适配、鼠键与热键同步",
+            "本机被控诊断、Tailscale 跨网通道、权限矩阵与系统穿透服务"
+        };
 
         private Control BuildSettingsPage()
         {
+            var root = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = Padding.Empty, BackColor = Theme.Workspace };
+            settingsRootPane = root;
+
+            var split = Theme.Grid(3);
+            split.BackColor = Theme.Workspace;
+            Theme.FixedColumn(split, 192);
+            Theme.FixedColumn(split, 1);
+            Theme.FillColumn(split);
+            Theme.FillRow(split);
+
+            // Left clean category rail (inside Settings page, not app-wide UU tree)
+            var navHost = new Panel
+            {
+                Dock = DockStyle.Fill,
+                Margin = Padding.Empty,
+                Padding = new Padding(14, 20, 12, 16),
+                BackColor = Theme.Workspace
+            };
+            settingsNavPane = navHost;
+            var navGrid = Theme.Grid(1);
+            navGrid.BackColor = Theme.Workspace;
+            Theme.FillColumn(navGrid);
+
+            Theme.Row(navGrid, 30, Theme.Text("偏好设置", Theme.TextSize.Section, Theme.Ink));
+            Theme.Row(navGrid, 12);
+
+            Theme.Glyph[] catGlyphs =
+            {
+                Theme.Glyph.CloudDownload,
+                Theme.Glyph.Privacy,
+                Theme.Glyph.QualityHd,
+                Theme.Glyph.Globe
+            };
+            for (int i = 0; i < SettingsCategoryTitles.Length; i++)
+            {
+                int idx = i;
+                var btn = Theme.Action(SettingsCategoryTitles[i], Theme.ButtonStyle.Navigation, catGlyphs[i]);
+                Theme.SetNavIndent(btn, 0);
+                btn.Click += delegate { SelectSettingsTab(idx); };
+                settingsCategoryButtons[i] = btn;
+                Theme.Row(navGrid, 38, btn);
+                Theme.Row(navGrid, 4);
+            }
+
+            Theme.FillRow(navGrid);
+            Theme.Row(navGrid, 1, Theme.Rule());
+            Theme.Row(navGrid, 10);
+            var aboutBtn = Theme.Action("关于 BoBo远程", Theme.ButtonStyle.Quiet, Theme.Glyph.Info);
+            aboutBtn.Click += delegate { ShowAboutDialog(); };
+            Theme.Row(navGrid, 32, aboutBtn);
+            navHost.Controls.Add(navGrid);
+
+            var divider = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Theme.Divider };
+
+            // Right fluid scrollable content viewport
             TableLayoutPanel desk;
             var viewport = CreatePage(760, out desk);
             settingsViewport = viewport;
             settingsDesk = desk;
 
-            AddPageHeader(desk, "设置", null);
-            Theme.Row(desk, 12);
-
-            settingsTabs = new Theme.SlidingTabStrip(
-                new Theme.TabEntry("常规设置", Theme.Glyph.Sliders),
-                new Theme.TabEntry("防窥与显示", Theme.Glyph.Privacy),
-                new Theme.TabEntry("画面与操控", Theme.Glyph.QualityHd),
-                new Theme.TabEntry("网络与服务", Theme.Glyph.Globe));
-            settingsTabs.SelectedIndexChanged += delegate
-            {
-                SelectSettingsTab(settingsTabs.SelectedIndex);
-            };
-            Theme.Row(desk, 40, settingsTabs);
+            settingsCategoryHeading = Theme.Text(SettingsCategoryTitles[0], Theme.TextSize.Title, Theme.Ink);
+            settingsCategorySubtitle = Theme.Text(SettingsCategorySubtitles[0], Theme.TextSize.Small, Theme.Muted);
+            Theme.Row(desk, 36, settingsCategoryHeading);
+            Theme.Row(desk, 22, settingsCategorySubtitle);
             Theme.Row(desk, 16);
 
             settingsTabHost = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Theme.Workspace };
@@ -639,8 +841,13 @@ namespace DualRemote
             Theme.Row(desk, 16);
             Theme.Row(desk, 42, settingsBanner);
 
+            split.Controls.Add(navHost, 0, 0);
+            split.Controls.Add(divider, 1, 0);
+            split.Controls.Add(viewport, 2, 0);
+            root.Controls.Add(split);
+
             SelectSettingsTab(0);
-            return viewport;
+            return root;
         }
 
         private void SelectSettingsTab(int selected)
@@ -652,18 +859,32 @@ namespace DualRemote
             {
                 bool active = i == selected;
                 settingsTabPanels[i].Visible = active;
+                if (settingsCategoryButtons[i] != null)
+                    Theme.Highlight(settingsCategoryButtons[i], active, true);
             }
-            if (settingsTabs != null && settingsTabs.SelectedIndex != selected)
-                settingsTabs.SelectTab(selected, true);
+            if (settingsCategoryHeading != null) settingsCategoryHeading.Text = SettingsCategoryTitles[selected];
+            if (settingsCategorySubtitle != null) settingsCategorySubtitle.Text = SettingsCategorySubtitles[selected];
             settingsTabPanels[selected].BringToFront();
             RecalculateSettingsDeskHeight();
-            if (tabChanged && settingsViewport != null && settingsViewport.Visible)
-                settingsViewport.AnimateEntrance();
+            if (tabChanged && settingsViewport != null)
+            {
+                settingsViewport.ResetScroll();
+                if (settingsViewport.Visible) settingsViewport.AnimateEntrance();
+            }
         }
 
         private void RecalculateSettingsDeskHeight()
         {
             if (settingsDesk == null || settingsTabPanels == null || settingsTabRow < 0) return;
+            if (updateCenterLayout != null && updateCenterCard != null && updateCenterCard.Parent is TableLayoutPanel)
+            {
+                var genGrid = (TableLayoutPanel)updateCenterCard.Parent;
+                if (genGrid.RowStyles.Count > 2)
+                {
+                    int cardH = SumRows(updateCenterLayout) + updateCenterCard.Padding.Vertical;
+                    if (cardH > 80) genGrid.RowStyles[2].Height = cardH;
+                }
+            }
             int tabH = SumRows(settingsTabPanels[activeSettingsTab]);
             if (tabH < 200) tabH = DevicePixels(420);
             settingsDesk.RowStyles[settingsTabRow].Height = tabH;
@@ -673,12 +894,168 @@ namespace DualRemote
             NotifyOnboardingLayoutChanged();
         }
 
+        private Control BuildAutoUpdateCenterCard()
+        {
+            var card = new Theme.Card { Padding = new Padding(20, 16, 20, 14) };
+            updateCenterCard = card;
+            var root = Theme.Grid(1);
+            Theme.FillColumn(root);
+            updateCenterLayout = root;
+
+            // Row 0: Version hero + status badge + actions (Check / Update / Restart + Cancel / Notes)
+            var top = Theme.Grid(7);
+            Theme.FixedColumn(top, 38);
+            Theme.FixedColumn(top, 12);
+            Theme.FillColumn(top);
+            Theme.FixedColumn(top, 10);
+            Theme.FixedColumn(top, 92);
+            Theme.FixedColumn(top, 8);
+            Theme.FixedColumn(top, 134);
+
+            updateCenterIcon = new Theme.IconTile(Theme.Glyph.CloudDownload, true, Theme.SurfaceSubtle, Theme.Accent, 9f);
+            updateCenterIcon.Margin = new Padding(0, 2, 0, 2);
+
+            var titleStack = Theme.Grid(1);
+            Theme.FillColumn(titleStack);
+            var titleLine = Theme.Grid(3);
+            Theme.FixedColumn(titleLine, 166);
+            Theme.FixedColumn(titleLine, 8);
+            Theme.FillColumn(titleLine);
+            updateCenterTitleLabel = Theme.Text("BoBo远程 v" + AppUpdater.CurrentVersion, Theme.TextSize.Section, Theme.Ink);
+            updateCenterBadge = new Theme.Badge("自动更新已开启", Theme.PillTone.Success);
+            updateCenterBadge.Margin = new Padding(0, 2, 0, 2);
+            Theme.Row(titleLine, 26, updateCenterTitleLabel, null, updateCenterBadge);
+            Theme.Row(titleStack, 26, titleLine);
+            updateCenterDetailLabel = Theme.Text("后台静默校验 GitHub Releases · 支持增量热更与自动回滚保护", Theme.TextSize.Small, Theme.Muted);
+            updateCenterDetailLabel.AutoEllipsis = true;
+            Theme.Row(titleStack, 20, updateCenterDetailLabel);
+
+            updateSecondaryButton = Theme.Action("更新日志", Theme.ButtonStyle.Secondary, Theme.Glyph.Info);
+            updateSecondaryButton.Visible = false;
+            updateSecondaryButton.Margin = new Padding(0, 5, 0, 5);
+            updateSecondaryButton.Click += delegate { HandleUpdateSecondaryClick(); };
+
+            updateActionButton = Theme.Action("检查更新", Theme.ButtonStyle.Primary, Theme.Glyph.CloudDownload);
+            updateActionButton.Margin = new Padding(0, 5, 0, 5);
+            updateActionButton.Click += async delegate { await HandleUpdateButtonClickAsync(); };
+
+            Theme.Row(top, 46, updateCenterIcon, null, titleStack, null, updateSecondaryButton, null, updateActionButton);
+            Theme.Row(root, 46, top);
+
+            // Row 1: Smooth animated progress bar (collapses to 0px when idle)
+            updateProgressBar = new Theme.UpdateProgressBar { Visible = false, Margin = new Padding(0, 6, 0, 2) };
+            updateProgressRowIndex = root.RowCount;
+            Theme.Row(root, 0, updateProgressBar);
+
+            Theme.Row(root, 12);
+            Theme.Row(root, 1, Theme.Rule());
+            Theme.Row(root, 12);
+
+            // Row 5: Unified Auto-Update Policy selector right inside the Version Card!
+            var policyRow = Theme.Grid(3);
+            Theme.FillColumn(policyRow);
+            Theme.FixedColumn(policyRow, 14);
+            Theme.FixedColumn(policyRow, 234);
+
+            autoUpdatePolicyText = new Theme.TwoLineText(
+                "自动更新模式",
+                DescribeAutoUpdateMode(autoUpdateMode),
+                Theme.TextSize.Label,
+                Theme.Ink,
+                Theme.Muted);
+
+            autoUpdateModeCombo = Theme.Choice("自动更新模式", false);
+            autoUpdateModeCombo.DropDownWidth = 276;
+            autoUpdateModeCombo.Items.AddRange(new object[]
+            {
+                "手动检查更新",
+                "仅检查并提醒",
+                "自动下载并提示重启（推荐）",
+                "空闲时静默自动升级"
+            });
+            suppressAutoUpdateModeSync = true;
+            autoUpdateModeCombo.SelectedIndex = Math.Max(0, Math.Min(3, (int)autoUpdateMode));
+            suppressAutoUpdateModeSync = false;
+            autoUpdateModeCombo.SelectedIndexChanged += delegate
+            {
+                if (suppressAutoUpdateModeSync || autoUpdateModeCombo.SelectedIndex < 0) return;
+                SetAutoUpdateMode((AutoUpdateMode)autoUpdateModeCombo.SelectedIndex, true);
+            };
+            Theme.Row(policyRow, 40, autoUpdatePolicyText, null, Theme.WrapInput(autoUpdateModeCombo));
+            Theme.Row(root, 40, policyRow);
+            Theme.Row(root, 10);
+            Theme.Row(root, 1, Theme.Rule());
+            Theme.Row(root, 8);
+
+            // Row 9: Clean footer status metadata
+            updateMetaFooterLabel = Theme.Text("校验通道：GitHub Releases · SHA-256 强校验 · 上次检查：尚未检查", Theme.TextSize.Small, Theme.Muted);
+            updateMetaFooterLabel.AutoEllipsis = true;
+            Theme.Row(root, 20, updateMetaFooterLabel);
+
+            card.Controls.Add(root);
+            SyncUpdateCenterVisualState();
+            return card;
+        }
+
+        private static string DescribeAutoUpdateMode(AutoUpdateMode mode)
+        {
+            if (mode == AutoUpdateMode.AutoInstallWhenIdle)
+                return "静默下载校验，无远控会话且空闲时自动热更重启（适合无人值守主机）";
+            if (mode == AutoUpdateMode.AutoDownload)
+                return "后台定时检测并自动下载校验，就绪后顶部一键秒级重启升级";
+            if (mode == AutoUpdateMode.NotifyOnly)
+                return "后台静默检查新版本并通知，由你手动决定何时下载安装";
+            return "关闭后台检查，仅在手动点击「检查更新」时联网检测";
+        }
+
+        private void SetAutoUpdateMode(AutoUpdateMode nextMode, bool save)
+        {
+            autoUpdateMode = nextMode;
+            autoCheckUpdates = nextMode != AutoUpdateMode.Manual;
+            if (autoUpdatePolicyText != null)
+                autoUpdatePolicyText.SubtitleText = DescribeAutoUpdateMode(nextMode);
+            if (autoUpdateModeCombo != null && autoUpdateModeCombo.SelectedIndex != (int)nextMode)
+            {
+                suppressAutoUpdateModeSync = true;
+                autoUpdateModeCombo.SelectedIndex = Math.Max(0, Math.Min(3, (int)nextMode));
+                suppressAutoUpdateModeSync = false;
+            }
+            SyncPeriodicUpdateTimers();
+            SyncUpdateCenterVisualState();
+            if (save)
+            {
+                SavePreferences();
+                ShowSettingsBanner("自动更新模式已更新：" + DescribeAutoUpdateMode(nextMode), Theme.PillTone.Success);
+            }
+            if (!isHeadlessSelfTest && pendingUpdate != null && pendingUpdate.HasUpdate && !updateBusy)
+            {
+                if ((nextMode == AutoUpdateMode.AutoDownload || nextMode == AutoUpdateMode.AutoInstallWhenIdle)
+                    && string.IsNullOrEmpty(stagedUpdatePath)
+                    && pendingUpdate.PackageKind != UpdatePackageKind.None)
+                {
+                    var _ = StageUpdateInBackgroundAsync(pendingUpdate);
+                }
+                else if (nextMode == AutoUpdateMode.AutoInstallWhenIdle && !string.IsNullOrEmpty(stagedUpdatePath))
+                {
+                    EnsureAutoApplyIdleTimerStarted();
+                }
+            }
+        }
+
         private Control BuildGeneralSettingsTab()
         {
             var page = Theme.Grid(1);
             Theme.FillColumn(page);
 
-            Theme.Row(page, 22, Theme.Text("常用", Theme.TextSize.Caption, Theme.CaptionInk));
+            // Section 1: Dedicated Auto-Update Center (front & center)
+            Theme.Row(page, 22, Theme.Text("软件与自动更新", Theme.TextSize.Caption, Theme.CaptionInk));
+            Theme.Row(page, 8);
+            var updCard = BuildAutoUpdateCenterCard();
+            Theme.Row(page, SumRows(updateCenterLayout) + updCard.Padding.Vertical, updCard);
+            Theme.Row(page, 18);
+
+            // Section 2: System & Preferences
+            Theme.Row(page, 22, Theme.Text("启动与行为", Theme.TextSize.Caption, Theme.CaptionInk));
             Theme.Row(page, 8);
 
             var basicCard = new Theme.Card { Padding = new Padding(1, 2, 1, 2) };
@@ -688,7 +1065,7 @@ namespace DualRemote
             settingsUiModeCombo = Theme.Choice("桌面端界面风格", false);
             settingsUiModeCombo.DropDownWidth = 280;
             settingsUiModeCombo.Items.Add("暖纸墨韵 · 极简画布（推荐）");
-            settingsUiModeCombo.Items.Add("暖砂深炭 · 经典分组卡");
+            settingsUiModeCombo.Items.Add("暖砂深炭 · 经典质感");
             settingsUiModeCombo.SelectedIndex = uiDesignMode == Theme.UiDesignMode.ClassicCard ? 1 : 0;
             settingsUiModeCombo.SelectedIndexChanged += delegate
             {
@@ -699,7 +1076,7 @@ namespace DualRemote
                 ApplyUiDesignMode(next, true, true);
             };
             AddGroupedSettingRow(basicList, false, Theme.Glyph.LayoutSwitch, "界面视觉风格",
-                "在暖纸墨韵极简画布与暖砂深炭经典分组卡之间即时切换",
+                "在暖纸墨韵悬浮画布与暖砂深炭通栏风格间即时切换",
                 Theme.WrapInput(settingsUiModeCombo), 248);
 
             AddGroupedSettingRow(basicList, true, Theme.Glyph.Power, "开机自动启动",
@@ -726,10 +1103,6 @@ namespace DualRemote
                 "启动时回填最近连接目标",
                 PreferenceToggle("启动时填入上次设备", fillLastTarget, value => fillLastTarget = value));
 
-            AddGroupedSettingRow(basicList, true, Theme.Glyph.CloudDownload, "自动检查更新",
-                "静默检查 GitHub 最新版本",
-                PreferenceToggle("自动检查更新", autoCheckUpdates, value => autoCheckUpdates = value));
-
             var defaultProfile = Theme.Choice("默认串流画质", false);
             settingsDefaultProfileCombo = defaultProfile;
             defaultProfile.DropDownWidth = 340;
@@ -743,7 +1116,7 @@ namespace DualRemote
             };
             AddGroupedSettingRow(basicList, true, Theme.Glyph.QualityHd, "默认串流画质",
                 "发起桌面串流时的默认画质档位",
-                Theme.WrapInput(defaultProfile), 372);
+                Theme.WrapInput(defaultProfile), 344);
 
             settingsHostDisconnectActionCombo = CreateHostDisconnectActionCombo();
             AddGroupedSettingRow(basicList, true, Theme.Glyph.ScreenLock, "被控断开后动作",
@@ -752,27 +1125,20 @@ namespace DualRemote
 
             basicCard.Controls.Add(basicList);
             Theme.Row(page, SumRows(basicList) + basicCard.Padding.Vertical, basicCard);
-            Theme.Row(page, 16);
+            Theme.Row(page, 18);
 
-            Theme.Row(page, 22, Theme.Text("版本与引导", Theme.TextSize.Caption, Theme.CaptionInk));
+            Theme.Row(page, 22, Theme.Text("引导与数据", Theme.TextSize.Caption, Theme.CaptionInk));
             Theme.Row(page, 8);
 
             var miscCard = new Theme.Card { Padding = new Padding(1, 2, 1, 2) };
             var miscList = Theme.Grid(1);
             Theme.FillColumn(miscList);
 
-            updateActionButton = Theme.Action("检查更新", Theme.ButtonStyle.AccentSoft, Theme.Glyph.CloudDownload);
-            updateActionButton.Click += async delegate { await HandleUpdateButtonClickAsync(); };
-            updateStatusCardText = AddGroupedSettingRowWithDesc(miscList, false, Theme.Glyph.Layers,
-                "软件版本 (v" + AppUpdater.CurrentVersion + ")",
-                "支持在线校验升级与增量覆盖",
-                updateActionButton, 146);
-
             var replayGuide = Theme.Action("重新查看", Theme.ButtonStyle.Secondary, Theme.Glyph.Refresh);
             replayGuide.Click += delegate { StartOnboardingTour(false); };
-            AddGroupedSettingRow(miscList, true, Theme.Glyph.Compass, "新手引导",
-                "分步熟悉设备连接与防窥保护",
-                replayGuide, 128);
+            AddGroupedSettingRow(miscList, false, Theme.Glyph.Compass, "新手引导",
+                "分步熟悉工作台、互助连控与防窥保护",
+                replayGuide, 124);
 
             var clear = Theme.Action("清空记录", Theme.ButtonStyle.Secondary);
             clear.Click += delegate { ClearRecents(); };
@@ -936,7 +1302,7 @@ namespace DualRemote
             Theme.Row(page, 192, hostCard);
             Theme.Row(page, 16);
 
-            Theme.Row(page, 22, Theme.Text("跨网与服务", Theme.TextSize.Caption, Theme.CaptionInk));
+            Theme.Row(page, 22, Theme.Text("跨网与权限矩阵", Theme.TextSize.Caption, Theme.CaptionInk));
             Theme.Row(page, 8);
 
             var card = new Theme.Card { Padding = new Padding(1, 2, 1, 2) };
@@ -971,7 +1337,6 @@ namespace DualRemote
                 "管理本机已授权的远控设备名单",
                 BuildEngineActionRow(true, "管理授权", delegate { ShowAuthorizedPeersDialog(); }), 186);
 
-            // Avoid blocking constructor on synchronous SCM IPC; populated asynchronously post-OnShown via RefreshSystemServiceStatusAsync()
             settingsLockSvcBadge = new Theme.Badge("检测中", Theme.PillTone.Neutral);
             settingsLockSvcBtn = Theme.Action("安装/修复", Theme.ButtonStyle.Secondary);
             var lockSvcBox = Theme.Grid(3);
@@ -1070,10 +1435,6 @@ namespace DualRemote
         private Theme.Badge settingsLockSvcBadge;
         private Button settingsLockSvcBtn;
         private Theme.TwoLineText settingsLockSvcText;
-        private bool serviceStatusLoaded;
-        private bool cachedSvcInstalled;
-        private bool cachedSvcRunning;
-        private bool cachedSvcNeedsUpgrade;
         private string cachedSvcStatusLabel = "正在检测系统锁屏穿透服务状态…";
 
         private CheckBox AddHostPermSettingRow(TableLayoutPanel list, Theme.Glyph glyph, string title, string desc, string a11y, bool initial, int permIndex)
@@ -1108,10 +1469,6 @@ namespace DualRemote
 
         private void ApplySystemServiceSnapshotToUi(bool inst, bool run, bool needsUp, string statusLabel)
         {
-            serviceStatusLoaded = true;
-            cachedSvcInstalled = inst;
-            cachedSvcRunning = run;
-            cachedSvcNeedsUpgrade = needsUp;
             cachedSvcStatusLabel = statusLabel ?? "";
 
             if (settingsLockSvcBadge != null && !settingsLockSvcBadge.IsDisposed)
@@ -1130,7 +1487,6 @@ namespace DualRemote
             {
                 settingsLockSvcText.SubtitleText = cachedSvcStatusLabel;
             }
-            UpdateInspectorServiceStatus();
         }
 
         private void UpdateDiagnosticsUi()
@@ -1156,21 +1512,12 @@ namespace DualRemote
                 + (serverUp && boboHostServer.IsUsingFallbackPort ? "（49810 被旧进程占用，已自动切换）" : "") + "\r\n"
                 + "媒体流 UDP+AES-128-GCM+FEC/NACK · 局域网发现 UDP " + BoBoProtocol.DiscoveryUdpPort;
 
-            if (navHostCard != null)
+            if (topHostPill != null)
             {
                 string stLabel = allowing ? ("被控就绪 :" + actualPort) : (serverUp ? "已暂停被控" : "待启动");
-                navHostCard.UpdateState(Environment.MachineName, BoBoIdentityStore.Default.FormattedDeviceCode, allowing, stLabel);
+                topHostPill.UpdateState(BoBoIdentityStore.Default.FormattedDeviceCode, allowing, stLabel);
             }
-            if (inspectorHostBadge != null)
-            {
-                inspectorHostBadge.UpdateStatus(allowing ? "就绪" : (serverUp ? "已暂停" : "待机"),
-                    allowing ? Theme.PillTone.Success : Theme.PillTone.Warning);
-            }
-            if (inspectorPortLabel != null)
-            {
-                inspectorPortLabel.Text = "端口 " + actualPort + " · 已授权 " + peerCount + " 台";
-            }
-            UpdateInspectorServiceStatus();
+            SyncAssistHostStatusBadge(allowing, serverUp, actualPort);
         }
 
         private void SyncSettingsCrossNetRow(EmbeddedTailnetSnapshot snap)
@@ -1203,32 +1550,6 @@ namespace DualRemote
                     settingsCrossNetBtn.Text = "一键登录";
                 }
             }
-            if (inspectorTailnetText != null && inspectorTailnetBtn != null)
-            {
-                string st = snap != null ? (snap.BackendState ?? "Stopped") : "Stopped";
-                bool running = string.Equals(st, "Running", StringComparison.OrdinalIgnoreCase);
-                bool waiting = !running && snap != null && !string.IsNullOrEmpty(snap.AuthUrl);
-                if (running)
-                {
-                    string acct = !string.IsNullOrEmpty(snap.DisplayName) ? snap.DisplayName
-                        : (!string.IsNullOrEmpty(snap.LoginName) ? snap.LoginName : "已连接");
-                    inspectorTailnetText.TitleText = acct;
-                    inspectorTailnetText.SubtitleText = string.IsNullOrEmpty(snap.SelfIp4) ? "跨网通道在线" : snap.SelfIp4;
-                    inspectorTailnetBtn.Text = "复制 IP";
-                }
-                else if (waiting)
-                {
-                    inspectorTailnetText.TitleText = "等待完成登录";
-                    inspectorTailnetText.SubtitleText = "在浏览器完成授权";
-                    inspectorTailnetBtn.Text = "打开授权";
-                }
-                else
-                {
-                    inspectorTailnetText.TitleText = "Tailscale 未登录";
-                    inspectorTailnetText.SubtitleText = "异地组网与跨网直连";
-                    inspectorTailnetBtn.Text = "一键登录";
-                }
-            }
         }
 
         // ==================== TOP BAR POPOVERS ====================
@@ -1238,20 +1559,21 @@ namespace DualRemote
             var menu = CreateCleanPopupMenu();
             if (pendingUpdate != null && pendingUpdate.HasUpdate)
             {
-                AddPopupItem(menu, "发现新版本 " + pendingUpdate.ReleaseTag + "（立即更新）", delegate
+                string updLabel = !string.IsNullOrEmpty(stagedUpdatePath)
+                    ? ("重启并升级到 " + pendingUpdate.ReleaseTag + "（已就绪）")
+                    : ("发现新版本 " + pendingUpdate.ReleaseTag + "（立即更新）");
+                AddPopupItem(menu, updLabel, delegate
                 {
-                    ShowPage(SettingsPage);
-                    SelectSettingsTab(0);
-                    var _ = HandleUpdateButtonClickAsync();
+                    var _ = HandleTopUpdatePillClickAsync();
                 }, Theme.Glyph.CloudDownload);
                 menu.Items.Add(new ToolStripSeparator());
             }
-            AddPopupItem(menu, "刷新全部设备与本机状态", delegate { var _ = RefreshDashboardAsync(); }, Theme.Glyph.Refresh);
+            AddPopupItem(menu, "刷新全部设备与本机状态 (F5)", delegate { var _ = RefreshDashboardAsync(); }, Theme.Glyph.Refresh);
             AddPopupItem(menu,
-                uiDesignMode == Theme.UiDesignMode.CodexInset ? "切换界面风格：暖砂深炭 · 经典分组卡" : "切换界面风格：暖纸墨韵 · 极简画布",
+                uiDesignMode == Theme.UiDesignMode.CodexInset ? "切换界面风格：暖砂深炭" : "切换界面风格：暖纸墨韵",
                 delegate { ToggleUiDesignMode(); }, Theme.Glyph.LayoutSwitch);
             AddPopupItem(menu, "新手引导使用教程", delegate { StartOnboardingTour(false); }, Theme.Glyph.Compass);
-            AddPopupItem(menu, "检查软件更新（当前 v" + AppUpdater.CurrentVersion + "）", delegate
+            AddPopupItem(menu, "软件更新中心（当前 v" + AppUpdater.CurrentVersion + "）", delegate
             {
                 ShowPage(SettingsPage);
                 SelectSettingsTab(0);
@@ -1266,7 +1588,7 @@ namespace DualRemote
             AddPopupItem(menu, "关于 BoBo远程", delegate { ShowAboutDialog(); }, Theme.Glyph.Info);
             AddPopupItem(menu, "退出 BoBo远程（断开远控）", delegate { forceExit = true; Close(); }, Theme.Glyph.Exit, true);
 
-            int menuW = Math.Max(DevicePixels(236), menu.PreferredSize.Width);
+            int menuW = Math.Max(DevicePixels(238), menu.PreferredSize.Width);
             Point pt = topMenuBtn.PointToScreen(new Point(topMenuBtn.Width - menuW, topMenuBtn.Height + DevicePixels(6)));
             menu.Show(pt);
         }
@@ -1275,7 +1597,8 @@ namespace DualRemote
         {
             var menu = CreateCleanPopupMenu(false);
             bool serverUp = boboHostServer != null && boboHostServer.IsRunning;
-            string hostState = (serverUp && boboHostServer.AllowIncomingControl)
+            bool allowing = serverUp && boboHostServer.AllowIncomingControl;
+            string hostState = allowing
                 ? ("被控就绪 · 端口 " + boboHostServer.ListeningPort)
                 : (serverUp ? "已暂停被控" : "被控服务未启动");
             int vertPad = (int)Math.Round(5 * Theme.GetDpiScale());
@@ -1300,6 +1623,11 @@ namespace DualRemote
             AddPopupItem(menu, "复制公网 IPv6：" + v6, delegate { CopyHostAddress("公网 IPv6", hostSnapshot.PublicIpv6); }, Theme.Glyph.None);
             menu.Items.Add(new ToolStripSeparator());
 
+            AddPopupItem(menu, allowIncomingControl ? "暂停允许本机被控" : "开启允许本机被控", delegate
+            {
+                SetHostPermissionByIndex(0, !allowIncomingControl);
+            }, Theme.Glyph.None);
+
             EmbeddedTailnetSnapshot emb = BoBoEmbeddedTailnet.Default.LatestSnapshot;
             bool embRunning = emb != null && string.Equals(emb.BackendState, "Running", StringComparison.OrdinalIgnoreCase);
             if (embRunning)
@@ -1312,10 +1640,25 @@ namespace DualRemote
                 AddPopupItem(menu, "登录内置跨网账号（Tailscale）",
                     delegate { var _ = HandleCrossNetCardClickAsync(); }, Theme.Glyph.None);
             }
-            AddPopupItem(menu, "前往「开始协助」生成 4 位配对码", delegate { ShowPage(AssistPage); }, Theme.Glyph.None);
+            AddPopupItem(menu, "前往「互助连控」生成 4 位配对码", delegate { ShowPage(AssistPage); }, Theme.Glyph.None);
+            AddPopupItem(menu, "打开「安全与跨网」详细设置", delegate { ShowPage(SettingsPage); SelectSettingsTab(3); }, Theme.Glyph.None);
 
-            int menuW = Math.Max(DevicePixels(270), menu.PreferredSize.Width);
-            Point pt = topStatusBtn.PointToScreen(new Point(topStatusBtn.Width - menuW, topStatusBtn.Height + DevicePixels(6)));
+            int hiddenCount = deviceCatalog != null ? deviceCatalog.HiddenKeys.Count : 0;
+            if (hiddenCount > 0)
+            {
+                menu.Items.Add(new ToolStripSeparator());
+                AddPopupItem(menu, "恢复已隐藏的设备（" + hiddenCount + " 条规则）", async delegate
+                {
+                    deviceCatalog.UnhideAll();
+                    deviceCatalog.Save();
+                    SetDevicesHint("已恢复所有此前隐藏的设备，正在刷新列表…", Theme.Success);
+                    await RefreshNetworkDevices();
+                }, Theme.Glyph.None);
+            }
+
+            Control anchor = (Control)topHostPill ?? topMenuBtn;
+            int menuW = Math.Max(DevicePixels(276), menu.PreferredSize.Width);
+            Point pt = anchor.PointToScreen(new Point(anchor.Width - menuW, anchor.Height + DevicePixels(6)));
             menu.Show(pt);
         }
 
@@ -1485,7 +1828,7 @@ namespace DualRemote
                 Theme.FillColumn(titleStack);
                 titleStack.Padding = new Padding(0, 2, 0, 0);
                 Theme.Row(titleStack, 40, Theme.Text("BoBo远程 v" + AppUpdater.CurrentVersion, Theme.TextSize.Title, Theme.Ink));
-                Theme.Row(titleStack, 22, Theme.Text("四端原生低延迟高刷远程桌面 · 锁屏穿透与物理防窥", Theme.TextSize.Small, Theme.Muted));
+                Theme.Row(titleStack, 22, Theme.Text("四端原生低延迟高刷远程桌面 · 锁屏穿透、物理防窥与自动更新", Theme.TextSize.Small, Theme.Muted));
                 Theme.Row(hero, 64, logoBox, null, titleStack);
                 Theme.Row(root, 64, hero);
                 Theme.Row(root, 14);
@@ -1495,7 +1838,7 @@ namespace DualRemote
                 Theme.FillColumn(ic);
                 Theme.Row(ic, 26, Theme.Text("• 自研内核：BoBo6.2 四端互通（DXGI + 硬件 H.265/H.264 144Hz/200M + D3D11VA + AAC-LC）", Theme.TextSize.Small, Theme.BodyInk));
                 Theme.Row(ic, 26, Theme.Text("• 网络与安全：TLS 1.2 钉扎 + 4 位配对码授权 + AES-128-GCM 加密 UDP/FEC/NACK", Theme.TextSize.Small, Theme.BodyInk));
-                Theme.Row(ic, 26, Theme.Text("• 跨网与隐私：内置免装 Tailscale / IPv6 打洞 + 锁屏穿透服务 + 物理级防窥壁纸", Theme.TextSize.Small, Theme.BodyInk));
+                Theme.Row(ic, 26, Theme.Text("• 自动更新与隐私：后台静默校验增量热更 + 锁屏穿透服务 + 物理级防窥壁纸", Theme.TextSize.Small, Theme.BodyInk));
                 Theme.Row(ic, 26, Theme.Text("• 配置目录：" + RecentStore.DirPath, Theme.TextSize.Small, Theme.Muted));
                 infoCard.Controls.Add(ic);
                 Theme.Row(root, 134, infoCard);
@@ -1532,19 +1875,383 @@ namespace DualRemote
             }
         }
 
+        // ==================== SMART AUTO-UPDATE ORCHESTRATOR ====================
+
+        private void StartAutoUpdateLifecycleOnShown()
+        {
+            if (isHeadlessSelfTest) return;
+            SyncPeriodicUpdateTimers();
+            if (autoUpdateMode != AutoUpdateMode.Manual && updateCheckTimer == null)
+            {
+                updateCheckTimer = new Timer { Interval = 2600 };
+                updateCheckTimer.Tick += async delegate
+                {
+                    if (updateCheckTimer != null)
+                    {
+                        updateCheckTimer.Stop();
+                        updateCheckTimer.Dispose();
+                        updateCheckTimer = null;
+                    }
+                    if (!IsDisposed && autoUpdateMode != AutoUpdateMode.Manual)
+                        await CheckForUpdatesAsync(true);
+                };
+                updateCheckTimer.Start();
+            }
+        }
+
+        private void SyncPeriodicUpdateTimers()
+        {
+            if (isHeadlessSelfTest || IsDisposed) return;
+            if (autoUpdateMode == AutoUpdateMode.Manual)
+            {
+                StopAutoUpdateTimers();
+                return;
+            }
+            if (periodicUpdateTimer == null)
+            {
+                periodicUpdateTimer = new Timer { Interval = 4 * 60 * 60 * 1000 }; // 4 hours periodic check
+                periodicUpdateTimer.Tick += async delegate
+                {
+                    if (!IsDisposed && !updateBusy && autoUpdateMode != AutoUpdateMode.Manual)
+                        await CheckForUpdatesAsync(true);
+                };
+                periodicUpdateTimer.Start();
+            }
+            if (autoUpdateMode != AutoUpdateMode.AutoInstallWhenIdle && autoApplyIdleTimer != null)
+            {
+                autoApplyIdleTimer.Stop();
+                autoApplyIdleTimer.Dispose();
+                autoApplyIdleTimer = null;
+            }
+        }
+
+        private void StopAutoUpdateTimers()
+        {
+            if (periodicUpdateTimer != null)
+            {
+                try { periodicUpdateTimer.Stop(); periodicUpdateTimer.Dispose(); } catch { }
+                periodicUpdateTimer = null;
+            }
+            if (autoApplyIdleTimer != null)
+            {
+                try { autoApplyIdleTimer.Stop(); autoApplyIdleTimer.Dispose(); } catch { }
+                autoApplyIdleTimer = null;
+            }
+        }
+
+        private void EnsureAutoApplyIdleTimerStarted()
+        {
+            if (isHeadlessSelfTest || IsDisposed || autoUpdateMode != AutoUpdateMode.AutoInstallWhenIdle) return;
+            if (pendingUpdate == null || !pendingUpdate.HasUpdate || string.IsNullOrEmpty(stagedUpdatePath)) return;
+            if (!AppUpdater.CanAutoInstallSilently(pendingUpdate)) return;
+            if (AppUpdater.WasAutoApplyRecentlyAttempted(pendingUpdate.ReleaseTag)) return;
+
+            autoApplyIdleTicks = 0;
+            if (autoApplyIdleTimer == null)
+            {
+                autoApplyIdleTimer = new Timer { Interval = 15000 };
+                autoApplyIdleTimer.Tick += delegate { OnAutoApplyIdleCheckTick(); };
+                autoApplyIdleTimer.Start();
+            }
+        }
+
+        private void OnAutoApplyIdleCheckTick()
+        {
+            if (IsDisposed || autoUpdateMode != AutoUpdateMode.AutoInstallWhenIdle || updateBusy)
+            {
+                if (autoApplyIdleTimer != null) { autoApplyIdleTimer.Stop(); autoApplyIdleTimer.Dispose(); autoApplyIdleTimer = null; }
+                return;
+            }
+            if (pendingUpdate == null || !pendingUpdate.HasUpdate || string.IsNullOrEmpty(stagedUpdatePath) || !File.Exists(stagedUpdatePath))
+            {
+                if (autoApplyIdleTimer != null) { autoApplyIdleTimer.Stop(); autoApplyIdleTimer.Dispose(); autoApplyIdleTimer = null; }
+                return;
+            }
+            bool beingControlled = hostCurrentlyControlled || (boboHostServer != null && boboHostServer.HasActiveRemoteSession);
+            bool defer = AppUpdater.ShouldDeferAutoInstall(IsActivelyControlling(), beingControlled, fileTransferBusy, !string.IsNullOrEmpty(localPairPin));
+            if (defer || Form.ActiveForm != null && Form.ActiveForm != this)
+            {
+                autoApplyIdleTicks = 0;
+                return;
+            }
+            autoApplyIdleTicks++;
+            // Wait 2 consecutive quiet 15s ticks (30s idle with zero active sessions) before silent hot-swap restart
+            if (autoApplyIdleTicks >= 2 && AppUpdater.CanAutoInstallSilently(pendingUpdate)
+                && !AppUpdater.WasAutoApplyRecentlyAttempted(pendingUpdate.ReleaseTag))
+            {
+                if (autoApplyIdleTimer != null) { autoApplyIdleTimer.Stop(); autoApplyIdleTimer.Dispose(); autoApplyIdleTimer = null; }
+                AppUpdater.RecordAutoApplyAttempt(pendingUpdate.ReleaseTag);
+                ApplyStagedUpdateAndRestart(pendingUpdate, stagedUpdatePath);
+            }
+        }
+
+        private void SetUpdateProgressBarVisible(bool show, int percent = 0, bool indeterminate = false, Theme.PillTone tone = Theme.PillTone.Info)
+        {
+            if (updateProgressBar == null || updateCenterLayout == null || updateProgressRowIndex < 0) return;
+            updateProgressBar.SetState(percent, indeterminate, tone);
+            bool visChanged = updateProgressBar.Visible != show;
+            updateProgressBar.Visible = show;
+            float targetH = show ? DevicePixels(18) : 0f;
+            if (visChanged || Math.Abs(updateCenterLayout.RowStyles[updateProgressRowIndex].Height - targetH) > 0.5f)
+            {
+                updateCenterLayout.RowStyles[updateProgressRowIndex].Height = targetH;
+                RecalculateSettingsDeskHeight();
+            }
+        }
+
+        private void SyncTopUpdatePillVisibility()
+        {
+            if (topUpdatePillBtn == null || topBarGrid == null || topUpdateCol < 0 || topUpdateGapCol < 0) return;
+            bool hasReady = pendingUpdate != null && pendingUpdate.HasUpdate && !string.IsNullOrEmpty(stagedUpdatePath) && File.Exists(stagedUpdatePath);
+            bool hasAvail = pendingUpdate != null && pendingUpdate.HasUpdate && !hasReady;
+            bool show = hasReady || hasAvail;
+
+            if (hasReady)
+            {
+                topUpdatePillBtn.Text = "重启升级 " + pendingUpdate.ReleaseTag;
+                Theme.ChangeStyle(topUpdatePillBtn, Theme.ButtonStyle.Primary);
+                Theme.ChangeGlyph(topUpdatePillBtn, Theme.Glyph.Refresh);
+            }
+            else if (hasAvail)
+            {
+                topUpdatePillBtn.Text = updateStage == AutoUpdateStage.Downloading
+                    ? "正在下载…"
+                    : ("新版本 " + pendingUpdate.ReleaseTag);
+                Theme.ChangeStyle(topUpdatePillBtn, Theme.ButtonStyle.AccentSoft);
+                Theme.ChangeGlyph(topUpdatePillBtn, Theme.Glyph.CloudDownload);
+            }
+
+            if (studioTopNav != null)
+                studioTopNav.SetItemBadgeDot(2, show, hasReady ? Theme.SuccessDot : Theme.WarningDot);
+            if (settingsCategoryButtons[0] != null)
+                Theme.SetIndicatorDot(settingsCategoryButtons[0], show, hasReady ? Theme.SuccessDot : Theme.WarningDot);
+            if (topMenuBtn != null)
+                Theme.SetIndicatorDot(topMenuBtn, show, hasReady ? Theme.SuccessDot : Theme.Accent);
+
+            float scale = CurrentDpiScale();
+            float targetW = show ? (float)Math.Round((hasReady ? 136f : 122f) * scale) : 0f;
+            float targetGap = show ? (float)Math.Round(6f * scale) : 0f;
+            if (topUpdatePillBtn.Visible != show || Math.Abs(topBarGrid.ColumnStyles[topUpdateCol].Width - targetW) > 1f)
+            {
+                topBarGrid.SuspendLayout();
+                topUpdatePillBtn.Visible = show;
+                topBarGrid.ColumnStyles[topUpdateCol].Width = targetW;
+                topBarGrid.ColumnStyles[topUpdateGapCol].Width = targetGap;
+                topBarGrid.ResumeLayout(true);
+            }
+        }
+
+        private void SyncUpdateCenterVisualState()
+        {
+            if (updateCenterBadge == null || updateActionButton == null) return;
+            bool hasUpd = pendingUpdate != null && pendingUpdate.HasUpdate;
+            bool hasStaged = hasUpd && !string.IsNullOrEmpty(stagedUpdatePath) && File.Exists(stagedUpdatePath);
+
+            if (updateMetaFooterLabel != null)
+            {
+                string checkDesc = AppUpdater.FormatRelativeCheckTime(lastUpdateCheckUtc);
+                string kindDesc = hasUpd && pendingUpdate.AssetSizeBytes > 0
+                    ? (" · " + (pendingUpdate.PackageKind == UpdatePackageKind.LightZip ? "轻量热更 " : "完整安装包 ") + AppUpdater.FormatSizeText(pendingUpdate.AssetSizeBytes))
+                    : "";
+                updateMetaFooterLabel.Text = "校验通道：GitHub Releases · SHA-256 强校验" + kindDesc + " · " + checkDesc;
+            }
+
+            switch (updateStage)
+            {
+                case AutoUpdateStage.Checking:
+                    updateCenterBadge.UpdateStatus("检查中…", Theme.PillTone.Info);
+                    updateActionButton.Enabled = false;
+                    updateActionButton.Text = "检查中…";
+                    Theme.ChangeStyle(updateActionButton, Theme.ButtonStyle.Secondary);
+                    if (updateSecondaryButton != null) updateSecondaryButton.Visible = false;
+                    SetUpdateProgressBarVisible(true, 40, true, Theme.PillTone.Info);
+                    break;
+                case AutoUpdateStage.Downloading:
+                case AutoUpdateStage.Verifying:
+                    updateCenterBadge.UpdateStatus(updateStage == AutoUpdateStage.Verifying ? "校验中…" : "下载中", Theme.PillTone.Info);
+                    updateActionButton.Enabled = false;
+                    Theme.ChangeStyle(updateActionButton, Theme.ButtonStyle.Secondary);
+                    if (updateSecondaryButton != null)
+                    {
+                        updateSecondaryButton.Text = "取消下载";
+                        Theme.ChangeGlyph(updateSecondaryButton, Theme.Glyph.Close);
+                        updateSecondaryButton.Visible = true;
+                        updateSecondaryButton.Enabled = true;
+                    }
+                    break;
+                case AutoUpdateStage.ReadyToRestart:
+                    updateCenterBadge.UpdateStatus("已就绪 · 待重启", Theme.PillTone.Success);
+                    if (updateCenterIcon != null) updateCenterIcon.SetColors(Theme.SuccessLight, Theme.Success);
+                    updateActionButton.Enabled = true;
+                    updateActionButton.Text = "立即重启升级";
+                    Theme.ChangeStyle(updateActionButton, Theme.ButtonStyle.Primary);
+                    Theme.ChangeGlyph(updateActionButton, Theme.Glyph.Refresh);
+                    if (updateSecondaryButton != null)
+                    {
+                        updateSecondaryButton.Text = "更新日志";
+                        Theme.ChangeGlyph(updateSecondaryButton, Theme.Glyph.Info);
+                        updateSecondaryButton.Visible = hasUpd;
+                        updateSecondaryButton.Enabled = true;
+                    }
+                    SetUpdateProgressBarVisible(true, 100, false, Theme.PillTone.Success);
+                    break;
+                case AutoUpdateStage.Available:
+                    updateCenterBadge.UpdateStatus("发现 " + (hasUpd ? pendingUpdate.ReleaseTag : "新版本"), Theme.PillTone.Warning);
+                    if (updateCenterIcon != null) updateCenterIcon.SetColors(Theme.WarningLight, Theme.Warning);
+                    updateActionButton.Enabled = true;
+                    updateActionButton.Text = hasUpd && pendingUpdate.PackageKind != UpdatePackageKind.None
+                        ? ("立即更新 " + pendingUpdate.ReleaseTag)
+                        : "打开发布页";
+                    Theme.ChangeStyle(updateActionButton, Theme.ButtonStyle.Primary);
+                    Theme.ChangeGlyph(updateActionButton, Theme.Glyph.CloudDownload);
+                    if (updateSecondaryButton != null)
+                    {
+                        updateSecondaryButton.Text = "更新日志";
+                        Theme.ChangeGlyph(updateSecondaryButton, Theme.Glyph.Info);
+                        updateSecondaryButton.Visible = hasUpd;
+                        updateSecondaryButton.Enabled = true;
+                    }
+                    SetUpdateProgressBarVisible(false);
+                    break;
+                case AutoUpdateStage.UpToDate:
+                    updateCenterBadge.UpdateStatus("已是最新", Theme.PillTone.Success);
+                    if (updateCenterIcon != null) updateCenterIcon.SetColors(Theme.SuccessLight, Theme.Success);
+                    updateActionButton.Enabled = true;
+                    updateActionButton.Text = "检查更新";
+                    Theme.ChangeStyle(updateActionButton, Theme.ButtonStyle.Secondary);
+                    Theme.ChangeGlyph(updateActionButton, Theme.Glyph.Refresh);
+                    if (updateSecondaryButton != null) updateSecondaryButton.Visible = false;
+                    SetUpdateProgressBarVisible(false);
+                    break;
+                case AutoUpdateStage.Error:
+                    updateCenterBadge.UpdateStatus("检查/更新异常", Theme.PillTone.Warning);
+                    if (updateCenterIcon != null) updateCenterIcon.SetColors(Theme.WarningLight, Theme.Warning);
+                    updateActionButton.Enabled = true;
+                    updateActionButton.Text = hasUpd ? "重试更新" : "重新检查";
+                    Theme.ChangeStyle(updateActionButton, Theme.ButtonStyle.AccentSoft);
+                    Theme.ChangeGlyph(updateActionButton, Theme.Glyph.Refresh);
+                    if (updateSecondaryButton != null) updateSecondaryButton.Visible = false;
+                    SetUpdateProgressBarVisible(false);
+                    break;
+                default:
+                    string idleBadge = autoUpdateMode == AutoUpdateMode.Manual ? "手动检查"
+                        : (autoUpdateMode == AutoUpdateMode.AutoInstallWhenIdle ? "静默自动更新" : "自动更新已开启");
+                    updateCenterBadge.UpdateStatus(idleBadge, autoUpdateMode == AutoUpdateMode.Manual ? Theme.PillTone.Neutral : Theme.PillTone.Success);
+                    if (updateCenterIcon != null) updateCenterIcon.SetColors(Theme.SurfaceSubtle, Theme.Accent);
+                    updateActionButton.Enabled = true;
+                    updateActionButton.Text = hasStaged ? "立即重启升级" : "检查更新";
+                    Theme.ChangeStyle(updateActionButton, hasStaged ? Theme.ButtonStyle.Primary : Theme.ButtonStyle.AccentSoft);
+                    Theme.ChangeGlyph(updateActionButton, hasStaged ? Theme.Glyph.Refresh : Theme.Glyph.CloudDownload);
+                    if (updateSecondaryButton != null) updateSecondaryButton.Visible = false;
+                    SetUpdateProgressBarVisible(false);
+                    break;
+            }
+            SyncTopUpdatePillVisibility();
+        }
+
+        private void HandleUpdateSecondaryClick()
+        {
+            if (updateStage == AutoUpdateStage.Downloading || updateStage == AutoUpdateStage.Verifying)
+            {
+                if (updateCts != null)
+                {
+                    try { updateCts.Cancel(); } catch { }
+                }
+                return;
+            }
+            if (pendingUpdate != null && pendingUpdate.HasUpdate)
+                ShowReleaseNotesDialog(pendingUpdate);
+        }
+
+        private void ShowReleaseNotesDialog(UpdateCheckResult update)
+        {
+            if (update == null) return;
+            DialogResult res = ShowScaledDialog("新版本说明 · " + update.ReleaseTag, 520, 344, delegate(Theme.UnifiedDialogForm dlg, TableLayoutPanel root)
+            {
+                root.Padding = new Padding(22, 18, 22, 18);
+
+                string kind = update.PackageKind == UpdatePackageKind.LightZip ? "轻量增量包（免重装秒级热更）"
+                    : (update.PackageKind == UpdatePackageKind.FullSetup ? "完整安装包（保留本地配对）" : "GitHub Releases 页面下载");
+                string meta = "当前 v" + update.CurrentVersion + "  →  最新 " + update.ReleaseTag
+                    + "  ·  " + kind
+                    + (update.AssetSizeBytes > 0 ? ("  ·  " + AppUpdater.FormatSizeText(update.AssetSizeBytes)) : "");
+                Theme.Row(root, 24, Theme.Text(meta, Theme.TextSize.Small, Theme.Muted));
+                Theme.Row(root, 10);
+
+                string notes = !string.IsNullOrWhiteSpace(update.ReleaseNotesFull)
+                    ? update.ReleaseNotesFull
+                    : (!string.IsNullOrWhiteSpace(update.ReleaseNotesSummary) ? update.ReleaseNotesSummary : "该发行版包含稳定性与体验优化，点击下方按钮可安全校验并升级。");
+
+                var box = new TextBox
+                {
+                    Multiline = true,
+                    ReadOnly = true,
+                    ScrollBars = ScrollBars.Vertical,
+                    BorderStyle = BorderStyle.None,
+                    BackColor = Theme.SurfaceSubtle,
+                    ForeColor = Theme.BodyInk,
+                    Font = Theme.GetFont(Theme.TextSize.Small),
+                    Text = notes,
+                    Dock = DockStyle.Fill,
+                    Margin = Padding.Empty
+                };
+                var notesCard = new Theme.Card { Padding = new Padding(14, 12, 14, 12), BackColor = Theme.SurfaceSubtle };
+                notesCard.Controls.Add(box);
+                Theme.Row(root, 184, notesCard);
+                Theme.Row(root, 14);
+
+                var footer = Theme.Grid(6);
+                Theme.FillColumn(footer);
+                Theme.FixedColumn(footer, 114);
+                Theme.FixedColumn(footer, 8);
+                Theme.FixedColumn(footer, 126);
+                Theme.FixedColumn(footer, 8);
+                Theme.FixedColumn(footer, 82);
+
+                var webBtn = Theme.Action("打开发布页", Theme.ButtonStyle.Secondary);
+                webBtn.Click += delegate { OpenExternalUrl(update.ReleasePageUrl ?? AppUpdater.ReleasesWebUrl, "已打开 GitHub Releases 发布页面。"); };
+
+                bool ready = !string.IsNullOrEmpty(stagedUpdatePath) && File.Exists(stagedUpdatePath);
+                var goBtn = Theme.Action(ready ? "立即重启升级" : "立即下载更新", Theme.ButtonStyle.Primary, ready ? Theme.Glyph.Refresh : Theme.Glyph.CloudDownload);
+                goBtn.Click += delegate { dlg.DialogResult = DialogResult.Yes; dlg.Close(); };
+
+                var closeBtn = Theme.Action("关闭", Theme.ButtonStyle.Secondary);
+                closeBtn.Click += delegate { dlg.DialogResult = DialogResult.Cancel; dlg.Close(); };
+
+                Theme.Row(footer, 36, null, webBtn, null, goBtn, null, closeBtn);
+                Theme.Row(root, 36, footer);
+                dlg.AcceptButton = goBtn;
+                dlg.CancelButton = closeBtn;
+            });
+
+            if (res == DialogResult.Yes)
+            {
+                var _ = HandleUpdateButtonClickAsync();
+            }
+        }
+
+        private async System.Threading.Tasks.Task HandleTopUpdatePillClickAsync()
+        {
+            if (pendingUpdate != null && pendingUpdate.HasUpdate && !string.IsNullOrEmpty(stagedUpdatePath) && File.Exists(stagedUpdatePath))
+            {
+                ApplyStagedUpdateAndRestart(pendingUpdate, stagedUpdatePath);
+                return;
+            }
+            ShowPage(SettingsPage);
+            SelectSettingsTab(0);
+            await HandleUpdateButtonClickAsync();
+        }
+
         private async System.Threading.Tasks.Task CheckForUpdatesAsync(bool silent)
         {
             if (updateBusy || IsDisposed) return;
             updateBusy = true;
             if (!silent)
             {
-                if (updateActionButton != null)
-                {
-                    updateActionButton.Enabled = false;
-                    updateActionButton.Text = "检查中…";
-                }
-                if (updateStatusCardText != null)
-                    updateStatusCardText.SubtitleText = "正在连接 GitHub Releases 检查最新版本…";
+                updateStage = AutoUpdateStage.Checking;
+                if (updateCenterDetailLabel != null)
+                    updateCenterDetailLabel.Text = "正在连接 GitHub Releases 检查最新版本与 SHA-256 校验清单…";
+                SyncUpdateCenterVisualState();
                 ShowSettingsBanner("正在检查最新版本…", Theme.PillTone.Info);
             }
 
@@ -1563,18 +2270,21 @@ namespace DualRemote
             }
 
             if (IsDisposed) return;
+            lastUpdateCheckUtc = DateTime.UtcNow;
+
             if (res == null || !res.Checked)
             {
-                if (updateActionButton != null)
-                {
-                    updateActionButton.Enabled = true;
-                    updateActionButton.Text = "检查更新";
-                }
                 if (!silent)
                 {
+                    updateStage = AutoUpdateStage.Error;
                     string err = (res != null && !string.IsNullOrEmpty(res.Error)) ? res.Error : "检查更新失败，请稍后重试。";
-                    if (updateStatusCardText != null) updateStatusCardText.SubtitleText = err;
+                    if (updateCenterDetailLabel != null) updateCenterDetailLabel.Text = err;
                     ShowSettingsBanner(err, Theme.PillTone.Warning);
+                    SyncUpdateCenterVisualState();
+                }
+                else
+                {
+                    SyncUpdateCenterVisualState();
                 }
                 return;
             }
@@ -1582,52 +2292,142 @@ namespace DualRemote
             if (res.HasUpdate)
             {
                 pendingUpdate = res;
-                if (topMenuBtn != null)
-                    Theme.SetIndicatorDot(topMenuBtn, true, Theme.Accent);
+                string cachedPath = await System.Threading.Tasks.Task.Run(delegate { return AppUpdater.GetCachedVerifiedPackagePath(res); });
+                if (IsDisposed) return;
+
+                if (!string.IsNullOrEmpty(cachedPath))
+                {
+                    stagedUpdatePath = cachedPath;
+                    updateStage = AutoUpdateStage.ReadyToRestart;
+                    if (updateCenterDetailLabel != null)
+                        updateCenterDetailLabel.Text = "新版本 " + res.ReleaseTag + " 已完成下载与 SHA-256 校验，点击「立即重启升级」秒级生效。";
+                    SyncUpdateCenterVisualState();
+                    string readyMsg = "新版本 " + res.ReleaseTag + " 已在后台下载校验完毕，点顶栏「重启升级」即可秒级更新。";
+                    ShowSettingsBanner(readyMsg, Theme.PillTone.Success);
+                    if (silent) SetDeviceBanner(readyMsg, Theme.PillTone.Success);
+                    if (autoUpdateMode == AutoUpdateMode.AutoInstallWhenIdle) EnsureAutoApplyIdleTimerStarted();
+                    return;
+                }
+
+                stagedUpdatePath = "";
+                updateStage = AutoUpdateStage.Available;
                 string kindText = res.PackageKind == UpdatePackageKind.LightZip
                     ? "轻量增量包，秒级更新"
                     : (res.PackageKind == UpdatePackageKind.FullSetup ? "完整覆盖包，保留本地配对" : "需前往 Releases 页面下载");
                 string desc = "发现新版本 " + res.ReleaseTag + "（" + kindText + "）"
                     + (string.IsNullOrEmpty(res.ReleaseNotesSummary) ? "" : "：" + res.ReleaseNotesSummary);
-                if (updateStatusCardText != null) updateStatusCardText.SubtitleText = desc;
-                if (updateActionButton != null)
+                if (updateCenterDetailLabel != null) updateCenterDetailLabel.Text = desc;
+                SyncUpdateCenterVisualState();
+
+                bool shouldAutoStage = (autoUpdateMode == AutoUpdateMode.AutoDownload || autoUpdateMode == AutoUpdateMode.AutoInstallWhenIdle)
+                    && res.PackageKind != UpdatePackageKind.None;
+                if (shouldAutoStage)
                 {
-                    updateActionButton.Enabled = true;
-                    updateActionButton.Text = res.PackageKind != UpdatePackageKind.None ? ("更新 " + res.ReleaseTag) : "打开发布页";
+                    await StageUpdateInBackgroundAsync(res);
                 }
-                string banner = "发现新版本 " + res.ReleaseTag + "（当前 v" + res.CurrentVersion + "），可在右上角菜单或「设置 → 常规」一键自动更新。";
-                ShowSettingsBanner(banner, Theme.PillTone.Info);
-                if (silent)
+                else
                 {
-                    deviceBanner.Set(banner, Theme.PillTone.Info);
+                    string banner = "发现新版本 " + res.ReleaseTag + "（当前 v" + res.CurrentVersion + "），可点击顶栏或「偏好设置 → 常规与更新」一键升级。";
+                    ShowSettingsBanner(banner, Theme.PillTone.Info);
+                    if (silent) SetDeviceBanner(banner, Theme.PillTone.Info);
                 }
             }
             else
             {
                 pendingUpdate = null;
-                if (topMenuBtn != null)
-                    Theme.SetIndicatorDot(topMenuBtn, false, Theme.Accent);
-                if (updateActionButton != null)
+                stagedUpdatePath = "";
+                updateStage = AutoUpdateStage.UpToDate;
+                string upToDate = "当前已是最新版本 v" + res.CurrentVersion + "（最新发行版 " + res.ReleaseTag + "）";
+                if (updateCenterDetailLabel != null) updateCenterDetailLabel.Text = upToDate;
+                SyncUpdateCenterVisualState();
+                if (!silent) ShowSettingsBanner(upToDate, Theme.PillTone.Success);
+            }
+        }
+
+        private async System.Threading.Tasks.Task StageUpdateInBackgroundAsync(UpdateCheckResult update)
+        {
+            if (updateBusy || update == null || IsDisposed || update.PackageKind == UpdatePackageKind.None) return;
+            updateBusy = true;
+            updateStage = AutoUpdateStage.Downloading;
+            if (updateCts != null)
+            {
+                try { updateCts.Cancel(); updateCts.Dispose(); } catch { }
+            }
+            updateCts = new System.Threading.CancellationTokenSource();
+
+            if (updateActionButton != null) updateActionButton.Text = "后台下载 0%";
+            if (updateCenterDetailLabel != null)
+                updateCenterDetailLabel.Text = "正在后台静默下载 " + update.ReleaseTag + "（完成后自动校验 SHA-256）…";
+            SetUpdateProgressBarVisible(true, 0, false, Theme.PillTone.Info);
+            SyncUpdateCenterVisualState();
+
+            try
+            {
+                string path = await AppUpdater.DownloadAndVerifyDetailedAsync(update, delegate(UpdateDownloadProgress p)
                 {
-                    updateActionButton.Enabled = true;
-                    updateActionButton.Text = "检查更新";
-                }
-                if (!silent)
-                {
-                    string upToDate = "当前已是最新版本 v" + res.CurrentVersion + "（最新发行版 " + res.ReleaseTag + "）。";
-                    if (updateStatusCardText != null) updateStatusCardText.SubtitleText = upToDate;
-                    ShowSettingsBanner(upToDate, Theme.PillTone.Success);
-                }
+                    if (IsDisposed || !IsHandleCreated || p == null) return;
+                    SafeBeginInvoke(delegate
+                    {
+                        if (IsDisposed) return;
+                        if (p.Percent >= 99 && p.IsIndeterminate)
+                            updateStage = AutoUpdateStage.Verifying;
+                        if (updateActionButton != null)
+                            updateActionButton.Text = p.Percent >= 100 ? "校验完成" : ("下载中 " + p.Percent + "%");
+                        if (updateCenterDetailLabel != null && !string.IsNullOrEmpty(p.StageText))
+                            updateCenterDetailLabel.Text = p.StageText;
+                        SetUpdateProgressBarVisible(true, p.Percent, p.IsIndeterminate, Theme.PillTone.Info);
+                    });
+                }, updateCts.Token);
+
+                if (IsDisposed) return;
+                stagedUpdatePath = path;
+                updateBusy = false;
+                updateStage = AutoUpdateStage.ReadyToRestart;
+                if (updateCenterDetailLabel != null)
+                    updateCenterDetailLabel.Text = "新版本 " + update.ReleaseTag + " 已下载并校验通过！点击「立即重启升级」秒级生效，绝不打断进行中的远控。";
+                SyncUpdateCenterVisualState();
+
+                string msg = "新版本 " + update.ReleaseTag + " 已在后台自动准备就绪，点顶栏「重启升级」即可完成更新。";
+                ShowSettingsBanner(msg, Theme.PillTone.Success);
+                SetDeviceBanner(msg, Theme.PillTone.Success);
+                if (autoUpdateMode == AutoUpdateMode.AutoInstallWhenIdle)
+                    EnsureAutoApplyIdleTimerStarted();
+            }
+            catch (OperationCanceledException)
+            {
+                updateBusy = false;
+                if (IsDisposed) return;
+                updateStage = AutoUpdateStage.Available;
+                if (updateCenterDetailLabel != null)
+                    updateCenterDetailLabel.Text = "已取消后台下载，随时可点击「立即更新」重新获取 " + update.ReleaseTag + "。";
+                SyncUpdateCenterVisualState();
+            }
+            catch (Exception ex)
+            {
+                updateBusy = false;
+                if (IsDisposed) return;
+                updateStage = AutoUpdateStage.Error;
+                string err = "自动下载新版本失败：" + ex.Message;
+                if (updateCenterDetailLabel != null) updateCenterDetailLabel.Text = err;
+                SyncUpdateCenterVisualState();
+                ShowSettingsBanner(err, Theme.PillTone.Warning);
             }
         }
 
         private async System.Threading.Tasks.Task HandleUpdateButtonClickAsync()
         {
             if (updateBusy || IsDisposed) return;
+            if (pendingUpdate != null && pendingUpdate.HasUpdate && !string.IsNullOrEmpty(stagedUpdatePath) && File.Exists(stagedUpdatePath))
+            {
+                ApplyStagedUpdateAndRestart(pendingUpdate, stagedUpdatePath);
+                return;
+            }
             if (pendingUpdate == null || !pendingUpdate.HasUpdate)
             {
                 await CheckForUpdatesAsync(false);
                 if (pendingUpdate == null || !pendingUpdate.HasUpdate || IsDisposed) return;
+                if (!string.IsNullOrEmpty(stagedUpdatePath) && File.Exists(stagedUpdatePath))
+                    return;
             }
             if (pendingUpdate.PackageKind == UpdatePackageKind.None)
             {
@@ -1641,86 +2441,84 @@ namespace DualRemote
         {
             if (updateBusy || update == null || IsDisposed) return;
             updateBusy = true;
+            updateStage = AutoUpdateStage.Downloading;
             if (updateCts != null)
             {
                 try { updateCts.Cancel(); updateCts.Dispose(); } catch { }
             }
             updateCts = new System.Threading.CancellationTokenSource();
 
-            if (updateActionButton != null)
-            {
-                updateActionButton.Enabled = false;
-                updateActionButton.Text = "下载中 0%";
-            }
-            if (updateStatusCardText != null)
-                updateStatusCardText.SubtitleText = "正在下载 " + update.ReleaseTag + "（将自动校验 SHA-256）…";
+            if (updateActionButton != null) updateActionButton.Text = "下载中 0%";
+            if (updateCenterDetailLabel != null)
+                updateCenterDetailLabel.Text = "正在下载 " + update.ReleaseTag + "（将自动校验 SHA-256）…";
+            SetUpdateProgressBarVisible(true, 0, false, Theme.PillTone.Info);
+            SyncUpdateCenterVisualState();
             ShowSettingsBanner("正在下载新版本 " + update.ReleaseTag + "…", Theme.PillTone.Info);
 
             try
             {
-                string downloadedPath = await AppUpdater.DownloadAndVerifyAsync(update, delegate(int pct, string msg)
+                string downloadedPath = await AppUpdater.DownloadAndVerifyDetailedAsync(update, delegate(UpdateDownloadProgress p)
                 {
-                    if (IsDisposed || !IsHandleCreated) return;
-                    try
+                    if (IsDisposed || !IsHandleCreated || p == null) return;
+                    SafeBeginInvoke(delegate
                     {
-                        BeginInvoke((MethodInvoker)delegate
-                        {
-                            if (IsDisposed) return;
-                            if (updateActionButton != null)
-                                updateActionButton.Text = pct >= 100 ? "正在安装…" : ("下载中 " + pct + "%");
-                            if (updateStatusCardText != null && !string.IsNullOrEmpty(msg))
-                                updateStatusCardText.SubtitleText = msg;
-                        });
-                    }
-                    catch { }
+                        if (IsDisposed) return;
+                        if (p.Percent >= 99 && p.IsIndeterminate)
+                            updateStage = AutoUpdateStage.Verifying;
+                        if (updateActionButton != null)
+                            updateActionButton.Text = p.Percent >= 100 ? "正在安装…" : ("下载中 " + p.Percent + "%");
+                        if (updateCenterDetailLabel != null && !string.IsNullOrEmpty(p.StageText))
+                            updateCenterDetailLabel.Text = p.StageText;
+                        SetUpdateProgressBarVisible(true, p.Percent, p.IsIndeterminate, Theme.PillTone.Info);
+                    });
                 }, updateCts.Token);
 
                 if (IsDisposed) return;
-                // 更新前先彻底释放监听端口与内置子进程，防止句柄继承锁死 49810
-                TeardownRemoteSessionsOnExit();
-                string launchErr;
-                if (!AppUpdater.TryLaunchDownloadedUpdate(update, downloadedPath, out launchErr))
-                {
-                    remoteSessionsTornDown = false;
-                    EnsureBoBoHostServerStarted();
-                    updateBusy = false;
-                    if (updateActionButton != null)
-                    {
-                        updateActionButton.Enabled = true;
-                        updateActionButton.Text = "重试更新";
-                    }
-                    if (updateStatusCardText != null) updateStatusCardText.SubtitleText = launchErr;
-                    ShowSettingsBanner(launchErr, Theme.PillTone.Alert);
-                    return;
-                }
-
-                // 退出当前旧实例，让新版自动覆盖并重新拉起（不触发最小化到托盘）
-                ShowSettingsBanner("校验通过，正在重启并完成自动更新…", Theme.PillTone.Success);
-                forceExit = true;
-                Close();
+                stagedUpdatePath = downloadedPath;
+                updateBusy = false;
+                ApplyStagedUpdateAndRestart(update, downloadedPath);
             }
             catch (OperationCanceledException)
             {
                 updateBusy = false;
-                if (!IsDisposed && updateActionButton != null)
-                {
-                    updateActionButton.Enabled = true;
-                    updateActionButton.Text = "更新 " + update.ReleaseTag;
-                }
+                if (IsDisposed) return;
+                updateStage = AutoUpdateStage.Available;
+                if (updateCenterDetailLabel != null)
+                    updateCenterDetailLabel.Text = "已取消下载，点击「立即更新」可随时重试。";
+                SyncUpdateCenterVisualState();
             }
             catch (Exception ex)
             {
                 updateBusy = false;
                 if (IsDisposed) return;
+                updateStage = AutoUpdateStage.Error;
                 string err = "自动更新失败：" + ex.Message;
-                if (updateActionButton != null)
-                {
-                    updateActionButton.Enabled = true;
-                    updateActionButton.Text = "重试更新";
-                }
-                if (updateStatusCardText != null) updateStatusCardText.SubtitleText = err;
+                if (updateCenterDetailLabel != null) updateCenterDetailLabel.Text = err;
+                SyncUpdateCenterVisualState();
                 ShowSettingsBanner(err, Theme.PillTone.Alert);
             }
+        }
+
+        private void ApplyStagedUpdateAndRestart(UpdateCheckResult update, string downloadedPath)
+        {
+            if (IsDisposed || update == null || string.IsNullOrEmpty(downloadedPath)) return;
+            updateStage = AutoUpdateStage.Installing;
+            if (updateCenterDetailLabel != null) updateCenterDetailLabel.Text = "校验通过，正在关闭旧进程并启动新版热更…";
+            TeardownRemoteSessionsOnExit();
+            string launchErr;
+            if (!AppUpdater.TryLaunchDownloadedUpdate(update, downloadedPath, out launchErr))
+            {
+                remoteSessionsTornDown = false;
+                EnsureBoBoHostServerStarted();
+                updateStage = AutoUpdateStage.Error;
+                if (updateCenterDetailLabel != null) updateCenterDetailLabel.Text = launchErr;
+                SyncUpdateCenterVisualState();
+                ShowSettingsBanner(launchErr, Theme.PillTone.Alert);
+                return;
+            }
+            ShowSettingsBanner("校验通过，正在重启并完成自动更新…", Theme.PillTone.Success);
+            forceExit = true;
+            Close();
         }
 
         private sealed class BrandLogoPreviewBox : Control
@@ -1768,6 +2566,11 @@ namespace DualRemote
 
         private void ResetPageScroll(int pageIndex)
         {
+            if (pageIndex == SettingsPage && settingsViewport != null)
+            {
+                settingsViewport.ResetScroll();
+                return;
+            }
             if (pageIndex < 0 || pageIndex >= pages.Length) return;
             var vp = pages[pageIndex] as Theme.SlimScrollViewport;
             if (vp != null) vp.ResetScroll();
@@ -1785,7 +2588,6 @@ namespace DualRemote
             if (!control.IsHandleCreated) return Rectangle.Empty;
             Point topLeft = PointToClient(control.PointToScreen(Point.Empty));
             var rect = new Rectangle(topLeft.X, topLeft.Y, control.Width, control.Height);
-            // 若目标控件位于可滚动工作区内，裁剪到工作区可见视口内，避免超长卡片撑爆新手引导框选区
             if (workspaceFrame != null && !workspaceFrame.IsDisposed && workspaceFrame.IsHandleCreated && IsDescendantOf(control, workspaceFrame))
             {
                 Point wsTopLeft = PointToClient(workspaceFrame.PointToScreen(Point.Empty));
@@ -1817,22 +2619,22 @@ namespace DualRemote
             {
                 new OnboardingStep
                 {
-                    Title = "欢迎使用 BoBo远程 · 极简导航栏",
-                    Description = "左侧导航已精简为「我的设备」「远程协助」与底部「设置」三大区（防窥与显示设置已收纳至设置页）。",
-                    Tip = "支持键盘 ←/→ 翻页，Esc 跳过引导。",
+                    Title = "全新极简顶栏 · 三区直达",
+                    Description = "顶部居中胶囊将全部功能精简为「工作台」「互助连控」「偏好设置」三大空间，右侧胶囊直接展示本机 9 位设备码（点击即复制）与防窥快捷开关。",
+                    Tip = "支持 Ctrl+1 / Ctrl+2 / Ctrl+3 秒切空间，Ctrl+K 直接聚焦极速连控栏。",
                     PaddingPx = 4,
                     Prepare = delegate
                     {
                         ShowPage(AllDevicesPage);
                         ResetPageScroll(AllDevicesPage);
                     },
-                    ResolveTargetClientRect = delegate { return GetClientRectForControl(navRail); }
+                    ResolveTargetClientRect = delegate { return GetClientRectForControl(studioTopNav); }
                 },
                 new OnboardingStep
                 {
-                    Title = "设备列表 · 添加与精简管理",
-                    Description = "自动发现同局域网或同账号电脑，按「电脑」「手机/平板」分组卡片展示。支持右上角「+ 添加设备」、重命名备注或点击设备右侧 (i) 隐藏不需要的冗余设备。",
-                    Tip = "同机多网卡/多通道节点已自动智能去重，不会反复占满列表。",
+                    Title = "全宽设备工作台 · 极速直连与筛选",
+                    Description = "顶部的极速直连条支持直接粘贴邀请口令或输入 9 位设备码回车连控；下方可通过「全部 / 在线 / 收藏 / 电脑 / 移动」胶囊与实时搜索秒找设备。",
+                    Tip = "每张设备卡片都支持一键收藏、直达传文件与一键连控，同机多通道自动去重。",
                     PaddingPx = 6,
                     Prepare = delegate
                     {
@@ -1841,18 +2643,15 @@ namespace DualRemote
                     },
                     ResolveTargetClientRect = delegate
                     {
-                        Rectangle listRect = GetClientRectForControl(peerListHost);
-                        Rectangle groupRect = GetClientRectForControl(computersGroupBtn);
-                        if (!groupRect.IsEmpty && !listRect.IsEmpty)
-                            return Rectangle.Union(groupRect, listRect);
-                        return !listRect.IsEmpty ? listRect : GetClientRectForControl(devicesGuideCard);
+                        Rectangle r = GetClientRectForControl(peerListHost);
+                        return !r.IsEmpty ? r : GetClientRectForControl(devicesGuideCard);
                     }
                 },
                 new OnboardingStep
                 {
-                    Title = "远程协助 · 即点即出 4 位配对码",
-                    Description = "在「本设备」点击「生成配对码」（或直接点击 • • • • 区域）立即生成 120 秒有效的 4 位临时码，下方可连接伙伴设备或加密传文件。",
-                    Tip = "默认仅保留最常用输入与连接按钮，点击「高级线路与画质选项」可按需展开路由与中转配置。",
+                    Title = "互助连控 · 左右对称协同空间",
+                    Description = "左侧「邀请对方连我」以四格独立数字方块展示 120 秒临时配对码与倒计时进度条；右侧「连接伙伴设备」支持桌面远控与 SHA-256 加密传文件。",
+                    Tip = "点击 4 位方块区即可立即生成配对码，一键复制完整邀请口令发给对方。",
                     PaddingPx = 6,
                     Prepare = delegate
                     {
@@ -1862,14 +2661,28 @@ namespace DualRemote
                     },
                     ResolveTargetClientRect = delegate
                     {
-                        return GetClientRectForControl(assistLocalCard ?? assistPartnerCard);
+                        return GetClientRectForControl(assistCardsHost ?? assistLocalCard ?? assistPartnerCard);
                     }
                 },
                 new OnboardingStep
                 {
-                    Title = "防窥壁纸与显示保护（设置页）",
-                    Description = "防窥与显示已集成至「设置 → 防窥与显示」：开启后物理屏立刻覆盖安全壁纸，远程画面清晰可见，支持 Ctrl+Alt+Shift+P 紧急解除。",
-                    Tip = "也可以随时点击右上角小盾牌图标一键开关防窥壁纸。",
+                    Title = "智能自动更新中心",
+                    Description = "在「偏好设置 → 常规与更新」可配置自动后台下载校验或空闲静默升级。新版本在后台通过 SHA-256 校验后，顶栏自动亮起「重启升级」，绝不打断远控。",
+                    Tip = "长期无人值守被控主机推荐开启「空闲时静默自动升级」。",
+                    PaddingPx = 6,
+                    Prepare = delegate
+                    {
+                        ShowPage(SettingsPage);
+                        SelectSettingsTab(0);
+                        ResetPageScroll(SettingsPage);
+                    },
+                    ResolveTargetClientRect = delegate { return GetClientRectForControl(updateCenterCard); }
+                },
+                new OnboardingStep
+                {
+                    Title = "防窥壁纸与物理屏保护",
+                    Description = "开启后被控物理屏立刻覆盖防窥壁纸，远控端依然高清可见；支持 6 套原创壁纸与自定义图片，Ctrl+Alt+Shift+P 随时紧急解除。",
+                    Tip = "也可随时点击右上角小盾牌按钮一键切换防窥状态。",
                     PaddingPx = 6,
                     Prepare = delegate
                     {
@@ -1879,30 +2692,16 @@ namespace DualRemote
                 },
                 new OnboardingStep
                 {
-                    Title = "检查本机被控状态与跨网服务",
-                    Description = "在「设置 → 网络与服务」查看监听端口、跨网账号、已授权设备与锁屏穿透服务状态。",
-                    Tip = "如默认 49810 端口被占，系统会自动无缝启用备用端口并同步给跨网与局域网广播。",
-                    PaddingPx = 6,
-                    Prepare = delegate
-                    {
-                        ShowPage(SettingsPage);
-                        SelectSettingsTab(3);
-                        ResetPageScroll(SettingsPage);
-                    },
-                    ResolveTargetClientRect = delegate { return GetClientRectForControl(perfDiagCard); }
-                },
-                new OnboardingStep
-                {
-                    Title = "顶部快捷工具栏 · 随时重看引导",
-                    Description = "右上角精简快捷栏保留了高频入口：「一键防窥」、「本机状态与跨网账号」和「更多功能菜单」（含新手引导与风格切换）。",
-                    Tip = "引导完成后不再自动弹出；以后在右上角「更多」或「设置」中随时可重新查看！",
+                    Title = "本机状态胶囊 · 一键复制与快速菜单",
+                    Description = "右上角状态胶囊实时呼吸显示被控就绪态，点设备码立刻复制，点右侧箭头可查看全部局域网/跨网地址并管理被控权限。",
+                    Tip = "引导完成后不再自动弹出，随时可在右上角「⋯」或「偏好设置」中重看！",
                     PaddingPx = 6,
                     Prepare = delegate
                     {
                         ShowPage(AllDevicesPage);
                         ResetPageScroll(AllDevicesPage);
                     },
-                    ResolveTargetClientRect = delegate { return GetClientRectForSpan(topPrivacyBtn, topMenuBtn); }
+                    ResolveTargetClientRect = delegate { return GetClientRectForSpan(topHostPill, topMenuBtn); }
                 }
             };
         }
@@ -1977,6 +2776,7 @@ namespace DualRemote
             minimizeToTray = false;
             allowBackgroundIncoming = false;
             autoCheckUpdates = true;
+            autoUpdateMode = AutoUpdateMode.AutoDownload;
             defaultQuality = AutoQualityProfile;
             preferredConnectionRoute = BoBoRoutePreference.Auto;
 
@@ -1996,6 +2796,7 @@ namespace DualRemote
                     preferHevc = ReadFlag(lines, 6, true);
                     minimizeToTray = ReadFlag(lines, 10, false);
                     autoCheckUpdates = ReadFlag(lines, 11, true);
+                    autoUpdateMode = autoCheckUpdates ? AutoUpdateMode.AutoDownload : AutoUpdateMode.Manual;
                     useAbsoluteMouse = ReadFlag(lines, 12, true);
                     autoRemotePrivacyOnConnect = ReadFlag(lines, 14, false);
                     lockHostOnDisconnect = ReadFlag(lines, 15, false);
@@ -2038,6 +2839,13 @@ namespace DualRemote
                     int savedVol;
                     if (lines.Length > 33 && int.TryParse(lines[33], out savedVol) && savedVol >= 0 && savedVol <= 100)
                         streamVolumePercent = savedVol;
+                    int savedUpdMode;
+                    if (lines.Length > 34 && int.TryParse(lines[34], out savedUpdMode)
+                        && savedUpdMode >= (int)AutoUpdateMode.Manual && savedUpdMode <= (int)AutoUpdateMode.AutoInstallWhenIdle)
+                    {
+                        autoUpdateMode = (AutoUpdateMode)savedUpdMode;
+                        autoCheckUpdates = autoUpdateMode != AutoUpdateMode.Manual;
+                    }
                 }
                 else
                 {
@@ -2073,13 +2881,13 @@ namespace DualRemote
                     WriteFlag(playAudioOnHost),
                     WriteFlag(windowedStream),
                     WriteFlag(preferHevc),
-                    "0", // 保留 v2 的旧外置客户端设置位置
-                    "1", // 保留 v2 的旧垂直同步设置位置
-                    "0", // 保留 v2 的旧帧节奏设置位置
+                    "0",
+                    "1",
+                    "0",
                     WriteFlag(minimizeToTray),
                     WriteFlag(autoCheckUpdates),
                     WriteFlag(useAbsoluteMouse),
-                    "1", // 保留 v2 的旧内核选择设置位置
+                    "1",
                     WriteFlag(autoRemotePrivacyOnConnect),
                     WriteFlag(lockHostOnDisconnect),
                     WriteFlag(hideFloatBallInFullscreen),
@@ -2089,7 +2897,7 @@ namespace DualRemote
                     WriteFlag(allowIncomingControl),
                     ((int)preferredConnectionRoute).ToString(),
                     WriteFlag(preferCompressedAudio),
-                    "1", // 系统快捷键默认同步已完成迁移
+                    "1",
                     customBitrateKbps.ToString(),
                     WriteFlag(allowRemoteFileRead),
                     WriteFlag(allowRemoteFileWrite),
@@ -2099,7 +2907,8 @@ namespace DualRemote
                     ((int)defaultResolutionMode).ToString(),
                     streamSharpnessPreset.ToString(),
                     WriteFlag(autoClipboardSync),
-                    streamVolumePercent.ToString()
+                    streamVolumePercent.ToString(),
+                    ((int)autoUpdateMode).ToString()
                 });
                 ShowSettingsBanner("设置已自动保存到本机。", Theme.PillTone.Success);
             }
@@ -2129,6 +2938,7 @@ namespace DualRemote
             {
                 recent.Save();
                 RefreshSavedDevices();
+                RefreshAssistRecentChips();
                 ShowSettingsBanner("已清空本机最近连接历史。", Theme.PillTone.Success);
             }
             catch (IOException) { PreferenceError(); }
@@ -2147,193 +2957,35 @@ namespace DualRemote
             return new string(chars);
         }
 
-        // ==================== CODEX TELEMETRY INSPECTOR & LIVE UI MODE SWITCHER ====================
-
-        private Control BuildCodexInspectorPanel()
-        {
-            var outer = new Panel
-            {
-                Dock = DockStyle.Fill,
-                Margin = Padding.Empty,
-                Padding = new Padding(0, 0, 8, 8),
-                BackColor = Theme.ChromeBg
-            };
-
-            var card = new Theme.Card { Padding = new Padding(14, 14, 14, 14), AutoScroll = true };
-            var stack = Theme.Grid(1);
-            Theme.FillColumn(stack);
-
-            // Header: 本机宿主 + Live Badge
-            var headRow = Theme.Grid(3);
-            Theme.FillColumn(headRow);
-            Theme.FixedColumn(headRow, 6);
-            Theme.FixedColumn(headRow, 76);
-            inspectorHostBadge = new Theme.Badge("就绪", Theme.PillTone.Success);
-            inspectorHostBadge.AlignRight = true;
-            Theme.Row(headRow, 24, Theme.Text("本机宿主", Theme.TextSize.Caption, Theme.CaptionInk), null, inspectorHostBadge);
-            Theme.Row(stack, 24, headRow);
-            Theme.Row(stack, 8);
-
-            // Device code box (rounded tactile studio container)
-            var codeCard = new Panel
-            {
-                Dock = DockStyle.Fill,
-                Margin = Padding.Empty,
-                Padding = new Padding(10, 6, 7, 6),
-                BackColor = Theme.Paper
-            };
-            codeCard.Paint += delegate(object s, PaintEventArgs pe)
-            {
-                pe.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                float sc = Math.Max(1f, pe.Graphics.DpiX / 96f);
-                var rc = new RectangleF(0.5f, 0.5f, codeCard.Width - 1f, codeCard.Height - 1f);
-                Theme.Surface(pe.Graphics, rc, 8f * sc, Theme.SurfaceSubtle, Theme.Stroke, 1f);
-            };
-            var codeGrid = Theme.Grid(3);
-            codeGrid.BackColor = Theme.SurfaceSubtle;
-            Theme.FillColumn(codeGrid);
-            Theme.FixedColumn(codeGrid, 6);
-            Theme.FixedColumn(codeGrid, 72);
-            inspectorCodeValueLabel = Theme.Text(BoBoIdentityStore.Default.FormattedDeviceCode, Theme.TextSize.CodeBold, Theme.Ink);
-            inspectorCodeValueLabel.BackColor = Theme.SurfaceSubtle;
-            inspectorCopyCodeBtn = Theme.Action("复制", Theme.ButtonStyle.Secondary, Theme.Glyph.Copy);
-            inspectorCopyCodeBtn.Click += delegate
-            {
-                CopyHostAddress("本机 BoBo 设备码", BoBoIdentityStore.Default.FormattedDeviceCode);
-                TriggerCopyButtonFlash(inspectorCopyCodeBtn, "复制");
-            };
-            Theme.Row(codeGrid, 28, inspectorCodeValueLabel, null, inspectorCopyCodeBtn);
-            codeCard.Controls.Add(codeGrid);
-            Theme.Row(stack, 42, codeCard);
-            Theme.Row(stack, 6);
-
-            inspectorPortLabel = Theme.Text("端口 49810 · 已授权 0 台", Theme.TextSize.Small, Theme.Muted);
-            Theme.Row(stack, 18, inspectorPortLabel);
-            Theme.Row(stack, 12);
-            Theme.Row(stack, 1, Theme.Rule());
-            Theme.Row(stack, 12);
-
-            // Cross-net status
-            Theme.Row(stack, 20, Theme.Text("跨网通道", Theme.TextSize.Caption, Theme.CaptionInk));
-            Theme.Row(stack, 6);
-            inspectorTailnetText = new Theme.TwoLineText("Tailscale 未登录", "异地组网与跨网直连", Theme.TextSize.Label, Theme.Ink, Theme.Muted);
-            inspectorTailnetBtn = Theme.Action("一键登录", Theme.ButtonStyle.AccentSoft);
-            inspectorTailnetBtn.Click += async delegate { await HandleCrossNetCardClickAsync(inspectorTailnetBtn); };
-            var tsRow = Theme.Grid(3);
-            Theme.FillColumn(tsRow);
-            Theme.FixedColumn(tsRow, 8);
-            Theme.FixedColumn(tsRow, 84);
-            Theme.Row(tsRow, 36, inspectorTailnetText, null, inspectorTailnetBtn);
-            Theme.Row(stack, 38, tsRow);
-            Theme.Row(stack, 12);
-            Theme.Row(stack, 1, Theme.Rule());
-            Theme.Row(stack, 12);
-
-            // Granular host security permissions (synced 1:1 with Settings -> 网络与服务)
-            Theme.Row(stack, 20, Theme.Text("被控与文件权限", Theme.TextSize.Caption, Theme.CaptionInk));
-            Theme.Row(stack, 6);
-
-            inspectorIncomingSwitch = AddInspectorPermRow(stack, "允许本机被控", "允许被控", allowIncomingControl, 0);
-            inspectorFileReadSwitch = AddInspectorPermRow(stack, "共享目录读取", "共享目录读取", allowRemoteFileRead, 1);
-            inspectorFileWriteSwitch = AddInspectorPermRow(stack, "允许接收文件", "允许接收文件", allowRemoteFileWrite, 2);
-            inspectorFullDriveSwitch = AddInspectorPermRow(stack, "允许整盘浏览", "整盘浏览", allowFullDriveBrowse, 3);
-
-            Theme.Row(stack, 10);
-            Theme.Row(stack, 1, Theme.Rule());
-            Theme.Row(stack, 12);
-
-            // System service & kernel summary
-            inspectorServiceText = new Theme.TwoLineText("锁屏穿透与内核", "BoBoCore v" + AppUpdater.CurrentVersion, Theme.TextSize.Label, Theme.Ink, Theme.Muted);
-            var svcLink = Theme.Action("网络设置", Theme.ButtonStyle.Link, Theme.Glyph.ChevronRight);
-            svcLink.Click += delegate
-            {
-                ShowPage(SettingsPage);
-                SelectSettingsTab(3);
-            };
-            Theme.Row(stack, 38, inspectorServiceText);
-            Theme.Row(stack, 4);
-            Theme.Row(stack, 24, svcLink);
-            stack.Dock = DockStyle.Top;
-            stack.Height = SumRows(stack);
-
-            card.Controls.Add(stack);
-            outer.Controls.Add(card);
-            UpdateInspectorServiceStatus();
-            SyncSettingsCrossNetRow(BoBoEmbeddedTailnet.Default.LatestSnapshot);
-            return outer;
-        }
-
-        private CheckBox AddInspectorPermRow(TableLayoutPanel stack, string title, string a11y, bool initial, int permIndex)
-        {
-            var sw = BuildToggle(a11y, initial);
-            var compactSw = sw as Theme.Switch;
-            if (compactSw != null) compactSw.Compact = true;
-            sw.CheckedChanged += delegate
-            {
-                if (suppressHostPermSync) return;
-                SetHostPermissionByIndex(permIndex, sw.Checked);
-            };
-            AddInspectorSwitchRow(stack, title, sw);
-            return sw;
-        }
-
-        private static void AddInspectorSwitchRow(TableLayoutPanel stack, string title, CheckBox sw)
-        {
-            var row = Theme.Grid(3);
-            Theme.FillColumn(row);
-            Theme.FixedColumn(row, 8);
-            Theme.FixedColumn(row, 42);
-            Theme.Row(row, 28, Theme.Text(title, Theme.TextSize.Label, Theme.BodyInk), null, sw);
-            Theme.Row(stack, 29, row);
-        }
-
-        private void UpdateInspectorServiceStatus()
-        {
-            if (inspectorServiceText == null) return;
-            if (!serviceStatusLoaded)
-            {
-                inspectorServiceText.SubtitleText = "HEVC 144Hz · 正在检测服务…";
-                return;
-            }
-            string svcSummary = cachedSvcRunning ? "SYSTEM 穿透运行中" : (cachedSvcInstalled ? "穿透服务未启动" : "仅当前用户会话");
-            inspectorServiceText.SubtitleText = "HEVC 144Hz · " + svcSummary;
-        }
-
         private void SetHostPermissionByIndex(int index, bool value)
         {
             CheckBox settingsSw = null;
-            CheckBox inspectorSw = null;
             if (index == 0)
             {
                 allowIncomingControl = value;
                 if (boboHostServer != null) boboHostServer.AllowIncomingControl = value;
                 settingsSw = settingsIncomingSwitch;
-                inspectorSw = inspectorIncomingSwitch;
             }
             else if (index == 1)
             {
                 allowRemoteFileRead = value;
                 if (boboHostServer != null) boboHostServer.AllowRemoteFileRead = value;
                 settingsSw = settingsFileReadSwitch;
-                inspectorSw = inspectorFileReadSwitch;
             }
             else if (index == 2)
             {
                 allowRemoteFileWrite = value;
                 if (boboHostServer != null) boboHostServer.AllowRemoteFileWrite = value;
                 settingsSw = settingsFileWriteSwitch;
-                inspectorSw = inspectorFileWriteSwitch;
             }
             else if (index == 3)
             {
                 allowFullDriveBrowse = value;
                 if (boboHostServer != null) boboHostServer.AllowFullDriveBrowse = value;
                 settingsSw = settingsFullDriveSwitch;
-                inspectorSw = inspectorFullDriveSwitch;
             }
             suppressHostPermSync = true;
             if (settingsSw != null) settingsSw.Checked = value;
-            if (inspectorSw != null) inspectorSw.Checked = value;
             suppressHostPermSync = false;
             SavePreferences();
             if (index == 0) ApplyHostSnapshotToUi();
@@ -2345,22 +2997,6 @@ namespace DualRemote
         {
             if (btn == null || btn.IsDisposed || isHeadlessSelfTest) return;
             Theme.FlashCopiedFeedback(btn, "已复制");
-        }
-
-        private void SyncCodexInspectorVisibility()
-        {
-            if (bodySplitGrid == null || codexInspectorPanel == null || codexInspectorCol < 0) return;
-            float scale = CurrentDpiScale();
-            int inspectorW = Math.Max(216, (int)Math.Round(236 * scale));
-            bool wideEnough = ClientSize.Width >= (int)Math.Round(1180 * scale);
-            bool show = Theme.CurrentMode == Theme.UiDesignMode.CodexInset && wideEnough;
-            if (codexInspectorPanel.Visible != show || Math.Abs(bodySplitGrid.ColumnStyles[codexInspectorCol].Width - (show ? inspectorW : 0)) > 1f)
-            {
-                bodySplitGrid.SuspendLayout();
-                bodySplitGrid.ColumnStyles[codexInspectorCol].Width = show ? inspectorW : 0;
-                codexInspectorPanel.Visible = show;
-                bodySplitGrid.ResumeLayout(true);
-            }
         }
 
         private void SyncUiModeControls()
@@ -2406,8 +3042,6 @@ namespace DualRemote
                 prevAccent, prevMuted, prevBodyInk, prevCaptionInk, prevInk);
 
             if (workspaceFrame != null) workspaceFrame.SyncModeMetrics();
-            SyncNavigationSectionVisibility();
-            SyncCodexInspectorVisibility();
             SyncUiModeControls();
             RefreshLocalPairPinDisplay();
             ApplyHostSnapshotToUi();
@@ -2423,13 +3057,19 @@ namespace DualRemote
                     if (animate && vp.Visible) vp.AnimateEntrance();
                 }
             }
+            if (settingsViewport != null)
+            {
+                settingsViewport.BackColor = Theme.Workspace;
+                settingsViewport.RefreshLayout();
+                if (animate && settingsRootPane != null && settingsRootPane.Visible) settingsViewport.AnimateEntrance();
+            }
             if (activeNativeStreamForm != null && !activeNativeStreamForm.IsDisposed)
                 activeNativeStreamForm.SyncThemeMode();
 
             if (save) SavePreferences();
             ShowSettingsBanner(nextMode == Theme.UiDesignMode.CodexInset
                 ? "已切换至暖纸墨韵 · 极简画布风格。"
-                : "已切换至暖砂深炭 · 经典分组卡风格。", Theme.PillTone.Success);
+                : "已切换至暖砂深炭 · 经典质感风格。", Theme.PillTone.Success);
             Invalidate(true);
             Update();
         }
@@ -2458,11 +3098,15 @@ namespace DualRemote
             {
                 root.BackColor = Theme.WindowBorder;
             }
-            else if (root is Theme.WorkspaceFrame || root is Theme.SlimScrollViewport)
+            else if (root is Theme.StudioTopNav)
+            {
+                root.BackColor = Theme.ChromeBg;
+            }
+            else if (root is Theme.WorkspaceFrame || root is Theme.SlimScrollViewport || root is Theme.FilterPillBar)
             {
                 root.BackColor = Theme.Workspace;
             }
-            else if (root is Theme.Card)
+            else if (root is Theme.Card || root is Theme.PinCodeTileStrip || root is Theme.UpdateProgressBar)
             {
                 root.BackColor = Theme.Paper;
             }
@@ -2527,274 +3171,6 @@ namespace DualRemote
             {
                 RefreshControlTreeTheme(child, prevChrome, prevWorkspace, prevPaper, prevSubtle, prevDivider, prevStroke, prevStrokeStrong,
                     prevAccent, prevMuted, prevBodyInk, prevCaptionInk, prevInk);
-            }
-        }
-
-        private sealed class LocalHostNavPill : Control
-        {
-            private static readonly StringFormat CachedTextFormat = new StringFormat
-            {
-                Alignment = StringAlignment.Near,
-                LineAlignment = StringAlignment.Center,
-                Trimming = StringTrimming.EllipsisCharacter,
-                FormatFlags = StringFormatFlags.NoWrap
-            };
-            private readonly UiTransition hoverTransition;
-            private readonly UiTransition copiedTransition;
-            private readonly Timer breathTimer;
-            private readonly Timer copiedResetTimer;
-            private readonly ToolTip tip;
-            private bool hovered;
-            private bool copiedActive;
-            private float breathPhaseSec;
-            private string machineName = Environment.MachineName;
-            private string codeText = BoBoIdentityStore.Default.FormattedDeviceCode;
-            private bool hostReady = true;
-            private string statusHint = "就绪";
-
-            internal LocalHostNavPill()
-            {
-                hoverTransition = new UiTransition(this);
-                copiedTransition = new UiTransition(this);
-                breathTimer = new Timer { Interval = 50 };
-                breathTimer.Tick += delegate
-                {
-                    if (IsDisposed || !Visible || !hostReady || !UiTransition.AreAnimationsEnabled())
-                    {
-                        breathTimer.Stop();
-                        return;
-                    }
-                    Form host = FindForm();
-                    if (host != null && (host.WindowState == FormWindowState.Minimized || !host.Visible)) return;
-                    if (Theme.AnyViewportScrolling) return;
-                    breathPhaseSec += 0.05f;
-                    if (breathPhaseSec >= 4.2f) breathPhaseSec -= 4.2f;
-                    Invalidate();
-                };
-                copiedResetTimer = new Timer { Interval = 1500 };
-                copiedResetTimer.Tick += delegate
-                {
-                    copiedResetTimer.Stop();
-                    if (copiedActive)
-                    {
-                        copiedActive = false;
-                        copiedTransition.SnapTo(0f);
-                        Invalidate();
-                    }
-                };
-                tip = new ToolTip();
-                Dock = DockStyle.Fill;
-                Margin = new Padding(0, 2, 0, 6);
-                Cursor = Cursors.Hand;
-                DoubleBuffered = true;
-                ResizeRedraw = true;
-                SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
-                AccessibleName = "本机宿主状态与设备码（点击复制）";
-                SyncTooltipText();
-            }
-
-            internal void UpdateState(string host, string code, bool ready, string hint)
-            {
-                machineName = string.IsNullOrEmpty(host) ? Environment.MachineName : host;
-                codeText = code ?? "";
-                hostReady = ready;
-                statusHint = hint ?? "";
-                SyncTooltipText();
-                SyncBreathTimer();
-                Invalidate();
-            }
-
-            internal void TriggerCopiedFeedback()
-            {
-                if (IsDisposed || Disposing) return;
-                copiedActive = true;
-                copiedTransition.RestartFrom(0f, 1f, 360, UiEase.UiMomentsSpring);
-                copiedResetTimer.Stop();
-                if (Visible && IsHandleCreated) copiedResetTimer.Start();
-                Invalidate();
-            }
-
-            private void SyncTooltipText()
-            {
-                try
-                {
-                    string tipText = machineName
-                        + (string.IsNullOrEmpty(codeText) ? "" : (" · 设备码 " + codeText))
-                        + (string.IsNullOrEmpty(statusHint) ? "" : (" · " + statusHint))
-                        + "（点击复制设备码）";
-                    tip.SetToolTip(this, tipText);
-                }
-                catch { }
-            }
-
-            private void SyncBreathTimer()
-            {
-                if (IsDisposed) return;
-                bool shouldRun = Visible && IsHandleCreated && hostReady && UiTransition.AreAnimationsEnabled();
-                if (shouldRun && !breathTimer.Enabled) breathTimer.Start();
-                else if (!shouldRun && breathTimer.Enabled) breathTimer.Stop();
-            }
-
-            protected override void OnVisibleChanged(EventArgs e)
-            {
-                base.OnVisibleChanged(e);
-                if (!Visible)
-                {
-                    breathTimer.Stop();
-                    copiedResetTimer.Stop();
-                    copiedActive = false;
-                }
-                else
-                {
-                    SyncBreathTimer();
-                }
-            }
-
-            protected override void OnHandleCreated(EventArgs e)
-            {
-                base.OnHandleCreated(e);
-                SyncBreathTimer();
-            }
-
-            protected override void Dispose(bool disposing)
-            {
-                if (disposing)
-                {
-                    try { breathTimer.Stop(); breathTimer.Dispose(); } catch { }
-                    try { copiedResetTimer.Stop(); copiedResetTimer.Dispose(); } catch { }
-                    try { tip.Dispose(); } catch { }
-                }
-                base.Dispose(disposing);
-            }
-
-            protected override void OnMouseEnter(EventArgs e)
-            {
-                hovered = true;
-                hoverTransition.AnimateTo(1f, 120, UiEase.EaseOutExpo);
-                Invalidate();
-                base.OnMouseEnter(e);
-            }
-
-            protected override void OnMouseLeave(EventArgs e)
-            {
-                hovered = false;
-                hoverTransition.AnimateTo(0f, 140, UiEase.EaseOutExpo);
-                Invalidate();
-                base.OnMouseLeave(e);
-            }
-
-            private string BuildCompactSubtitle()
-            {
-                if (copiedActive) return "已复制本机设备码";
-                string shortStatus = hostReady ? "就绪"
-                    : (statusHint.IndexOf("暂停", StringComparison.Ordinal) >= 0 ? "已暂停" : "待启动");
-                if (string.IsNullOrEmpty(codeText)) return string.IsNullOrEmpty(statusHint) ? shortStatus : statusHint;
-                return codeText + " · " + shortStatus;
-            }
-
-            protected override void OnPaint(PaintEventArgs e)
-            {
-                Graphics g = e.Graphics;
-                g.Clear(Theme.Rail);
-                if (Width < 16 || Height < 16) return;
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-
-                float scale = Math.Max(1f, g.DpiX / 96f);
-                float hoverT = hovered || hoverTransition.IsRunning ? hoverTransition.Value : 0f;
-                float copyT = copiedActive ? Math.Max(0f, Math.Min(1f, copiedTransition.Value)) : 0f;
-
-                var pillRect = new RectangleF(1.5f * scale, 2f * scale, Width - 3f * scale, Height - 5f * scale);
-                float radius = pillRect.Height * 0.5f;
-
-                // 1. 柔和暖墨胶囊投影（暖纸毛玻璃悬浮感）
-                var shadowRect = new RectangleF(pillRect.X + 0.5f * scale, pillRect.Y + 1.8f * scale, pillRect.Width - 1f * scale, pillRect.Height);
-                using (var sp = Theme.Round(shadowRect, radius))
-                using (var sbr = new SolidBrush(Color.FromArgb(14 + (int)Math.Round(6f * hoverT), 26, 24, 21)))
-                    g.FillPath(sbr, sp);
-
-                // 2. 暖纸半透明渐变底 + 细微颗粒噪点纹理 + 柔和象牙高光
-                using (var pillPath = Theme.Round(pillRect, radius))
-                {
-                    Color topGlass = copiedActive
-                        ? Color.FromArgb(215, Theme.SuccessLight)
-                        : Color.FromArgb(192 + (int)Math.Round(38f * hoverT), 250, 247, 240);
-                    Color botGlass = copiedActive
-                        ? Color.FromArgb(182, Theme.SuccessLight)
-                        : Color.FromArgb(136 + (int)Math.Round(40f * hoverT), 232, 226, 212);
-
-                    using (var glassGrad = new LinearGradientBrush(pillRect, topGlass, botGlass, LinearGradientMode.Vertical))
-                        g.FillPath(glassGrad, pillPath);
-
-                    GraphicsState clipState = g.Save();
-                    g.SetClip(pillPath);
-
-                    var sheenRect = new RectangleF(pillRect.X, pillRect.Y, pillRect.Width * (0.62f + 0.14f * hoverT), pillRect.Height * 0.65f);
-                    using (var sheen = new LinearGradientBrush(
-                        new PointF(sheenRect.Left, sheenRect.Top),
-                        new PointF(sheenRect.Right, sheenRect.Bottom),
-                        Color.FromArgb(92 + (int)Math.Round(36f * hoverT), 252, 250, 245),
-                        Color.FromArgb(0, 252, 250, 245)))
-                    {
-                        g.FillRectangle(sheen, sheenRect);
-                    }
-
-                    Bitmap noise = Theme.GetFrostedNoiseBitmap();
-                    if (noise != null)
-                    {
-                        using (var tex = new TextureBrush(noise, WrapMode.Tile))
-                            g.FillPath(tex, pillPath);
-                    }
-
-                    var innerHighlight = RectangleF.Inflate(pillRect, -1.1f * scale, -1.1f * scale);
-                    using (var innerPath = Theme.Round(innerHighlight, Math.Max(4f, radius - 1.1f * scale)))
-                    using (var innerPen = new Pen(Color.FromArgb(150, 252, 250, 245), 1f))
-                        g.DrawPath(innerPen, innerPath);
-
-                    g.Restore(clipState);
-
-                    Color rimTop = copiedActive ? Theme.SuccessBorder : Color.FromArgb(228, 250, 247, 240);
-                    Color rimBot = copiedActive ? Theme.SuccessBorder : Color.FromArgb(130 + (int)Math.Round(48f * hoverT), Theme.StrokeStrong);
-                    using (var rimBrush = new LinearGradientBrush(pillRect, rimTop, rimBot, LinearGradientMode.Vertical))
-                    using (var rimPen = new Pen(rimBrush, 1.1f))
-                        g.DrawPath(rimPen, pillPath);
-                }
-
-                // 3. 左侧呼吸状态球（Adapted from https://github.com/guanmo-ai/ui-moments Breath Orb）
-                float orbR = Math.Max(3.2f, 3.3f * scale);
-                float orbCx = pillRect.X + 16f * scale;
-                float orbCy = pillRect.Y + 15.5f * scale;
-                Color dotCol = hostReady ? Theme.SuccessDot : Theme.WarningDot;
-                Theme.DrawBreathOrb(g, new PointF(orbCx, orbCy), orbR, dotCol, breathPhaseSec, hostReady);
-
-                // 4. 右侧轻量化复制 / 完成对钩（Adapted from https://github.com/guanmo-ai/ui-moments Copy Button）
-                float actionDim = 13f * scale;
-                float actionX = pillRect.Right - 14f * scale - actionDim;
-                float actionY = pillRect.Y + (pillRect.Height - actionDim) * 0.5f;
-                var actionRect = new RectangleF(actionX, actionY, actionDim, actionDim);
-                if (copiedActive)
-                {
-                    Theme.DrawAnimatedCheck(g, actionRect, Theme.Success, copyT, scale);
-                }
-                else
-                {
-                    Color copyCol = Color.FromArgb((int)Math.Round(115f + 120f * hoverT), Theme.Muted);
-                    Theme.DrawGlyph(g, Theme.Glyph.Copy, actionRect, copyCol);
-                }
-
-                // 5. 半透明玻璃上直接矢量抗锯齿文字（无实底背景块遮挡毛玻璃）
-                float textLeft = orbCx + orbR + 8f * scale;
-                float textRight = actionX - 6f * scale;
-                float textW = Math.Max(20f, textRight - textLeft);
-                var titleRect = new RectangleF(textLeft, pillRect.Y + 5f * scale, textW, 18f * scale);
-                using (var titleBr = new SolidBrush(Theme.Ink))
-                    g.DrawString(machineName, Theme.GetFont(Theme.TextSize.LabelBold), titleBr, titleRect, CachedTextFormat);
-
-                string sub = BuildCompactSubtitle();
-                var subRect = new RectangleF(orbCx - orbR - 1f * scale, pillRect.Y + 23.5f * scale, textRight - (orbCx - orbR) + 2f * scale, 16f * scale);
-                using (var subBr = new SolidBrush(copiedActive ? Theme.Success : Theme.Muted))
-                    g.DrawString(sub, Theme.GetFont(Theme.TextSize.Small), subBr, subRect, CachedTextFormat);
             }
         }
     }
