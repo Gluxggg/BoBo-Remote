@@ -1844,9 +1844,22 @@ namespace DualRemote
             }
         }
 
+        internal const int UnexpectedDropLockGraceMs = 15000;
+
+        internal static bool ShouldDelayDisconnectLockForReconnect(
+            HostDisconnectAction effectiveAction,
+            bool endedUnexpectedly,
+            bool alreadyConfirmedLocked)
+        {
+            return effectiveAction == HostDisconnectAction.LockWorkstation
+                && endedUnexpectedly
+                && !alreadyConfirmedLocked;
+        }
+
         private void OnBoBoHostSessionStateChanged(bool active, string peerName, bool sessionFlag)
         {
             if (IsDisposed || !IsHandleCreated) return;
+            bool endedUnexpectedly = !active && boboHostServer != null && boboHostServer.LastSessionEndedUnexpectedly;
             Action apply = delegate
             {
                 if (IsDisposed || (!active && boboHostServer != null && boboHostServer.HasActiveRemoteSession)) return;
@@ -1964,25 +1977,40 @@ namespace DualRemote
 
                     StopDisconnectLockVerifyTimer();
                     pendingDisconnectLockBanner = true;
-                    bool invoked = TryLockHostWorkstationCleanly(hadCurtain);
-                    if (IsHostSessionConfirmedLocked())
-                    {
-                        HandleSessionLocked();
-                        return;
-                    }
+                    bool delayForReconnect = ShouldDelayDisconnectLockForReconnect(effectiveAction, endedUnexpectedly, false);
+                    bool lockInitiated = false;
+                    int graceTicksRemaining = delayForReconnect ? (UnexpectedDropLockGraceMs / 250) : 0;
 
-                    bool secureDeskNow = !BoBoCoreInterop.IsInputDesktopAccessible();
-                    string waitMsg = secureDeskNow
-                        ? "远控会话已结束，检测到系统安全桌面（如 UAC 弹窗），已保持防窥并在关闭后自动锁屏…"
-                        : (invoked
-                            ? "远控会话已结束，已保持防窥并等待 Windows 锁屏事件确认…"
-                            : "远控会话已结束，正在保持防窥并重试触发 Windows 自动锁屏…");
-                    ShowDisplayBanner(waitMsg, Theme.PillTone.Info);
-                    deviceBanner.Set(waitMsg, Theme.PillTone.Info);
+                    if (!delayForReconnect)
+                    {
+                        lockInitiated = true;
+                        bool invoked = TryLockHostWorkstationCleanly(hadCurtain);
+                        if (IsHostSessionConfirmedLocked())
+                        {
+                            HandleSessionLocked();
+                            return;
+                        }
+
+                        bool secureDeskNow = !BoBoCoreInterop.IsInputDesktopAccessible();
+                        string waitMsg = secureDeskNow
+                            ? "远控会话已结束，检测到系统安全桌面（如 UAC 弹窗），已保持防窥并在关闭后自动锁屏…"
+                            : (invoked
+                                ? "远控会话已结束，已保持防窥并等待 Windows 锁屏事件确认…"
+                                : "远控会话已结束，正在保持防窥并重试触发 Windows 自动锁屏…");
+                        ShowDisplayBanner(waitMsg, Theme.PillTone.Info);
+                        deviceBanner.Set(waitMsg, Theme.PillTone.Info);
+                    }
+                    else
+                    {
+                        string graceMsg = "检测到远控链路意外中断，已保持防窥保护并等待主控端自动重连（"
+                            + (UnexpectedDropLockGraceMs / 1000) + " 秒内未重连将自动锁屏）…";
+                        ShowDisplayBanner(graceMsg, Theme.PillTone.Info);
+                        deviceBanner.Set(graceMsg, Theme.PillTone.Info);
+                    }
 
                     int totalTicks = 0;
                     int normalRetryAttempts = 0;
-                    bool notifiedUacWait = secureDeskNow;
+                    bool notifiedUacWait = !delayForReconnect && !BoBoCoreInterop.IsInputDesktopAccessible();
                     var lockVerify = new Timer { Interval = 250 };
                     disconnectLockVerifyTimer = lockVerify;
                     lockVerify.Tick += delegate
@@ -2005,6 +2033,22 @@ namespace DualRemote
                         if (IsHostSessionConfirmedLocked())
                         {
                             HandleSessionLocked();
+                            return;
+                        }
+
+                        if (!lockInitiated)
+                        {
+                            if (--graceTicksRemaining > 0) return;
+                            lockInitiated = true;
+                            TryLockHostWorkstationCleanly(privacyCurtain.IsActive && !privacyCurtain.IsPreview);
+                            if (IsHostSessionConfirmedLocked())
+                            {
+                                HandleSessionLocked();
+                                return;
+                            }
+                            const string expiredMsg = "主控端未在宽限期内恢复连接，正在执行 Windows 自动锁屏…";
+                            ShowDisplayBanner(expiredMsg, Theme.PillTone.Info);
+                            deviceBanner.Set(expiredMsg, Theme.PillTone.Info);
                             return;
                         }
 
@@ -2050,11 +2094,9 @@ namespace DualRemote
             {
                 if (InvokeRequired)
                 {
-                    // Synchronous invoke on session start so physical curtain drops BEFORE frame 1 (<5ms)!
-                    if (active && (privacyConfig.AutoOnRemote || sessionFlag))
-                        Invoke(apply);
-                    else
-                        BeginInvoke(apply);
+                    // PrivacyStateController already executes synchronously with a 2.5s timeout before SessionStateChanged;
+                    // always use BeginInvoke here so START_STREAM can never deadlock on a Winlogon-stalled UI thread.
+                    BeginInvoke(apply);
                 }
                 else
                 {
@@ -3538,13 +3580,20 @@ namespace DualRemote
             SyncActiveControlIndicators();
         }
 
-        /// <summary>核对系统真实锁屏态，若此前因休眠/UAC 漏收解锁事件导致 SessionLocked 过期滞留则自动自愈。</summary>
+        /// <summary>双向核对系统真实锁屏态：既能从过期锁屏态自愈解锁，也能在重启/漏收 SessionLock 时立刻同步锁屏态并撤下防窥层。</summary>
         private void ReconcileLiveSessionLockState()
         {
-            if (!privacyGuard.SessionLocked) return;
             try
             {
-                if (BoBoCoreInterop.IsInputDesktopAccessible() && !BoBoCoreInterop.IsCurrentSessionConfirmedLocked())
+                if (BoBoCoreInterop.IsCurrentSessionConfirmedLocked())
+                {
+                    if (!privacyGuard.SessionLocked || (privacyCurtain != null && privacyCurtain.IsActive))
+                    {
+                        HandleSessionLocked();
+                    }
+                    return;
+                }
+                if (privacyGuard.SessionLocked && BoBoCoreInterop.IsInputDesktopAccessible())
                 {
                     privacyGuard.ReconcileUnlockedFromOs();
                 }
@@ -3640,7 +3689,7 @@ namespace DualRemote
                         if (boboHostServer != null) boboHostServer.NotifyPrivacyStateChanged(false);
                     }
                 }
-                else if (action == PrivacyGuardAction.DeactivateAuto && privacyConfig.DisconnectAction != HostDisconnectAction.KeepPrivacyCurtain)
+                else if (action == PrivacyGuardAction.DeactivateAuto && !pendingDisconnectLockBanner && privacyConfig.DisconnectAction != HostDisconnectAction.KeepPrivacyCurtain)
                 {
                     ClearPrivacyButtonFocus();
                     privacyCurtain.Deactivate(false);

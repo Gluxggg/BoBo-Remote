@@ -26,7 +26,12 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v8.6.0`)
+### At a Glance (`v8.6.1`)
+
+- **Fix `v8.6.0` Reconnect Loops & Stuck Lock-Screen Session (`v8.6.1` Bug Fix)**:
+  - **Pre-Auth Concurrency Alignment with Happy Eyeballs Racing & Multi-Candidate Tailnet Wakeup Retry ([BoBoHostServer.cs](src/Backend/BoBoHostServer.cs) · [BoBoNetworkIntelligence.cs](src/Backend/BoBoNetworkIntelligence.cs) · [MainForm.Connection.cs](src/MainForm.Connection.cs))**: Raises host pre-auth limits from 3/IP (8 total) to 12/IP (24 total, 32 max connections) so concurrent `RaceEndpointsAsync` / direct LAN probes—and multiplexed `127.0.0.1` `BoBoTsNet` connections—no longer exhaust pre-auth slots and trigger silent socket drops into reconnect loops; restores single transient Tailnet wakeup retry when racing multiple endpoints.
+  - **Reconnect Grace Window Before `LockWorkStation()`, Bidirectional Lock Reconciliation & Non-Blocking `START_STREAM` ([BoBoHostServer.cs](src/Backend/BoBoHostServer.cs) · [BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs) · [NativeStreamForm.cs](src/NativeStreamForm.cs) · [MainForm.cs](src/MainForm.cs))**: Marks auto-reconnect and relay-migration teardown with `reconnecting: true` so intentional disconnects still lock Windows at T+0 ms while unexpected drops/reconnects keep the privacy curtain raised during a 15 s reconnect grace window before locking; reconciles OS-locked state bidirectionally in `ReconcileLiveSessionLockState()`, replaces unbounded synchronous UI `Invoke` during `START_STREAM` with `BeginInvoke`, and skips Super Display resolution changes while locked on Winlogon.
+  - **Winlogon Cursor Visibility RPC, Self-Healing Helper Input Thread & `BoBoTsNet` Loopback UDP Fix ([BoBoSystemService.cs](src/Backend/BoBoSystemService.cs) · [BoBoHostServer.cs](src/Backend/BoBoHostServer.cs) · [BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs))**: Adds `OpGetCursorInfo` over the SYSTEM `DesktopHelper` pipe with a never-hide visible-arrow fallback on secure desktops so the mouse cursor never disappears on the lock screen; ensures clicks and wheel events always sync to the active input desktop and respawns a fresh HWND-free input thread if `SetThreadDesktop` fails; fixes `HostUdpSession` dropping authenticated `127.0.0.1` `BoBoTsNet` UDP packets and falls back to TCP for discrete clicks/keys when UDP is silent ≥900 ms.
 
 - **Unified Network Intelligence Layer + `BOPQ` Real UDP Relay Probing + Concurrent V8 Signaling & Seamless Failover (`v8.6.0`)**:
   - **Staggered Happy Eyeballs Endpoint Racing & Unified Runtime Coordinator ([BoBoNetworkIntelligence.cs](src/Backend/BoBoNetworkIntelligence.cs) · [MainForm.Connection.cs](src/MainForm.Connection.cs))**: Replaces serial multi-endpoint probe waterfalls (10–25 s worst-case timeouts) with concurrent staggered racing across LAN → Direct IPv6/IPv4 → Tailnet → V8/Custom Relays (with a 140 ms direct-preference grace window, strict identity-conflict rejection, and bounded per-peer path memory — beating a 3000 ms blackholed primary in 488 ms), and unifies UDP Path Quality Selector, Relay Scheduler, BWE v9, and TCP+TLS fallback into one decision layer.
@@ -288,7 +293,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v8.6.0`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v8.6.1`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -330,7 +335,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v8.6.0` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v8.6.1` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -343,11 +348,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v8.6.0`)
+### Shipped Architecture (`BoBo6.2` · `v8.6.1`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v8.6.0)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v8.6.1)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]

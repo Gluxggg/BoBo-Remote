@@ -26,7 +26,12 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v8.6.0`）
+### 核心速览（`v8.6.1`）
+
+- **根治 `v8.6.0` 并发竞速反复重连与锁屏页面卡死（`v8.6.1` Bug 修复）**：
+  - **预认证并发容量对齐并发竞速 + 多候选跨网唤醒重试（[BoBoHostServer.cs](src/Backend/BoBoHostServer.cs) · [BoBoNetworkIntelligence.cs](src/Backend/BoBoNetworkIntelligence.cs) · [MainForm.Connection.cs](src/MainForm.Connection.cs)）**：将主机预认证上限从单 IP `3`/总计 `8` 提升至单 IP `12`/总计 `24`（总连接 `32`），彻底消除 `v8.6.0` 并发路径竞速（及 `BoBoTsNet` 本地回环 `127.0.0.1` 汇聚流量）挤爆预认证槽位导致静默断连并陷入反复重连的问题；同步解除多候选地址下 Tailnet 瞬态唤醒重试被 `raceCandidates.Count == 1` 错误禁用的回归。
+  - **意外掉线/自动重连锁屏宽限窗 + 锁屏态双向校准与非阻塞建流（[BoBoHostServer.cs](src/Backend/BoBoHostServer.cs) · [BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs) · [NativeStreamForm.cs](src/NativeStreamForm.cs) · [MainForm.cs](src/MainForm.cs)）**：主控端在自动重连或中继切换时携带 `reconnecting: true`，被控端严格区分主动断开与异常掉线——主动断开仍于 `T+0ms` 立即锁屏，异常掉线/重连期间保持防窥遮挡并给予 15 秒重连宽限窗（宽限期内未恢复仍自动锁屏），杜绝网络瞬断把被控端强锁到 Winlogon；修复 `ReconcileLiveSessionLockState()` 双向同步系统真实锁屏态、消除 `START_STREAM` 无超时同步 `Invoke` 阻塞，并在锁屏状态下跳过超级屏分辨率切换。
+  - **Winlogon 锁屏光标穿透、输入线程自愈与 `BoBoTsNet` 回环 UDP 修复（[BoBoSystemService.cs](src/Backend/BoBoSystemService.cs) · [BoBoHostServer.cs](src/Backend/BoBoHostServer.cs) · [BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs)）**：在 SYSTEM `DesktopHelper` 命名管道新增 `OpGetCursorInfo` RPC 并对安全桌面强制兜底可见箭头光标，根除锁屏页鼠标隐身问题；移出鼠标点击/滚轮的高频节流跳过项并为 `InputWorkerLoop` 增加 `SetThreadDesktop` 失败自动重建线程自愈；修复 `HostUdpSession` 误拒 `BoBoTsNet` `127.0.0.1` 转发包导致的输入/心跳黑洞，并在 UDP 静默 ≥900ms 时自动经可靠 TCP 投递离散点击与密码按键。
 
 - **统一网络智能调度层（Network Intelligence Layer）+ `BOPQ` 真实 UDP 中继探测 + 并发 V8 信令与 Make-Before-Break 无感容灾（`v8.6.0`）**：
   - **Happy Eyeballs 分级错峰建连竞速 + 统一运行时决策引擎（[BoBoNetworkIntelligence.cs](src/Backend/BoBoNetworkIntelligence.cs) · [MainForm.Connection.cs](src/MainForm.Connection.cs)）**：将多候选串行瀑布探测（10~25s 最坏超时）重构为 LAN → 直连 IPv6/IPv4 → Tailnet → V8/自建中继并发错峰竞速（带 140ms 直连优胜宽限期、身份冲突拒收与对端历史路径记忆），黑洞主地址下实测 488ms 命中健康节点；联合 UDP Path Selector、Relay Scheduler、BWE v9 与 TCP+TLS 回退输出统一调度决策。
@@ -291,7 +296,7 @@
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v8.6.0`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v8.6.1`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转（含时间窗丢包监测）** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端、高速传文件常设会员付费墙 | 缺少防窥、双向文件浏览器或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2.8K/4K @ 240 Hz（最高 200 Mbps + GPU CAS 锐化）**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、**会内双向文件浏览/多选拖拽/跨重启断点续传 (2 GiB)** 全部开放 |
@@ -339,7 +344,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v8.6.0` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v8.6.1` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航、iOS 观看与双向文件浏览器 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（240 Hz / 200M + `GPU CAS` + `CABAC`/静止精修 + 原子防抖双击 + `Per-Monitor v2`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + 会内双向/批量断点续传 + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、统一 `RECONFIGURED` 回滚、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -352,11 +357,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v8.6.0`）
+### 当前已落地架构（`BoBo6.2` · `v8.6.1`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v8.6.0)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v8.6.1)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]

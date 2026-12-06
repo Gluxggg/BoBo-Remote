@@ -1541,30 +1541,56 @@ namespace DualRemote
                 else
                 {
                     probe = raceRes.LastProbe ?? new BoBoHostProbeResult { Error = raceRes.LastError };
-                    // Single transient wakeup retry on primary Tailnet/direct endpoint if race only had 1 candidate
-                    if (raceCandidates.Count == 1 && (!probe.Reachable || !probe.IsBoBoHost) && !probe.IdentityConflict && probe.TransientFailure)
+                    // Single transient wakeup retry on Tailnet/primary direct endpoint even when multiple endpoints raced
+                    bool anyTransient = (probe != null && probe.TransientFailure) || raceRes.AnyTransientFailure;
+                    if ((!probe.Reachable || !probe.IsBoBoHost) && !probe.IdentityConflict && anyTransient && raceCandidates.Count > 0)
                     {
-                        SetStatus("首次连接正在唤醒跨网加密通道，正在自动重试（" + targetLabel + "）…", Theme.PillTone.Info);
-                        if (Tailscale.IsTailnetAddress(cleanHost))
+                        BoBoEndpointCandidate wakeupCand = null;
+                        for (int wi = 0; wi < raceCandidates.Count; wi++)
                         {
-                            await Task.Run(delegate
+                            if (!raceCandidates[wi].IsRelay && Tailscale.IsTailnetAddress(raceCandidates[wi].Host))
                             {
-                                if (BoBoEmbeddedTailnet.Default.ShouldRouteHost(cleanHost))
-                                    BoBoEmbeddedTailnet.Default.PingPeerSync(cleanHost, 1800);
-                            });
+                                wakeupCand = raceCandidates[wi];
+                                break;
+                            }
+                        }
+                        if (wakeupCand == null && !raceCandidates[0].IsRelay) wakeupCand = raceCandidates[0];
+                        if (wakeupCand != null)
+                        {
+                            SetStatus("首次连接正在唤醒跨网加密通道，正在自动重试（" + targetLabel + "）…", Theme.PillTone.Info);
+                            if (Tailscale.IsTailnetAddress(wakeupCand.Host))
+                            {
+                                string pingTarget = wakeupCand.Host;
+                                await Task.Run(delegate
+                                {
+                                    if (BoBoEmbeddedTailnet.Default.ShouldRouteHost(pingTarget))
+                                        BoBoEmbeddedTailnet.Default.PingPeerSync(pingTarget, 1800);
+                                });
+                                if (IsDisposed || request != connectRequestGeneration) return;
+                            }
+                            try
+                            {
+                                probe = await BoBoStreamClient.ProbeHostAsync(
+                                    wakeupCand.Host, wakeupCand.Port, BoBoIdentityStore.Default, wakeupCand.ProbeTimeoutMs, CancellationToken.None,
+                                    clientPairNodeId, clientPairThumbprint);
+                                if (probe != null && probe.Reachable && probe.IsBoBoHost && !probe.IdentityConflict &&
+                                    (!string.Equals(wakeupCand.Host, cleanHost, StringComparison.OrdinalIgnoreCase) || wakeupCand.Port != targetPort))
+                                {
+                                    AddUniqueEndpoint(clientPairAlternateEndpoints, cleanHost, targetPort, Engines.FormatHostPort(wakeupCand.Host, wakeupCand.Port));
+                                    cleanHost = wakeupCand.Host;
+                                    targetPort = wakeupCand.Port;
+                                    clientPairHost = cleanHost;
+                                    clientPairPort = targetPort;
+                                    clientPairDisplayInput = Engines.FormatHostPort(cleanHost, targetPort);
+                                    streamHost.Text = clientPairDisplayInput;
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                probe = new BoBoHostProbeResult { Error = "探测目标 BoBo远程 失败：" + ex.Message };
+                            }
                             if (IsDisposed || request != connectRequestGeneration) return;
                         }
-                        try
-                        {
-                            probe = await BoBoStreamClient.ProbeHostAsync(
-                                cleanHost, targetPort, BoBoIdentityStore.Default, raceCandidates[0].ProbeTimeoutMs, CancellationToken.None,
-                                clientPairNodeId, clientPairThumbprint);
-                        }
-                        catch (Exception ex)
-                        {
-                            probe = new BoBoHostProbeResult { Error = "探测目标 BoBo远程 失败：" + ex.Message };
-                        }
-                        if (IsDisposed || request != connectRequestGeneration) return;
                     }
 
                     if ((!probe.Reachable || !probe.IsBoBoHost) && !string.IsNullOrEmpty(requestedNineDigitCode) &&

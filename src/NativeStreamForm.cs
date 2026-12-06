@@ -2474,7 +2474,7 @@ namespace DualRemote
             pendingPolicyAckToast = false;
             lastErrorMessage = "";
 
-            StopCurrentPlayerAndCancelCts(true);
+            StopCurrentPlayerAndCancelCts(true, false, restoreHostAudioOnDisconnect, true);
 
             if (IsDisposed || closingIntentionally)
                 return Tuple.Create(false, "CLOSED", "会话窗口已关闭");
@@ -3721,7 +3721,7 @@ namespace DualRemote
                                 return;
                             }
                             lastErr = "通道 " + epKey + " 控制已连通但首帧上屏超时";
-                            StopCurrentPlayerAndCancelCts(true);
+                            StopCurrentPlayerAndCancelCts(true, false, restoreHostAudioOnDisconnect, true);
                             continue;
                         }
 
@@ -3759,7 +3759,7 @@ namespace DualRemote
 
                 if (!IsDisposed && !closingIntentionally && !cts.IsCancellationRequested)
                 {
-                    StopCurrentPlayerAndCancelCts(true);
+                    StopCurrentPlayerAndCancelCts(true, false, restoreHostAudioOnDisconnect, true);
                     ShowFatalError("已保留当前会话窗口与画质设定，并尝试多轮自动重连，仍未能恢复真实画面：\r\n" + lastErr, true);
                 }
             }
@@ -3859,7 +3859,7 @@ namespace DualRemote
             StopCurrentPlayerAndCancelCts(cancelRemoteHost, lockOnDisconnect, restoreHostAudio);
         }
 
-        private void StopCurrentPlayerAndCancelCts(bool cancelRemoteHost, bool lockOnDisconnect = false, bool restoreHostAudio = true)
+        private void StopCurrentPlayerAndCancelCts(bool cancelRemoteHost, bool lockOnDisconnect = false, bool restoreHostAudio = true, bool reconnecting = false)
         {
             StopReconfigureAckWait();
             privacyPending = false;
@@ -3892,10 +3892,10 @@ namespace DualRemote
                 nativeClient = null;
             }
 
-            // Send DISCONNECT (carrying lock/audio policy with BypassCancellation) BEFORE canceling launchCts
+            // Send DISCONNECT (carrying lock/audio/reconnecting policy with BypassCancellation) BEFORE canceling launchCts
             if (scToClose != null)
             {
-                try { scToClose.Disconnect(lockOnDisconnect, restoreHostAudio); } catch { }
+                try { scToClose.Disconnect(lockOnDisconnect, restoreHostAudio, reconnecting); } catch { }
             }
 
             CancellationTokenSource oldCts = launchCts;

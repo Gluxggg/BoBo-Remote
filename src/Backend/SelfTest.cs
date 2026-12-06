@@ -683,6 +683,7 @@ namespace DualRemote
             RunV810LiveEndToEndWiringSelfTests();
             RunV820FastEdgeStripWeakNetAndIconCatSelfTests();
             RunV860RelayIntelligenceSelfTests();
+            RunV861ReconnectAndLockscreenSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -8922,6 +8923,211 @@ namespace DualRemote
             }
             catch (Exception ex) { v8RaceDetail = ex.Message; }
             Check("V8.6.0 多节点 V8 信令错峰并发解析竞速（主节点卡死毫秒级容灾）自检", v8RaceOk, v8RaceDetail);
+        }
+
+        private static void RunV861ReconnectAndLockscreenSelfTests()
+        {
+            Log("");
+            Log("—— v8.6.1 并发竞速不挤爆预认证 + 掉线重连锁屏宽限 + BoBoTsNet UDP 回环 + Winlogon 光标穿透自检 ——");
+
+            // 1. Default pre-auth cap survives 6 parallel loopback probes + immediate follow-up probe without silent drop
+            bool burstOk = false;
+            string burstDetail = "";
+            string dirBurst = Path.Combine(Path.GetTempPath(), "bobo_v861_burst_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(dirBurst);
+                var hostId = new BoBoIdentityStore(Path.Combine(dirBurst, "host"));
+                var clientId = new BoBoIdentityStore(Path.Combine(dirBurst, "client"));
+                hostId.EnsureLoaded();
+                clientId.EnsureLoaded();
+                using (var srv = new BoBoHostServer(hostId, 0, false))
+                {
+                    srv.AllowPortFallback = true;
+                    string sErr;
+                    if (srv.Start(out sErr))
+                    {
+                        int port = srv.ListeningPort;
+                        bool defaultsOk = srv.MaxPreAuthConnectionsPerIp >= 10 && srv.MaxConcurrentPreAuthConnections >= 20;
+                        var tasks = new List<Task<BoBoHostProbeResult>>();
+                        for (int i = 0; i < 6; i++)
+                        {
+                            tasks.Add(BoBoStreamClient.ProbeHostAsync("127.0.0.1", port, clientId, 4000, CancellationToken.None));
+                        }
+                        BoBoHostProbeResult[] results = Task.WhenAll(tasks).GetAwaiter().GetResult();
+                        int okCount = 0;
+                        for (int i = 0; i < results.Length; i++)
+                            if (results[i] != null && results[i].Reachable && results[i].IsBoBoHost) okCount++;
+                        BoBoHostProbeResult follow = BoBoStreamClient.ProbeHostAsync("127.0.0.1", port, clientId, 4000, CancellationToken.None).GetAwaiter().GetResult();
+                        bool followOk = follow != null && follow.Reachable && follow.IsBoBoHost;
+                        burstOk = defaultsOk && okCount == 6 && followOk;
+                        burstDetail = "perIp=" + srv.MaxPreAuthConnectionsPerIp + " total=" + srv.MaxConcurrentPreAuthConnections
+                            + " parallelOk=" + okCount + "/6 follow=" + followOk;
+                    }
+                    else
+                    {
+                        burstDetail = "startErr=" + sErr;
+                    }
+                }
+            }
+            catch (Exception ex) { burstDetail = ex.Message; }
+            finally { try { Directory.Delete(dirBurst, true); } catch { } }
+            Check("V8.6.1 同源/BoBoTsNet 127.0.0.1 六路并发竞速探针与紧随建连零挤爆自检", burstOk, burstDetail);
+
+            // 2. Disconnect-lock reconnect grace policy + DISCONNECT reconnecting flag distinction
+            bool gracePolicyOk =
+                MainForm.ShouldDelayDisconnectLockForReconnect(HostDisconnectAction.LockWorkstation, true, false) &&
+                !MainForm.ShouldDelayDisconnectLockForReconnect(HostDisconnectAction.LockWorkstation, false, false) &&
+                !MainForm.ShouldDelayDisconnectLockForReconnect(HostDisconnectAction.LockWorkstation, true, true) &&
+                !MainForm.ShouldDelayDisconnectLockForReconnect(HostDisconnectAction.ReturnToDesktop, true, false) &&
+                !MainForm.ShouldDelayDisconnectLockForReconnect(HostDisconnectAction.KeepPrivacyCurtain, true, false);
+            bool protoReconnOk = false;
+            string protoReconnDetail = "";
+            string dirDisc = Path.Combine(Path.GetTempPath(), "bobo_v861_disc_" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(dirDisc);
+                var hostId = new BoBoIdentityStore(Path.Combine(dirDisc, "host"));
+                var clientId = new BoBoIdentityStore(Path.Combine(dirDisc, "client"));
+                hostId.EnsureLoaded();
+                clientId.EnsureLoaded();
+                hostId.AuthorizeOrUpdatePeer(new BoBoAuthorizedPeer
+                {
+                    NodeId = clientId.NodeId,
+                    DeviceCode = clientId.DeviceCode,
+                    DeviceName = clientId.DeviceName,
+                    CertThumbprint = clientId.CertThumbprint,
+                    LastHost = "127.0.0.1"
+                });
+                clientId.AuthorizeOrUpdatePeer(new BoBoAuthorizedPeer
+                {
+                    NodeId = hostId.NodeId,
+                    DeviceCode = hostId.DeviceCode,
+                    DeviceName = hostId.DeviceName,
+                    CertThumbprint = hostId.CertThumbprint,
+                    LastHost = "127.0.0.1"
+                });
+                using (var srv = new BoBoHostServer(hostId, 0, false))
+                {
+                    string sErr;
+                    if (srv.Start(out sErr))
+                    {
+                        int port = srv.ListeningPort;
+                        var stoppedEv = new ManualResetEventSlim(false);
+                        srv.SessionStateChanged += delegate(bool active, string peer, bool flag)
+                        {
+                            if (!active) stoppedEv.Set();
+                        };
+
+                        // Case A: reconnecting=true DISCONNECT must mark LastSessionEndedUnexpectedly=true (enters grace window)
+                        var started1 = new ManualResetEventSlim(false);
+                        var sc1 = new BoBoStreamClient(clientId);
+                        sc1.StreamStarted += delegate { started1.Set(); };
+                        var opts = new BoBoStreamStartOptions
+                        {
+                            Host = "127.0.0.1", Port = port, MonitorIndex = 0, Width = 640, Height = 360, Fps = 30, BitrateKbps = 2000,
+                            ExpectedHostNodeId = hostId.NodeId, ExpectedHostThumbprint = hostId.CertThumbprint
+                        };
+                        var r1 = sc1.ConnectAndStartStreamAsync(opts, null, CancellationToken.None).GetAwaiter().GetResult();
+                        bool st1 = r1.Item1 && started1.Wait(5000);
+                        stoppedEv.Reset();
+                        sc1.Disconnect(true, true, true);
+                        bool w1 = stoppedEv.Wait(4000);
+                        bool reconnUnexpected = srv.LastSessionEndedUnexpectedly;
+
+                        // Case B: intentional DISCONNECT (reconnecting=false) must mark LastSessionEndedUnexpectedly=false (locks immediately)
+                        var started2 = new ManualResetEventSlim(false);
+                        var sc2 = new BoBoStreamClient(clientId);
+                        sc2.StreamStarted += delegate { started2.Set(); };
+                        var r2 = sc2.ConnectAndStartStreamAsync(opts, null, CancellationToken.None).GetAwaiter().GetResult();
+                        bool st2 = r2.Item1 && started2.Wait(5000);
+                        stoppedEv.Reset();
+                        sc2.Disconnect(true, true, false);
+                        bool w2 = stoppedEv.Wait(4000);
+                        bool intentImmediate = !srv.LastSessionEndedUnexpectedly;
+
+                        protoReconnOk = st1 && w1 && reconnUnexpected && st2 && w2 && intentImmediate;
+                        protoReconnDetail = "st1=" + st1 + " w1=" + w1 + " reconnGrace=" + reconnUnexpected
+                            + " st2=" + st2 + " w2=" + w2 + " intentImm=" + intentImmediate;
+                    }
+                    else
+                    {
+                        protoReconnDetail = "startErr=" + sErr;
+                    }
+                }
+            }
+            catch (Exception ex) { protoReconnDetail = ex.Message; }
+            finally { try { Directory.Delete(dirDisc, true); } catch { } }
+            Check("V8.6.1 异常掉线/自动重连进入锁屏宽限期且主动断开立即锁屏策略自检",
+                gracePolicyOk && protoReconnOk, "policy=" + gracePolicyOk + " " + protoReconnDetail);
+
+            // 3. HostUdpSession loopback (BoBoTsNet) admission + client stale-UDP discrete-input TCP fallback
+            var epLoop1 = new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 40101);
+            var epLoop2 = new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 40102);
+            var epLan = new System.Net.IPEndPoint(System.Net.IPAddress.Parse("192.168.10.20"), 49811);
+            bool upd1, upd2, upd3, upd4;
+            bool accLoopRebind = BoBoHostServer.ShouldAcceptNonMatchingUdpSender(epLoop2, epLoop1, BoBoUdpPacketType.Input, 50.0, out upd1);
+            bool accLoopWhileLanHealthy = BoBoHostServer.ShouldAcceptNonMatchingUdpSender(epLoop2, epLan, BoBoUdpPacketType.Input, 100.0, out upd2);
+            bool accLoopAfterLanSilent = BoBoHostServer.ShouldAcceptNonMatchingUdpSender(epLoop2, epLan, BoBoUdpPacketType.Input, 1800.0, out upd3);
+            bool rejLoopVideoWhileLanHealthy = !BoBoHostServer.ShouldAcceptNonMatchingUdpSender(epLoop2, epLan, BoBoUdpPacketType.Feedback, 100.0, out upd4);
+            long freq = Stopwatch.Frequency;
+            long nowT = Stopwatch.GetTimestamp();
+            bool freshUdpOk = BoBoStreamClient.ShouldUseUdpForDiscreteInput(true, nowT - (freq * 200L / 1000L), nowT, freq);
+            bool staleUdpFallsBackTcp = !BoBoStreamClient.ShouldUseUdpForDiscreteInput(true, nowT - (freq * 950L / 1000L), nowT, freq);
+            bool inactiveUdpTcp = !BoBoStreamClient.ShouldUseUdpForDiscreteInput(false, nowT, nowT, freq);
+            bool udpLoopOk = accLoopRebind && upd1 && accLoopWhileLanHealthy && !upd2 && accLoopAfterLanSilent && upd3 && rejLoopVideoWhileLanHealthy
+                && freshUdpOk && staleUdpFallsBackTcp && inactiveUdpTcp;
+            Check("V8.6.1 BoBoTsNet 回环 UDP 端口迁移/输入放行与 UDP 静默离散输入自动回退 TCP 自检", udpLoopOk,
+                "rebind=" + accLoopRebind + "/" + upd1 + " lanHealthy=" + accLoopWhileLanHealthy + "/" + upd2
+                + " lanSilent=" + accLoopAfterLanSilent + "/" + upd3 + " fresh=" + freshUdpOk + " staleTcp=" + staleUdpFallsBackTcp);
+
+            // 4. DesktopHelper OpGetCursorInfo RPC + Winlogon never-hide cursor fallback + multi-candidate transient flag
+            bool cursorRpcOk = false;
+            string cursorDetail = "";
+            try
+            {
+                string pipeName = "BoBoRemote.SelfTest.Cursor." + Guid.NewGuid().ToString("N");
+                using (var srv = new BoBoSystemService.DesktopHelperServer(pipeName, -1))
+                using (BoBoSystemService.DesktopHelperClient cli = BoBoSystemService.DesktopHelperClient.TryConnect(pipeName, 1800))
+                {
+                    int shape = -1, cw = 0, ch = 0;
+                    bool called = cli != null && cli.TryGetHostCursorInfo(0, out shape, out cw, out ch, true);
+                    bool fallbackOk =
+                        BoBoSystemService.BoBoSecureDesktopBridge.ResolveCursorShapeForDesktop(0, false, false) == 1 &&
+                        BoBoSystemService.BoBoSecureDesktopBridge.ResolveCursorShapeForDesktop(0, true, true) == 1 &&
+                        BoBoSystemService.BoBoSecureDesktopBridge.ResolveCursorShapeForDesktop(2, false, true) == 2 &&
+                        BoBoSystemService.BoBoSecureDesktopBridge.ResolveCursorShapeForDesktop(0, true, false) == 0;
+                    cursorRpcOk = called && shape >= 0 && fallbackOk;
+                    cursorDetail = "called=" + called + " shape=" + shape + " size=" + cw + "x" + ch + " fallback=" + fallbackOk;
+                }
+            }
+            catch (Exception ex) { cursorDetail = ex.Message; }
+
+            bool transientMultiOk = false;
+            try
+            {
+                var cands = new List<BoBoEndpointCandidate>
+                {
+                    new BoBoEndpointCandidate { Host = "192.168.1.99", Port = 49810, Category = BoBoEndpointCategory.Lan, StaggerDelayMs = 0 },
+                    new BoBoEndpointCandidate { Host = "100.64.0.99", Port = 49810, Category = BoBoEndpointCategory.Tailnet, StaggerDelayMs = 0 }
+                };
+                BoBoEndpointRaceResult rr = BoBoNetworkIntelligence.RaceEndpointsAsync(
+                    cands,
+                    delegate(BoBoEndpointCandidate c, CancellationToken rct)
+                    {
+                        bool isTail = c.Category == BoBoEndpointCategory.Tailnet;
+                        return Task.FromResult(new BoBoHostProbeResult
+                        {
+                            Host = c.Host, Port = c.Port, Reachable = false, IsBoBoHost = false,
+                            TransientFailure = isTail, Error = isTail ? "timeout" : "refused"
+                        });
+                    },
+                    CancellationToken.None).GetAwaiter().GetResult();
+                transientMultiOk = rr != null && rr.Winner == null && rr.AnyTransientFailure;
+            }
+            catch { }
+            Check("V8.6.1 DesktopHelper 锁屏光标 RPC、安全桌面防隐身兜底与多候选跨网瞬态唤醒标记自检",
+                cursorRpcOk && transientMultiOk, cursorDetail + " multiTransient=" + transientMultiOk);
         }
 
         private static void Check(string name, bool passed, string detail)

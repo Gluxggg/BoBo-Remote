@@ -4147,12 +4147,21 @@ namespace DualRemote
             return 3.2; // ~312Hz on wider WAN
         }
 
+        internal static bool ShouldUseUdpForDiscreteInput(bool isUdpActive, long lastRxTicks, long nowTicks, long tickFrequency)
+        {
+            if (!isUdpActive) return false;
+            if (lastRxTicks == 0 || tickFrequency <= 0) return true;
+            double silenceMs = (nowTicks - lastRxTicks) * 1000.0 / tickFrequency;
+            return silenceMs < 900.0;
+        }
+
         internal void SendInputPacket(BoBoInputPacket pkt)
         {
             if (!connected || ssl == null) return;
 
-            // Zero-HoL encrypted UDP fast-path for mouse & keyboard input!
-            if (udpActive)
+            bool isMovePkt = (pkt.Kind == 1 || pkt.Kind == 2);
+            // Zero-HoL encrypted UDP fast-path for mouse & keyboard input; fall back to TCP for discrete clicks/keys if UDP is silent >= 900ms!
+            if (udpActive && (isMovePkt || ShouldUseUdpForDiscreteInput(true, Interlocked.Read(ref lastUdpRxTicks), Stopwatch.GetTimestamp(), Stopwatch.Frequency)))
             {
                 UdpClient uc;
                 BoBoUdpCrypto cr;
@@ -4804,7 +4813,7 @@ namespace DualRemote
             Disconnect(false, true);
         }
 
-        internal void Disconnect(bool lockOnDisconnect, bool restoreHostAudio)
+        internal void Disconnect(bool lockOnDisconnect, bool restoreHostAudio, bool reconnecting = false)
         {
             bool wasConnected = connected;
             bool shouldSendDisconnect = (wasConnected || sessionEstablished) && Interlocked.Exchange(ref disconnectSent, 1) == 0;
@@ -4819,8 +4828,9 @@ namespace DualRemote
                 {
                     var disc = new Dictionary<string, object>();
                     disc["type"] = "DISCONNECT";
-                    disc["lockOnDisconnect"] = lockOnDisconnect;
+                    disc["lockOnDisconnect"] = reconnecting ? false : lockOnDisconnect;
                     disc["restoreHostAudio"] = restoreHostAudio;
+                    if (reconnecting) disc["reconnecting"] = true;
                     var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                     EnqueueSend(BoBoPacketType.ControlJson, 0, SerializeJsonPayload(disc), tcs, default(CancellationTokenRegistration), true);
                     try { tcs.Task.Wait(300); } catch { }

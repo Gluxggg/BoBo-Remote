@@ -69,6 +69,7 @@ namespace DualRemote
         internal int TriedCount;
         internal double ElapsedMs;
         internal int IdentityConflictCount;
+        internal bool AnyTransientFailure;
         internal BoBoHostProbeResult LastProbe;
         internal string LastError = "";
     }
@@ -278,6 +279,7 @@ namespace DualRemote
                 sw.Stop();
                 res.ElapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1);
                 res.LastProbe = singleProbe;
+                if (singleProbe != null && singleProbe.TransientFailure) res.AnyTransientFailure = true;
                 if (singleProbe != null && singleProbe.IdentityConflict) res.IdentityConflictCount = 1;
                 if (singleProbe != null && singleProbe.Reachable && singleProbe.IsBoBoHost && !singleProbe.IdentityConflict)
                 {
@@ -407,6 +409,7 @@ namespace DualRemote
                     if (probeRes != null)
                     {
                         res.LastProbe = probeRes;
+                        if (probeRes.TransientFailure) res.AnyTransientFailure = true;
                         if (!string.IsNullOrEmpty(probeRes.Error)) res.LastError = probeRes.Error;
                         if (probeRes.IdentityConflict)
                         {
