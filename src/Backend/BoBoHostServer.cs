@@ -2206,6 +2206,7 @@ namespace DualRemote
                                 ? BoBoUdpCipherMode.Aes128Gcm
                                 : BoBoUdpCipherMode.Aes128CtrHmac;
                             bool interleavedFec = BoBoProtocol.GetBool(msg, "udpInterleavedFec", false);
+                            bool rsFecNegotiated = BoBoProtocol.GetBool(msg, "udpRsFec", false);
                             bool udpNack = BoBoProtocol.GetBool(msg, "udpNack", false);
                             List<string> reqAudioCodecs = BoBoProtocol.ParseStringList(msg, "audioCodecs");
                             bool clientAcceptsAac = false;
@@ -2407,9 +2408,35 @@ namespace DualRemote
                                         long telNow = Stopwatch.GetTimestamp();
                                         int actualSendKbps = curU != null ? curU.GetRecentSendKbps(telNow) : -1;
                                         int nextBps, nextFps;
-                                        bool changed = abr.OnTelemetry(rttMs, lossPct, jitterMs, recvKbps, actualSendKbps, telNow, out nextBps, out nextFps);
-                                        int effEnc = nextBps;
-                                        if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abr, curU, nextBps), abr.CurrentSignal, out effEnc);
+                                        int effEnc;
+                                        bool changed;
+                                        double owdQueueMs, owdTrendMs;
+                                        int maxBurstLen;
+                                        if (curU != null && curU.TryGetLatestOwdFeedback(out owdQueueMs, out owdTrendMs, out maxBurstLen))
+                                        {
+                                            var bweTel = new BoBoBweTelemetry
+                                            {
+                                                RttMs = rttMs,
+                                                LossPct = lossPct,
+                                                JitterMs = jitterMs,
+                                                MeasuredRecvKbps = recvKbps,
+                                                ActualSendKbps = actualSendKbps,
+                                                HasOwdMetrics = true,
+                                                OwdQueueMs = owdQueueMs,
+                                                OwdTrendMs = owdTrendMs,
+                                                MaxLossBurstLen = maxBurstLen,
+                                                NowTicks = telNow
+                                            };
+                                            BoBoMediaAllocation v9Alloc;
+                                            changed = abr.OnTelemetryV9(bweTel, reqW, reqH, !reqAutoBitrate || useChroma444, rsFecNegotiated, out nextBps, out nextFps, out v9Alloc);
+                                            effEnc = curU.ApplyV9Allocation(v9Alloc);
+                                        }
+                                        else
+                                        {
+                                            changed = abr.OnTelemetry(rttMs, lossPct, jitterMs, recvKbps, actualSendKbps, telNow, out nextBps, out nextFps);
+                                            effEnc = nextBps;
+                                            if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abr, curU, nextBps), abr.CurrentSignal, out effEnc);
+                                        }
                                         if (changed)
                                         {
                                             Volatile.Write(ref appliedWireBps, nextBps);
@@ -2465,6 +2492,7 @@ namespace DualRemote
                                         BoBoSystemService.BoBoSecureDesktopBridge h = nativeHost;
                                         if (h != null && hostStarted) h.SetTransportBacklogMs(backlogMs);
                                     });
+                                uSess.ConfigureRsFec(rsFecNegotiated);
                                 uSess.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, uSess, startBps), abrController.CurrentSignal, out startEncBps);
                                 lastReportedCapKbps = startEncBps;
                                 activeUdpSession = uSess;
@@ -5026,6 +5054,13 @@ namespace DualRemote
             private double recentRttMs;
             private double recentJitterMs;
             private int burstLossStreak;
+            private volatile bool rsFecEnabled;
+            private volatile int activeRsStripeK;
+            private volatile int activeRsParityM;
+            private int hasOwdFeedback;
+            private double latestOwdQueueMs;
+            private double latestOwdTrendMs;
+            private int latestMaxBurstLen;
             private long sentWireBytesTotal;
             private long sendRateSampleTicks = Stopwatch.GetTimestamp();
             private long sendRateSampleBytes;
@@ -5147,6 +5182,36 @@ namespace DualRemote
                 {
                     Interlocked.Exchange(ref nonLanWarmupStartTicks, Stopwatch.GetTimestamp());
                 }
+            }
+
+            internal void ConfigureRsFec(bool enabled)
+            {
+                rsFecEnabled = enabled;
+            }
+
+            internal bool TryGetLatestOwdFeedback(out double owdQueueMs, out double owdTrendMs, out int maxBurstLen)
+            {
+                if (Volatile.Read(ref hasOwdFeedback) != 0)
+                {
+                    owdQueueMs = Volatile.Read(ref latestOwdQueueMs);
+                    owdTrendMs = Volatile.Read(ref latestOwdTrendMs);
+                    maxBurstLen = Volatile.Read(ref latestMaxBurstLen);
+                    return true;
+                }
+                owdQueueMs = 0.0;
+                owdTrendMs = 0.0;
+                maxBurstLen = 0;
+                return false;
+            }
+
+            internal int ApplyV9Allocation(BoBoMediaAllocation alloc)
+            {
+                lastCongestionSignal = alloc.Signal;
+                pacingBitrateKbps = Math.Max(600, Math.Min(BoBoUdpFec.MaxWireBudgetKbps, alloc.PacerWireKbps));
+                Volatile.Write(ref pacingHeadroom, Math.Max(0.75, Math.Min(1.30, alloc.PacingHeadroom)));
+                activeRsStripeK = alloc.RsStripeDataShards;
+                activeRsParityM = alloc.RsParityPerStripe;
+                return Math.Max(450, Math.Min(BoBoUdpFec.MaxEncoderBitrateKbps, alloc.EncoderBitrateKbps));
             }
 
             internal int ApplyWireBudget(int totalWireBudgetKbps, BoBoCongestionSignal signal, out int effectiveEncoderKbps)
@@ -5544,6 +5609,16 @@ namespace DualRemote
                     double jitterMs = BoBoUdpCrypto.ReadUInt16LE(plain, 4) / 10.0;
                     byte flags = plain[10];
                     int recvKbps = (plain.Length >= 15) ? (int)Math.Min(int.MaxValue, BoBoUdpCrypto.ReadUInt32LE(plain, 11)) : 0;
+                    if (plain.Length >= 21 && (plain[20] & 1) != 0)
+                    {
+                        short owdTrendX10 = unchecked((short)BoBoUdpCrypto.ReadUInt16LE(plain, 15));
+                        ushort owdQueueX10 = BoBoUdpCrypto.ReadUInt16LE(plain, 17);
+                        int burstLen = plain[19];
+                        Volatile.Write(ref latestOwdTrendMs, owdTrendX10 / 10.0);
+                        Volatile.Write(ref latestOwdQueueMs, owdQueueX10 / 10.0);
+                        Volatile.Write(ref latestMaxBurstLen, burstLen);
+                        Volatile.Write(ref hasOwdFeedback, 1);
+                    }
                     Volatile.Write(ref recentLossPct, lossPct);
                     Volatile.Write(ref recentRttMs, rttMs);
                     Volatile.Write(ref recentJitterMs, jitterMs);
@@ -5676,7 +5751,7 @@ namespace DualRemote
                             fid, frame.TimestampMs, frame.Width, frame.Height, frame.IsKey, frame.H264,
                             Volatile.Read(ref recentLossPct), interleavedFec, nackEnabled,
                             Volatile.Read(ref recentRttMs), Volatile.Read(ref recentJitterMs), Volatile.Read(ref burstLossStreak),
-                            frame.IsHevc);
+                            frame.IsHevc, rsFecEnabled, activeRsStripeK, activeRsParityM);
                         int dataShardCount = (frame.H264.Length + BoBoUdpFec.DefaultSendShardPayloadBytes - 1) / BoBoUdpFec.DefaultSendShardPayloadBytes;
                         if (retransmitCache != null) retransmitCache.BeginFrame(fid, dataShardCount);
                         double headroom = Volatile.Read(ref pacingHeadroom);

@@ -2415,6 +2415,7 @@ namespace DualRemote
                     startReq["udpCipher"] = "aes-128-gcm";
                     startReq["udpCiphers"] = new string[] { "aes-128-gcm", "aes-128-ctr-hmac" };
                     startReq["udpInterleavedFec"] = true;
+                    startReq["udpRsFec"] = true;
                     startReq["udpNack"] = true;
                     startReq["audioCodecs"] = options.PreferCompressedAudio
                         ? new string[] { "aac", "adpcm" }
@@ -3847,7 +3848,7 @@ namespace DualRemote
             double loss = assembler != null ? assembler.LatestLossPct : 0.0;
             latestPacketLossPct = loss;
             int recvKbps = Math.Max(0, ClientMeasuredRecvKbps);
-            byte[] fb = new byte[15];
+            byte[] fb = new byte[23];
             ushort lossX100 = (ushort)Math.Max(0, Math.Min(10000, (int)Math.Round(loss * 100.0)));
             ushort rttX10 = (ushort)Math.Max(0, Math.Min(65000, (int)Math.Round(latestRttMs * 10.0)));
             ushort jitterX10 = (ushort)Math.Max(0, Math.Min(65535, (int)Math.Round(latestJitterMs * 10.0)));
@@ -3857,6 +3858,17 @@ namespace DualRemote
             BoBoUdpCrypto.WriteUInt32LE(fb, 6, assembler != null ? assembler.LastDeliveredFrameId : 0u);
             fb[10] = (byte)(requestPli ? 1 : 0);
             BoBoUdpCrypto.WriteUInt32LE(fb, 11, (uint)recvKbps);
+            // v8.4 backward-compatible OWD + burst-loss tail (bytes 15..22, safely ignored by <= v8.3 hosts)
+            bool hasOwd = assembler != null && assembler.HasOwdMetrics;
+            short owdTrendX10 = (short)Math.Max(-32000, Math.Min(32000, (int)Math.Round((hasOwd ? assembler.LatestOwdTrendMs : 0.0) * 10.0)));
+            ushort owdQueueX10 = (ushort)Math.Max(0, Math.Min(65000, (int)Math.Round((hasOwd ? assembler.LatestOwdQueueMs : 0.0) * 10.0)));
+            byte maxBurst = (byte)Math.Max(0, Math.Min(255, assembler != null ? assembler.LatestMaxBurstLen : 0));
+            BoBoUdpCrypto.WriteUInt16LE(fb, 15, unchecked((ushort)owdTrendX10));
+            BoBoUdpCrypto.WriteUInt16LE(fb, 17, owdQueueX10);
+            fb[19] = maxBurst;
+            fb[20] = (byte)((hasOwd ? 1 : 0) | 2);
+            fb[21] = 0;
+            fb[22] = 0;
             SendUdpRaw(uc, crypto, BoBoUdpPacketType.Feedback, fb, ep);
         }
 

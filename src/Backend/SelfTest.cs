@@ -7785,6 +7785,77 @@ namespace DualRemote
             }
             Check("V8.3.0 Session QoE v2 飞行记录仪 + 一键脱敏诊断包(.zip)生成与零原始IP泄露校验",
                 diagBundleOk, diagDetail);
+
+            // 7. V8.4.0 Phase 2: GF(2^8) Systematic Cauchy RS-FEC multi-burst recovery + OWD observer + BoBo-BWE v9 12-scenario leap
+            Log("—— v8.4.0 Phase 2：GF(2^8) Reed-Solomon FEC 多连丢恢复 + OWD 单向观测 + BoBo-BWE v9 12场景碾压对比自检 ——");
+            byte[] rsFrame = new byte[11 * BoBoUdpFec.DefaultSendShardPayloadBytes + 317]; // 12 data shards with short tail shard!
+            new Random(8401).NextBytes(rsFrame);
+            List<byte[]> rsShards = BoBoUdpFec.BuildVideoShards(
+                901u, 1000u, 1920, 1080, true, rsFrame, 5.0, true, true, 40.0, 8.0, 3, true, true, 12, 4);
+            var rsAsm = new BoBoUdpVideoAssembler { NackEnabled = true };
+            var rsReady = new List<BoBoReassembledVideoFrame>();
+            bool rsPli = false;
+            // Drop 4 consecutive burst data shards (indices 3, 4, 5 AND variable-length tail shard 11!) — impossible for XOR, 0-RTT for RS(12,4)!
+            for (int i = 0; i < rsShards.Count; i++)
+            {
+                byte[] sh = rsShards[i];
+                bool isPar = (sh[12] & BoBoUdpFec.FlagParity) != 0;
+                int idx = BoBoUdpCrypto.ReadUInt16LE(sh, 13);
+                if (!isPar && (idx == 3 || idx == 4 || idx == 5 || idx == 11)) continue;
+                rsAsm.ProcessShardBatch(sh, 40.0, rsReady, out rsPli);
+            }
+            bool rsByteExact = rsReady.Count == 1 && rsReady[0].IsHevc && rsReady[0].H264Data != null && rsReady[0].H264Data.Length == rsFrame.Length;
+            if (rsByteExact)
+            {
+                for (int b = 0; b < rsFrame.Length; b++)
+                    if (rsReady[0].H264Data[b] != rsFrame[b]) { rsByteExact = false; break; }
+            }
+            Check("V8.4.0 GF(2^8) Systematic RS-FEC：连续丢失4包(含末尾变长短片)零RTT精确字节级恢复",
+                rsByteExact && rsAsm.FecRecoveredPackets == 4 && !rsPli,
+                "ready=" + rsReady.Count + " fecRec=" + rsAsm.FecRecoveredPackets + " byteExact=" + rsByteExact);
+
+            // OWD Observer test: +80000ms clock skew cancels cleanly; forward queue rise detected accurately
+            var owdObs = new BoBoOwdObserver();
+            long owdT0 = Stopwatch.GetTimestamp();
+            long msTicks = Stopwatch.Frequency / 1000L;
+            for (int f = 0; f < 10; f++)
+            {
+                // Steady 20ms pacing with +15000ms constant clock offset -> queue should stay ~0ms
+                owdObs.RecordFrameArrival((uint)(15000 + f * 20), owdT0 + (long)(f * 20) * msTicks);
+            }
+            double cleanOwdQ = owdObs.LatestOwdQueueMs;
+            for (int f = 10; f < 18; f++)
+            {
+                // Forward queue ramps up +6ms per frame -> OWD queue & trend must climb cleanly
+                long extraDelayMs = (f - 9) * 6;
+                owdObs.RecordFrameArrival((uint)(15000 + f * 20), owdT0 + (long)(f * 20 + extraDelayMs) * msTicks);
+            }
+            bool owdOk = owdObs.HasSamples && cleanOwdQ < 1.5 && owdObs.LatestOwdQueueMs >= 25.0 && owdObs.LatestOwdTrendMs >= 6.0;
+            Check("V8.4.0 OWD 单向排队延迟观测器：时钟偏移自动消除与正向队列爬坡斜率精准识别",
+                owdOk,
+                "cleanQ=" + cleanOwdQ.ToString("F1", System.Globalization.CultureInfo.InvariantCulture) + "ms rampQ=" + owdObs.LatestOwdQueueMs.ToString("F1", System.Globalization.CultureInfo.InvariantCulture) + "ms trend=" + owdObs.LatestOwdTrendMs.ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
+
+            // 12-Scenario Head-to-Head Proof: BoBo-BWE v9 vs Legacy v8.2
+            List<BweSimResult> simV9 = BoBoBweSimulator.RunAll12ScenariosV9();
+            Log("V8.4.0 BoBo-BWE v9 vs 旧版 v8.2 同台 12 场景对比成绩单：\r\n" + BoBoBweSimulator.FormatComparisonScorecard(sim12, simV9));
+            double v9WifiUtil = 0, v9AsymUtil = 0, v9CampusUtil = 0, v9BloatQ95 = 999, v9CliffSec = 99, v9LanUtil = 0;
+            int v9WifiFps = 0, v9AsymFps = 0;
+            bool allV9Healthy = simV9.Count == 12;
+            for (int i = 0; i < simV9.Count; i++)
+            {
+                if (!simV9[i].Healthy) allV9Healthy = false;
+                if (simV9[i].ScenarioName == "lan-clean") v9LanUtil = simV9[i].AvgUtilPct;
+                if (simV9[i].ScenarioName == "wifi-random-5pct") { v9WifiUtil = simV9[i].AvgUtilPct; v9WifiFps = simV9[i].FinalFps; }
+                if (simV9[i].ScenarioName == "asymmetric-uplink-spike") { v9AsymUtil = simV9[i].AvgUtilPct; v9AsymFps = simV9[i].FinalFps; }
+                if (simV9[i].ScenarioName == "campus-8pct-loss") v9CampusUtil = simV9[i].AvgUtilPct;
+                if (simV9[i].ScenarioName == "bufferbloat-800ms") v9BloatQ95 = simV9[i].QueueP95Ms;
+                if (simV9[i].ScenarioName == "bandwidth-cliff-50to3") v9CliffSec = simV9[i].CliffConvergeSec;
+            }
+            Check("V8.4.0 BoBo-BWE v9 弱网核心突破：5%Wi-Fi/反向抖动/校园网利用率飙升与防Bufferbloat硬门槛校验",
+                allV9Healthy && v9LanUtil >= 95.0 && v9WifiUtil >= 70.0 && v9WifiFps >= 90
+                && v9AsymUtil >= 80.0 && v9AsymFps >= 90 && v9CampusUtil >= 55.0
+                && v9BloatQ95 <= 35.0 && v9CliffSec >= 0.0 && v9CliffSec <= 1.5,
+                "wifi=" + v9WifiUtil + "%/" + v9WifiFps + "fps asym=" + v9AsymUtil + "%/" + v9AsymFps + "fps campus=" + v9CampusUtil + "% bloatQ95=" + v9BloatQ95 + "ms cliff=" + v9CliffSec + "s");
         }
 
         private static void Check(string name, bool passed, string detail)

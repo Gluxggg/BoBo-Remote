@@ -18,8 +18,8 @@ namespace DualRemote
         internal string WinningPath = "unknown";
         internal string Codec = "";
         internal string TerminationReason = "USER_EXIT";
-        internal double SignalingMs;
-        internal double ConnectMs;
+        internal double SignalingMs { get; set; }
+        internal double ConnectMs { get; set; }
         internal double FirstFrameMs;
         internal double DurationSec;
         internal int Width;
@@ -244,8 +244,13 @@ namespace DualRemote
                 WriteZipText(zip, "system-summary.json", BuildSystemSummaryJson());
                 WriteZipText(zip, "flight-recorder.json", SerializeFlightEventsJson(SnapshotFlightEvents(300), true));
 
-                List<BweSimResult> simResults = BoBoBweSimulator.RunAll12Scenarios();
-                WriteZipText(zip, "bwe-baseline-12.txt", BoBoBweSimulator.FormatScorecard(simResults));
+                List<BweSimResult> simLegacy = BoBoBweSimulator.RunAll12Scenarios();
+                List<BweSimResult> simV9 = BoBoBweSimulator.RunAll12ScenariosV9();
+                WriteZipText(zip, "bwe-baseline-12.txt",
+                    "=== BoBo-BWE v9 vs Legacy v8.2 (12 Canonical Scenarios) ===\r\n"
+                    + BoBoBweSimulator.FormatComparisonScorecard(simLegacy, simV9)
+                    + "\r\n=== BoBo-BWE v9 Detailed Metrics ===\r\n"
+                    + BoBoBweSimulator.FormatScorecard(simV9));
 
                 if (File.Exists(LogPath))
                 {

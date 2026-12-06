@@ -280,6 +280,213 @@ namespace DualRemote
             };
         }
 
+        internal static List<BweSimResult> RunAll12ScenariosV9()
+        {
+            List<BweSimScenario> list = BuildCanonicalScenarios();
+            var results = new List<BweSimResult>(list.Count);
+            for (int i = 0; i < list.Count; i++)
+            {
+                results.Add(SimulateScenarioV9(list[i], 1001 + i * 37));
+            }
+            return results;
+        }
+
+        internal static BweSimResult SimulateScenarioV9(BweSimScenario sc, int seed)
+        {
+            const double dtSec = 0.1;
+            int ticks = Math.Max(20, (int)Math.Round(sc.DurationSec / dtSec));
+            var rng = new Random(seed);
+
+            double initRtt = sc.BaseFwdMs + sc.BaseRevMs;
+            var bwe = new BoBoBweV9Controller(true, sc.TargetBitrateKbps, sc.TargetFps, initRtt, sc.IsLan);
+            long t0 = Stopwatch.GetTimestamp();
+            long tickStep = (long)Math.Round(Stopwatch.Frequency * dtSec);
+
+            double queueBits = 0.0;
+            double prevQueueDelayMs = 0.0;
+            double owdTrend = 0.0;
+            var queueSamples = new List<double>(ticks);
+            var bitrateSamples = new List<double>(ticks);
+            double utilSum = 0.0;
+            int utilCount = 0;
+            double effEncSum = 0.0;
+            int minBps = int.MaxValue;
+            int maxBps = 0;
+            double totalSentBits = 0.0;
+            double totalCongDroppedBits = 0.0;
+
+            double cliffStartSec = -1.0;
+            double cliffTargetCap = 0.0;
+            double cliffConvergeSec = -1.0;
+            if (sc.Steps != null && sc.Steps.Length > 0 && sc.Steps[0].CapacityKbps < sc.InitialCapacityKbps)
+            {
+                cliffStartSec = sc.Steps[0].AtSec;
+                cliffTargetCap = sc.Steps[0].CapacityKbps;
+            }
+
+            int activeNonCongestedTicks = 0;
+            int falseThrottledTicks = 0;
+            bool inBurst = false;
+
+            for (int i = 0; i < ticks; i++)
+            {
+                double sec = i * dtSec;
+                double capKbps = sc.InitialCapacityKbps;
+                if (sc.Steps != null)
+                {
+                    for (int s = 0; s < sc.Steps.Length; s++)
+                    {
+                        if (sec >= sc.Steps[s].AtSec) capKbps = sc.Steps[s].CapacityKbps;
+                    }
+                }
+
+                bool blackout = sc.BlackoutDurationSec > 0.0
+                    && sec >= sc.BlackoutStartSec
+                    && sec < (sc.BlackoutStartSec + sc.BlackoutDurationSec);
+
+                double wireTargetKbps = bwe.CurrentWireKbps;
+                double sendFactor = (sc.AppLimitedDesktop && (i % 20 >= 12)) ? 0.22 : 1.0;
+                // Reflect ProbeRtt drain gain in actual pacing emission
+                double pacingFactor = bwe.State == BoBoBweState.ProbeRtt ? 0.74 : 1.0;
+                double sendKbps = wireTargetKbps * sendFactor * pacingFactor;
+                double sendBits = sendKbps * 1000.0 * dtSec;
+                double capBits = capKbps * 1000.0 * dtSec;
+                double maxQueueBits = capKbps * 1000.0 * (sc.QueueCapacityMs / 1000.0);
+
+                double congLossPct = 0.0;
+                double deliveredBits = 0.0;
+                if (blackout)
+                {
+                    deliveredBits = 0.0;
+                    congLossPct = 100.0;
+                    queueBits = Math.Min(maxQueueBits, queueBits + sendBits);
+                }
+                else
+                {
+                    totalSentBits += sendBits;
+                    queueBits += sendBits;
+                    if (queueBits > maxQueueBits)
+                    {
+                        double dropped = queueBits - maxQueueBits;
+                        queueBits = maxQueueBits;
+                        totalCongDroppedBits += dropped;
+                        congLossPct = sendBits > 1.0 ? Math.Min(100.0, (dropped / sendBits) * 100.0) : 0.0;
+                    }
+                    deliveredBits = Math.Min(queueBits, capBits);
+                    queueBits -= deliveredBits;
+                }
+
+                double wirelessLossPct = sc.RandomLossPct;
+                if (sc.BurstLossPct > 0.0)
+                {
+                    if (inBurst) { if (rng.NextDouble() < 0.45) inBurst = false; }
+                    else if (rng.NextDouble() < 0.14) { inBurst = true; }
+                    if (inBurst) wirelessLossPct += sc.BurstLossPct * 2.4;
+                }
+                double totalLossPct = Math.Min(100.0, congLossPct + wirelessLossPct);
+                double queueDelayMs = capKbps > 1.0 ? (queueBits / (capKbps * 1000.0)) * 1000.0 : 0.0;
+                double deltaQ = queueDelayMs - prevQueueDelayMs;
+                prevQueueDelayMs = queueDelayMs;
+                owdTrend = owdTrend * 0.55 + Math.Max(-80.0, Math.Min(80.0, deltaQ * 1.4)) * 0.45;
+
+                double revSpikeMs = sc.RevJitterMs > 0.0 ? Math.Abs(rng.NextDouble() - rng.NextDouble()) * sc.RevJitterMs * 2.0 : 0.0;
+                double sampleRttMs = blackout ? 1200.0 : (sc.BaseFwdMs + queueDelayMs + sc.BaseRevMs + revSpikeMs);
+                double measuredRecvKbps = blackout ? 0.0 : ((deliveredBits / dtSec) / 1000.0) * (1.0 - Math.Min(0.95, wirelessLossPct / 100.0));
+
+                var tel = new BoBoBweTelemetry
+                {
+                    RttMs = sampleRttMs,
+                    LossPct = totalLossPct,
+                    JitterMs = revSpikeMs * 0.6,
+                    MeasuredRecvKbps = (int)Math.Round(measuredRecvKbps),
+                    ActualSendKbps = (int)Math.Round(sendKbps),
+                    HasOwdMetrics = true,
+                    OwdQueueMs = queueDelayMs,
+                    OwdTrendMs = owdTrend,
+                    MaxLossBurstLen = inBurst ? 3 : (wirelessLossPct >= 0.5 ? 1 : 0),
+                    NowTicks = t0 + (long)i * tickStep
+                };
+                bool changed;
+                BoBoMediaAllocation alloc = bwe.OnTelemetry(tel, 1920, 1080, true, true, out changed);
+
+                if (!blackout)
+                {
+                    queueSamples.Add(queueDelayMs);
+                    bitrateSamples.Add(alloc.WireBudgetKbps);
+                    effEncSum += alloc.EncoderBitrateKbps;
+                    if (alloc.WireBudgetKbps < minBps) minBps = alloc.WireBudgetKbps;
+                    if (alloc.WireBudgetKbps > maxBps) maxBps = alloc.WireBudgetKbps;
+
+                    double usableCap = Math.Min(capKbps, sc.TargetBitrateKbps);
+                    if (usableCap > 100.0 && sendFactor >= 0.9)
+                    {
+                        utilSum += Math.Min(100.0, (measuredRecvKbps / usableCap) * 100.0);
+                        utilCount++;
+                    }
+                    if (cliffStartSec >= 0.0 && cliffConvergeSec < 0.0 && sec >= cliffStartSec && alloc.WireBudgetKbps <= cliffTargetCap * 1.18)
+                    {
+                        cliffConvergeSec = sec - cliffStartSec;
+                    }
+                    if (capKbps >= sc.TargetBitrateKbps && queueDelayMs < 8.0 && sec >= 2.0)
+                    {
+                        activeNonCongestedTicks++;
+                        if (alloc.WireBudgetKbps < sc.TargetBitrateKbps * 0.65)
+                            falseThrottledTicks++;
+                    }
+                }
+            }
+
+            queueSamples.Sort();
+            double p95Queue = queueSamples.Count > 0 ? queueSamples[(int)Math.Min(queueSamples.Count - 1, Math.Floor(queueSamples.Count * 0.95))] : 0.0;
+            double avgBps = 0.0;
+            for (int i = 0; i < bitrateSamples.Count; i++) avgBps += bitrateSamples[i];
+            if (bitrateSamples.Count > 0) avgBps /= bitrateSamples.Count;
+            double varSum = 0.0;
+            for (int i = 0; i < bitrateSamples.Count; i++)
+            {
+                double d = bitrateSamples[i] - avgBps;
+                varSum += d * d;
+            }
+            double cvPct = (bitrateSamples.Count > 1 && avgBps > 1.0)
+                ? (Math.Sqrt(varSum / bitrateSamples.Count) / avgBps) * 100.0
+                : 0.0;
+
+            return new BweSimResult
+            {
+                ScenarioName = sc.Name,
+                AvgUtilPct = utilCount > 0 ? Math.Round(utilSum / utilCount, 1) : 0.0,
+                QueueP95Ms = Math.Round(p95Queue, 1),
+                BitrateCvPct = Math.Round(cvPct, 1),
+                AvgEffectiveEncoderKbps = bitrateSamples.Count > 0 ? (int)Math.Round(effEncSum / bitrateSamples.Count) : 0,
+                MinBitrateKbps = minBps == int.MaxValue ? 0 : minBps,
+                MaxBitrateKbps = maxBps,
+                FinalFps = bwe.CurrentFps,
+                TotalCongestionLossPct = totalSentBits > 1.0 ? Math.Round((totalCongDroppedBits / totalSentBits) * 100.0, 2) : 0.0,
+                CliffConvergeSec = cliffConvergeSec >= 0.0 ? Math.Round(cliffConvergeSec, 2) : -1.0,
+                FalseThrottlePct = activeNonCongestedTicks > 0 ? Math.Round((falseThrottledTicks * 100.0) / activeNonCongestedTicks, 1) : 0.0,
+                Healthy = bitrateSamples.Count > 0 && maxBps >= 600 && !double.IsNaN(p95Queue) && !double.IsInfinity(p95Queue)
+            };
+        }
+
+        internal static string FormatComparisonScorecard(IList<BweSimResult> legacy, IList<BweSimResult> v9)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("Scenario                 | Util(v8->v9)   | Q-P95(v8->v9) | AvgEncKbps(v8->v9) | FalseThrot | FPS(v8->v9)");
+            sb.AppendLine("-------------------------+----------------+---------------+--------------------+------------+------------");
+            int n = Math.Min(legacy != null ? legacy.Count : 0, v9 != null ? v9.Count : 0);
+            for (int i = 0; i < n; i++)
+            {
+                BweSimResult a = legacy[i];
+                BweSimResult b = v9[i];
+                sb.AppendFormat(CultureInfo.InvariantCulture,
+                    "{0,-24} | {1,5:F1}->{2,5:F1}% | {3,5:F1}->{4,5:F1}ms | {5,7} -> {6,7} | {7,4:F0}->{8,4:F0}% | {9,3} -> {10,3}\r\n",
+                    b.ScenarioName, a.AvgUtilPct, b.AvgUtilPct, a.QueueP95Ms, b.QueueP95Ms,
+                    a.AvgEffectiveEncoderKbps, b.AvgEffectiveEncoderKbps,
+                    a.FalseThrottlePct, b.FalseThrottlePct, a.FinalFps, b.FinalFps);
+            }
+            return sb.ToString();
+        }
+
         internal static string FormatScorecard(IList<BweSimResult> results)
         {
             var sb = new StringBuilder();

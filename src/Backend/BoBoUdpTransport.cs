@@ -757,6 +757,7 @@ namespace DualRemote
         internal const byte FlagInterleaved = 4;
         internal const byte FlagRetransmit = 8;
         internal const byte FlagHevc = 16;
+        internal const byte FlagRsFec = 32;
 
         internal static void SelectFecParams(
             int dataCount,
@@ -918,7 +919,10 @@ namespace DualRemote
             double rttMs,
             double jitterMs,
             int burstLossStreak,
-            bool isHevc = false)
+            bool isHevc = false,
+            bool rsFecEnabled = false,
+            int rsStripeK = 0,
+            int rsParityM = 0)
         {
             var shards = new List<byte[]>();
             if (h264Data == null || h264Data.Length == 0) return shards;
@@ -932,6 +936,54 @@ namespace DualRemote
             bool emitFec;
             SelectFecParams(dataCount, isKeyframe, recentLossPct, nackEnabled, rttMs, jitterMs, burstLossStreak,
                 out groupSize, out emitFec);
+
+            // v8.4 GF(2^8) Systematic Reed-Solomon FEC fast path (when peer negotiated udpRsFec & multi-erasure protection is active)
+            int effRsM = rsParityM;
+            int effRsK = rsStripeK > 0 ? Math.Min(BoBoRsFec.MaxStripeDataShards, Math.Max(2, rsStripeK)) : 0;
+            if (rsFecEnabled && dataCount >= 3 && (effRsM >= 2 || (emitFec && (isKeyframe || recentLossPct >= 0.8 || burstLossStreak >= 1 || rttMs >= 80.0))))
+            {
+                if (effRsM < 2)
+                {
+                    effRsM = (isKeyframe || burstLossStreak >= 2 || recentLossPct >= 3.2) ? 3 : 2;
+                }
+                effRsM = Math.Max(2, Math.Min(BoBoRsFec.MaxStripeParityShards, effRsM));
+                if (effRsK <= 0)
+                {
+                    effRsK = Math.Min(BoBoRsFec.MaxStripeDataShards, dataCount <= 24 ? dataCount : 16);
+                }
+                int stripeCount = (dataCount + effRsK - 1) / effRsK;
+                if (stripeCount * effRsM <= 65535)
+                {
+                    byte rsDataFlags = (byte)((isKeyframe ? FlagKeyframe : 0) | FlagRsFec | (isHevc ? FlagHevc : 0));
+                    for (int i = 0; i < dataCount; i++)
+                    {
+                        int off = i * sendShardBytes;
+                        int len = Math.Min(sendShardBytes, totalLen - off);
+                        byte[] pkt = new byte[ShardHeaderBytes + len];
+                        WriteShardHeader(pkt, frameId, timestampMs, width, height,
+                            rsDataFlags, (ushort)i, (ushort)dataCount, (byte)effRsK, (byte)effRsM);
+                        Buffer.BlockCopy(h264Data, off, pkt, ShardHeaderBytes, len);
+                        shards.Add(pkt);
+                    }
+                    byte rsParFlags = (byte)(rsDataFlags | FlagParity);
+                    for (int st = 0; st < stripeCount; st++)
+                    {
+                        int start = st * effRsK;
+                        int k = Math.Min(effRsK, dataCount - start);
+                        byte[][] parities = BoBoRsFec.EncodeStripe(h264Data, sendShardBytes, start, k, effRsM);
+                        for (int p = 0; p < parities.Length; p++)
+                        {
+                            byte[] parBody = parities[p];
+                            byte[] pkt = new byte[ShardHeaderBytes + parBody.Length];
+                            WriteShardHeader(pkt, frameId, timestampMs, width, height,
+                                rsParFlags, (ushort)(st * effRsM + p), (ushort)dataCount, (byte)effRsK, (byte)effRsM);
+                            Buffer.BlockCopy(parBody, 0, pkt, ShardHeaderBytes, parBody.Length);
+                            shards.Add(pkt);
+                        }
+                    }
+                    return shards;
+                }
+            }
 
             int parityCount = emitFec ? ((dataCount + groupSize - 1) / groupSize) : 0;
             if (parityCount > 255)
@@ -1272,6 +1324,7 @@ namespace DualRemote
             internal int GroupSize;
             internal int ParityCount;
             internal bool InterleavedFec;
+            internal bool RsFec;
             internal byte[][] DataShards;
             internal byte[][] ParityShards;
             internal int ReceivedDataCount;
@@ -1312,9 +1365,16 @@ namespace DualRemote
         private int windowExpected;
         private long windowStartTicks = Stopwatch.GetTimestamp();
         private double latestLossPct;
+        private int windowMaxBurstLen;
+        private int latestMaxBurstLen;
+        private readonly BoBoOwdObserver owdObserver = new BoBoOwdObserver();
 
         internal bool NackEnabled { get; set; }
         internal double LatestLossPct { get { lock (gate) { return latestLossPct; } } }
+        internal double LatestOwdQueueMs { get { lock (gate) { return owdObserver.LatestOwdQueueMs; } } }
+        internal double LatestOwdTrendMs { get { lock (gate) { return owdObserver.LatestOwdTrendMs; } } }
+        internal bool HasOwdMetrics { get { lock (gate) { return owdObserver.HasSamples; } } }
+        internal int LatestMaxBurstLen { get { lock (gate) { return Math.Max(latestMaxBurstLen, windowMaxBurstLen); } } }
         internal int FecRecoveredPackets { get { return Volatile.Read(ref fecRecoveredPackets); } }
         internal int NackRecoveredPackets { get { return Volatile.Read(ref nackRecoveredPackets); } }
         internal int NackRequestsSent { get { return Volatile.Read(ref nackRequestsSent); } }
@@ -1343,6 +1403,9 @@ namespace DualRemote
                 windowExpected = 0;
                 windowStartTicks = nowTicks;
                 latestLossPct = 0.0;
+                windowMaxBurstLen = 0;
+                latestMaxBurstLen = 0;
+                owdObserver.Reset(nowTicks);
             }
         }
 
@@ -1378,6 +1441,11 @@ namespace DualRemote
                 if (diff > 0 && diff < 20000)
                 {
                     windowExpected += diff;
+                    if (diff > 1)
+                    {
+                        int gap = Math.Min(255, diff - 1);
+                        if (gap > windowMaxBurstLen) windowMaxBurstLen = gap;
+                    }
                     highestSeq = seq;
                 }
                 EvaluateLossWindowLocked(Stopwatch.GetTimestamp());
@@ -1404,6 +1472,8 @@ namespace DualRemote
                 double instant = windowExpected > 0 ? ((lost * 100.0) / windowExpected) : 0.0;
                 latestLossPct = latestLossPct * 0.35 + instant * 0.65;
                 if (latestLossPct < 0.05) latestLossPct = 0.0;
+                latestMaxBurstLen = windowMaxBurstLen;
+                windowMaxBurstLen = 0;
                 windowReceived = 0;
                 windowExpected = 0;
                 windowStartTicks = now;
@@ -1443,6 +1513,7 @@ namespace DualRemote
             bool interleaved = (flags & BoBoUdpFec.FlagInterleaved) != 0;
             bool isRetransmit = (flags & BoBoUdpFec.FlagRetransmit) != 0;
             bool isHevc = (flags & BoBoUdpFec.FlagHevc) != 0;
+            bool isRsFec = (flags & BoBoUdpFec.FlagRsFec) != 0;
             int shardIdx = BoBoUdpCrypto.ReadUInt16LE(payload, 13);
             int dataCount = BoBoUdpCrypto.ReadUInt16LE(payload, 15);
             int groupSize = payload[17];
@@ -1475,9 +1546,20 @@ namespace DualRemote
                     return;
                 }
 
+                if (!isParity && !isRetransmit && tsMs > 0)
+                {
+                    owdObserver.RecordFrameArrival(tsMs, nowTicks);
+                }
+
                 FrameBucket b;
                 if (!buckets.TryGetValue(frameId, out b))
                 {
+                    int paritySlots = parityCount;
+                    if (isRsFec && groupSize > 0 && parityCount > 0)
+                    {
+                        int stripes = (dataCount + groupSize - 1) / groupSize;
+                        paritySlots = stripes * parityCount;
+                    }
                     b = new FrameBucket
                     {
                         FrameId = frameId,
@@ -1490,8 +1572,9 @@ namespace DualRemote
                         GroupSize = groupSize,
                         ParityCount = parityCount,
                         InterleavedFec = interleaved,
+                        RsFec = isRsFec,
                         DataShards = new byte[dataCount][],
-                        ParityShards = parityCount > 0 ? new byte[parityCount][] : null,
+                        ParityShards = paritySlots > 0 ? new byte[paritySlots][] : null,
                         CreatedTicks = nowTicks,
                         LastShardTicks = nowTicks
                     };
@@ -1518,7 +1601,9 @@ namespace DualRemote
                                 if (isRetransmit) Interlocked.Increment(ref nackRecoveredPackets);
                                 if (b.ParityCount > 0)
                                 {
-                                    affectedGroup = b.InterleavedFec ? (shardIdx % b.ParityCount) : (shardIdx / b.GroupSize);
+                                    affectedGroup = b.RsFec
+                                        ? (shardIdx / b.GroupSize)
+                                        : (b.InterleavedFec ? (shardIdx % b.ParityCount) : (shardIdx / b.GroupSize));
                                 }
                             }
                         }
@@ -1529,14 +1614,32 @@ namespace DualRemote
                         if (b.ParityShards != null && shardIdx < b.ParityShards.Length && b.ParityShards[shardIdx] == null)
                         {
                             b.ParityShards[shardIdx] = slice;
-                            affectedGroup = shardIdx;
+                            affectedGroup = (b.RsFec && b.ParityCount > 0) ? (shardIdx / b.ParityCount) : shardIdx;
                         }
                     }
 
-                    // O(1) instant 0-RTT XOR FEC recovery for the single affected parity group
+                    // 0-RTT FEC recovery: GF(2^8) multi-erasure RS-FEC or O(1) XOR group recovery
                     if (b.ReceivedDataCount < b.DataCount && b.ParityShards != null && affectedGroup >= 0)
                     {
-                        TryFecRecoverGroupLocked(b, affectedGroup);
+                        if (b.RsFec)
+                        {
+                            int stStart = affectedGroup * b.GroupSize;
+                            int stK = Math.Min(b.GroupSize, b.DataCount - stStart);
+                            int parBase = affectedGroup * b.ParityCount;
+                            if (stK > 0 && parBase + b.ParityCount <= b.ParityShards.Length)
+                            {
+                                int rec = BoBoRsFec.TryRecoverStripe(b.DataShards, stStart, stK, b.ParityShards, parBase, b.ParityCount);
+                                if (rec > 0)
+                                {
+                                    b.ReceivedDataCount += rec;
+                                    Interlocked.Add(ref fecRecoveredPackets, rec);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            TryFecRecoverGroupLocked(b, affectedGroup);
+                        }
                     }
 
                     if (b.ReceivedDataCount >= b.DataCount)
@@ -1991,6 +2094,8 @@ namespace DualRemote
         private int bottleneckCeilingKbps;
         private long bottleneckHoldUntilTicks;
         private long manualFloorStuckSinceTicks;
+        private readonly BoBoBweV9Controller bweV9;
+        private bool v9Active;
 
         internal static int ComputeTcpQueueLimit(int fps)
         {
@@ -2043,6 +2148,7 @@ namespace DualRemote
             long now = Stopwatch.GetTimestamp();
             lastIncreaseTicks = now;
             rttBucketStartTicks = now;
+            bweV9 = new BoBoBweV9Controller(autoEnabled, targetBitrateKbps, targetFps, initialRttMs, isLan);
         }
 
         internal int TargetBitrateKbps { get { lock (gate) { return targetBitrateKbps; } } }
@@ -2084,6 +2190,7 @@ namespace DualRemote
         {
             lock (gate)
             {
+                bweV9.UpdateTarget(autoEnabled, newTargetBitrateKbps, newTargetFps);
                 bool enablingAuto = autoEnabled && !enabled;
                 enabled = autoEnabled;
                 targetBitrateKbps = ClampBitrate(newTargetBitrateKbps);
@@ -2145,6 +2252,7 @@ namespace DualRemote
                 int prevFps = currentFps;
 
                 if (promotedLanDirect) isLanLink = true;
+                bweV9.OnDirectPathPromoted(promotedLanDirect, Stopwatch.GetTimestamp());
                 minRttMs = -1.0;
                 currentBucketMinRtt = -1.0;
                 prevBucketMinRtt = -1.0;
@@ -2236,6 +2344,45 @@ namespace DualRemote
                 return false;
             }
         }
+
+        internal bool OnTelemetryV9(
+            BoBoBweTelemetry tel,
+            int streamWidth,
+            int streamHeight,
+            bool textPriorityMode,
+            bool rsFecNegotiated,
+            out int newBitrateKbps,
+            out int newFps,
+            out BoBoMediaAllocation alloc)
+        {
+            lock (gate)
+            {
+                v9Active = true;
+                bool changed;
+                alloc = bweV9.OnTelemetry(tel, streamWidth, streamHeight, textPriorityMode, rsFecNegotiated, out changed);
+                currentBitrateKbps = alloc.WireBudgetKbps;
+                currentFps = alloc.RecommendedFps;
+                congestionSignal = alloc.Signal;
+                if (tel.RttMs > 0.1 && tel.RttMs < 8000.0)
+                {
+                    if (minRttMs < 0.0 || tel.RttMs < minRttMs) minRttMs = tel.RttMs;
+                    smoothedRttMs = smoothedRttMs < 0.0 ? tel.RttMs : (smoothedRttMs * 0.65 + tel.RttMs * 0.35);
+                }
+                if (tel.LossPct >= 0.0 && tel.LossPct <= 100.0) smoothedLossPct = tel.LossPct;
+                if (tel.JitterMs >= 0.0) clientJitterMs = tel.JitterMs;
+                if (bweV9.IsBandwidthLimited && bweV9.EstimatedBtlBwKbps > 600.0)
+                    bottleneckCeilingKbps = ClampBitrate((int)Math.Round(bweV9.EstimatedBtlBwKbps));
+                else if (!bweV9.IsBandwidthLimited)
+                    bottleneckCeilingKbps = 0;
+                newBitrateKbps = currentBitrateKbps;
+                newFps = currentFps;
+                return changed;
+            }
+        }
+
+        internal bool IsV9Active { get { lock (gate) { return v9Active; } } }
+        internal BoBoBweState V9State { get { lock (gate) { return bweV9.State; } } }
+        internal BoBoLossClass V9LossClass { get { lock (gate) { return bweV9.LastLossClass; } } }
 
         internal bool OnTelemetry(double rttMs, double lossPct, out int newBitrateKbps, out int newFps)
         {
