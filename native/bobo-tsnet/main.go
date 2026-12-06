@@ -34,14 +34,83 @@ import (
 )
 
 const (
-	defaultForwardTarget = "127.0.0.1:49810"
-	socksUserName        = "bobo"
+	defaultForwardTarget    = "127.0.0.1:49810"
+	socksUserName           = "bobo"
+	incompleteLoginFlagName = "incomplete_login.flag"
 )
 
 var (
 	tsnetIPv4Prefix = netip.MustParsePrefix("100.64.0.0/10")
 	tsnetIPv6Prefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+
+	proxyProbeMu    sync.Mutex
+	proxyProbeCache = make(map[string]proxyProbeEntry)
 )
+
+type proxyProbeEntry struct {
+	alive     bool
+	checkedAt time.Time
+}
+
+func isLoopbackProxyHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(strings.Trim(host, "[]")))
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func isLoopbackProxyReachable(proxyURL *url.URL) bool {
+	if proxyURL == nil {
+		return false
+	}
+	host := proxyURL.Hostname()
+	if !isLoopbackProxyHost(host) {
+		return true
+	}
+	port := proxyURL.Port()
+	if port == "" {
+		switch strings.ToLower(proxyURL.Scheme) {
+		case "https":
+			port = "443"
+		case "socks5", "socks5h":
+			port = "1080"
+		default:
+			port = "80"
+		}
+	}
+	addr := net.JoinHostPort(host, port)
+	now := time.Now()
+	proxyProbeMu.Lock()
+	if ent, ok := proxyProbeCache[addr]; ok && now.Sub(ent.checkedAt) < 5*time.Second {
+		proxyProbeMu.Unlock()
+		return ent.alive
+	}
+	proxyProbeMu.Unlock()
+
+	conn, err := net.DialTimeout("tcp", addr, 150*time.Millisecond)
+	alive := (err == nil)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	proxyProbeMu.Lock()
+	proxyProbeCache[addr] = proxyProbeEntry{alive: alive, checkedAt: now}
+	proxyProbeMu.Unlock()
+	return alive
+}
+
+func filterDeadLoopbackProxy(proxyURL *url.URL) *url.URL {
+	if proxyURL == nil {
+		return nil
+	}
+	if !isLoopbackProxyReachable(proxyURL) {
+		return nil
+	}
+	return proxyURL
+}
 
 func shouldUseSystemProxy(u *url.URL) bool {
 	if u == nil {
@@ -63,7 +132,11 @@ func boboSmartProxyFromEnv(req *http.Request) (*url.URL, error) {
 	if req == nil || !shouldUseSystemProxy(req.URL) {
 		return nil, nil
 	}
-	return tshttpproxy.ProxyFromEnvironment(req)
+	proxyURL, err := tshttpproxy.ProxyFromEnvironment(req)
+	if err != nil || proxyURL == nil {
+		return proxyURL, err
+	}
+	return filterDeadLoopbackProxy(proxyURL), nil
 }
 
 func init() {
@@ -235,8 +308,18 @@ func hasExistingState(stateDir string) bool {
 	if strings.TrimSpace(stateDir) == "" {
 		return false
 	}
+	if _, err := os.Stat(filepath.Join(stateDir, incompleteLoginFlagName)); err == nil {
+		return false
+	}
 	info, err := os.Stat(filepath.Join(stateDir, "tailscaled.state"))
 	return err == nil && !info.IsDir() && info.Size() > 16
+}
+
+func clearIncompleteLoginFlag(stateDir string) {
+	if strings.TrimSpace(stateDir) == "" {
+		return
+	}
+	_ = os.Remove(filepath.Join(stateDir, incompleteLoginFlagName))
 }
 
 func isAllowedTailnetHost(host string, knownPeers map[string]bool) bool {
@@ -872,6 +955,7 @@ func (m *tsManager) watchBus(srv *tsnet.Server, lc *local.Client) {
 			m.mu.Unlock()
 
 			if n.State != nil && *n.State == ipn.Running {
+				clearIncompleteLoginFlag(m.stateDir)
 				m.ensureHostListener(srv)
 			}
 			m.signalWaiter()
@@ -980,6 +1064,7 @@ func (m *tsManager) buildStatus(ctx context.Context) StatusDTO {
 	}
 
 	if out.BackendState == "Running" {
+		clearIncompleteLoginFlag(m.stateDir)
 		m.ensureHostListener(srv)
 		m.mu.Lock()
 		listening = m.hostLn != nil
@@ -1380,6 +1465,13 @@ func buildControlMux(token string, m *tsManager, statusOverride func(context.Con
 			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "backendState": "Running", "authUrl": "", "status": st})
 			return
 		}
+		forceRefresh := strings.TrimSpace(r.URL.Query().Get("refresh")) == "1"
+		prevAuthURL := st.AuthURL
+		if forceRefresh {
+			m.mu.Lock()
+			m.authURL = ""
+			m.mu.Unlock()
+		}
 		if err := lc.StartLoginInteractive(r.Context()); err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{"ok": false, "backendState": st.BackendState, "error": err.Error()})
 			return
@@ -1387,7 +1479,7 @@ func buildControlMux(token string, m *tsManager, statusOverride func(context.Con
 		deadline := time.Now().Add(10 * time.Second)
 		for time.Now().Before(deadline) {
 			st = m.buildStatus(r.Context())
-			if st.BackendState == "Running" || st.AuthURL != "" {
+			if st.BackendState == "Running" || (st.AuthURL != "" && (!forceRefresh || st.AuthURL != prevAuthURL)) {
 				writeJSON(w, http.StatusOK, map[string]any{
 					"ok":           true,
 					"backendState": st.BackendState,
@@ -1422,6 +1514,7 @@ func buildControlMux(token string, m *tsManager, statusOverride func(context.Con
 		m.mu.Lock()
 		srv := m.srv
 		lc := m.lc
+		wasRunning := (m.lastState == "Running")
 		m.srv = nil
 		m.lc = nil
 		m.authURL = ""
@@ -1430,8 +1523,9 @@ func buildControlMux(token string, m *tsManager, statusOverride func(context.Con
 		m.knownPeers = make(map[string]bool)
 		m.mu.Unlock()
 		m.closeHostListener()
-		if lc != nil {
-			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		// Only deregister on controlplane when actually logged in; canceling NeedsLogin must return immediately even offline.
+		if lc != nil && wasRunning {
+			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 			_ = lc.Logout(ctx)
 			cancel()
 		}

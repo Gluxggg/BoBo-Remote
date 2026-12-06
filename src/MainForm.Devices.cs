@@ -37,6 +37,7 @@ namespace DualRemote
         private Button devicesGuideOpenAuthBtn;
         private Button devicesGuideCopyUrlBtn;
         private Button devicesGuideCancelBtn;
+        private Button devicesGuideTroubleshootBtn;
         private Button devicesGuideCopyIpBtn;
         private Button devicesGuideLogoutBtn;
         private Button devicesGuideCloseBtn;
@@ -259,6 +260,9 @@ namespace DualRemote
             devicesGuideCancelBtn = Theme.Action("取消", Theme.ButtonStyle.Secondary);
             devicesGuideCancelBtn.Click += async delegate { await CancelOrLogoutEmbeddedTailnetAsync(); };
 
+            devicesGuideTroubleshootBtn = Theme.Action("打不开？", Theme.ButtonStyle.Secondary);
+            devicesGuideTroubleshootBtn.Click += delegate { ShowCrossNetTroubleshootDialog(); };
+
             devicesGuideCopyIpBtn = Theme.Action("复制 IP", Theme.ButtonStyle.Secondary, Theme.Glyph.Copy);
             devicesGuideCopyIpBtn.Click += delegate
             {
@@ -276,6 +280,7 @@ namespace DualRemote
                 devicesGuideOpenAuthBtn,
                 devicesGuideCopyUrlBtn,
                 devicesGuideCancelBtn,
+                devicesGuideTroubleshootBtn,
                 devicesGuideCopyIpBtn,
                 devicesGuideLogoutBtn);
 
@@ -309,6 +314,22 @@ namespace DualRemote
             {
                 if (devicesGuideRow >= 0) devicesDesk.RowStyles[devicesGuideRow].Height = 0;
                 if (devicesGuideSpacerRow >= 0) devicesDesk.RowStyles[devicesGuideSpacerRow].Height = 0;
+                RecalculateDevicesDeskHeight();
+                if (devicesViewport != null) devicesViewport.RefreshLayout();
+            }
+        }
+
+        private void RestoreDevicesGuideCard()
+        {
+            if (!devicesGuideDismissed) return;
+            devicesGuideDismissed = false;
+            if (devicesGuideCard != null) devicesGuideCard.Visible = true;
+            if (devicesGuideSlot != null) devicesGuideSlot.Visible = true;
+            if (devicesDesk != null)
+            {
+                float scale = initialScaleApplied ? CurrentDpiScale() : 1f;
+                if (devicesGuideRow >= 0) devicesDesk.RowStyles[devicesGuideRow].Height = DevicesGuideCardHeight();
+                if (devicesGuideSpacerRow >= 0) devicesDesk.RowStyles[devicesGuideSpacerRow].Height = (int)Math.Round(14f * scale);
                 RecalculateDevicesDeskHeight();
                 if (devicesViewport != null) devicesViewport.RefreshLayout();
             }
@@ -601,6 +622,7 @@ namespace DualRemote
                 {
                     mode = nextMode;
                     stepTrack.Visible = (mode == 1);
+                    subLabel.AutoEllipsis = (mode != 1);
                     PerformLayout();
                 }
             }
@@ -608,7 +630,7 @@ namespace DualRemote
             internal int ComputeDesiredHeight(int availWidth, float scale)
             {
                 if (mode == 1)
-                    return (int)Math.Round(118f * scale);
+                    return (int)Math.Round(134f * scale);
                 bool compactInline = availWidth >= (int)Math.Round(540f * scale);
                 return compactInline ? (int)Math.Round(48f * scale) : (int)Math.Round(84f * scale);
             }
@@ -633,7 +655,7 @@ namespace DualRemote
                     int leftX = stageW + (int)Math.Round(14f * scale);
                     int contentW = Math.Max(60, closeX - leftX - (int)Math.Round(8f * scale));
                     int titleH = (int)Math.Round(24f * scale);
-                    int subH = (int)Math.Round(18f * scale);
+                    int subH = (int)Math.Round(34f * scale);
                     int stepH = (int)Math.Round(18f * scale);
                     int actH = (int)Math.Round(30f * scale);
 
@@ -641,7 +663,7 @@ namespace DualRemote
                     closeBtn.Bounds = new Rectangle(closeX, 0, closeSz, closeSz);
                     subLabel.Bounds = new Rectangle(leftX, titleH + (int)Math.Round(2f * scale), Math.Max(60, w - leftX), subH);
                     stepTrack.Visible = true;
-                    stepTrack.Bounds = new Rectangle(leftX, titleH + subH + (int)Math.Round(4f * scale), Math.Min((int)Math.Round(250f * scale), Math.Max(80, w - leftX)), stepH);
+                    stepTrack.Bounds = new Rectangle(leftX, titleH + subH + (int)Math.Round(4f * scale), Math.Max(80, w - leftX), stepH);
                     actions.Bounds = new Rectangle(leftX, Math.Max(titleH + subH + stepH + (int)Math.Round(6f * scale), h - actH), Math.Max(60, w - leftX), actH);
                     return;
                 }
@@ -1061,6 +1083,7 @@ namespace DualRemote
             private readonly Button openAuthBtn;
             private readonly Button copyUrlBtn;
             private readonly Button cancelBtn;
+            private readonly Button troubleshootBtn;
             private readonly Button copyIpBtn;
             private readonly Button logoutBtn;
 
@@ -1071,6 +1094,7 @@ namespace DualRemote
                 Button openAuthBtn,
                 Button copyUrlBtn,
                 Button cancelBtn,
+                Button troubleshootBtn,
                 Button copyIpBtn,
                 Button logoutBtn)
             {
@@ -1080,6 +1104,7 @@ namespace DualRemote
                 this.openAuthBtn = openAuthBtn;
                 this.copyUrlBtn = copyUrlBtn;
                 this.cancelBtn = cancelBtn;
+                this.troubleshootBtn = troubleshootBtn;
                 this.copyIpBtn = copyIpBtn;
                 this.logoutBtn = logoutBtn;
                 Dock = DockStyle.None;
@@ -1087,7 +1112,7 @@ namespace DualRemote
                 BackColor = Theme.Paper;
                 DoubleBuffered = true;
 
-                Button[] all = new[] { loginBtn, helpBtn, openAuthBtn, copyUrlBtn, cancelBtn, copyIpBtn, logoutBtn };
+                Button[] all = new[] { loginBtn, helpBtn, openAuthBtn, copyUrlBtn, cancelBtn, troubleshootBtn, copyIpBtn, logoutBtn };
                 for (int i = 0; i < all.Length; i++)
                 {
                     all[i].Dock = DockStyle.None;
@@ -1098,8 +1123,8 @@ namespace DualRemote
             internal int ComputePreferredWidth(float scale)
             {
                 int gap = (int)Math.Round(8f * scale);
-                Button[] items = new[] { loginBtn, helpBtn, openAuthBtn, copyUrlBtn, cancelBtn, copyIpBtn, logoutBtn };
-                int[] logicalWidths = new[] { 108, 86, 98, 92, 62, 92, 86 };
+                Button[] items = new[] { loginBtn, helpBtn, openAuthBtn, copyUrlBtn, cancelBtn, troubleshootBtn, copyIpBtn, logoutBtn };
+                int[] logicalWidths = new[] { 108, 86, 98, 92, 62, 78, 92, 86 };
                 int total = 0;
                 int visCount = 0;
                 for (int i = 0; i < items.Length; i++)
@@ -1126,6 +1151,8 @@ namespace DualRemote
                 copyUrlBtn.Enabled = mode == 1 && hasAuthUrl;
                 cancelBtn.Visible = mode == 1;
                 cancelBtn.Enabled = mode == 1;
+                troubleshootBtn.Visible = mode == 1;
+                troubleshootBtn.Enabled = mode == 1;
 
                 copyIpBtn.Visible = mode == 2;
                 copyIpBtn.Enabled = mode == 2;
@@ -1144,8 +1171,8 @@ namespace DualRemote
                 int y = Math.Max(0, (ClientSize.Height - h) / 2);
                 int x = 0;
 
-                Button[] items = new[] { loginBtn, helpBtn, openAuthBtn, copyUrlBtn, cancelBtn, copyIpBtn, logoutBtn };
-                int[] logicalWidths = new[] { 108, 86, 98, 92, 62, 92, 86 };
+                Button[] items = new[] { loginBtn, helpBtn, openAuthBtn, copyUrlBtn, cancelBtn, troubleshootBtn, copyIpBtn, logoutBtn };
+                int[] logicalWidths = new[] { 108, 86, 98, 92, 62, 78, 92, 86 };
 
                 for (int i = 0; i < items.Length; i++)
                 {
@@ -1266,7 +1293,7 @@ namespace DualRemote
                 string cleanErr = BoBoEmbeddedTailnet.SanitizeStatusError(snap != null ? snap.Error : null, state);
                 devicesGuideSubLabel.ForeColor = !string.IsNullOrEmpty(cleanErr) ? Theme.Warning : Theme.Muted;
                 devicesGuideSubLabel.Text = hasUrl
-                    ? "完成授权后，同账号电脑与手机/平板将自动出现在下方列表。"
+                    ? "若 Google 登录打不开，请改选 Microsoft / Apple / 邮箱登录或开启代理；同局域网设备可直接点下方「验证连接」。"
                     : (!string.IsNullOrEmpty(cleanErr) ? cleanErr : "正在初始化内置跨网引擎，请稍候片刻…");
                 if (actions != null) actions.SetMode(1, embeddedTsBusy, hasUrl);
                 if (devicesGuideHost != null) devicesGuideHost.SetMode(1);
@@ -1312,6 +1339,7 @@ namespace DualRemote
                 return;
             }
             ShowPage(AllDevicesPage);
+            RestoreDevicesGuideCard();
             if (snap != null && !string.IsNullOrEmpty(snap.AuthUrl))
             {
                 OpenEmbeddedAuthUrlInBrowser();
@@ -1320,21 +1348,22 @@ namespace DualRemote
             await BeginEmbeddedTailnetLoginAsync();
         }
 
-        private async Task BeginEmbeddedTailnetLoginAsync()
+        private async Task BeginEmbeddedTailnetLoginAsync(bool forceRefresh = false)
         {
             if (embeddedTsBusy) return;
+            RestoreDevicesGuideCard();
             embeddedTsBusy = true;
             ApplyEmbeddedTailnetUi(BoBoEmbeddedTailnet.Default.LatestSnapshot);
-            SetDevicesHint("正在启动内置免安装跨网引擎，请稍候…", Theme.Muted);
+            SetDevicesHint(forceRefresh ? "正在重新获取跨网授权链接，请稍候…" : "正在启动内置免安装跨网引擎，请稍候…", Theme.Muted);
             try
             {
-                EmbeddedTailnetSnapshot snap = await BoBoEmbeddedTailnet.Default.BeginLoginAsync(System.Threading.CancellationToken.None);
+                EmbeddedTailnetSnapshot snap = await BoBoEmbeddedTailnet.Default.BeginLoginAsync(System.Threading.CancellationToken.None, forceRefresh);
                 if (IsDisposed) return;
                 ApplyEmbeddedTailnetUi(snap);
                 if (snap != null && !string.IsNullOrEmpty(snap.AuthUrl))
                 {
                     OpenEmbeddedAuthUrlInBrowser();
-                    SetDevicesHint("已在默认浏览器打开 Tailscale 登录页，完成登录后设备将自动上线。", Theme.Accent);
+                    SetDevicesHint("已在浏览器打开登录页；若 Google 登录无法访问，请改选 Microsoft/Apple 账号或点「打不开？」。", Theme.Accent);
                 }
                 else if (snap != null && string.Equals(snap.BackendState, "Running", StringComparison.OrdinalIgnoreCase))
                 {
@@ -1365,7 +1394,7 @@ namespace DualRemote
             if (string.IsNullOrEmpty(url)) return;
             string err;
             if (Engines.TryOpenUrl(url, out err))
-                SetDevicesHint("已打开 Tailscale 登录页；完成后等待 2~3 秒自动同步。", Theme.Accent);
+                SetDevicesHint("已打开登录页；若 Google 登录无法访问，可改选 Microsoft/Apple 账号或点「打不开？」查看说明。", Theme.Accent);
             else
                 SetDevicesHint("无法自动拉起浏览器：" + err + "，请点「复制链接」后粘贴打开。", Theme.Warning);
         }
@@ -1388,14 +1417,16 @@ namespace DualRemote
         private async Task CancelOrLogoutEmbeddedTailnetAsync()
         {
             if (embeddedTsBusy) return;
+            EmbeddedTailnetSnapshot beforeSnap = BoBoEmbeddedTailnet.Default.LatestSnapshot;
+            bool wasLoggedIn = beforeSnap != null && string.Equals(beforeSnap.BackendState, "Running", StringComparison.OrdinalIgnoreCase);
             embeddedTsBusy = true;
-            ApplyEmbeddedTailnetUi(BoBoEmbeddedTailnet.Default.LatestSnapshot);
+            ApplyEmbeddedTailnetUi(beforeSnap);
             try
             {
                 await BoBoEmbeddedTailnet.Default.LogoutAsync(System.Threading.CancellationToken.None);
                 if (!IsDisposed)
                 {
-                    SetDevicesHint("已退出内置跨网账号。", Theme.Muted);
+                    SetDevicesHint(wasLoggedIn ? "已退出内置跨网账号。" : "已取消跨网账号授权。", Theme.Muted);
                     await RefreshDashboardAsync();
                 }
             }
@@ -1404,6 +1435,71 @@ namespace DualRemote
                 embeddedTsBusy = false;
                 if (!IsDisposed)
                     ApplyEmbeddedTailnetUi(BoBoEmbeddedTailnet.Default.LatestSnapshot);
+            }
+        }
+
+        private void ShowCrossNetTroubleshootDialog()
+        {
+            float dpi = CurrentDpiScale();
+            int choice = 0; // 0=close, 1=refresh link, 2=cancel login
+            using (var dlg = Theme.CreateUnifiedDialog("跨网登录无法访问？", (int)Math.Round(496f * dpi), (int)Math.Round(338f * dpi), false, appIcon, dpi))
+            {
+                dlg.SuspendLayout();
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.BodyHost.BackColor = Theme.Workspace;
+
+                var root = Theme.Grid(1);
+                root.BackColor = Theme.Workspace;
+                Theme.FillColumn(root);
+                root.Padding = new Padding(22, 16, 22, 16);
+
+                var tip1 = Theme.Text("1. 浏览器提示 accounts.google.com 无法访问 (ERR_CONNECTION_CLOSED)", Theme.TextSize.LabelBold, Theme.Ink);
+                var body1 = Theme.Text("Tailscale 登录页本身在国内可直接打开，但 Google 账号登录受网络限制。请在 Tailscale 登录页改选 Microsoft / Apple / 邮箱（Passkey）登录；若其他设备已用 Google 登录，请临时开启代理完成本次授权（成功后远控直连无需一直开代理）。", Theme.TextSize.Small, Theme.Muted);
+                var tip2 = Theme.Text("2. 不登录跨网账号也能直接远控", Theme.TextSize.LabelBold, Theme.Ink);
+                var body2 = Theme.Text("同局域网设备直接点设备列表的「验证连接」即可高速直连；跨网也可在左侧「开始协助」使用邀请口令、公网 IPv6 或自建中转连接。", Theme.TextSize.Small, Theme.Muted);
+
+                Theme.Row(root, 22, tip1);
+                Theme.Row(root, 4);
+                Theme.Row(root, 72, body1);
+                Theme.Row(root, 12);
+                Theme.Row(root, 22, tip2);
+                Theme.Row(root, 4);
+                Theme.Row(root, 44, body2);
+                Theme.Row(root, 14);
+
+                var btnRow = Theme.Grid(6);
+                Theme.FixedColumn(btnRow, 112);
+                Theme.FixedColumn(btnRow, 8);
+                Theme.FixedColumn(btnRow, 108);
+                Theme.FillColumn(btnRow);
+                Theme.FixedColumn(btnRow, 8);
+                Theme.FixedColumn(btnRow, 92);
+
+                var refreshBtn = Theme.Action("重新获取链接", Theme.ButtonStyle.Secondary);
+                refreshBtn.Click += delegate { choice = 1; dlg.Close(); };
+                var cancelLoginBtn = Theme.Action("取消本次登录", Theme.ButtonStyle.DangerSoft);
+                cancelLoginBtn.Click += delegate { choice = 2; dlg.Close(); };
+                var okBtn = Theme.Action("我知道了", Theme.ButtonStyle.Primary);
+                okBtn.Click += delegate { choice = 0; dlg.Close(); };
+
+                Theme.Row(btnRow, 36, refreshBtn, null, cancelLoginBtn, null, null, okBtn);
+                Theme.Row(root, 36, btnRow);
+
+                dlg.BodyHost.Controls.Add(root);
+                dlg.AcceptButton = okBtn;
+                dlg.CancelButton = okBtn;
+                dlg.ResumeLayout(false);
+                dlg.PerformLayout();
+                dlg.ShowDialog(this);
+            }
+
+            if (choice == 1)
+            {
+                var _ = BeginEmbeddedTailnetLoginAsync(true);
+            }
+            else if (choice == 2)
+            {
+                var _ = CancelOrLogoutEmbeddedTailnetAsync();
             }
         }
 

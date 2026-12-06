@@ -26,7 +26,12 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v8.5.2`)
+### At a Glance (`v8.5.3`)
+
+- **Fix Giant Drag-and-Drop Mouse Cursor + First-Run Cross-Net Login Guidance & Stuck-State Cleanup + Dead-Proxy / Fallback-Port Hardening (`v8.5.3` Bug Fix)**:
+  - **Host + Client Drag-Cursor Anti-Inflation Guard ([screen_capture.cpp](native/bobo-core/src/screen_capture.cpp) · [bobo_core.cpp](native/bobo-core/src/bobo_core.cpp))**: Fixes the giant arrow cursor triggered when dragging images/files into dialogs (Windows OLE / Chromium / Electron custom drag cursors): host `DetectStandardCursorShape` now transmits bitmap metrics only for genuinely matched square standard system cursors (omitting metrics for unmatched custom drag cursors), while the client scales standard cursor metrics proportionally to the video viewport, rejects oversized/non-square metrics leaked by older hosts, and preserves native DPI cursor sharpness when size is omitted.
+  - **Cross-Net Auth Truncation, Blocked-Google Guidance & Reliable Cancel/Refresh ([MainForm.Devices.cs](src/MainForm.Devices.cs) · [BoBoEmbeddedTailnet.cs](src/Backend/BoBoEmbeddedTailnet.cs) · [main.go](native/bobo-tsnet/main.go))**: Eliminates `2/3 等待浏览器完成...` truncation on the waiting-auth banner, adds clear guidance and an actionable troubleshooting dialog for `accounts.google.com` `ERR_CONNECTION_CLOSED` blocks (switch to Microsoft/Apple/Email, enable proxy for auth, use LAN direct connect without Tailscale, or force-refresh the auth URL), tracks `incomplete_login.flag` so abandoned first-run logins never stick in `NeedsLogin` across restarts, and makes cancel return immediately even offline.
+  - **Dead Loopback Proxy Fallback & Firewall Fallback Ports ([main.go](native/bobo-tsnet/main.go) · [BoBoNatTraversal.cs](src/Backend/BoBoNatTraversal.cs) · [BoBoHostServer.cs](src/Backend/BoBoHostServer.cs) · [BoBoSetup.cs](installer/BoBoSetup.cs))**: Detects dead local loopback system proxies (e.g. closed `127.0.0.1:7890`) in `BoBoTsNet` to fall back cleanly to direct connections with localized proxy/reset diagnostics, and opens Windows Firewall TCP fallback ports `49820-49829` alongside `49810`.
 
 - **Fix Stale Previous-Frame Flash & Delta Canvas Desync under `True 4:4:4` + `H.265` (`v8.5.2` Bug Fix)**:
   - **Cross-Channel Timestamp + Sequence Guard & FIFO 4:4:4 Queue ([bobo_core.cpp](native/bobo-core/src/bobo_core.cpp) · [BoBoCoreInterop.cs](src/Backend/BoBoCoreInterop.cs) · [BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs))**: Fixes stale previous-frame flashes caused by slower TCP `VideoLossless444` packets arriving after newer UDP `H.265`/`H.264` frames (or firing after `decodeQueue` drains); replaces the single-slot overwrite buffer with a bounded FIFO queue that always decodes deltas in order to keep the reference canvas bit-exact while suppressing presentation whenever superseded by newer video or mismatched dimensions, backed by native `staleGuard` self-tests.
@@ -278,7 +283,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v8.5.2`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v8.5.3`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -320,7 +325,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v8.5.2` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v8.5.3` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -333,11 +338,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v8.5.2`)
+### Shipped Architecture (`BoBo6.2` · `v8.5.3`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v8.5.2)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v8.5.3)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]
@@ -437,7 +442,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**Verified Test Coverage (`v8.5.2`)** (strictly separating deterministic simulation from real OS-socket `Host → bobo-netem → Client` E2E results in [REAL-NETEM-VERIFICATION.md](docs/REAL-NETEM-VERIFICATION.md))
+**Verified Test Coverage (`v8.5.3`)** (strictly separating deterministic simulation from real OS-socket `Host → bobo-netem → Client` E2E results in [REAL-NETEM-VERIFICATION.md](docs/REAL-NETEM-VERIFICATION.md))
 - **Local Windows & Pure-Go suite**:
   - **`33/33`** native `BoBoCore.dll` self-tests (on unlocked Windows CI; `MSVC /W4 /WX` zero warnings, covering **`v8.0.0`** true RGB 4:4:4 dirty-tile lossless codec/fuzz guard/HLSL BGRA 4:4:4 render/Waitable SwapChain `MaxLatency=1` & P50–Max summary, **`v7.8.2`** DXGI 56B pacing & P99 drop attribution, and `v7.7.9` WASAPI anti-click/drift compression & 8000Hz coalescing)
   - **`12/12`** pure-Go `native/bobo-tsnet` unit tests + `--self-test`, and **`8/8`** pure-Go `tools/bobo-relay` unit tests (including V8 multi-tenant 9-digit register/`409` anti-hijack/resolve/pair/`403` auth poll + `BOBOR8` TCP room splice + `BOP8` UDP room relay)

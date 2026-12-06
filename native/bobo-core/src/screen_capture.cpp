@@ -267,6 +267,18 @@ static HCURSOR ReadHostCursor(POINT& position) {
     return nullptr;
 }
 
+SIZE SanitizeStandardCursorBitmapSize(bool matchedStandard, SIZE rawSize) {
+    if (!matchedStandard || rawSize.cx <= 0 || rawSize.cy <= 0) return {};
+    // Standard Windows system cursors are square; non-square bitmaps belong to custom/drag cursors.
+    if (std::abs(rawSize.cx - rawSize.cy) > 4) return {};
+    LONG largest = std::max(rawSize.cx, rawSize.cy);
+    if (largest > kMaxCursorDimension) {
+        rawSize.cx = std::max<LONG>(1, MulDiv(rawSize.cx, kMaxCursorDimension, largest));
+        rawSize.cy = std::max<LONG>(1, MulDiv(rawSize.cy, kMaxCursorDimension, largest));
+    }
+    return rawSize;
+}
+
 int32_t ScreenCapturer::DetectStandardCursorShape(SIZE* bitmapSize) {
     POINT position = {};
     HCURSOR cursor = ReadHostCursor(position);
@@ -289,20 +301,21 @@ int32_t ScreenCapturer::DetectStandardCursorShape(SIZE* bitmapSize) {
         snapshot.sampledAt = now;
         snapshot.size = {};
         snapshot.shape = 1;
+        bool matchedStandard = false;
         for (int32_t id = 1; id <= 13; ++id) {
             if (cursor == LoadStandardCursor(id)) {
                 snapshot.shape = id;
+                matchedStandard = true;
                 break;
             }
         }
-        SIZE size = {};
-        if (GetCursorBitmapSize(cursor, size)) {
-            LONG largest = std::max(size.cx, size.cy);
-            if (largest > kMaxCursorDimension) {
-                size.cx = std::max<LONG>(1, MulDiv(size.cx, kMaxCursorDimension, largest));
-                size.cy = std::max<LONG>(1, MulDiv(size.cy, kMaxCursorDimension, largest));
+        // Only transmit bitmap dimensions for genuine matched standard cursors; never apply an
+        // unmatched OLE/Chromium drag-preview cursor's large bitmap size to the fallback IDC_ARROW.
+        if (matchedStandard) {
+            SIZE size = {};
+            if (GetCursorBitmapSize(cursor, size)) {
+                snapshot.size = SanitizeStandardCursorBitmapSize(true, size);
             }
-            snapshot.size = size;
         }
     }
     if (bitmapSize) *bitmapSize = snapshot.size;
@@ -1532,8 +1545,14 @@ void ScreenCapturer::UpdateCursorShapeCache(HCURSOR hCur) {
     int cw = kDefaultCursorDimension;
     int ch = kDefaultCursorDimension;
     if (GetCursorBitmapSize(hCur, size, &hotspot)) {
-        cw = std::min<int>(size.cx, kMaxCursorDimension);
-        ch = std::min<int>(size.cy, kMaxCursorDimension);
+        LONG largest = std::max(size.cx, size.cy);
+        if (largest > kMaxCursorDimension) {
+            cw = std::max<int>(1, MulDiv(size.cx, kMaxCursorDimension, largest));
+            ch = std::max<int>(1, MulDiv(size.cy, kMaxCursorDimension, largest));
+        } else {
+            cw = size.cx;
+            ch = size.cy;
+        }
         cursorHotX_ = MulDiv(hotspot.x, cw, size.cx);
         cursorHotY_ = MulDiv(hotspot.y, ch, size.cy);
     }

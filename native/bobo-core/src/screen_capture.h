@@ -26,6 +26,7 @@ constexpr int32_t kMaxCursorDimension = 128;
 constexpr int32_t kDefaultCursorDimension = 32;
 HCURSOR LoadStandardCursor(int32_t shapeId);
 bool GetCursorBitmapSize(HCURSOR cursor, SIZE& size, POINT* hotspot = nullptr);
+SIZE SanitizeStandardCursorBitmapSize(bool matchedStandard, SIZE rawSize);
 
 class ScreenCapturer {
 public:

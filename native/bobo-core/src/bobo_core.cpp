@@ -1303,7 +1303,13 @@ struct BoBoClientSession {
     std::atomic<bool> videoReceived{ false };
     std::atomic<bool> hostCursorComposited{ false };
     std::atomic<uint32_t> remoteCursorInfo{ 1 }; // Shape, width and height in the low three bytes.
+    std::atomic<uint32_t> remoteVideoW{ 0 };
+    std::atomic<uint32_t> remoteVideoH{ 0 };
     uint32_t localCursorInfo = 0; // The cursor handles below are owned by the viewport thread.
+    int localCursorVpW = 0;
+    int localCursorVpH = 0;
+    uint32_t localCursorVidW = 0;
+    uint32_t localCursorVidH = 0;
     HCURSOR localCursor = nullptr;
     bool ownsLocalCursor = false;
     bool freeMouse = true;
@@ -2251,6 +2257,54 @@ static void ReleaseClientLocalCursor(BoBoClientSession* st) {
     st->localCursor = nullptr;
     st->ownsLocalCursor = false;
     st->localCursorInfo = 0;
+    st->localCursorVpW = 0;
+    st->localCursorVpH = 0;
+    st->localCursorVidW = 0;
+    st->localCursorVidH = 0;
+}
+
+static bool ResolveClientLocalCursorSize(
+    int32_t remoteW, int32_t remoteH, SIZE localStdSize,
+    int32_t vpW, int32_t vpH, int32_t vidW, int32_t vidH,
+    int& outW, int& outH) {
+    outW = 0;
+    outH = 0;
+    if (remoteW <= 0 || remoteH <= 0) return false;
+    // Standard Windows cursors are square; non-square metrics indicate custom/drag cursors from older hosts.
+    if (std::abs(remoteW - remoteH) > 4) return false;
+
+    int targetW = remoteW;
+    int targetH = remoteH;
+    if (vpW > 0 && vpH > 0 && vidW > 0 && vidH > 0) {
+        const int64_t lhs = static_cast<int64_t>(vpW) * static_cast<int64_t>(vidH);
+        const int64_t rhs = static_cast<int64_t>(vpH) * static_cast<int64_t>(vidW);
+        if (lhs <= rhs) {
+            targetW = MulDiv(remoteW, vpW, vidW);
+            targetH = MulDiv(remoteH, vpW, vidW);
+        } else {
+            targetW = MulDiv(remoteW, vpH, vidH);
+            targetH = MulDiv(remoteH, vpH, vidH);
+        }
+    }
+
+    const int baseDim = (localStdSize.cx > 0 && localStdSize.cy > 0)
+        ? std::max<int>(static_cast<int>(localStdSize.cx), static_cast<int>(localStdSize.cy))
+        : kDefaultCursorDimension;
+    const int maxAllowed = std::min<int>(kMaxCursorDimension, std::max<int>(64, (baseDim * 3) / 2));
+    // Protect against giant stretched arrows when an older host sends custom OLE drag cursor dimensions (96-128px).
+    if (targetW > maxAllowed || targetH > maxAllowed) return false;
+
+    const int minAllowed = std::max<int>(16, baseDim / 2);
+    targetW = std::max<int>(minAllowed, targetW);
+    targetH = std::max<int>(minAllowed, targetH);
+    if (localStdSize.cx > 0 && localStdSize.cy > 0 &&
+        std::abs(targetW - static_cast<int>(localStdSize.cx)) <= 2 &&
+        std::abs(targetH - static_cast<int>(localStdSize.cy)) <= 2) {
+        return false;
+    }
+    outW = targetW;
+    outH = targetH;
+    return true;
 }
 
 static void SetClientLocalCursor(BoBoClientSession* st, bool insideVideo) {
@@ -2273,20 +2327,43 @@ static void SetClientLocalCursor(BoBoClientSession* st, bool insideVideo) {
         SetCursor(nullptr);
         return;
     }
-    if (st->localCursorInfo == info) {
+
+    const int width = static_cast<int>((info >> 8) & 0xff);
+    const int height = static_cast<int>((info >> 16) & 0xff);
+    int vpW = 0;
+    int vpH = 0;
+    uint32_t vidW = 0;
+    uint32_t vidH = 0;
+    if (width > 0 && height > 0) {
+        const RECT vp = GetEffectiveVideoViewportRect(st);
+        vpW = vp.right - vp.left;
+        vpH = vp.bottom - vp.top;
+        vidW = st->remoteVideoW.load(std::memory_order_acquire);
+        vidH = st->remoteVideoH.load(std::memory_order_acquire);
+    }
+    if (st->localCursor != nullptr &&
+        st->localCursorInfo == info &&
+        st->localCursorVpW == vpW &&
+        st->localCursorVpH == vpH &&
+        st->localCursorVidW == vidW &&
+        st->localCursorVidH == vidH) {
         SetCursor(st->localCursor);
         return;
     }
 
-    const int width = static_cast<int>((info >> 8) & 0xff);
-    const int height = static_cast<int>((info >> 16) & 0xff);
-    const int cursorW = width > 0 ? width : kDefaultCursorDimension;
-    const int cursorH = height > 0 ? height : kDefaultCursorDimension;
     HCURSOR standard = LoadStandardCursor(shape);
     HCURSOR scaled = nullptr;
-    SIZE bitmap = {};
-    if (standard && (!GetCursorBitmapSize(standard, bitmap) || bitmap.cx != cursorW || bitmap.cy != cursorH)) {
-        scaled = static_cast<HCURSOR>(CopyImage(standard, IMAGE_CURSOR, cursorW, cursorH, 0));
+    if (standard && width > 0 && height > 0) {
+        SIZE localStdSize = {};
+        GetCursorBitmapSize(standard, localStdSize);
+        int targetW = 0;
+        int targetH = 0;
+        if (ResolveClientLocalCursorSize(
+                width, height, localStdSize,
+                vpW, vpH, static_cast<int32_t>(vidW), static_cast<int32_t>(vidH),
+                targetW, targetH)) {
+            scaled = static_cast<HCURSOR>(CopyImage(standard, IMAGE_CURSOR, targetW, targetH, 0));
+        }
     }
     HCURSOR next = scaled ? scaled : standard;
     SetCursor(next);
@@ -2294,6 +2371,10 @@ static void SetClientLocalCursor(BoBoClientSession* st, bool insideVideo) {
     st->localCursor = next;
     st->ownsLocalCursor = scaled != nullptr;
     st->localCursorInfo = info;
+    st->localCursorVpW = vpW;
+    st->localCursorVpH = vpH;
+    st->localCursorVidW = vidW;
+    st->localCursorVidH = vidH;
 }
 
 static bool ComputeCursorInVideoRect(BoBoClientSession* st, HWND hwnd) {
@@ -2877,7 +2958,12 @@ void BoBoClientSession::RunDecodeLoop() {
             renderer.InvalidateInputViewCache();
             videoW = w;
             videoH = h;
+            remoteVideoW.store(w, std::memory_order_release);
+            remoteVideoH.store(h, std::memory_order_release);
             renderer.SetVideoSourceDimensions(w, h);
+            if (viewportHwnd && IsWindow(viewportHwnd)) {
+                PostMessageW(viewportHwnd, kMsgRefreshCursor, 0, 0);
+            }
             decoderOpened = decoder.OpenCodec(item.codec, w, h, err);
             if (decoderOpened) {
                 activeDecoderCodec = item.codec;
@@ -4497,6 +4583,38 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
                   " waitable=" + std::to_string(waitableOk ? 1 : 0) + " sum=" + std::to_string(sumOk ? 1 : 0));
     }
 
+    // 27. v8.5.3 Drag-cursor anti-inflation guard (host unmatched custom cursor & client viewport-proportional bounds)
+    {
+        SIZE customDrag = SanitizeStandardCursorBitmapSize(false, { 128, 128 });
+        SIZE nonSquareStd = SanitizeStandardCursorBitmapSize(true, { 128, 84 });
+        SIZE normalStd = SanitizeStandardCursorBitmapSize(true, { 48, 48 });
+        bool hostSanitizeOk = (customDrag.cx == 0 && customDrag.cy == 0) &&
+                              (nonSquareStd.cx == 0 && nonSquareStd.cy == 0) &&
+                              (normalStd.cx == 48 && normalStd.cy == 48);
+
+        int cw = 0, ch = 0;
+        SIZE local32 = { 32, 32 };
+        SIZE local48 = { 48, 48 };
+        // Omitted size -> keep crisp local native cursor (no forced 32x32 shrink on high-DPI client)
+        bool omitNative = !ResolveClientLocalCursorSize(0, 0, local48, 1920, 1080, 1920, 1080, cw, ch);
+        // Legacy host leaking 128x128 or non-square 128x96 drag cursor onto IDC_ARROW -> reject to native
+        bool rejectLegacyGiant = !ResolveClientLocalCursorSize(128, 128, local32, 1920, 1080, 1920, 1080, cw, ch) &&
+                                 !ResolveClientLocalCursorSize(128, 128, local48, 1920, 1080, 1920, 1080, cw, ch) &&
+                                 !ResolveClientLocalCursorSize(128, 96, local32, 1920, 1080, 1920, 1080, cw, ch);
+        // 4K 200% DPI host (64x64) displayed in 1080p client viewport (scale 0.5) -> matches 32x32 native cleanly
+        bool downscaleMatchesNative = !ResolveClientLocalCursorSize(64, 64, local32, 1920, 1080, 3840, 2160, cw, ch);
+        // Accessibility 48x48 cursor on 1:1 viewport -> scales cleanly to 48x48
+        bool allowModestLarge = ResolveClientLocalCursorSize(48, 48, local32, 1920, 1080, 1920, 1080, cw, ch) &&
+                                cw == 48 && ch == 48;
+        check("v8.5.3 Drag-cursor anti-inflation guard (unmatched custom cursor & viewport-proportional bounds)",
+              hostSanitizeOk && omitNative && rejectLegacyGiant && downscaleMatchesNative && allowModestLarge,
+              "host=" + std::to_string(hostSanitizeOk ? 1 : 0) +
+                  " omit=" + std::to_string(omitNative ? 1 : 0) +
+                  " rejectGiant=" + std::to_string(rejectLegacyGiant ? 1 : 0) +
+                  " downscale=" + std::to_string(downscaleMatchesNative ? 1 : 0) +
+                  " modest=" + std::to_string(allowModestLarge ? 1 : 0));
+    }
+
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";
 
     std::string finalReport = log.str();
@@ -5957,6 +6075,8 @@ BOBO_API void* __stdcall BoBoClient_Create(
         delete st;
         return nullptr;
     }
+    st->remoteVideoW.store(st->videoW, std::memory_order_release);
+    st->remoteVideoH.store(st->videoH, std::memory_order_release);
     st->renderer.SetVideoSourceDimensions(st->videoW, st->videoH);
     st->renderer.PresentClearFrame(0.0706f, 0.0706f, 0.0667f, err);
     ApplyClientMouseMode(st, st->freeMouse);

@@ -3067,6 +3067,30 @@ namespace DualRemote
             }
             Check("V7.6.2 BoBoTsNet.exe 256 位全摘要完整性校验与篡改自愈还原",
                 tsnetTamperRepairOk, "ok=" + tsnetTamperRepairOk);
+
+            // 5. V8.5.3 Incomplete Tailnet login flag & proxy/reset error Chinese mapping
+            string tmpTsDir = Path.Combine(Path.GetTempPath(), "bobo-ts-flag-" + Guid.NewGuid().ToString("N"));
+            bool tsFlagOk = false;
+            try
+            {
+                Directory.CreateDirectory(tmpTsDir);
+                File.WriteAllText(Path.Combine(tmpTsDir, "tailscaled.state"), "saved-tsnet-state-payload-0123456789", Encoding.UTF8);
+                bool legacyOk = BoBoEmbeddedTailnet.HasSavedStateInDir(tmpTsDir);
+                File.WriteAllText(Path.Combine(tmpTsDir, BoBoEmbeddedTailnet.IncompleteLoginFlagFileName), "pending", Encoding.UTF8);
+                bool pendingSuppressed = !BoBoEmbeddedTailnet.HasSavedStateInDir(tmpTsDir);
+                File.Delete(Path.Combine(tmpTsDir, BoBoEmbeddedTailnet.IncompleteLoginFlagFileName));
+                bool clearedOk = BoBoEmbeddedTailnet.HasSavedStateInDir(tmpTsDir);
+                string proxyMsg = BoBoEmbeddedTailnet.SanitizeStatusError("proxyconnect tcp: connectex: actively refused", "NeedsLogin");
+                string resetMsg = BoBoEmbeddedTailnet.SanitizeStatusError("read tcp: connection reset by peer", "NeedsLogin");
+                tsFlagOk = legacyOk && pendingSuppressed && clearedOk
+                    && proxyMsg.Contains("本地代理") && resetMsg.Contains("中断");
+            }
+            finally
+            {
+                try { if (Directory.Exists(tmpTsDir)) Directory.Delete(tmpTsDir, true); } catch { }
+            }
+            Check("V8.5.3 内置跨网未完成授权不污染自启 + 代理/断连错误中文映射",
+                tsFlagOk, "ok=" + tsFlagOk);
         }
 
         private static void RunHighRefreshUltraQualitySelfTests()

@@ -546,7 +546,7 @@ namespace DualRemote
                     running = true;
 
                     StartMediaUdpLocked(cts.Token);
-                    if (boundPort == BoBoProtocol.DefaultTcpPort)
+                    if (boundPort == BoBoProtocol.DefaultTcpPort || (boundPort >= 49820 && boundPort <= 49829))
                     {
                         BoBoNatTraversal.TryEnsureElevatedFirewallRules();
                     }

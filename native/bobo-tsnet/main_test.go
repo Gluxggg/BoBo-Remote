@@ -199,6 +199,17 @@ func TestHasExistingState(t *testing.T) {
 	if !hasExistingState(dir) {
 		t.Fatalf("expected valid state file to report true")
 	}
+	flagFile := filepath.Join(dir, incompleteLoginFlagName)
+	if err := os.WriteFile(flagFile, []byte("pending"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if hasExistingState(dir) {
+		t.Fatalf("expected incomplete_login.flag to suppress hasExistingState")
+	}
+	clearIncompleteLoginFlag(dir)
+	if !hasExistingState(dir) {
+		t.Fatalf("expected clearing incomplete_login.flag to restore hasExistingState")
+	}
 }
 
 func TestControlLogoutClearsStateDir(t *testing.T) {
@@ -582,5 +593,26 @@ func TestShouldUseSystemProxySplitHorizon(t *testing.T) {
 		if !shouldUseSystemProxy(u) {
 			t.Fatalf("expected controlplane/login proxy eligibility for %s", raw)
 		}
+	}
+
+	// Dead loopback proxy (e.g. closed Clash on 127.0.0.1) must fall back to direct (nil),
+	// whereas a live local listener must be preserved.
+	liveLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveURL, _ := url.Parse("http://" + liveLn.Addr().String())
+	if got := filterDeadLoopbackProxy(liveURL); got == nil {
+		t.Fatalf("expected live loopback proxy %s to be preserved", liveURL)
+	}
+	deadAddr := liveLn.Addr().String()
+	_ = liveLn.Close()
+	// Clear cache entry so deadAddr is freshly probed after closing listener
+	proxyProbeMu.Lock()
+	delete(proxyProbeCache, deadAddr)
+	proxyProbeMu.Unlock()
+	deadURL, _ := url.Parse("http://" + deadAddr)
+	if got := filterDeadLoopbackProxy(deadURL); got != nil {
+		t.Fatalf("expected dead loopback proxy %s to fall back to nil, got %v", deadURL, got)
 	}
 }

@@ -453,7 +453,7 @@ namespace BoBoSetup
                 }
             }
             catch { }
-            return "8.5.2";
+            return "8.5.3";
         }
 
         internal static Bitmap LoadBrandLogo()
@@ -962,7 +962,7 @@ namespace BoBoSetup
                     string quoted = "\"" + exePath + "\"";
                     // 放行全部 UDP 端口以支持 STUN/ICE 临时端口直连打洞
                     RunHiddenNetsh("advfirewall firewall add rule name=\"BoBo Remote (UDP-In)\" dir=in action=allow program=" + quoted + " enable=yes profile=any protocol=UDP");
-                    RunHiddenNetsh("advfirewall firewall add rule name=\"BoBo Remote (TCP-In)\" dir=in action=allow program=" + quoted + " enable=yes profile=any protocol=TCP localport=49810");
+                    RunHiddenNetsh("advfirewall firewall add rule name=\"BoBo Remote (TCP-In)\" dir=in action=allow program=" + quoted + " enable=yes profile=any protocol=TCP localport=49810,49820-49829");
                 }
             }
             catch { }

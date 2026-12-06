@@ -121,27 +121,59 @@ namespace DualRemote
             get { return Path.Combine(TsNetRootDir, "state"); }
         }
 
+        internal const string IncompleteLoginFlagFileName = "incomplete_login.flag";
+
+        internal static string IncompleteLoginFlagPath
+        {
+            get { return Path.Combine(StateDir, IncompleteLoginFlagFileName); }
+        }
+
+        internal static bool HasSavedStateInDir(string stateDir)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(stateDir) || !Directory.Exists(stateDir)) return false;
+                if (File.Exists(Path.Combine(stateDir, IncompleteLoginFlagFileName))) return false;
+                string primary = Path.Combine(stateDir, "tailscaled.state");
+                if (File.Exists(primary) && new FileInfo(primary).Length > 16) return true;
+                string[] files = Directory.GetFiles(stateDir, "*.state", SearchOption.AllDirectories);
+                for (int i = 0; i < files.Length; i++)
+                {
+                    if (new FileInfo(files[i]).Length > 16) return true;
+                }
+                return false;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         internal static bool HasSavedState
         {
-            get
+            get { return HasSavedStateInDir(StateDir); }
+        }
+
+        private static void MarkIncompleteLoginIfNotLoggedIn()
+        {
+            try
             {
-                try
-                {
-                    if (!Directory.Exists(StateDir)) return false;
-                    string primary = Path.Combine(StateDir, "tailscaled.state");
-                    if (File.Exists(primary) && new FileInfo(primary).Length > 16) return true;
-                    string[] files = Directory.GetFiles(StateDir, "*.state", SearchOption.AllDirectories);
-                    for (int i = 0; i < files.Length; i++)
-                    {
-                        if (new FileInfo(files[i]).Length > 16) return true;
-                    }
-                    return false;
-                }
-                catch
-                {
-                    return false;
-                }
+                // Preserve existing logged-in accounts so re-checking status never wipes HasSavedState.
+                if (HasSavedState) return;
+                Directory.CreateDirectory(StateDir);
+                File.WriteAllText(IncompleteLoginFlagPath, "pending", Encoding.UTF8);
             }
+            catch { }
+        }
+
+        private static void ClearIncompleteLoginFlag()
+        {
+            try
+            {
+                string p = IncompleteLoginFlagPath;
+                if (File.Exists(p)) File.Delete(p);
+            }
+            catch { }
         }
 
         internal static bool IsEmbeddedResourceAvailable
@@ -452,12 +484,18 @@ namespace DualRemote
             return parsed;
         }
 
-        internal async Task<EmbeddedTailnetSnapshot> BeginLoginAsync(CancellationToken ct)
+        internal async Task<EmbeddedTailnetSnapshot> BeginLoginAsync(CancellationToken ct, bool forceRefresh = false)
         {
+            EmbeddedTailnetSnapshot cur = LatestSnapshot;
+            if (cur == null || !string.Equals(cur.BackendState, "Running", StringComparison.OrdinalIgnoreCase))
+            {
+                MarkIncompleteLoginIfNotLoggedIn();
+            }
             if (!await EnsureStartedAsync(ct).ConfigureAwait(false))
                 return LatestSnapshot;
 
-            string json = await SendHttpAsync("POST", "/login", 12000, ct).ConfigureAwait(false);
+            string loginPath = forceRefresh ? "/login?refresh=1" : "/login";
+            string json = await SendHttpAsync("POST", loginPath, 12000, ct).ConfigureAwait(false);
             if (!string.IsNullOrEmpty(json))
             {
                 try
@@ -493,13 +531,27 @@ namespace DualRemote
                         Directory.Delete(StateDir, true);
                 }
                 catch { }
-                PublishSnapshot(new EmbeddedTailnetSnapshot { BackendState = "NeedsLogin" });
+                ClearIncompleteLoginFlag();
+                PublishSnapshot(new EmbeddedTailnetSnapshot { BackendState = "Stopped" });
                 return true;
             }
 
-            string json = await SendHttpAsync("POST", "/logout", 6000, ct).ConfigureAwait(false);
-            await RefreshStatusAsync(ct).ConfigureAwait(false);
-            return !string.IsNullOrEmpty(json);
+            string json = await SendHttpAsync("POST", "/logout", 4500, ct).ConfigureAwait(false);
+            bool remoteOk = !string.IsNullOrEmpty(json) && json.IndexOf("\"ok\":true", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (!remoteOk)
+            {
+                // Always reset cleanly even when controlplane/network is unreachable.
+                StopChildProcessOnly();
+                try
+                {
+                    if (Directory.Exists(StateDir))
+                        Directory.Delete(StateDir, true);
+                }
+                catch { }
+            }
+            ClearIncompleteLoginFlag();
+            PublishSnapshot(new EmbeddedTailnetSnapshot { BackendState = "Stopped" });
+            return true;
         }
 
         internal LinkProbeResult PingPeerSync(string ip, int timeoutMs)
@@ -922,6 +974,12 @@ namespace DualRemote
                 return "";
             if (lower.Contains("context deadline exceeded") || lower.Contains("i/o timeout"))
                 return "连接跨网授权服务器超时，请检查网络或代理设置后重试。";
+            if (lower.Contains("proxyconnect") || lower.Contains("actively refused"))
+                return "本地代理端口未响应，请检查系统代理设置或关闭失效代理后重试。";
+            if (lower.Contains("connection reset") || lower.Contains("unexpected eof") || lower.Contains("tls handshake"))
+                return "跨网授权连接被中断，请检查网络或开启代理后重试。";
+            if (lower.Contains("no such host"))
+                return "无法解析跨网授权域名，请检查网络连接或 DNS 设置后重试。";
             return trimmed;
         }
 
@@ -1142,6 +1200,10 @@ namespace DualRemote
         private void PublishSnapshot(EmbeddedTailnetSnapshot snap)
         {
             if (snap == null) return;
+            if (string.Equals(snap.BackendState, "Running", StringComparison.OrdinalIgnoreCase))
+            {
+                ClearIncompleteLoginFlag();
+            }
             lock (gate)
             {
                 latestSnapshot = snap;

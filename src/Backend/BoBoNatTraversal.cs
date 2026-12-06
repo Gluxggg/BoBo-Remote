@@ -1664,7 +1664,7 @@ namespace DualRemote
                 {
                     string quotedMain = "\"" + mainExePath + "\"";
                     RunHiddenNetsh("advfirewall firewall add rule name=\"BoBo Remote (UDP-In)\" dir=in action=allow program=" + quotedMain + " enable=yes profile=any protocol=UDP");
-                    RunHiddenNetsh("advfirewall firewall add rule name=\"BoBo Remote (TCP-In)\" dir=in action=allow program=" + quotedMain + " enable=yes profile=any protocol=TCP localport=49810");
+                    RunHiddenNetsh("advfirewall firewall add rule name=\"BoBo Remote (TCP-In)\" dir=in action=allow program=" + quotedMain + " enable=yes profile=any protocol=TCP localport=49810,49820-49829");
                     if (!string.IsNullOrWhiteSpace(tsnetExePath) && File.Exists(tsnetExePath))
                     {
                         string quotedTs = "\"" + tsnetExePath + "\"";
