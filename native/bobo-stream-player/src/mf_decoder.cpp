@@ -542,23 +542,32 @@ bool MfHardwareDecoder::SubmitAccessUnit(const uint8_t* data, size_t size, int64
         }
     }
     DWORD reqSize = static_cast<DWORD>(size);
-    if (!inputBuf_ || inputBufCapacity_ < reqSize) {
-        DWORD allocCap = reqSize < 262144u ? 262144u : reqSize;
-        inputBuf_.Reset();
-        HRESULT allocHr = MFCreateMemoryBuffer(allocCap, inputBuf_.GetAddressOf());
-        if (FAILED(allocHr)) {
-            if (isAsync_) {
-                if (asyncState_) { std::lock_guard<std::mutex> lk(asyncState_->mtx); ++asyncState_->needInput; }
-                else ++pendingInputs_;
-            }
+    // Async hardware MFTs (HEVC/H.264) may read the submitted sample buffer after ProcessInput returns, so allocate per-sample.
+    Microsoft::WRL::ComPtr<IMFMediaBuffer> activeBuf;
+    if (isAsync_) {
+        HRESULT allocHr = MFCreateMemoryBuffer(reqSize, activeBuf.GetAddressOf());
+        if (FAILED(allocHr) || !activeBuf) {
+            if (asyncState_) { std::lock_guard<std::mutex> lk(asyncState_->mtx); ++asyncState_->needInput; }
+            else ++pendingInputs_;
             outError = FormatMfHr("MFCreateMemoryBuffer failed", allocHr);
             return false;
         }
-        inputBufCapacity_ = allocCap;
+    } else {
+        if (!inputBuf_ || inputBufCapacity_ < reqSize) {
+            DWORD allocCap = reqSize < 262144u ? 262144u : reqSize;
+            inputBuf_.Reset();
+            HRESULT allocHr = MFCreateMemoryBuffer(allocCap, inputBuf_.GetAddressOf());
+            if (FAILED(allocHr)) {
+                outError = FormatMfHr("MFCreateMemoryBuffer failed", allocHr);
+                return false;
+            }
+            inputBufCapacity_ = allocCap;
+        }
+        activeBuf = inputBuf_;
     }
 
     BYTE* dst = nullptr;
-    HRESULT hr = inputBuf_->Lock(&dst, nullptr, nullptr);
+    HRESULT hr = activeBuf->Lock(&dst, nullptr, nullptr);
     if (FAILED(hr)) {
         if (isAsync_) {
             if (asyncState_) { std::lock_guard<std::mutex> lk(asyncState_->mtx); ++asyncState_->needInput; }
@@ -568,8 +577,8 @@ bool MfHardwareDecoder::SubmitAccessUnit(const uint8_t* data, size_t size, int64
         return false;
     }
     std::memcpy(dst, data, size);
-    inputBuf_->Unlock();
-    inputBuf_->SetCurrentLength(reqSize);
+    activeBuf->Unlock();
+    activeBuf->SetCurrentLength(reqSize);
 
     Microsoft::WRL::ComPtr<IMFSample> sample;
     hr = MFCreateSample(sample.GetAddressOf());
@@ -581,7 +590,7 @@ bool MfHardwareDecoder::SubmitAccessUnit(const uint8_t* data, size_t size, int64
         outError = FormatMfHr("MFCreateSample failed", hr);
         return false;
     }
-    sample->AddBuffer(inputBuf_.Get());
+    sample->AddBuffer(activeBuf.Get());
     sample->SetSampleTime(pts100ns);
 
     hr = decoder_->ProcessInput(0, sample.Get(), 0);

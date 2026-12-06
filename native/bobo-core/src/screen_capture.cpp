@@ -1193,6 +1193,8 @@ bool ScreenCapturer::CaptureFrame(int timeoutMs, bool preferGpuNv12, bool compos
                     if (!ok) {
                         ok = ConvertBgraTextureToCpuNv12(desktopTex.Get(), lastCleanNv12_);
                         if (ok) {
+                            lastProducedGpuTex_ = nullptr;
+                            lastProducedGpuSlot_ = -1;
                             outCpuNv12 = lastCleanNv12_;
                             if (compositeCursor) {
                                 CompositeHostCursorIntoNv12(outCpuNv12);

@@ -410,6 +410,17 @@ namespace DualRemote
             int codecId);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnClientPushVideoWithTimestamp(
+            IntPtr handle,
+            byte[] videoData,
+            int length,
+            int isKeyframe,
+            int srcWidth,
+            int srcHeight,
+            int codecId,
+            uint timestampMs);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate void FnClientPushAudio(
             IntPtr handle,
             byte[] adpcmData,
@@ -480,6 +491,9 @@ namespace DualRemote
         private delegate int FnClientPushLossless444(IntPtr handle, byte[] data, int length, int srcWidth, int srcHeight);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnClientPushLossless444WithTimestamp(IntPtr handle, byte[] data, int length, int srcWidth, int srcHeight, uint timestampMs);
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int FnClientIsChroma444Active(IntPtr handle);
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -546,6 +560,7 @@ namespace DualRemote
         private static FnClientCreate fnClientCreate;
         private static FnClientPushVideo fnClientPushVideo;
         private static FnClientPushVideoEx fnClientPushVideoEx;
+        private static FnClientPushVideoWithTimestamp fnClientPushVideoWithTimestamp;
         private static FnClientPushAudio fnClientPushAudio;
         private static FnClientPushAudioEx fnClientPushAudioEx;
         private static FnClientResize fnClientResize;
@@ -565,6 +580,7 @@ namespace DualRemote
         private static FnClientGetPacingStats fnClientGetPacingStats;
         private static FnClientSetPacingMode fnClientSetPacingMode;
         private static FnClientPushLossless444 fnClientPushLossless444;
+        private static FnClientPushLossless444WithTimestamp fnClientPushLossless444WithTimestamp;
         private static FnClientIsChroma444Active fnClientIsChroma444Active;
         private static FnClientGetFrameIntervalSummary fnClientGetFrameIntervalSummary;
         private static FnClientCaptureFrameBgra fnClientCaptureFrameBgra;
@@ -669,6 +685,7 @@ namespace DualRemote
                     fnClientCreate = Bind<FnClientCreate>(mod, "BoBoClient_Create");
                     fnClientPushVideo = Bind<FnClientPushVideo>(mod, "BoBoClient_PushVideo");
                     fnClientPushVideoEx = TryBind<FnClientPushVideoEx>(mod, "BoBoClient_PushVideoEx");
+                    fnClientPushVideoWithTimestamp = TryBind<FnClientPushVideoWithTimestamp>(mod, "BoBoClient_PushVideoWithTimestamp");
                     fnClientPushAudio = Bind<FnClientPushAudio>(mod, "BoBoClient_PushAudio");
                     fnClientPushAudioEx = TryBind<FnClientPushAudioEx>(mod, "BoBoClient_PushAudioEx");
                     fnClientResize = Bind<FnClientResize>(mod, "BoBoClient_Resize");
@@ -688,6 +705,7 @@ namespace DualRemote
                     fnClientGetPacingStats = TryBind<FnClientGetPacingStats>(mod, "BoBoClient_GetPacingStats");
                     fnClientSetPacingMode = TryBind<FnClientSetPacingMode>(mod, "BoBoClient_SetPacingMode");
                     fnClientPushLossless444 = TryBind<FnClientPushLossless444>(mod, "BoBoClient_PushLossless444");
+                    fnClientPushLossless444WithTimestamp = TryBind<FnClientPushLossless444WithTimestamp>(mod, "BoBoClient_PushLossless444WithTimestamp");
                     fnClientIsChroma444Active = TryBind<FnClientIsChroma444Active>(mod, "BoBoClient_IsChroma444Active");
                     fnClientGetFrameIntervalSummary = TryBind<FnClientGetFrameIntervalSummary>(mod, "BoBoClient_GetFrameIntervalSummary");
                     fnClientCaptureFrameBgra = TryBind<FnClientCaptureFrameBgra>(mod, "BoBoClient_CaptureFrameBgra");
@@ -1383,14 +1401,15 @@ namespace DualRemote
                         keepLossless444 = null;
                         return;
                     }
-                    keepLossless444 = delegate(IntPtr dataPtr, int len, int isFull, int w, int h, uint tsMs, IntPtr ctx)
+                    BoBoVideoFrameNativeCallback nextCb = delegate(IntPtr dataPtr, int len, int isFull, int w, int h, uint tsMs, IntPtr ctx)
                     {
                         if (dataPtr == IntPtr.Zero || len <= 0) return;
                         byte[] buf = new byte[len];
                         Marshal.Copy(dataPtr, buf, 0, len);
                         try { onLossless444(buf, isFull != 0, w, h, tsMs); } catch { }
                     };
-                    fnHostSetChroma444(handle, 1, keepLossless444);
+                    fnHostSetChroma444(handle, 1, nextCb);
+                    keepLossless444 = nextCb;
                 }
                 finally { rwLock.ExitWriteLock(); }
             }
@@ -1496,6 +1515,23 @@ namespace DualRemote
                 try
                 {
                     if (handle == IntPtr.Zero) return 0;
+                    if (fnClientPushVideoEx != null)
+                        return fnClientPushVideoEx(handle, videoData, length, isKeyframe ? 1 : 0, srcWidth, srcHeight, codecId);
+                    if (codecId != VideoCodecH264) return 0;
+                    return fnClientPushVideo(handle, videoData, length, isKeyframe ? 1 : 0, srcWidth, srcHeight);
+                }
+                finally { rwLock.ExitReadLock(); }
+            }
+
+            internal int PushVideoEx(byte[] videoData, int length, bool isKeyframe, int srcWidth, int srcHeight, int codecId, uint timestampMs)
+            {
+                if (videoData == null || length <= 0) return 0;
+                rwLock.EnterReadLock();
+                try
+                {
+                    if (handle == IntPtr.Zero) return 0;
+                    if (fnClientPushVideoWithTimestamp != null)
+                        return fnClientPushVideoWithTimestamp(handle, videoData, length, isKeyframe ? 1 : 0, srcWidth, srcHeight, codecId, timestampMs);
                     if (fnClientPushVideoEx != null)
                         return fnClientPushVideoEx(handle, videoData, length, isKeyframe ? 1 : 0, srcWidth, srcHeight, codecId);
                     if (codecId != VideoCodecH264) return 0;
@@ -1747,6 +1783,22 @@ namespace DualRemote
                 {
                     if (handle == IntPtr.Zero) return PushVideoIgnored;
                     return fnClientPushLossless444(handle, data, length, srcWidth, srcHeight);
+                }
+                finally { rwLock.ExitReadLock(); }
+            }
+
+            internal int PushLossless444(byte[] data, int length, int srcWidth, int srcHeight, uint timestampMs)
+            {
+                if (data == null || length <= 0) return PushVideoIgnored;
+                rwLock.EnterReadLock();
+                try
+                {
+                    if (handle == IntPtr.Zero) return PushVideoIgnored;
+                    if (fnClientPushLossless444WithTimestamp != null)
+                        return fnClientPushLossless444WithTimestamp(handle, data, length, srcWidth, srcHeight, timestampMs);
+                    if (fnClientPushLossless444 != null)
+                        return fnClientPushLossless444(handle, data, length, srcWidth, srcHeight);
+                    return PushVideoIgnored;
                 }
                 finally { rwLock.ExitReadLock(); }
             }

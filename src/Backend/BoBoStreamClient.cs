@@ -2516,7 +2516,7 @@ namespace DualRemote
                         {
                             Interlocked.Increment(ref videoFramesReceived);
                             BoBoCoreInterop.BoBoClientNativeHandle nc = nativeClient;
-                            if (nc != null) nc.PushLossless444(b444, b444.Length, w444, h444);
+                            if (nc != null) nc.PushLossless444(b444, b444.Length, w444, h444, frame.FlagsOrTimestamp);
                             Action<byte[], bool, int, int> ev444 = Lossless444FrameReceived;
                             if (ev444 != null) { try { ev444(b444, isFull444, w444, h444); } catch { } }
                         }
@@ -2540,7 +2540,7 @@ namespace DualRemote
                             BoBoCoreInterop.BoBoClientNativeHandle nc = nativeClient;
                             if (nc != null)
                             {
-                                int pushRc = nc.PushVideoEx(h264, h264.Length, isKey, w, h, vCodec);
+                                int pushRc = nc.PushVideoEx(h264, h264.Length, isKey, w, h, vCodec, frame.FlagsOrTimestamp);
                                 if (pushRc == BoBoCoreInterop.PushVideoNeedKeyframe && ShouldEmitDecodeQueueIdrRequest())
                                 {
                                     SendRequestKeyframe();
@@ -3556,7 +3556,7 @@ namespace DualRemote
                             BoBoCoreInterop.BoBoClientNativeHandle nc = nativeClient;
                             if (nc != null)
                             {
-                                int pushRc = nc.PushVideoEx(doneFrame.H264Data, doneFrame.H264Data.Length, doneFrame.IsKeyframe, doneFrame.Width, doneFrame.Height, vCodec);
+                                int pushRc = nc.PushVideoEx(doneFrame.H264Data, doneFrame.H264Data.Length, doneFrame.IsKeyframe, doneFrame.Width, doneFrame.Height, vCodec, doneFrame.TimestampMs);
                                 if (pushRc == BoBoCoreInterop.PushVideoNeedKeyframe)
                                 {
                                     decodeQueueNeedPli = true;

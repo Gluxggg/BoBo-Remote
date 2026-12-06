@@ -272,6 +272,16 @@ BOBO_API int32_t __stdcall BoBoClient_PushVideoEx(
     int32_t srcHeight,
     int32_t codecId);
 
+BOBO_API int32_t __stdcall BoBoClient_PushVideoWithTimestamp(
+    void* handle,
+    const uint8_t* videoData,
+    int32_t length,
+    int32_t isKeyframe,
+    int32_t srcWidth,
+    int32_t srcHeight,
+    int32_t codecId,
+    uint32_t timestampMs);
+
 BOBO_API void __stdcall BoBoClient_PushAudio(
     void* handle,
     const uint8_t* adpcmData,
@@ -306,6 +316,7 @@ BOBO_API void __stdcall BoBoClient_GetPresentationStats(void* handle, BoBoClient
 BOBO_API void __stdcall BoBoClient_GetPacingStats(void* handle, BoBoClientPacingStats* outStats);
 BOBO_API void __stdcall BoBoClient_SetPacingMode(void* handle, int32_t pacingMode);
 BOBO_API int32_t __stdcall BoBoClient_PushLossless444(void* handle, const uint8_t* data, int32_t length, int32_t srcWidth, int32_t srcHeight);
+BOBO_API int32_t __stdcall BoBoClient_PushLossless444WithTimestamp(void* handle, const uint8_t* data, int32_t length, int32_t srcWidth, int32_t srcHeight, uint32_t timestampMs);
 BOBO_API int32_t __stdcall BoBoClient_IsChroma444Active(void* handle);
 BOBO_API int32_t __stdcall BoBoClient_GetFrameIntervalSummary(void* handle, double* outP50, double* outP95, double* outP99, double* outMax);
 BOBO_API int32_t __stdcall BoBoClient_CaptureFrameBgra(void* handle, uint8_t* outBuf, int32_t bufBytes, int32_t* outWidth, int32_t* outHeight);

@@ -1644,7 +1644,11 @@ namespace DualRemote
             bool clientAcceptsHevc = false;
             bool clientAcceptsChroma444 = false;
             bool useChroma444 = false;
+            object chroma444Gate = new object();
             int lossless444InFlight = 0;
+            bool lossless444NeedReset = false;
+            bool lossless444WaitFull = false;
+            Action<byte[], bool, int, int, uint> sendLossless444 = null;
             bool useHevc = false;
             var display = new SessionDisplay();
             int lastRecoveryKeyTick = 0;
@@ -2639,23 +2643,59 @@ namespace DualRemote
                                 break;
                             }
                             nativeHost.SetRestoreAudioOnStop(restoreHostAudioOnDisconnect);
-                            Action<byte[], bool, int, int, uint> sendLossless444 = delegate(byte[] b444, bool isFull444, int w444, int h444, uint ts444)
+                            sendLossless444 = delegate(byte[] b444, bool isFull444, int w444, int h444, uint ts444)
                             {
                                 if (ct.IsCancellationRequested || b444 == null || b444.Length == 0) return;
-                                if (Interlocked.Increment(ref lossless444InFlight) > 1)
+                                lock (chroma444Gate)
                                 {
-                                    Interlocked.Decrement(ref lossless444InFlight);
-                                    return;
+                                    if (!useChroma444 || ct.IsCancellationRequested) return;
+                                    if (!isFull444 && lossless444WaitFull) return;
+                                    if (lossless444InFlight > 0)
+                                    {
+                                        // Dropping a stateful 4:4:4 packet desyncs encoder/decoder canvases; reset once in-flight TCP finishes.
+                                        lossless444WaitFull = true;
+                                        lossless444NeedReset = true;
+                                        return;
+                                    }
+                                    if (isFull444) lossless444WaitFull = false;
+                                    lossless444InFlight++;
                                 }
                                 byte[] p444 = BoBoProtocol.BuildVideoPayload(w444, h444, isFull444, b444);
                                 conn.SendFrameFireAndForget(BoBoPacketType.VideoLossless444, ts444, p444, false, delegate
                                 {
-                                    Interlocked.Decrement(ref lossless444InFlight);
+                                    bool triggerReset = false;
+                                    lock (chroma444Gate)
+                                    {
+                                        if (lossless444InFlight > 0) lossless444InFlight--;
+                                        if (lossless444InFlight == 0 && lossless444NeedReset && useChroma444 && !ct.IsCancellationRequested)
+                                        {
+                                            lossless444NeedReset = false;
+                                            triggerReset = true;
+                                        }
+                                    }
+                                    if (triggerReset)
+                                    {
+                                        Task.Run(delegate
+                                        {
+                                            lock (chroma444Gate)
+                                            {
+                                                if (useChroma444 && !ct.IsCancellationRequested && nativeHost != null && sendLossless444 != null)
+                                                {
+                                                    try { nativeHost.SetChroma444(true, sendLossless444); } catch { }
+                                                }
+                                            }
+                                        });
+                                    }
                                 });
                             };
-                            if (useChroma444)
+                            lock (chroma444Gate)
                             {
-                                nativeHost.SetChroma444(true, sendLossless444);
+                                if (useChroma444)
+                                {
+                                    lossless444NeedReset = false;
+                                    lossless444WaitFull = false;
+                                    nativeHost.SetChroma444(true, sendLossless444);
+                                }
                             }
 
                             // Sync cursor shape and dimensions. Refresh UDP state periodically in case both copies are lost.
@@ -2994,22 +3034,13 @@ namespace DualRemote
                                         if (msg.ContainsKey("chroma444"))
                                         {
                                             bool want444 = BoBoProtocol.GetBool(msg, "chroma444", useChroma444);
-                                            useChroma444 = want444 && clientAcceptsChroma444;
-                                            Action<byte[], bool, int, int, uint> send444Re = delegate(byte[] b444, bool isFull444, int w444, int h444, uint ts444)
+                                            lock (chroma444Gate)
                                             {
-                                                if (ct.IsCancellationRequested || b444 == null || b444.Length == 0) return;
-                                                if (Interlocked.Increment(ref lossless444InFlight) > 1)
-                                                {
-                                                    Interlocked.Decrement(ref lossless444InFlight);
-                                                    return;
-                                                }
-                                                byte[] p444 = BoBoProtocol.BuildVideoPayload(w444, h444, isFull444, b444);
-                                                conn.SendFrameFireAndForget(BoBoPacketType.VideoLossless444, ts444, p444, false, delegate
-                                                {
-                                                    Interlocked.Decrement(ref lossless444InFlight);
-                                                });
-                                            };
-                                            nativeHost.SetChroma444(useChroma444, useChroma444 ? send444Re : null);
+                                                useChroma444 = want444 && clientAcceptsChroma444;
+                                                lossless444NeedReset = false;
+                                                lossless444WaitFull = false;
+                                                nativeHost.SetChroma444(useChroma444, useChroma444 ? sendLossless444 : null);
+                                            }
                                         }
                                         ackCfg["ok"] = true;
                                         if (!string.IsNullOrEmpty(noticeText)) ackCfg["notice"] = noticeText;

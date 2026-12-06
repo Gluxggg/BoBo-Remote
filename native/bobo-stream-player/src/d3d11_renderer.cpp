@@ -1508,6 +1508,7 @@ bool D3D11Renderer::PresentNv12CpuSoftwareLocked(const uint8_t* yPlane, uint32_t
     }
 
     ConvertNv12Bt709StudioToBgra(yPlane, yPitch, uvPlane, uvPitch, visW, visH, lastFrameCpuBgra_);
+    lastFrameWasBgra444_.store(false, std::memory_order_release);
     lastFrameNv12_.Reset();
     lastFrameTexW_ = 0;
     lastFrameTexH_ = 0;

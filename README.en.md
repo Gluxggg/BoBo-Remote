@@ -26,7 +26,12 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v8.5.1`)
+### At a Glance (`v8.5.2`)
+
+- **Fix Stale Previous-Frame Flash & Delta Canvas Desync under `True 4:4:4` + `H.265` (`v8.5.2` Bug Fix)**:
+  - **Cross-Channel Timestamp + Sequence Guard & FIFO 4:4:4 Queue ([bobo_core.cpp](native/bobo-core/src/bobo_core.cpp) · [BoBoCoreInterop.cs](src/Backend/BoBoCoreInterop.cs) · [BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs))**: Fixes stale previous-frame flashes caused by slower TCP `VideoLossless444` packets arriving after newer UDP `H.265`/`H.264` frames (or firing after `decodeQueue` drains); replaces the single-slot overwrite buffer with a bounded FIFO queue that always decodes deltas in order to keep the reference canvas bit-exact while suppressing presentation whenever superseded by newer video or mismatched dimensions, backed by native `staleGuard` self-tests.
+  - **Host 4:4:4 In-Flight Drop Recovery & Settle Coordination ([BoBoHostServer.cs](src/Backend/BoBoHostServer.cs) · [bobo_core.cpp](native/bobo-core/src/bobo_core.cpp))**: Prevents stateful delta encoder desync when `lossless444InFlight > 1` or packets exceed 4 MiB by deferring a clean full-frame encoder reset once TCP drains; stamps 4:4:4 frames prior to BGRA readback/compression and suppresses redundant 105ms/220ms 4:2:0 settle passes after 4:4:4 emission.
+  - **Async MFT & Capture Ring-Buffer Hardening ([mf_decoder.cpp](native/bobo-stream-player/src/mf_decoder.cpp) · [screen_capture.cpp](native/bobo-core/src/screen_capture.cpp) · [d3d11_renderer.cpp](native/bobo-stream-player/src/d3d11_renderer.cpp))**: Allocates per-sample input buffers for async hardware HEVC/H.264 decoder MFTs, round-robins the 4-slot GPU NV12 capture ring, clears stale GPU pointers on CPU fallback, and resets `lastFrameWasBgra444_` in the software NV12 renderer path.
 
 - **Zero-Full-Tree-Repaint Spring Smooth Scroll Engine + Complete POP Operational Credibility Loop + RS-FEC & Relay Edge-Case Hardening (`v8.5.1`)**:
   - **100× Lighter Frontend Wheel Scrolling & Critically-Damped Spring Physics ([RemoteTheme.cs](src/RemoteTheme.cs) · [UiTransition.cs](src/UiTransition.cs) · [MainForm.Devices.cs](src/MainForm.Devices.cs) · [MainForm.Pages.cs](src/MainForm.Pages.cs))**: Eliminates per-frame `RDW_INVALIDATE | RDW_ALLCHILDREN` synchronous full-tree GDI+ repaints in `SlimScrollViewport`, switching to layout-free Win32 `SetWindowPos` DWM surface bit-copy + narrow newly-exposed edge/scrollbar flush; replaces abrupt `95ms` restarting `EaseOutCubic` with an exact analytical critically-damped spring ($\zeta=1$) featuring continuous velocity across rapid wheel ticks, progressive rapid-spin acceleration, instant direction reversal, zero overshoot, and display-refresh-matched `4ms/7ms/8ms` pacing; caches `SystemParametersInfo` / monitor refresh rate and pauses off-screen/scroll-time background animation timers.
@@ -273,7 +278,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v8.5.1`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v8.5.2`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -315,7 +320,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v8.5.1` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v8.5.2` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -328,11 +333,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v8.5.1`)
+### Shipped Architecture (`BoBo6.2` · `v8.5.2`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v8.5.1)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v8.5.2)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]
@@ -432,7 +437,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**Verified Test Coverage (`v8.5.1`)** (strictly separating deterministic simulation from real OS-socket `Host → bobo-netem → Client` E2E results in [REAL-NETEM-VERIFICATION.md](docs/REAL-NETEM-VERIFICATION.md))
+**Verified Test Coverage (`v8.5.2`)** (strictly separating deterministic simulation from real OS-socket `Host → bobo-netem → Client` E2E results in [REAL-NETEM-VERIFICATION.md](docs/REAL-NETEM-VERIFICATION.md))
 - **Local Windows & Pure-Go suite**:
   - **`33/33`** native `BoBoCore.dll` self-tests (on unlocked Windows CI; `MSVC /W4 /WX` zero warnings, covering **`v8.0.0`** true RGB 4:4:4 dirty-tile lossless codec/fuzz guard/HLSL BGRA 4:4:4 render/Waitable SwapChain `MaxLatency=1` & P50–Max summary, **`v7.8.2`** DXGI 56B pacing & P99 drop attribution, and `v7.7.9` WASAPI anti-click/drift compression & 8000Hz coalescing)
   - **`12/12`** pure-Go `native/bobo-tsnet` unit tests + `--self-test`, and **`8/8`** pure-Go `tools/bobo-relay` unit tests (including V8 multi-tenant 9-digit register/`409` anti-hijack/resolve/pair/`403` auth poll + `BOBOR8` TCP room splice + `BOP8` UDP room relay)
