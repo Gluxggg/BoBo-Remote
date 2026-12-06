@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"crypto/rand"
 	"crypto/subtle"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
@@ -30,7 +32,10 @@ const (
 	v8MaxTrackedIPs           = 8192
 	v8TcpMagic                = "BOBOR8\r\n"
 	v8UdpMagic                = "BOP8"
+	v8UdpProbeMagic           = "BOPQ"
 	v8UdpHeaderBytes          = 21 // 4B magic + 16B token + 1B role (1=host, 2=client)
+	v8UdpProbeReqBytes        = 16 // 4B "BOPQ" + 4B seq + 8B client timestamp
+	v8UdpProbeRespBytes       = 20 // 16B echo + 1B loadPct + 1B accepting + 2B activeUdp
 )
 
 type v8IPState struct {
@@ -255,6 +260,13 @@ type v8RelayRoom struct {
 	udpMu     sync.Mutex
 	hostUdp   *net.UDPAddr
 	clientUdp *net.UDPAddr
+	udpActive atomic.Bool
+}
+
+func (rm *v8RelayRoom) releaseUdpSlot(counter *atomic.Int64) {
+	if rm != nil && counter != nil && rm.udpActive.CompareAndSwap(true, false) {
+		counter.Add(-1)
+	}
 }
 
 type v8Registry struct {
@@ -317,7 +329,7 @@ func sanitizeEndpoints(in []string) []string {
 	return out
 }
 
-func (reg *v8Registry) pruneLocked(now time.Time) {
+func (reg *v8Registry) pruneLocked(now time.Time, v8UdpCounter *atomic.Int64) {
 	for code, rec := range reg.hosts {
 		if now.After(rec.ExpiresAt) {
 			delete(reg.hosts, code)
@@ -328,6 +340,7 @@ func (reg *v8Registry) pruneLocked(now time.Time) {
 		if rm.LastUnix.Load() < cutoffUnix {
 			delete(reg.roomsByHex, tok)
 			delete(reg.roomsByBin, rm.TokenBytes)
+			rm.releaseUdpSlot(v8UdpCounter)
 			rm.mu.Lock()
 			rm.closed = true
 			hc := rm.hostConn
@@ -344,10 +357,10 @@ func (reg *v8Registry) pruneLocked(now time.Time) {
 	}
 }
 
-func (reg *v8Registry) counts() (int, int) {
+func (reg *v8Registry) counts(v8UdpCounter *atomic.Int64) (int, int) {
 	now := time.Now()
 	reg.mu.Lock()
-	reg.pruneLocked(now)
+	reg.pruneLocked(now, v8UdpCounter)
 	h := len(reg.hosts)
 	r := len(reg.roomsByHex)
 	reg.mu.Unlock()
@@ -423,6 +436,132 @@ func (s *RelayServer) handleV8Metrics(w http.ResponseWriter, r *http.Request) {
 	writeJson(w, http.StatusOK, s.Snapshot())
 }
 
+func parsePeerNodeSpecs(raw string) []RelayNodeDescriptor {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil
+	}
+	parts := strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == ';' || r == '\n'
+	})
+	out := make([]RelayNodeDescriptor, 0, len(parts))
+	for i, part := range parts {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			continue
+		}
+		epPart := item
+		region := ""
+		isp := ""
+		if at := strings.IndexByte(item, '@'); at >= 0 {
+			epPart = strings.TrimSpace(item[:at])
+			meta := strings.TrimSpace(item[at+1:])
+			if sl := strings.IndexByte(meta, '/'); sl >= 0 {
+				region = strings.TrimSpace(meta[:sl])
+				isp = strings.TrimSpace(meta[sl+1:])
+			} else {
+				region = meta
+			}
+		}
+		host, portStr, err := net.SplitHostPort(epPart)
+		if err != nil || strings.TrimSpace(host) == "" {
+			continue
+		}
+		port, err := strconv.Atoi(strings.TrimSpace(portStr))
+		if err != nil || port < 1 || port > 65535 {
+			continue
+		}
+		name := host
+		if region != "" {
+			name = region
+			if isp != "" {
+				name = region + "-" + isp
+			}
+		}
+		out = append(out, RelayNodeDescriptor{
+			ID:        "peer_" + strconv.Itoa(i+1),
+			Name:      name,
+			Host:      strings.TrimSpace(host),
+			Port:      port,
+			Region:    region,
+			ISP:       isp,
+			Weight:    100,
+			Accepting: true,
+		})
+	}
+	return out
+}
+
+func (s *RelayServer) handleV8Nodes(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.checkAuthToken(w, r) {
+		return
+	}
+	snap := s.Snapshot()
+	nodes := make([]RelayNodeDescriptor, 0, 1+len(s.cfg.PeerNodes))
+
+	selfHost := strings.TrimSpace(s.cfg.PublicHost)
+	if selfHost == "" && strings.TrimSpace(r.Host) != "" {
+		if h, _, err := net.SplitHostPort(strings.TrimSpace(r.Host)); err == nil && h != "" {
+			selfHost = h
+		} else {
+			selfHost = strings.TrimSpace(r.Host)
+		}
+	}
+	if selfHost != "" && snap.TCPPort > 0 {
+		scheme := "http"
+		if s.httpTLS || r.TLS != nil {
+			scheme = "https"
+		}
+		healthUrl := ""
+		if strings.TrimSpace(r.Host) != "" {
+			healthUrl = scheme + "://" + strings.TrimSpace(r.Host) + "/bobo-relay/health"
+		}
+		name := strings.TrimSpace(s.cfg.NodeName)
+		if name == "" {
+			if snap.Region != "" {
+				name = snap.Region
+				if snap.ISP != "" {
+					name += "-" + snap.ISP
+				}
+			} else {
+				name = selfHost
+			}
+		}
+		nodes = append(nodes, RelayNodeDescriptor{
+			ID:        "self",
+			Name:      name,
+			Host:      selfHost,
+			Port:      snap.TCPPort,
+			HealthURL: healthUrl,
+			UDPPort:   snap.UDPPort,
+			STUNPort:  snap.STUNPort,
+			Region:    snap.Region,
+			ISP:       snap.ISP,
+			Weight:    100,
+			Accepting: snap.Accepting,
+			Load:      snap.Load,
+		})
+	}
+	for _, p := range s.cfg.PeerNodes {
+		if strings.TrimSpace(p.Host) == "" || p.Port <= 0 || p.Port > 65535 {
+			continue
+		}
+		if p.Weight <= 0 {
+			p.Weight = 100
+		}
+		nodes = append(nodes, p)
+	}
+	writeJson(w, http.StatusOK, map[string]interface{}{
+		"ok":      true,
+		"version": relayVersion,
+		"nodes":   nodes,
+	})
+}
+
 func (s *RelayServer) tcpListenPort() int {
 	if s.ln == nil {
 		return 0
@@ -472,7 +611,7 @@ func (s *RelayServer) handleV8Register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.v8.mu.Lock()
-	s.v8.pruneLocked(now)
+	s.v8.pruneLocked(now, &s.v8UdpRooms)
 	existing := s.v8.hosts[code]
 	if existing != nil && now.Before(existing.ExpiresAt) {
 		if existing.NodeId != nodeId || existing.CertThumbprint != fp {
@@ -544,7 +683,7 @@ func (s *RelayServer) handleV8Resolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.v8.mu.Lock()
-	s.v8.pruneLocked(now)
+	s.v8.pruneLocked(now, &s.v8UdpRooms)
 	rec := s.v8.hosts[code]
 	if rec == nil || now.After(rec.ExpiresAt) {
 		s.v8.mu.Unlock()
@@ -616,7 +755,7 @@ func (s *RelayServer) handleV8PairSession(w http.ResponseWriter, r *http.Request
 	tokenHex := hex.EncodeToString(tokenBin[:])
 
 	s.v8.mu.Lock()
-	s.v8.pruneLocked(now)
+	s.v8.pruneLocked(now, &s.v8UdpRooms)
 	rec := s.v8.hosts[code]
 	if rec == nil || now.After(rec.ExpiresAt) {
 		s.v8.mu.Unlock()
@@ -886,6 +1025,7 @@ func (s *RelayServer) serveV8TcpRoom(conn net.Conn) {
 				delete(s.v8.roomsByHex, tok)
 				delete(s.v8.roomsByBin, room.TokenBytes)
 				s.v8.mu.Unlock()
+				room.releaseUdpSlot(&s.v8UdpRooms)
 				room.doneOnce.Do(func() { close(room.doneCh) })
 			}
 			_, _ = conn.Write([]byte("ERR\n"))
@@ -907,6 +1047,7 @@ func (s *RelayServer) serveV8TcpRoom(conn net.Conn) {
 		delete(s.v8.roomsByHex, tok)
 		delete(s.v8.roomsByBin, room.TokenBytes)
 		s.v8.mu.Unlock()
+		room.releaseUdpSlot(&s.v8UdpRooms)
 	}()
 
 	if _, err := conn.Write([]byte("OK\n")); err != nil {
@@ -962,6 +1103,54 @@ func (s *RelayServer) serveV8TcpRoom(conn net.Conn) {
 	pipeWg.Wait()
 }
 
+// handleUdpQualityProbe responds to stateless "BOPQ" (4B) + seq(4B) + stamp(8B) UDP media-path probes.
+// Returns 20B echo + loadPct(1B) + accepting(1B) + activeUdpSessions(2B LE) with zero heap allocations.
+func (s *RelayServer) handleUdpQualityProbe(uc *net.UDPConn, sender *net.UDPAddr, pkt []byte) bool {
+	if len(pkt) < v8UdpProbeReqBytes || string(pkt[0:4]) != v8UdpProbeMagic {
+		return false
+	}
+	var resp [v8UdpProbeRespBytes]byte
+	copy(resp[0:16], pkt[0:16])
+
+	active := s.active.Load()
+	udpAct := s.udpActive.Load() + s.v8UdpRooms.Load()
+	if udpAct < 0 {
+		udpAct = 0
+	}
+	maxUdp := s.udpMaxSessions.Load()
+	bwMbps := s.currentBandwidthMbps()
+	load := computeNormalizedLoad(active, s.cfg.MaxSessions, 0, bwMbps, s.cfg.MaxBandwidthMbps)
+	if maxUdp > 0 {
+		if r := float64(udpAct) / float64(maxUdp); r > load {
+			load = math.Min(1.0, r)
+		}
+	}
+	loadPct := int(math.Round(load * 100.0))
+	if loadPct < 0 {
+		loadPct = 0
+	} else if loadPct > 100 {
+		loadPct = 100
+	}
+	bwSat := s.cfg.MaxBandwidthMbps > 0 && bwMbps >= s.cfg.MaxBandwidthMbps*0.98
+	acc := s.accepting.Load() && !bwSat &&
+		(s.cfg.MaxSessions <= 0 || active < int64(s.cfg.MaxSessions)) &&
+		(maxUdp <= 0 || udpAct < maxUdp)
+
+	resp[16] = byte(loadPct)
+	if acc {
+		resp[17] = 1
+	} else {
+		resp[17] = 0
+	}
+	clampedUdp := udpAct
+	if clampedUdp > 65535 {
+		clampedUdp = 65535
+	}
+	binary.LittleEndian.PutUint16(resp[18:20], uint16(clampedUdp))
+	_, _ = uc.WriteToUDP(resp[:], sender)
+	return true
+}
+
 // handleV8UdpRoomPacket handles "BOP8" (4B) + token(16B) + role(1B: 1=host,2=client) + payload
 func (s *RelayServer) handleV8UdpRoomPacket(uc *net.UDPConn, sender *net.UDPAddr, pkt []byte) bool {
 	if len(pkt) < v8UdpHeaderBytes || string(pkt[0:4]) != v8UdpMagic {
@@ -980,6 +1169,15 @@ func (s *RelayServer) handleV8UdpRoomPacket(uc *net.UDPConn, sender *net.UDPAddr
 	if room == nil {
 		s.udpDroppedPackets.Add(1)
 		return true
+	}
+	if room.udpActive.CompareAndSwap(false, true) {
+		maxUdp := s.udpMaxSessions.Load()
+		curTotal := s.udpActive.Load() + s.v8UdpRooms.Add(1)
+		if maxUdp > 0 && curTotal > maxUdp {
+			room.releaseUdpSlot(&s.v8UdpRooms)
+			s.udpDroppedPackets.Add(1)
+			return true
+		}
 	}
 	room.LastUnix.Store(time.Now().Unix())
 

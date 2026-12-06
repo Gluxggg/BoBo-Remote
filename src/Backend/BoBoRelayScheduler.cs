@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -27,10 +29,18 @@ namespace DualRemote
         internal double UdpBandwidthMbps;
         internal double MaxBandwidthMbps;
         internal long UdpDroppedPackets;
+        internal long RecentUdpDropDelta;
         internal bool Accepting = true;
         internal string Region = "";
+        internal string Isp = "";
         internal int UdpPort;
         internal int StunPort;
+        internal bool UdpProbeSupported;
+        internal bool UdpProbed;
+        internal bool UdpReachable;
+        internal double UdpRttMs;
+        internal double UdpJitterMs;
+        internal double UdpLossPct;
         internal bool V8SignalingEnabled;
         internal double Score = double.PositiveInfinity;
         internal string Summary = "";
@@ -197,6 +207,263 @@ namespace DualRemote
             catch { return false; }
         }
 
+        internal static void ParseExtendedHealthMetadata(string json, out string isp, out bool udpProbeSupported)
+        {
+            isp = "";
+            udpProbeSupported = false;
+            if (string.IsNullOrWhiteSpace(json)) return;
+            try
+            {
+                var serializer = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 };
+                var dict = serializer.DeserializeObject(json) as IDictionary<string, object>;
+                if (dict == null) return;
+                isp = ReadString(dict, "isp", "");
+                udpProbeSupported = ReadBool(dict, "udpProbeSupported", false);
+            }
+            catch { }
+        }
+
+        internal sealed class UdpRelayProbeResult
+        {
+            internal bool Probed;
+            internal bool Reachable;
+            internal double RttMs;
+            internal double JitterMs;
+            internal double LossPct;
+            internal bool HasServerHint;
+            internal double ServerLoadHint;
+            internal bool ServerAcceptingHint = true;
+        }
+
+        /// <summary>
+        /// 无状态 BOPQ UDP 质量探测：向中继 UDP 端口发送多发微型回声包，实测 UDP 可达性、往返延迟、抖动与丢包率，
+        /// 提前识破“TCP 可连但 UDP 被校园网/企业防火墙阻断或限速”的陷阱节点。
+        /// </summary>
+        internal static async Task<UdpRelayProbeResult> ProbeRelayUdpQualityAsync(
+            string host,
+            int udpPort,
+            int burstCount,
+            int timeoutMs,
+            CancellationToken ct)
+        {
+            var res = new UdpRelayProbeResult();
+            if (string.IsNullOrWhiteSpace(host) || udpPort <= 0 || udpPort > 65535) return res;
+            int sends = Math.Max(1, Math.Min(5, burstCount));
+            int waitMs = Math.Max(150, Math.Min(1500, timeoutMs));
+            res.Probed = true;
+
+            try
+            {
+                return await Task.Run(delegate
+                {
+                    IPAddress targetIp;
+                    if (!IPAddress.TryParse(host.Trim(), out targetIp))
+                    {
+                        IPAddress[] addrs = Dns.GetHostAddresses(host.Trim());
+                        if (addrs == null || addrs.Length == 0) return res;
+                        targetIp = addrs[0];
+                        for (int i = 0; i < addrs.Length; i++)
+                        {
+                            if (addrs[i].AddressFamily == AddressFamily.InterNetwork) { targetIp = addrs[i]; break; }
+                        }
+                    }
+
+                    using (var uc = new UdpClient(targetIp.AddressFamily))
+                    {
+                        uc.Client.ReceiveTimeout = waitMs;
+                        var remoteEp = new IPEndPoint(targetIp, udpPort);
+                        var sentTicks = new long[sends];
+                        var acked = new bool[sends];
+                        var rtts = new List<double>(sends);
+
+                        uint baseSeq = unchecked((uint)(Stopwatch.GetTimestamp() & 0x7FFFFFFFL));
+                        byte[] pkt = new byte[16];
+                        pkt[0] = (byte)'B'; pkt[1] = (byte)'O'; pkt[2] = (byte)'P'; pkt[3] = (byte)'Q';
+                        byte[] rxBuf = new byte[64];
+                        EndPoint anyEp = new IPEndPoint(
+                            targetIp.AddressFamily == AddressFamily.InterNetworkV6 ? IPAddress.IPv6Any : IPAddress.Any, 0);
+
+                        for (int i = 0; i < sends && !ct.IsCancellationRequested; i++)
+                        {
+                            uint seq = unchecked(baseSeq + (uint)i);
+                            long now = Stopwatch.GetTimestamp();
+                            sentTicks[i] = now;
+                            BoBoUdpCrypto.WriteUInt32LE(pkt, 4, seq);
+                            BoBoUdpCrypto.WriteInt64LE(pkt, 8, now);
+                            try { uc.Client.SendTo(pkt, 0, pkt.Length, SocketFlags.None, remoteEp); } catch { }
+                            if (i + 1 < sends)
+                            {
+                                // Drain any immediate echo between burst spacing (~18ms)
+                                long paceUntil = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * 18L / 1000L);
+                                while (Stopwatch.GetTimestamp() < paceUntil && !ct.IsCancellationRequested)
+                                {
+                                    if (uc.Client.Poll(4000, SelectMode.SelectRead))
+                                    {
+                                        try
+                                        {
+                                            int n = uc.Client.ReceiveFrom(rxBuf, 0, rxBuf.Length, SocketFlags.None, ref anyEp);
+                                            TryConsumeBopQResponse(rxBuf, n, baseSeq, sends, sentTicks, acked, rtts, res);
+                                        }
+                                        catch { break; }
+                                    }
+                                }
+                            }
+                        }
+
+                        long deadline = Stopwatch.GetTimestamp() + (Stopwatch.Frequency * waitMs / 1000L);
+                        while (rtts.Count < sends && Stopwatch.GetTimestamp() < deadline && !ct.IsCancellationRequested)
+                        {
+                            int remUs = (int)Math.Max(2000L, Math.Min(40000L, (deadline - Stopwatch.GetTimestamp()) * 1000000L / Stopwatch.Frequency));
+                            if (!uc.Client.Poll(remUs, SelectMode.SelectRead)) continue;
+                            try
+                            {
+                                int n = uc.Client.ReceiveFrom(rxBuf, 0, rxBuf.Length, SocketFlags.None, ref anyEp);
+                                TryConsumeBopQResponse(rxBuf, n, baseSeq, sends, sentTicks, acked, rtts, res);
+                            }
+                            catch { break; }
+                        }
+
+                        if (rtts.Count > 0)
+                        {
+                            res.Reachable = true;
+                            double sum = 0.0;
+                            double jitSum = 0.0;
+                            for (int i = 0; i < rtts.Count; i++)
+                            {
+                                sum += rtts[i];
+                                if (i > 0) jitSum += Math.Abs(rtts[i] - rtts[i - 1]);
+                            }
+                            res.RttMs = Math.Max(0.5, sum / rtts.Count);
+                            res.JitterMs = rtts.Count >= 2 ? (jitSum / (rtts.Count - 1)) : 0.0;
+                            res.LossPct = Math.Max(0.0, Math.Min(100.0, ((sends - rtts.Count) * 100.0) / sends));
+                        }
+                        else
+                        {
+                            res.Reachable = false;
+                            res.LossPct = 100.0;
+                        }
+                    }
+                    return res;
+                }, ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                res.Reachable = false;
+                res.LossPct = 100.0;
+                return res;
+            }
+        }
+
+        private static void TryConsumeBopQResponse(
+            byte[] buf,
+            int len,
+            uint baseSeq,
+            int sends,
+            long[] sentTicks,
+            bool[] acked,
+            List<double> rtts,
+            UdpRelayProbeResult res)
+        {
+            if (buf == null || len < 20) return;
+            if (buf[0] != (byte)'B' || buf[1] != (byte)'O' || buf[2] != (byte)'P' || buf[3] != (byte)'Q') return;
+            uint seq = BoBoUdpCrypto.ReadUInt32LE(buf, 4);
+            int idx = unchecked((int)(seq - baseSeq));
+            if (idx < 0 || idx >= sends || acked[idx]) return;
+            acked[idx] = true;
+            double rttMs = Math.Max(0.5, (Stopwatch.GetTimestamp() - sentTicks[idx]) * 1000.0 / Stopwatch.Frequency);
+            if (rttMs < 8000.0) rtts.Add(rttMs);
+            res.HasServerHint = true;
+            res.ServerLoadHint = Clamp01(buf[16] / 100.0);
+            res.ServerAcceptingHint = buf[17] != 0;
+        }
+
+        /// <summary>从种子中继节点或目录服务拉取 /v8/nodes 集群节点列表。</summary>
+        internal static async Task<List<BoBoCustomRelay>> FetchDirectoryNodesAsync(
+            string seedOrDirectoryUrl,
+            int timeoutMs,
+            CancellationToken ct)
+        {
+            var list = new List<BoBoCustomRelay>();
+            string raw = (seedOrDirectoryUrl ?? "").Trim();
+            if (raw.Length == 0) return list;
+            string url = raw;
+            if (!url.EndsWith("/v8/nodes", StringComparison.OrdinalIgnoreCase) && url.IndexOf("/v8/nodes?", StringComparison.OrdinalIgnoreCase) < 0)
+            {
+                Uri u;
+                if (Uri.TryCreate(url, UriKind.Absolute, out u) &&
+                    (u.Scheme == Uri.UriSchemeHttp || u.Scheme == Uri.UriSchemeHttps))
+                {
+                    url = u.GetLeftPart(UriPartial.Authority) + "/v8/nodes";
+                }
+                else
+                {
+                    return list;
+                }
+            }
+
+            string json = await TryFetchHealthJsonAsync(url, Math.Max(500, Math.Min(4000, timeoutMs)), ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(json)) return list;
+
+            try
+            {
+                var ser = new JavaScriptSerializer { MaxJsonLength = 128 * 1024 };
+                var root = ser.DeserializeObject(json) as IDictionary<string, object>;
+                if (root == null || !ReadBool(root, "ok", true)) return list;
+                object nodesObj;
+                if (!root.TryGetValue("nodes", out nodesObj) || nodesObj == null) return list;
+                var items = nodesObj as System.Collections.IEnumerable;
+                if (items == null) return list;
+
+                foreach (object item in items)
+                {
+                    var d = item as IDictionary<string, object>;
+                    if (d == null) continue;
+                    string h = ReadString(d, "host", "").Trim();
+                    int p = ReadInt(d, "port", BoBoProtocol.DefaultTcpPort);
+                    if (h.Length == 0 || p < 1 || p > 65535) continue;
+                    string nm = ReadString(d, "name", h);
+                    string hUrl = ReadString(d, "healthUrl", "");
+                    string reg = ReadString(d, "region", "");
+                    string isp = ReadString(d, "isp", "");
+                    int w = Math.Max(1, Math.Min(100, ReadInt(d, "weight", 100)));
+                    int uPort = Math.Max(0, Math.Min(65535, ReadInt(d, "udpPort", 0)));
+                    int sPort = Math.Max(0, Math.Min(65535, ReadInt(d, "stunPort", 0)));
+                    string id = ReadString(d, "id", "");
+                    list.Add(new BoBoCustomRelay
+                    {
+                        Id = id,
+                        Name = nm,
+                        Host = h,
+                        Port = p,
+                        HealthUrl = hUrl,
+                        Weight = w,
+                        LastRegion = reg,
+                        LastIsp = isp,
+                        LastUdpPort = uPort,
+                        LastStunPort = sPort,
+                        IsDirectoryManaged = true
+                    });
+                }
+            }
+            catch { }
+            return list;
+        }
+
+        internal static async Task<int> SyncDirectoryNodesAsync(
+            BoBoRelayStore store,
+            string seedOrDirectoryUrl,
+            int timeoutMs,
+            CancellationToken ct)
+        {
+            if (store == null) return 0;
+            string effectiveUrl = (seedOrDirectoryUrl ?? "").Trim();
+            if (effectiveUrl.Length == 0)
+                effectiveUrl = (Environment.GetEnvironmentVariable("BOBO_RELAY_DIRECTORY_URL") ?? "").Trim();
+            if (effectiveUrl.Length == 0) return 0;
+            List<BoBoCustomRelay> nodes = await FetchDirectoryNodesAsync(effectiveUrl, timeoutMs, ct).ConfigureAwait(false);
+            return store.MergeDirectoryNodes(nodes);
+        }
+
         private sealed class RelayDropSample
         {
             internal long LastDrops;
@@ -280,6 +547,9 @@ namespace DualRemote
                 return double.PositiveInfinity;
 
             double rtt = Math.Max(0.5, snap.RttMs);
+            double effectiveRtt = (snap.UdpProbed && snap.UdpReachable && snap.UdpRttMs > 0.1)
+                ? snap.UdpRttMs
+                : rtt;
             double drainPenalty = snap.Accepting ? 0.0 : 2000.0;
             double backoff = 0.0;
             if (relay != null && relay.ConsecutiveFailures > 0)
@@ -292,8 +562,17 @@ namespace DualRemote
             if (mode == BoBoRelaySelectionMode.Manual)
                 return rtt + drainPenalty;
 
+            double udpQualityPenalty = 0.0;
+            if (snap.UdpProbed)
+            {
+                if (!snap.UdpReachable)
+                    udpQualityPenalty = 450.0;
+                else
+                    udpQualityPenalty = Math.Max(0.0, snap.UdpJitterMs) * 2.0 + Math.Max(0.0, snap.UdpLossPct) * 18.0;
+            }
+
             if (mode == BoBoRelaySelectionMode.LowestLatency)
-                return rtt + drainPenalty + backoff;
+                return effectiveRtt + udpQualityPenalty + drainPenalty + backoff;
 
             double udpRatio = snap.MaxUdpSessions > 0
                 ? Clamp01((double)snap.ActiveUdpSessions / (double)snap.MaxUdpSessions)
@@ -301,6 +580,7 @@ namespace DualRemote
             double l = snap.HasServerLoad ? Math.Max(Clamp01(snap.ServerLoad), udpRatio) : 0.25;
             double loadPenalty = (l * 60.0) + (l > 0.70 ? (l - 0.70) * 400.0 : 0.0);
             long recentDropDelta = ComputeRecentDropDelta(relay, snap, nowUtcTicks);
+            snap.RecentUdpDropDelta = recentDropDelta;
             double udpDropPenalty = recentDropDelta > 0
                 ? Math.Min(600.0, 40.0 + recentDropDelta * 5.0)
                 : 0.0;
@@ -312,7 +592,7 @@ namespace DualRemote
             int w = relay != null ? Math.Max(1, Math.Min(100, relay.Weight)) : 100;
             double weightPenalty = (100 - w) * 0.5;
 
-            return rtt + loadPenalty + saturationPenalty + udpDropPenalty + backoff + weightPenalty;
+            return effectiveRtt + udpQualityPenalty + loadPenalty + saturationPenalty + udpDropPenalty + backoff + weightPenalty;
         }
 
         internal static async Task<BoBoRelayProbeSnapshot> ProbeRelayWithTelemetryAsync(
@@ -366,11 +646,34 @@ namespace DualRemote
                 snap.UdpPort = udpPort;
                 snap.StunPort = stunPort;
                 snap.V8SignalingEnabled = ParseV8SignalingFlag(healthJson);
+                string parsedIsp;
+                bool parsedUdpProbe;
+                ParseExtendedHealthMetadata(healthJson, out parsedIsp, out parsedUdpProbe);
+                snap.Isp = parsedIsp;
+                snap.UdpProbeSupported = parsedUdpProbe;
             }
             else
             {
                 snap.HasServerLoad = false;
                 snap.Accepting = true;
+            }
+
+            if (snap.Reachable && snap.UdpProbeSupported && snap.UdpPort > 0 && !ct.IsCancellationRequested)
+            {
+                int udpTimeoutMs = Math.Min(350, Math.Max(180, effectiveHealthMs / 2));
+                UdpRelayProbeResult udpRes = await ProbeRelayUdpQualityAsync(
+                    relay.Host, snap.UdpPort, 3, udpTimeoutMs, ct).ConfigureAwait(false);
+                snap.UdpProbed = udpRes.Probed;
+                snap.UdpReachable = udpRes.Reachable;
+                snap.UdpRttMs = udpRes.RttMs;
+                snap.UdpJitterMs = udpRes.JitterMs;
+                snap.UdpLossPct = udpRes.LossPct;
+                if (udpRes.HasServerHint && !snap.HasServerLoad)
+                {
+                    snap.HasServerLoad = true;
+                    snap.ServerLoad = udpRes.ServerLoadHint;
+                    snap.Accepting = udpRes.ServerAcceptingHint;
+                }
             }
 
             long nowTicks = DateTime.UtcNow.Ticks;
@@ -388,6 +691,14 @@ namespace DualRemote
             relay.LastMaxBandwidthMbps = snap.MaxBandwidthMbps;
             relay.LastAccepting = snap.Accepting;
             relay.LastRegion = snap.Region;
+            relay.LastIsp = snap.Isp;
+            if (snap.UdpPort > 0) relay.LastUdpPort = snap.UdpPort;
+            if (snap.StunPort > 0) relay.LastStunPort = snap.StunPort;
+            relay.LastUdpProbed = snap.UdpProbed;
+            relay.LastUdpReachable = snap.UdpReachable;
+            relay.LastUdpRttMs = snap.UdpRttMs;
+            relay.LastUdpJitterMs = snap.UdpJitterMs;
+            relay.LastUdpLossPct = snap.UdpLossPct;
             relay.LastScore = snap.Score;
             if (snap.Reachable && snap.Accepting)
             {
@@ -453,6 +764,14 @@ namespace DualRemote
                 {
                     sb.Append(" · 仅 TCP 测速（未部署负载接口）");
                 }
+                if (snap.UdpProbed)
+                {
+                    if (!snap.UdpReachable)
+                        sb.Append(" · UDP 受限");
+                    else
+                        sb.Append(" · UDP ").Append(Math.Max(1, (int)Math.Round(snap.UdpRttMs)).ToString(CultureInfo.InvariantCulture))
+                          .Append("ms (丢包 ").Append(Math.Round(snap.UdpLossPct, 1).ToString(CultureInfo.InvariantCulture)).Append("%)");
+                }
                 snap.Summary = sb.ToString();
             }
 
@@ -510,17 +829,38 @@ namespace DualRemote
             BoBoRelayProbeSnapshot candidate,
             BoBoRelaySelectionMode mode)
         {
+            return ShouldMigrateActiveRelay(current, candidate, mode, 0.0, 0.0, false);
+        }
+
+        internal static bool ShouldMigrateActiveRelay(
+            BoBoRelayProbeSnapshot current,
+            BoBoRelayProbeSnapshot candidate,
+            BoBoRelaySelectionMode mode,
+            double liveMediaLossPct,
+            double liveMediaJitterMs,
+            bool liveUdpBlocked)
+        {
             if (mode == BoBoRelaySelectionMode.Manual) return false;
             if (candidate == null || !candidate.Reachable || !candidate.Accepting) return false;
             if (current == null || !current.Reachable || !current.Accepting) return true;
 
             bool highLoad = current.HasServerLoad && (current.ServerLoad >= 0.85
                 || (current.MaxUdpSessions > 0 && current.ActiveUdpSessions >= current.MaxUdpSessions)
-                || current.UdpDroppedPackets > 0);
-            bool highRtt = current.RttMs >= 130.0;
-            if (!highLoad && !highRtt) return false;
+                || current.RecentUdpDropDelta > 0);
+            double effRtt = (current.UdpProbed && current.UdpReachable && current.UdpRttMs > 0.1)
+                ? current.UdpRttMs
+                : current.RttMs;
+            bool highRtt = effRtt >= 130.0;
+            bool probeUdpBad = current.UdpProbed && (!current.UdpReachable || current.UdpLossPct >= 5.0 || current.UdpJitterMs >= 45.0);
+            bool liveMediaBad = liveUdpBlocked || liveMediaLossPct >= 6.0 || liveMediaJitterMs >= 55.0;
+            if (!highLoad && !highRtt && !probeUdpBad && !liveMediaBad) return false;
 
-            return candidate.Score + 35.0 < current.Score;
+            // If live client media is severely degraded on current relay (e.g. cross-ISP path issue) and candidate is clean,
+            // allow migration with a smaller score margin so cross-ISP congestion can escape cleanly.
+            double requiredMargin = (liveMediaBad && (!candidate.UdpProbed || (candidate.UdpReachable && candidate.UdpLossPct < 2.0)))
+                ? 15.0
+                : 35.0;
+            return candidate.Score + requiredMargin < current.Score;
         }
 
         private static async Task<string> TryFetchHealthJsonAsync(string url, int timeoutMs, CancellationToken ct)
@@ -538,6 +878,9 @@ namespace DualRemote
                     req.Timeout = timeoutMs;
                     req.ReadWriteTimeout = timeoutMs;
                     req.AllowAutoRedirect = false;
+                    string authTok = Environment.GetEnvironmentVariable("BOBO_RELAY_AUTH_TOKEN");
+                    if (!string.IsNullOrWhiteSpace(authTok))
+                        req.Headers["X-BoBo-Relay-Token"] = authTok.Trim();
                     using (ct.Register(delegate { try { req.Abort(); } catch { } }))
                     using (var resp = (HttpWebResponse)req.GetResponse())
                     {

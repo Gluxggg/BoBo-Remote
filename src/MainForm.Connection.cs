@@ -693,8 +693,17 @@ namespace DualRemote
                         route.UpdateCustomRelayMetrics(curSnap.RttMs, curSnap.HasServerLoad, curSnap.ServerLoad, curSnap.Accepting);
                         ShowConnectionRouteHint(route);
 
+                        double liveLossPct, liveJitterMs;
+                        bool liveUdpBlocked;
+                        session.GetLiveMediaQuality(out liveLossPct, out liveJitterMs, out liveUdpBlocked);
+
                         bool hardTrigger = !curSnap.Reachable || !curSnap.Accepting;
-                        bool softTrigger = (curSnap.HasServerLoad && curSnap.ServerLoad >= 0.85) || curSnap.RttMs >= 130.0;
+                        bool udpProbeBad = curSnap.UdpProbed && (!curSnap.UdpReachable || curSnap.UdpLossPct >= 5.0 || curSnap.UdpJitterMs >= 45.0);
+                        bool liveMediaBad = liveUdpBlocked || liveLossPct >= 6.0 || liveJitterMs >= 55.0;
+                        bool softTrigger = (curSnap.HasServerLoad && (curSnap.ServerLoad >= 0.85 || curSnap.RecentUdpDropDelta > 0))
+                            || curSnap.RttMs >= 130.0
+                            || udpProbeBad
+                            || liveMediaBad;
                         if (hardTrigger)
                             degradeStrikes = 2;
                         else if (softTrigger)
@@ -715,7 +724,8 @@ namespace DualRemote
                             BoBoRelayProbeSnapshot cand = ranked[i];
                             if (cand.Relay == null || string.Equals(cand.Relay.Id, active.Id, StringComparison.OrdinalIgnoreCase))
                                 continue;
-                            if (BoBoRelayScheduler.ShouldMigrateActiveRelay(curSnap, cand, customRelayStore.SelectionMode))
+                            if (BoBoRelayScheduler.ShouldMigrateActiveRelay(
+                                curSnap, cand, customRelayStore.SelectionMode, liveLossPct, liveJitterMs, liveUdpBlocked))
                             {
                                 best = cand;
                                 break;
@@ -723,12 +733,14 @@ namespace DualRemote
                         }
                         if (best == null || best.Relay == null) return;
 
+                        string candV8Base = route.IsV8DynamicRoom ? BoBoSignalingClient.DeriveBaseUrl(best.Relay) : "";
+                        string candV8Code = route.IsV8DynamicRoom ? route.V8TargetDeviceCode : "";
                         BoBoHostProbeResult hp = null;
                         try
                         {
                             hp = await BoBoStreamClient.ProbeHostAsync(
-                                best.Relay.Host, best.Relay.Port, BoBoIdentityStore.Default, 3000, CancellationToken.None,
-                                session.PinnedHostNodeId, session.PinnedHostThumbprint);
+                                best.Relay.Host, best.Relay.Port, BoBoIdentityStore.Default, 3500, CancellationToken.None,
+                                session.PinnedHostNodeId, session.PinnedHostThumbprint, candV8Base, candV8Code);
                         }
                         catch { }
                         if (IsDisposed || session.IsDisposed || activeNativeStreamForm != session) return;
@@ -737,7 +749,7 @@ namespace DualRemote
                         customRelayStore.RecordConnectOutcome(best.Relay.Id, hpOk);
                         if (!hpOk) return;
 
-                        if (!hardTrigger && session.IsLiveStreamHealthyForRelayHold())
+                        if (!hardTrigger && !liveMediaBad && session.IsLiveStreamHealthyForRelayHold())
                         {
                             degradeStrikes = 0;
                             SetStatus("备用中转延迟/负载略优，当前线路画面稳定流畅，已继续保持不中断会话。", Theme.PillTone.Success);
@@ -745,15 +757,18 @@ namespace DualRemote
                         }
 
                         string switchPrompt = "原中转「" + active.DisplayLabel + "」"
-                            + (!curSnap.Reachable ? "连接中断" : !curSnap.Accepting ? "进入维护" : "负载或延迟偏高")
-                            + "，正在验证切换至 " + best.Summary;
+                            + (!curSnap.Reachable ? "连接中断" : !curSnap.Accepting ? "进入维护" : (liveUdpBlocked || (curSnap.UdpProbed && !curSnap.UdpReachable)) ? "UDP 通道受限" : "负载或线路质量劣化")
+                            + "，正在切换至 " + best.Summary;
                         EndpointSwitchOutcome switchOutcome = await session.SwitchEndpointAsync(
                             best.Relay.Host,
                             best.Relay.Port,
                             best.UdpPort,
                             best.Relay.Host,
                             best.StunPort,
-                            switchPrompt);
+                            switchPrompt,
+                            candV8Base,
+                            candV8Code,
+                            true);
                         if (IsDisposed || session.IsDisposed || activeNativeStreamForm != session) return;
                         if (switchOutcome != EndpointSwitchOutcome.Switched)
                         {
@@ -781,13 +796,15 @@ namespace DualRemote
                             best.Accepting,
                             best.UdpPort,
                             best.StunPort);
+                        if (!string.IsNullOrEmpty(candV8Base) && !string.IsNullOrEmpty(candV8Code))
+                            route.SetV8SignalingRoute(candV8Base, candV8Code);
                         clientPairPort = best.Relay.Port;
                         clientPairHost = best.Relay.Host;
                         ShowConnectionRouteHint(route);
 
                         string reason = "原中转「" + active.DisplayLabel + "」"
-                            + (!curSnap.Reachable ? "连接中断" : !curSnap.Accepting ? "进入维护" : "负载或延迟偏高")
-                            + "，已动态切换至 " + best.Summary;
+                            + (!curSnap.Reachable ? "连接中断" : !curSnap.Accepting ? "进入维护" : (liveUdpBlocked || (curSnap.UdpProbed && !curSnap.UdpReachable)) ? "UDP 通道受限" : "负载或线路质量劣化")
+                            + "，已无感迁移至 " + best.Summary;
                         SetCustomRelayStatus(reason, Theme.Accent);
                         SetStatus(reason, Theme.PillTone.Info);
                     }
@@ -1379,117 +1396,197 @@ namespace DualRemote
             BoBoRelayProbeSnapshot selectedRelaySnap = null;
             BoBoCustomRelay selectedRelay = null;
 
-            int totalEndpointsTried = 1;
+            int totalEndpointsTried = 0;
             bool usedV8DynamicRoom = false;
             string activeV8BaseUrl = "";
             string activeV8Code = "";
-            if (!directToRelayOnly && !v8DirectRoomOnly)
+
+            string peerHintKey = !string.IsNullOrEmpty(clientPairNodeId)
+                ? clientPairNodeId
+                : (!string.IsNullOrEmpty(requestedNineDigitCode) ? requestedNineDigitCode : (cleanHost ?? ""));
+            BoBoPeerPathHint peerHint = BoBoNetworkIntelligence.TryGetPeerHint(peerHintKey);
+
+            // Unified Happy Eyeballs parallel endpoint racing (LAN / Direct IPv6 / IPv4 / Tailnet / V8 Relay)
+            var raceCandidates = new System.Collections.Generic.List<BoBoEndpointCandidate>();
+            var seenRaceEps = new System.Collections.Generic.HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (!directToRelayOnly && !v8DirectRoomOnly && !string.IsNullOrEmpty(cleanHost))
             {
                 string targetLabel = string.IsNullOrEmpty(hostName) ? clientPairDisplayInput : hostName;
-                int initialProbeTimeoutMs = Tailscale.IsTailnetAddress(cleanHost) ? 8000 : 4500;
-                SetStatus("正在验证对方是否已打开 BoBo远程（" + targetLabel + "）…", Theme.PillTone.Info);
-                try
+                BoBoEndpointCategory primaryCat = BoBoNetworkIntelligence.ClassifyHost(cleanHost, false, false);
+                string primaryKey = Engines.FormatHostPort(cleanHost, targetPort);
+                seenRaceEps.Add(primaryKey);
+                int primaryStagger = BoBoNetworkIntelligence.DefaultStaggerMs(primaryCat, peerHint);
+                if (peerHint != null && string.Equals(peerHint.LastWinningEndpoint, primaryKey, StringComparison.OrdinalIgnoreCase))
+                    primaryStagger = 0;
+                raceCandidates.Add(new BoBoEndpointCandidate
                 {
-                    probe = await BoBoStreamClient.ProbeHostAsync(
-                        cleanHost, targetPort, BoBoIdentityStore.Default, initialProbeTimeoutMs, CancellationToken.None,
-                        clientPairNodeId, clientPairThumbprint);
-                }
-                catch (Exception ex)
+                    Host = cleanHost,
+                    Port = targetPort,
+                    Category = primaryCat,
+                    StaggerDelayMs = primaryStagger,
+                    ProbeTimeoutMs = Tailscale.IsTailnetAddress(cleanHost) ? 7500 : 4200
+                });
+
+                for (int altIdx = 0; altIdx < alternateEndpoints.Count; altIdx++)
                 {
-                    probe = new BoBoHostProbeResult { Error = "探测目标 BoBo远程 失败：" + ex.Message };
+                    string altHost;
+                    int altPort;
+                    string altErr;
+                    if (!Engines.TryNormalizeHostAndPort(alternateEndpoints[altIdx], BoBoProtocol.DefaultTcpPort, out altHost, out altPort, out altErr))
+                        continue;
+                    if (!MatchesRoutePreference(preference, altHost))
+                        continue;
+                    string altKey = Engines.FormatHostPort(altHost, altPort);
+                    if (!seenRaceEps.Add(altKey)) continue;
+                    BoBoEndpointCategory altCat = BoBoNetworkIntelligence.ClassifyHost(altHost, false, false);
+                    int altStagger = BoBoNetworkIntelligence.DefaultStaggerMs(altCat, peerHint);
+                    if (peerHint != null && string.Equals(peerHint.LastWinningEndpoint, altKey, StringComparison.OrdinalIgnoreCase))
+                        altStagger = 0;
+                    raceCandidates.Add(new BoBoEndpointCandidate
+                    {
+                        Host = altHost,
+                        Port = altPort,
+                        Category = altCat,
+                        StaggerDelayMs = altStagger,
+                        ProbeTimeoutMs = Tailscale.IsTailnetAddress(altHost) ? 6500 : 3500
+                    });
                 }
+
+                // If V8 9-digit signaling resolved a relay, race the V8 room concurrently (staggered behind LAN/Direct)
+                if (v8ResolvedRelay != null && !string.IsNullOrEmpty(requestedNineDigitCode))
+                {
+                    int rPort = (v8ResolvedPeer != null && v8ResolvedPeer.RelayTcpPort > 0)
+                        ? v8ResolvedPeer.RelayTcpPort
+                        : v8ResolvedRelay.Port;
+                    string v8Url = !string.IsNullOrEmpty(v8ResolvedBaseUrl)
+                        ? v8ResolvedBaseUrl
+                        : BoBoSignalingClient.DeriveBaseUrl(v8ResolvedRelay);
+                    raceCandidates.Add(new BoBoEndpointCandidate
+                    {
+                        Host = v8ResolvedRelay.Host,
+                        Port = rPort,
+                        Category = BoBoEndpointCategory.V8Relay,
+                        StaggerDelayMs = BoBoNetworkIntelligence.DefaultStaggerMs(BoBoEndpointCategory.V8Relay, peerHint),
+                        ProbeTimeoutMs = 5500,
+                        V8RelayBaseUrl = v8Url,
+                        V8TargetDeviceCode = requestedNineDigitCode,
+                        Relay = v8ResolvedRelay,
+                        RelaySnapshot = new BoBoRelayProbeSnapshot
+                        {
+                            Relay = v8ResolvedRelay,
+                            Reachable = true,
+                            Accepting = true,
+                            RttMs = v8ResolvedRelay.LastRttMs,
+                            HasServerLoad = v8ResolvedRelay.HasServerLoad,
+                            ServerLoad = v8ResolvedRelay.LastServerLoad,
+                            V8SignalingEnabled = true,
+                            UdpPort = v8ResolvedPeer != null ? v8ResolvedPeer.RelayUdpPort : v8ResolvedRelay.LastUdpPort,
+                            StunPort = v8ResolvedPeer != null ? v8ResolvedPeer.StunPort : v8ResolvedRelay.LastStunPort
+                        }
+                    });
+                }
+
+                SetStatus(raceCandidates.Count > 1
+                    ? ("正在并发竞速 " + raceCandidates.Count + " 条路径连接 " + targetLabel + "…")
+                    : ("正在验证对方是否已打开 BoBo远程（" + targetLabel + "）…"), Theme.PillTone.Info);
+
+                BoBoEndpointRaceResult raceRes = await BoBoNetworkIntelligence.RaceEndpointsAsync(
+                    raceCandidates,
+                    async delegate(BoBoEndpointCandidate cand, CancellationToken rct)
+                    {
+                        return await BoBoStreamClient.ProbeHostAsync(
+                            cand.Host, cand.Port, BoBoIdentityStore.Default, cand.ProbeTimeoutMs, rct,
+                            clientPairNodeId, clientPairThumbprint, cand.V8RelayBaseUrl, cand.V8TargetDeviceCode).ConfigureAwait(false);
+                    },
+                    CancellationToken.None);
                 if (IsDisposed || request != connectRequestGeneration) return;
 
-                if ((!probe.Reachable || !probe.IsBoBoHost) && !probe.IdentityConflict && probe.TransientFailure)
+                totalEndpointsTried = Math.Max(1, raceRes.TriedCount);
+                if (raceRes.Winner != null && raceRes.Probe != null)
                 {
-                    SetStatus("首次连接正在唤醒跨网加密通道，正在自动重试（" + targetLabel + "）…", Theme.PillTone.Info);
-                    if (Tailscale.IsTailnetAddress(cleanHost))
+                    probe = raceRes.Probe;
+                    if (raceRes.Winner.IsRelay && raceRes.Winner.Relay != null)
                     {
-                        await Task.Run(delegate
-                        {
-                            if (BoBoEmbeddedTailnet.Default.ShouldRouteHost(cleanHost))
-                                BoBoEmbeddedTailnet.Default.PingPeerSync(cleanHost, 1800);
-                        });
-                        if (IsDisposed || request != connectRequestGeneration) return;
+                        usedCustomRelayFallback = true;
+                        selectedRelay = raceRes.Winner.Relay;
+                        selectedRelaySnap = raceRes.Winner.RelaySnapshot;
+                        usedV8DynamicRoom = !string.IsNullOrEmpty(raceRes.Winner.V8RelayBaseUrl);
+                        activeV8BaseUrl = raceRes.Winner.V8RelayBaseUrl ?? "";
+                        activeV8Code = raceRes.Winner.V8TargetDeviceCode ?? "";
+                        if (customRelayStore != null) customRelayStore.RecordConnectOutcome(selectedRelay.Id, true);
                     }
-                    try
+                    else
                     {
-                        probe = await BoBoStreamClient.ProbeHostAsync(
-                            cleanHost, targetPort, BoBoIdentityStore.Default, initialProbeTimeoutMs, CancellationToken.None,
-                            clientPairNodeId, clientPairThumbprint);
-                    }
-                    catch (Exception ex)
-                    {
-                        probe = new BoBoHostProbeResult { Error = "探测目标 BoBo远程 失败：" + ex.Message };
-                    }
-                    if (IsDisposed || request != connectRequestGeneration) return;
-                }
-
-                if ((!probe.Reachable || !probe.IsBoBoHost) && alternateEndpoints.Count > 0)
-                {
-                    for (int altIdx = 0; altIdx < alternateEndpoints.Count; altIdx++)
-                    {
-                        string altHost;
-                        int altPort;
-                        string altErr;
-                        if (!Engines.TryNormalizeHostAndPort(alternateEndpoints[altIdx], BoBoProtocol.DefaultTcpPort, out altHost, out altPort, out altErr))
-                            continue;
-                        if (!MatchesRoutePreference(preference, altHost))
-                            continue;
-                        totalEndpointsTried++;
-                        SetStatus("主地址未响应或身份不匹配，正在尝试备选地址 " + Engines.FormatHostPort(altHost, altPort) + "…", Theme.PillTone.Info);
-                        int altTimeoutMs = Tailscale.IsTailnetAddress(altHost) ? 7000 : 3500;
-                        BoBoHostProbeResult altProbe;
-                        try
+                        if (!string.Equals(raceRes.Winner.Host, cleanHost, StringComparison.OrdinalIgnoreCase) || raceRes.Winner.Port != targetPort)
                         {
-                            altProbe = await BoBoStreamClient.ProbeHostAsync(
-                                altHost, altPort, BoBoIdentityStore.Default, altTimeoutMs, CancellationToken.None,
-                                clientPairNodeId, clientPairThumbprint);
-                        }
-                        catch (Exception ex)
-                        {
-                            altProbe = new BoBoHostProbeResult { Error = ex.Message };
-                        }
-                        if (IsDisposed || request != connectRequestGeneration) return;
-                        if (altProbe.IdentityConflict)
-                        {
-                            SetStatus("备选地址 " + Engines.FormatHostPort(altHost, altPort) + " 响应了另一台设备，已跳过…", Theme.PillTone.Warning);
-                            continue;
-                        }
-                        if (altProbe.Reachable && altProbe.IsBoBoHost)
-                        {
-                            AddUniqueEndpoint(clientPairAlternateEndpoints, cleanHost, targetPort, alternateEndpoints[altIdx]);
-                            probe = altProbe;
-                            cleanHost = altHost;
-                            targetPort = altPort;
+                            AddUniqueEndpoint(clientPairAlternateEndpoints, cleanHost, targetPort, Engines.FormatHostPort(raceRes.Winner.Host, raceRes.Winner.Port));
+                            cleanHost = raceRes.Winner.Host;
+                            targetPort = raceRes.Winner.Port;
                             clientPairHost = cleanHost;
                             clientPairPort = targetPort;
                             clientPairDisplayInput = Engines.FormatHostPort(cleanHost, targetPort);
                             streamHost.Text = clientPairDisplayInput;
-                            break;
                         }
                     }
+                    BoBoNetworkIntelligence.RecordPeerWin(
+                        peerHintKey,
+                        raceRes.Winner.Category,
+                        Engines.FormatHostPort(raceRes.Winner.Host, raceRes.Winner.Port),
+                        raceRes.Winner.Relay != null ? raceRes.Winner.Relay.Id : "",
+                        probe.HandshakeRttMs);
+                    ConnectionTelemetry.RecordFlightEvent("connect_race_win",
+                        raceRes.Winner.Category + " in " + Math.Round(raceRes.ElapsedMs) + "ms (tried=" + raceRes.TriedCount + ")");
                 }
-
-                if ((!probe.Reachable || !probe.IsBoBoHost) && !string.IsNullOrEmpty(requestedNineDigitCode) &&
-                    customRelayStore != null && customRelayStore.Relays.Count > 0)
+                else
                 {
-                    usedCustomRelayFallback = true;
-                    SetStatus("直连未通，正在通过 V8 多租户 9 位码动态房间连接…", Theme.PillTone.Info);
-                }
-                else if ((!probe.Reachable || !probe.IsBoBoHost) && preference == BoBoRoutePreference.CustomRelayFallback)
-                {
-                    if (activeRelay == null)
+                    probe = raceRes.LastProbe ?? new BoBoHostProbeResult { Error = raceRes.LastError };
+                    // Single transient wakeup retry on primary Tailnet/direct endpoint if race only had 1 candidate
+                    if (raceCandidates.Count == 1 && (!probe.Reachable || !probe.IsBoBoHost) && !probe.IdentityConflict && probe.TransientFailure)
                     {
-                        SetCustomRelayPanelExpanded(true);
-                        if (customRelayEndpointInput != null) customRelayEndpointInput.Focus();
-                        string needRelayMsg = "直连目标未通，请先在下方「兜底节点」添加自建 VPS 中转地址与端口后再试。";
-                        SetCustomRelayStatus(needRelayMsg, Theme.Warning);
-                        SetStatus(needRelayMsg, Theme.PillTone.Warning);
-                        return;
+                        SetStatus("首次连接正在唤醒跨网加密通道，正在自动重试（" + targetLabel + "）…", Theme.PillTone.Info);
+                        if (Tailscale.IsTailnetAddress(cleanHost))
+                        {
+                            await Task.Run(delegate
+                            {
+                                if (BoBoEmbeddedTailnet.Default.ShouldRouteHost(cleanHost))
+                                    BoBoEmbeddedTailnet.Default.PingPeerSync(cleanHost, 1800);
+                            });
+                            if (IsDisposed || request != connectRequestGeneration) return;
+                        }
+                        try
+                        {
+                            probe = await BoBoStreamClient.ProbeHostAsync(
+                                cleanHost, targetPort, BoBoIdentityStore.Default, raceCandidates[0].ProbeTimeoutMs, CancellationToken.None,
+                                clientPairNodeId, clientPairThumbprint);
+                        }
+                        catch (Exception ex)
+                        {
+                            probe = new BoBoHostProbeResult { Error = "探测目标 BoBo远程 失败：" + ex.Message };
+                        }
+                        if (IsDisposed || request != connectRequestGeneration) return;
                     }
-                    usedCustomRelayFallback = true;
-                    SetStatus("直连未通，正在评估自建兜底中转节点延迟与负载…", Theme.PillTone.Info);
+
+                    if ((!probe.Reachable || !probe.IsBoBoHost) && !string.IsNullOrEmpty(requestedNineDigitCode) &&
+                        customRelayStore != null && customRelayStore.Relays.Count > 0)
+                    {
+                        usedCustomRelayFallback = true;
+                        SetStatus("直连未通，正在通过 V8 多租户 9 位码动态房间集群竞速连接…", Theme.PillTone.Info);
+                    }
+                    else if ((!probe.Reachable || !probe.IsBoBoHost) && preference == BoBoRoutePreference.CustomRelayFallback)
+                    {
+                        if (activeRelay == null)
+                        {
+                            SetCustomRelayPanelExpanded(true);
+                            if (customRelayEndpointInput != null) customRelayEndpointInput.Focus();
+                            string needRelayMsg = "直连目标未通，请先在下方「兜底节点」添加自建 VPS 中转地址与端口后再试。";
+                            SetCustomRelayStatus(needRelayMsg, Theme.Warning);
+                            SetStatus(needRelayMsg, Theme.PillTone.Warning);
+                            return;
+                        }
+                        usedCustomRelayFallback = true;
+                        SetStatus("直连未通，正在评估自建兜底中转节点延迟、UDP 质量与负载…", Theme.PillTone.Info);
+                    }
                 }
             }
             else
@@ -1502,7 +1599,7 @@ namespace DualRemote
                 usedCustomRelayFallback = true;
             }
 
-            if (usedCustomRelayFallback)
+            if (usedCustomRelayFallback && (probe == null || !probe.Reachable || !probe.IsBoBoHost || selectedRelay == null))
             {
                 var candidates = new System.Collections.Generic.List<BoBoRelayProbeSnapshot>();
                 BoBoRelaySelectionMode selMode = customRelayStore != null
@@ -1511,7 +1608,7 @@ namespace DualRemote
 
                 if (customRelayStore != null && (selMode != BoBoRelaySelectionMode.Manual || customRelayStore.Relays.Count > 1))
                 {
-                    SetCustomRelayStatus("正在并发探测 " + customRelayStore.Relays.Count + " 个自建中转节点的延迟与负载…", Theme.Accent);
+                    SetCustomRelayStatus("正在并发探测 " + customRelayStore.Relays.Count + " 个自建中转节点的延迟、UDP 质量与负载…", Theme.Accent);
                     System.Collections.Generic.List<BoBoRelayProbeSnapshot> ranked =
                         await BoBoRelayScheduler.ProbeAndRankAllAsync(customRelayStore, 2500, CancellationToken.None);
                     if (IsDisposed || request != connectRequestGeneration) return;
@@ -1557,9 +1654,9 @@ namespace DualRemote
                     });
                 }
 
-                BoBoHostProbeResult chosenProbe = null;
-                string lastProbeErr = "";
-                for (int i = 0; i < candidates.Count; i++)
+                // Parallel Happy Eyeballs race across top ranked relay nodes (220ms stagger) instead of serial 10s/node loop!
+                var relayRaceList = new System.Collections.Generic.List<BoBoEndpointCandidate>();
+                for (int i = 0; i < candidates.Count && i < 4; i++)
                 {
                     BoBoRelayProbeSnapshot cand = candidates[i];
                     if (cand.Relay == null) continue;
@@ -1569,59 +1666,96 @@ namespace DualRemote
                             : BoBoSignalingClient.DeriveBaseUrl(cand.Relay))
                         : "";
                     bool tryV8Room = !string.IsNullOrEmpty(requestedNineDigitCode) && !string.IsNullOrEmpty(candV8Base);
-                    SetStatus("正在经中转节点「" + cand.Relay.DisplayLabel + "」探测远端 BoBo 宿主…", Theme.PillTone.Info);
-                    BoBoHostProbeResult candProbe = null;
-                    bool candUsedV8 = false;
-                    if (tryV8Room)
+                    int rPort = (tryV8Room && v8ResolvedPeer != null && v8ResolvedPeer.RelayTcpPort > 0 && v8ResolvedRelay != null && cand.Relay.Id == v8ResolvedRelay.Id)
+                        ? v8ResolvedPeer.RelayTcpPort
+                        : cand.Relay.Port;
+                    relayRaceList.Add(new BoBoEndpointCandidate
                     {
-                        try
-                        {
-                            int rPort = (v8ResolvedPeer != null && v8ResolvedPeer.RelayTcpPort > 0 && v8ResolvedRelay != null && cand.Relay.Id == v8ResolvedRelay.Id)
-                                ? v8ResolvedPeer.RelayTcpPort
-                                : cand.Relay.Port;
-                            candProbe = await BoBoStreamClient.ProbeHostAsync(
-                                cand.Relay.Host, rPort, BoBoIdentityStore.Default, 5500, CancellationToken.None,
-                                clientPairNodeId, clientPairThumbprint, candV8Base, requestedNineDigitCode);
-                            if (candProbe.Reachable && candProbe.IsBoBoHost) candUsedV8 = true;
-                        }
-                        catch { candProbe = null; }
-                        if (IsDisposed || request != connectRequestGeneration) return;
-                    }
-                    if (candProbe == null || !candProbe.Reachable || !candProbe.IsBoBoHost)
-                    {
-                        try
-                        {
-                            candProbe = await BoBoStreamClient.ProbeHostAsync(
-                                cand.Relay.Host, cand.Relay.Port, BoBoIdentityStore.Default, 4500, CancellationToken.None,
-                                clientPairNodeId, clientPairThumbprint);
-                        }
-                        catch (Exception ex)
-                        {
-                            candProbe = new BoBoHostProbeResult { Error = "通过自建中转探测失败：" + ex.Message };
-                        }
-                    }
-                    if (IsDisposed || request != connectRequestGeneration) return;
-
-                    bool candOk = candProbe.Reachable && candProbe.IsBoBoHost;
-                    if (customRelayStore != null) customRelayStore.RecordConnectOutcome(cand.Relay.Id, candOk);
-                    if (candOk)
-                    {
-                        selectedRelaySnap = cand;
-                        selectedRelay = cand.Relay;
-                        chosenProbe = candProbe;
-                        usedV8DynamicRoom = candUsedV8;
-                        activeV8BaseUrl = candUsedV8 ? candV8Base : "";
-                        activeV8Code = candUsedV8 ? requestedNineDigitCode : "";
-                        break;
-                    }
-
-                    lastProbeErr = candProbe.Error;
-                    if (i + 1 < candidates.Count)
-                        SetCustomRelayStatus("中转「" + cand.Relay.DisplayLabel + "」未就绪，自动切换下一备选节点…", Theme.Warning);
+                        Host = cand.Relay.Host,
+                        Port = rPort,
+                        Category = tryV8Room ? BoBoEndpointCategory.V8Relay : BoBoEndpointCategory.CustomRelay,
+                        StaggerDelayMs = i * 220,
+                        ProbeTimeoutMs = tryV8Room ? 5500 : 4500,
+                        V8RelayBaseUrl = tryV8Room ? candV8Base : "",
+                        V8TargetDeviceCode = tryV8Room ? requestedNineDigitCode : "",
+                        Relay = cand.Relay,
+                        RelaySnapshot = cand,
+                        AllowLegacyFallbackOnV8Miss = tryV8Room
+                    });
                 }
 
+                SetStatus("正在并发探测最优中转节点连接远端 BoBo 宿主…", Theme.PillTone.Info);
+                BoBoEndpointRaceResult relayRace = await BoBoNetworkIntelligence.RaceEndpointsAsync(
+                    relayRaceList,
+                    async delegate(BoBoEndpointCandidate rc, CancellationToken rct)
+                    {
+                        BoBoHostProbeResult pr = null;
+                        if (!string.IsNullOrEmpty(rc.V8RelayBaseUrl))
+                        {
+                            try
+                            {
+                                pr = await BoBoStreamClient.ProbeHostAsync(
+                                    rc.Host, rc.Port, BoBoIdentityStore.Default, rc.ProbeTimeoutMs, rct,
+                                    clientPairNodeId, clientPairThumbprint, rc.V8RelayBaseUrl, rc.V8TargetDeviceCode).ConfigureAwait(false);
+                                if (pr != null && pr.Reachable && pr.IsBoBoHost) return pr;
+                            }
+                            catch { pr = null; }
+                        }
+                        if (rc.AllowLegacyFallbackOnV8Miss || string.IsNullOrEmpty(rc.V8RelayBaseUrl))
+                        {
+                            try
+                            {
+                                BoBoHostProbeResult leg = await BoBoStreamClient.ProbeHostAsync(
+                                    rc.Host, rc.Relay != null ? rc.Relay.Port : rc.Port, BoBoIdentityStore.Default, 4000, rct,
+                                    clientPairNodeId, clientPairThumbprint).ConfigureAwait(false);
+                                if (leg != null && leg.Reachable && leg.IsBoBoHost)
+                                {
+                                    rc.V8RelayBaseUrl = "";
+                                    rc.V8TargetDeviceCode = "";
+                                    return leg;
+                                }
+                                return leg ?? pr;
+                            }
+                            catch (Exception ex)
+                            {
+                                return pr ?? new BoBoHostProbeResult { Error = "通过自建中转探测失败：" + ex.Message };
+                            }
+                        }
+                        return pr ?? new BoBoHostProbeResult { Error = "V8 中转探测未响应" };
+                    },
+                    CancellationToken.None);
+                if (IsDisposed || request != connectRequestGeneration) return;
+
+                totalEndpointsTried += relayRace.TriedCount;
+                BoBoHostProbeResult chosenProbe = relayRace.Probe;
+                if (relayRace.Winner != null && chosenProbe != null && chosenProbe.Reachable && chosenProbe.IsBoBoHost)
+                {
+                    selectedRelay = relayRace.Winner.Relay;
+                    selectedRelaySnap = relayRace.Winner.RelaySnapshot;
+                    usedV8DynamicRoom = !string.IsNullOrEmpty(relayRace.Winner.V8RelayBaseUrl);
+                    activeV8BaseUrl = relayRace.Winner.V8RelayBaseUrl ?? "";
+                    activeV8Code = relayRace.Winner.V8TargetDeviceCode ?? "";
+                    if (customRelayStore != null && selectedRelay != null)
+                        customRelayStore.RecordConnectOutcome(selectedRelay.Id, true);
+                    BoBoNetworkIntelligence.RecordPeerWin(
+                        peerHintKey,
+                        usedV8DynamicRoom ? BoBoEndpointCategory.V8Relay : BoBoEndpointCategory.CustomRelay,
+                        selectedRelay != null ? selectedRelay.EndpointText : "",
+                        selectedRelay != null ? selectedRelay.Id : "",
+                        chosenProbe.HandshakeRttMs);
+                }
+
+                string lastProbeErr = relayRace.LastError ?? "";
                 if (chosenProbe == null || selectedRelay == null)
                 {
+                    if (customRelayStore != null)
+                    {
+                        for (int fi = 0; fi < relayRaceList.Count; fi++)
+                        {
+                            if (relayRaceList[fi].Relay != null)
+                                customRelayStore.RecordConnectOutcome(relayRaceList[fi].Relay.Id, false);
+                        }
+                    }
                     BoBoCustomRelay labelRelay = (candidates.Count > 0 && candidates[0].Relay != null) ? candidates[0].Relay : activeRelay;
                     string relayLabel = labelRelay != null ? labelRelay.DisplayLabel : "自建中转";
                     string relayErr = string.IsNullOrEmpty(lastProbeErr)
@@ -1641,7 +1775,7 @@ namespace DualRemote
                     SaveCustomRelayStoreSafely();
                     SyncCustomRelayUi();
                 }
-                if (!string.IsNullOrEmpty(selectedRelaySnap.Summary))
+                if (selectedRelaySnap != null && !string.IsNullOrEmpty(selectedRelaySnap.Summary))
                     SetCustomRelayStatus("已选用中转：" + selectedRelaySnap.Summary, Theme.Success);
             }
 

@@ -44,6 +44,8 @@ namespace DualRemote
         private string v8TargetDeviceCode = "";
         private string customStunHost = "";
         private int customStunPort;
+        private int qoeRelaySwitchCount;
+        private double qoeRelaySwitchTotalMs;
         private bool preferCompressedAudio = true;
         private int currentWidth;
         private int currentHeight;
@@ -2318,22 +2320,41 @@ namespace DualRemote
             return !allowAutoReconnect;
         }
 
+        internal void GetLiveMediaQuality(out double lossPct, out double jitterMs, out bool udpBlocked)
+        {
+            BoBoStreamClient sc = streamClient;
+            if (sc == null || !sc.IsConnected)
+            {
+                lossPct = 0.0;
+                jitterMs = 0.0;
+                udpBlocked = false;
+                return;
+            }
+            lossPct = sc.LatestPacketLossPct;
+            jitterMs = sc.LatestJitterMs;
+            udpBlocked = sc.IsUdpBlocked;
+        }
+
         internal bool IsLiveStreamHealthyForRelayHold()
         {
+            BoBoStreamClient sc = streamClient;
             return !IsDisposed
                 && !closingIntentionally
                 && remoteSessionConnected
                 && firstFramePresented
                 && !reconnecting
                 && !stallWarnShown
-                && streamClient != null
-                && streamClient.IsConnected
+                && sc != null
+                && sc.IsConnected
+                && !sc.IsUdpBlocked
+                && sc.LatestPacketLossPct < 5.0
+                && sc.LatestJitterMs < 50.0
                 && lastRttMs < 250.0;
         }
 
         internal Task<EndpointSwitchOutcome> SwitchEndpointAsync(string newHost, int newPort, string reasonText)
         {
-            return SwitchEndpointAsync(newHost, newPort, 0, "", 0, reasonText);
+            return SwitchEndpointAsync(newHost, newPort, 0, "", 0, reasonText, "", "", false);
         }
 
         internal async Task<EndpointSwitchOutcome> SwitchEndpointAsync(
@@ -2342,11 +2363,39 @@ namespace DualRemote
             int newUdpPort,
             string newStunHost,
             int newStunPort,
-            string reasonText)
+            string reasonText,
+            string newV8RelayBaseUrl = "",
+            string newV8TargetDeviceCode = "",
+            bool preVerified = false)
         {
             if (IsDisposed || closingIntentionally || string.IsNullOrWhiteSpace(newHost))
                 return EndpointSwitchOutcome.RolledBackToPrevious;
+
+            string candHost = newHost.Trim();
+            int candPort = (newPort > 0 && newPort <= 65535) ? newPort : BoBoProtocol.DefaultTcpPort;
+            string candV8Base = (newV8RelayBaseUrl ?? "").Trim();
+            string candV8Code = !string.IsNullOrWhiteSpace(newV8TargetDeviceCode)
+                ? newV8TargetDeviceCode.Trim()
+                : (string.IsNullOrEmpty(candV8Base) ? "" : (v8TargetDeviceCode ?? "").Trim());
+
+            // Make-Before-Break pre-validation: probe candidate relay (including V8 room) while live video keeps playing!
+            if (!preVerified)
+            {
+                BoBoHostProbeResult pre = null;
+                try
+                {
+                    pre = await BoBoStreamClient.ProbeHostAsync(
+                        candHost, candPort, BoBoIdentityStore.Default, 3500, CancellationToken.None,
+                        pinnedHostNodeId, pinnedHostThumbprint, candV8Base, candV8Code);
+                }
+                catch { }
+                if (IsDisposed || closingIntentionally) return EndpointSwitchOutcome.RolledBackToPrevious;
+                if (pre == null || !pre.Reachable || !pre.IsBoBoHost || !pre.AllowIncoming || pre.IdentityConflict)
+                    return EndpointSwitchOutcome.RolledBackToPrevious;
+            }
+
             CancelReconnectLoop();
+            var switchSw = Stopwatch.StartNew();
 
             string prevHost = host;
             int prevPort = targetPort;
@@ -2354,18 +2403,22 @@ namespace DualRemote
             int prevUdpPort = relayUdpPort;
             string prevStunHost = customStunHost;
             int prevStunPort = customStunPort;
+            string prevV8Base = v8RelayBaseUrl;
+            string prevV8Code = v8TargetDeviceCode;
 
-            host = newHost.Trim();
-            targetPort = (newPort > 0 && newPort <= 65535) ? newPort : BoBoProtocol.DefaultTcpPort;
+            host = candHost;
+            targetPort = candPort;
             isCustomRelayRoute = true;
             relayUdpPort = (newUdpPort > 0 && newUdpPort <= 65535) ? newUdpPort : 0;
             customStunHost = (newStunHost ?? "").Trim();
             customStunPort = (newStunPort > 0 && newStunPort <= 65535) ? newStunPort : 0;
+            v8RelayBaseUrl = candV8Base;
+            v8TargetDeviceCode = candV8Code;
 
             ShowStatusOverlay(
-                "正在验证新中转节点",
+                "正在切换新中转节点",
                 string.IsNullOrEmpty(reasonText)
-                    ? ("正在连接并验证节点 " + host + ":" + targetPort + "…")
+                    ? ("正在切换至节点 " + host + ":" + targetPort + "…")
                     : reasonText,
                 false);
 
@@ -2373,7 +2426,15 @@ namespace DualRemote
             if (res.Item1 && launchCts != null && !IsDisposed && !closingIntentionally)
             {
                 bool presented = await WaitForFirstFramePresentedAsync(sessionGeneration, 6000, launchCts.Token);
-                if (presented) return EndpointSwitchOutcome.Switched;
+                if (presented)
+                {
+                    switchSw.Stop();
+                    qoeRelaySwitchCount++;
+                    qoeRelaySwitchTotalMs += Math.Round(switchSw.Elapsed.TotalMilliseconds, 1);
+                    ConnectionTelemetry.RecordFlightEvent("relay_migrated",
+                        "switched in " + Math.Round(switchSw.Elapsed.TotalMilliseconds) + "ms v8=" + (!string.IsNullOrEmpty(v8RelayBaseUrl) ? "1" : "0"));
+                    return EndpointSwitchOutcome.Switched;
+                }
             }
             if (IsDisposed || closingIntentionally) return EndpointSwitchOutcome.RolledBackToPrevious;
 
@@ -2383,6 +2444,8 @@ namespace DualRemote
             relayUdpPort = prevUdpPort;
             customStunHost = prevStunHost;
             customStunPort = prevStunPort;
+            v8RelayBaseUrl = prevV8Base;
+            v8TargetDeviceCode = prevV8Code;
 
             Tuple<bool, string, string> rollbackRes = await StartOrRestartStreamInternalAsync(true, 10000);
             if (rollbackRes.Item1 && launchCts != null && !IsDisposed && !closingIntentionally)
@@ -3069,7 +3132,9 @@ namespace DualRemote
                 tr = pathLabel + " · " + tr;
             }
             if (client.IsDirectUdpPromoted &&
-                (route.StartsWith("Tailscale", StringComparison.Ordinal) || route.StartsWith("自建兜底中转", StringComparison.Ordinal)))
+                (route.StartsWith("Tailscale", StringComparison.Ordinal)
+                    || route.StartsWith("自建兜底中转", StringComparison.Ordinal)
+                    || route.StartsWith("V8 动态房间", StringComparison.Ordinal)))
             {
                 return tr;
             }
@@ -3384,13 +3449,37 @@ namespace DualRemote
             return true;
         }
 
-        private List<Tuple<string, int>> BuildReconnectCandidates()
+        private sealed class ReconnectTarget
         {
-            var list = new List<Tuple<string, int>>();
+            internal string Host = "";
+            internal int Port = BoBoProtocol.DefaultTcpPort;
+            internal bool IsCustomRelay;
+            internal int RelayUdpPort;
+            internal string StunHost = "";
+            internal int StunPort;
+            internal string V8RelayBaseUrl = "";
+            internal string V8TargetDeviceCode = "";
+        }
+
+        private List<ReconnectTarget> BuildReconnectCandidates()
+        {
+            var list = new List<ReconnectTarget>();
             string curHost = (host ?? "").Trim();
             int curPort = (targetPort > 0 && targetPort <= 65535) ? targetPort : BoBoProtocol.DefaultTcpPort;
             if (!string.IsNullOrEmpty(curHost))
-                list.Add(Tuple.Create(curHost, curPort));
+            {
+                list.Add(new ReconnectTarget
+                {
+                    Host = curHost,
+                    Port = curPort,
+                    IsCustomRelay = isCustomRelayRoute,
+                    RelayUdpPort = relayUdpPort,
+                    StunHost = customStunHost ?? "",
+                    StunPort = customStunPort,
+                    V8RelayBaseUrl = v8RelayBaseUrl ?? "",
+                    V8TargetDeviceCode = v8TargetDeviceCode ?? ""
+                });
+            }
             if (alternateEndpoints != null)
             {
                 for (int i = 0; i < alternateEndpoints.Count; i++)
@@ -3403,23 +3492,69 @@ namespace DualRemote
                     bool dup = false;
                     for (int k = 0; k < list.Count; k++)
                     {
-                        if (string.Equals(list[k].Item1, h, StringComparison.OrdinalIgnoreCase) && list[k].Item2 == p)
+                        if (string.Equals(list[k].Host, h, StringComparison.OrdinalIgnoreCase) && list[k].Port == p)
                         {
                             dup = true;
                             break;
                         }
                     }
-                    if (!dup) list.Add(Tuple.Create(h, p));
+                    if (!dup)
+                    {
+                        list.Add(new ReconnectTarget { Host = h, Port = p });
+                    }
                 }
             }
+
+            // Multi-relay failover on disconnect: if current session used a V8 dynamic room or custom relay,
+            // include all other configured relays so a crashed relay immediately fails over to healthy peers!
+            if (isCustomRelayRoute || !string.IsNullOrEmpty(v8TargetDeviceCode))
+            {
+                try
+                {
+                    BoBoRelayStore store = BoBoRelayStore.Load();
+                    if (store != null && store.Relays != null)
+                    {
+                        for (int i = 0; i < store.Relays.Count; i++)
+                        {
+                            BoBoCustomRelay r = store.Relays[i];
+                            if (r == null || string.IsNullOrWhiteSpace(r.Host)) continue;
+                            int rp = (r.Port > 0 && r.Port <= 65535) ? r.Port : BoBoProtocol.DefaultTcpPort;
+                            bool dup = false;
+                            for (int k = 0; k < list.Count; k++)
+                            {
+                                if (string.Equals(list[k].Host, r.Host, StringComparison.OrdinalIgnoreCase) && list[k].Port == rp)
+                                {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (dup) continue;
+                            string derivedV8 = !string.IsNullOrEmpty(v8TargetDeviceCode) ? BoBoSignalingClient.DeriveBaseUrl(r) : "";
+                            list.Add(new ReconnectTarget
+                            {
+                                Host = r.Host.Trim(),
+                                Port = rp,
+                                IsCustomRelay = true,
+                                RelayUdpPort = r.LastUdpPort,
+                                StunHost = r.Host.Trim(),
+                                StunPort = r.LastStunPort,
+                                V8RelayBaseUrl = derivedV8,
+                                V8TargetDeviceCode = !string.IsNullOrEmpty(derivedV8) ? v8TargetDeviceCode : ""
+                            });
+                        }
+                    }
+                }
+                catch { }
+            }
+
             if (!string.IsNullOrEmpty(lastStalledEndpoint) && list.Count > 1)
             {
                 for (int i = 0; i < list.Count - 1; i++)
                 {
-                    string ep = Engines.FormatHostPort(list[i].Item1, list[i].Item2);
+                    string ep = Engines.FormatHostPort(list[i].Host, list[i].Port);
                     if (string.Equals(ep, lastStalledEndpoint, StringComparison.OrdinalIgnoreCase))
                     {
-                        Tuple<string, int> stalledCand = list[i];
+                        ReconnectTarget stalledCand = list[i];
                         list.RemoveAt(i);
                         list.Add(stalledCand);
                         break;
@@ -3497,7 +3632,7 @@ namespace DualRemote
             try
             {
                 int[] backoffsMs = new[] { 1000, 2000, 3000, 5000, 5000, 8000, 10000, 12000 };
-                List<Tuple<string, int>> candidates = BuildReconnectCandidates();
+                List<ReconnectTarget> candidates = BuildReconnectCandidates();
                 var conflictSkippedEndpoints = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 string lastErr = string.IsNullOrEmpty(reason) ? "网络波动导致连接中断" : reason;
 
@@ -3533,15 +3668,22 @@ namespace DualRemote
                             break;
                         }
 
-                        Tuple<string, int> cand = candidates[ci];
-                        string epKey = Engines.FormatHostPort(cand.Item1, cand.Item2);
+                        ReconnectTarget cand = candidates[ci];
+                        string epKey = Engines.FormatHostPort(cand.Host, cand.Port);
                         if (conflictSkippedEndpoints.Contains(epKey)) continue;
                         validCandidatesThisRound++;
 
-                        host = cand.Item1;
-                        targetPort = cand.Item2;
+                        bool switchedRelay = !string.Equals(host, cand.Host, StringComparison.OrdinalIgnoreCase) || targetPort != cand.Port;
+                        host = cand.Host;
+                        targetPort = cand.Port;
+                        isCustomRelayRoute = cand.IsCustomRelay;
+                        relayUdpPort = cand.RelayUdpPort;
+                        customStunHost = cand.StunHost;
+                        customStunPort = cand.StunPort;
+                        v8RelayBaseUrl = cand.V8RelayBaseUrl;
+                        v8TargetDeviceCode = cand.V8TargetDeviceCode;
                         ShowStatusOverlay("正在自动重连 " + hostDisplayName,
-                            "尝试通道 " + epKey + "（第 " + (round + 1) + "/" + backoffsMs.Length + " 轮 · 已锁定原设备身份）…",
+                            "尝试通道 " + epKey + (!string.IsNullOrEmpty(v8RelayBaseUrl) ? " [V8 备用中转]" : "") + "（第 " + (round + 1) + "/" + backoffsMs.Length + " 轮 · 已锁定原设备身份）…",
                             false);
 
                         int remTimeoutMs = Math.Max(1500, (int)Math.Ceiling(TotalReconnectTimeoutMs - candElapsedMs));
@@ -3556,6 +3698,11 @@ namespace DualRemote
                             bool frameShown = await WaitForFirstFramePresentedAsync(sessionGeneration, waitBudgetMs, cts.Token);
                             if (frameShown)
                             {
+                                if (switchedRelay && isCustomRelayRoute)
+                                {
+                                    qoeRelaySwitchCount++;
+                                    ConnectionTelemetry.RecordFlightEvent("reconnect_relay_failover", "recovered on " + epKey);
+                                }
                                 if (reconnectCts == cts)
                                 {
                                     reconnecting = false;
@@ -5135,6 +5282,8 @@ namespace DualRemote
             {
                 BoBoStreamClient sc = streamClient;
                 double durSec = Math.Max(0.0, (Stopwatch.GetTimestamp() - qoeSessionStartTicks) / (double)Stopwatch.Frequency);
+                double rttP50 = 0.0, rttP95 = 0.0, rttP99 = 0.0;
+                if (sc != null) sc.GetRttPercentiles(out rttP50, out rttP95, out rttP99);
                 var sum = new SessionQoESummary
                 {
                     SessionId = qoeSessionId,
@@ -5159,7 +5308,14 @@ namespace DualRemote
                     NetDroppedFrames = (int)Math.Min(int.MaxValue, lastNetIncompleteDrops),
                     DecodeDroppedFrames = (int)Math.Min(int.MaxValue, lastDecodeDroppedFrames),
                     AvgRttMs = qoeSampleCount > 0 ? (qoeRttSum / qoeSampleCount) : lastRttMs,
+                    RttP50Ms = rttP50,
+                    RttP95Ms = rttP95,
+                    RttP99Ms = rttP99,
                     AvgLossPct = qoeSampleCount > 0 ? (qoeLossSum / qoeSampleCount) : 0.0,
+                    P2pDirect = sc != null ? (sc.IsDirectUdpPromoted || (!isCustomRelayRoute && string.IsNullOrEmpty(v8RelayBaseUrl))) : !isCustomRelayRoute,
+                    RelaySwitchCount = qoeRelaySwitchCount,
+                    RelaySwitchTotalMs = qoeRelaySwitchTotalMs,
+                    TransportFallbackCount = sc != null ? sc.TransportFallbackCount : 0,
                     Chroma444Active = lastChroma444Active,
                     AutoBitrate = autoBitrate
                 };

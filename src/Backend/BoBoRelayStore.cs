@@ -40,6 +40,15 @@ namespace DualRemote
         internal double LastMaxBandwidthMbps;
         internal bool LastAccepting = true;
         internal string LastRegion = "";
+        internal string LastIsp = "";
+        internal int LastUdpPort;
+        internal int LastStunPort;
+        internal bool LastUdpProbed;
+        internal bool LastUdpReachable;
+        internal double LastUdpRttMs;
+        internal double LastUdpJitterMs;
+        internal double LastUdpLossPct;
+        internal bool IsDirectoryManaged;
         internal double LastScore = double.PositiveInfinity;
         internal int ConsecutiveFailures;
         internal long LastFailureUtcTicks;
@@ -75,15 +84,17 @@ namespace DualRemote
                 string baseLabel = DisplayLabel;
                 if (LastProbeUtcTicks <= 0) return baseLabel;
                 if (!LastReachable) return baseLabel + " · 不可达";
-                string rttTag = Math.Max(1, (int)Math.Round(LastRttMs)).ToString(CultureInfo.InvariantCulture) + "ms";
+                double shownRtt = (LastUdpProbed && LastUdpReachable && LastUdpRttMs > 0.1) ? LastUdpRttMs : LastRttMs;
+                string rttTag = Math.Max(1, (int)Math.Round(shownRtt)).ToString(CultureInfo.InvariantCulture) + "ms";
                 if (!LastAccepting) return baseLabel + " · " + rttTag + " · 维护中";
+                string udpWarn = (LastUdpProbed && !LastUdpReachable) ? " · UDP受限" : "";
                 if (HasServerLoad)
                 {
                     int pct = (int)Math.Round(Math.Max(0.0, Math.Min(1.0, LastServerLoad)) * 100.0);
                     string loadTag = pct >= 85 ? ("过载" + pct + "%") : ("负载" + pct + "%");
-                    return baseLabel + " · " + rttTag + " · " + loadTag;
+                    return baseLabel + " · " + rttTag + " · " + loadTag + udpWarn;
                 }
-                return baseLabel + " · " + rttTag;
+                return baseLabel + " · " + rttTag + udpWarn;
             }
         }
 
@@ -571,6 +582,75 @@ namespace DualRemote
             }
             if (string.IsNullOrEmpty(store.ActiveRelayId) && store.Relays.Count > 0)
                 store.ActiveRelayId = store.Relays[0].Id;
+        }
+
+        internal int MergeDirectoryNodes(IList<BoBoCustomRelay> discovered)
+        {
+            if (discovered == null || discovered.Count == 0) return 0;
+            int added = 0;
+            for (int i = 0; i < discovered.Count; i++)
+            {
+                BoBoCustomRelay cand = discovered[i];
+                if (cand == null || string.IsNullOrWhiteSpace(cand.Host)) continue;
+                string hostNorm;
+                string err;
+                hostNorm = Engines.NormalizeHost(cand.Host.Trim(), out err);
+                if (string.IsNullOrEmpty(hostNorm)) continue;
+                int port = (cand.Port > 0 && cand.Port <= 65535) ? cand.Port : BoBoProtocol.DefaultTcpPort;
+                string cleanHealth = "";
+                if (!string.IsNullOrWhiteSpace(cand.HealthUrl))
+                {
+                    string hNorm, hErr;
+                    if (TryParseHealthUrl(cand.HealthUrl, hostNorm, out hNorm, out hErr))
+                        cleanHealth = hNorm;
+                }
+
+                BoBoCustomRelay existing = null;
+                for (int k = 0; k < Relays.Count; k++)
+                {
+                    if (string.Equals(Relays[k].Host, hostNorm, StringComparison.OrdinalIgnoreCase) && Relays[k].Port == port)
+                    {
+                        existing = Relays[k];
+                        break;
+                    }
+                }
+                if (existing != null)
+                {
+                    if (string.IsNullOrEmpty(existing.HealthUrl) && !string.IsNullOrEmpty(cleanHealth))
+                        existing.HealthUrl = cleanHealth;
+                    if (string.IsNullOrEmpty(existing.LastRegion) && !string.IsNullOrEmpty(cand.LastRegion))
+                        existing.LastRegion = cand.LastRegion;
+                    if (string.IsNullOrEmpty(existing.LastIsp) && !string.IsNullOrEmpty(cand.LastIsp))
+                        existing.LastIsp = cand.LastIsp;
+                    if (existing.LastUdpPort <= 0 && cand.LastUdpPort > 0)
+                        existing.LastUdpPort = cand.LastUdpPort;
+                    if (existing.LastStunPort <= 0 && cand.LastStunPort > 0)
+                        existing.LastStunPort = cand.LastStunPort;
+                    continue;
+                }
+                if (Relays.Count >= MaxRelays) break;
+
+                Relays.Add(new BoBoCustomRelay
+                {
+                    Id = !string.IsNullOrWhiteSpace(cand.Id)
+                        ? ("dir_" + cand.Id.Trim())
+                        : ("dir_" + Guid.NewGuid().ToString("N").Substring(0, 8)),
+                    Name = SanitizeName(cand.Name, hostNorm),
+                    Host = hostNorm,
+                    Port = port,
+                    HealthUrl = cleanHealth,
+                    Weight = Math.Max(1, Math.Min(100, cand.Weight > 0 ? cand.Weight : 100)),
+                    LastRegion = cand.LastRegion ?? "",
+                    LastIsp = cand.LastIsp ?? "",
+                    LastUdpPort = cand.LastUdpPort,
+                    LastStunPort = cand.LastStunPort,
+                    IsDirectoryManaged = true
+                });
+                added++;
+            }
+            if (string.IsNullOrEmpty(ActiveRelayId) && Relays.Count > 0)
+                ActiveRelayId = Relays[0].Id;
+            return added;
         }
 
         internal void Save()

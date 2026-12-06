@@ -150,8 +150,9 @@ namespace DualRemote
         }
 
         /// <summary>
-        /// Multi-node V8 resolve with circuit-breaker failover: tries healthy lowest-score relay nodes first,
-        /// skipping recently tripped nodes and falling back cleanly when a primary relay times out or returns 5xx/429.
+        /// Multi-node V8 resolve with staggered Happy Eyeballs parallel race + circuit-breaker failover:
+        /// launches top healthy nodes with a tiny 120ms stagger (or immediately on fast 404/error) so one dead/slow
+        /// primary relay never blocks resolution for 4 seconds; first verified match cancels remaining probes.
         /// </summary>
         internal static async Task<Tuple<BoBoCustomRelay, string, BoBoV8ResolvedPeer>> ResolveByCodeWithFailoverAsync(
             IList<BoBoCustomRelay> relays, string deviceCode, CancellationToken ct)
@@ -178,19 +179,73 @@ namespace DualRemote
             }
             // Try healthy nodes first; if all are tripped, give tripped nodes one fallback attempt
             List<Tuple<BoBoCustomRelay, string>> order = healthy.Count > 0 ? healthy : tripped;
-            BoBoV8ResolvedPeer lastErr = new BoBoV8ResolvedPeer { Ok = false, Error = "host offline" };
-            for (int i = 0; i < order.Count; i++)
+            if (order.Count == 0)
+                return Tuple.Create((BoBoCustomRelay)null, "", new BoBoV8ResolvedPeer { Ok = false, Error = "no valid relay url" });
+
+            if (order.Count == 1)
             {
-                if (ct.IsCancellationRequested) break;
-                BoBoCustomRelay cand = order[i].Item1;
-                string url = order[i].Item2;
-                BoBoV8ResolvedPeer peer = await ResolveByCodeAsync(url, deviceCode, ct).ConfigureAwait(false);
-                if (peer != null && peer.Ok && !string.IsNullOrEmpty(peer.NodeId))
+                BoBoV8ResolvedPeer single = await ResolveByCodeAsync(order[0].Item2, deviceCode, ct).ConfigureAwait(false);
+                if (single != null && single.Ok && !string.IsNullOrEmpty(single.NodeId))
                 {
-                    cand.ConsecutiveFailures = 0;
-                    return Tuple.Create(cand, url, peer);
+                    order[0].Item1.ConsecutiveFailures = 0;
+                    return Tuple.Create(order[0].Item1, order[0].Item2, single);
                 }
-                if (peer != null) lastErr = peer;
+                return Tuple.Create((BoBoCustomRelay)null, "", single ?? new BoBoV8ResolvedPeer { Ok = false, Error = "host offline" });
+            }
+
+            BoBoV8ResolvedPeer lastErr = new BoBoV8ResolvedPeer { Ok = false, Error = "host offline" };
+            using (var raceCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
+            {
+                var inFlight = new List<Task<Tuple<BoBoCustomRelay, string, BoBoV8ResolvedPeer>>>();
+                int nextIdx = 0;
+
+                Func<int, Task<Tuple<BoBoCustomRelay, string, BoBoV8ResolvedPeer>>> launchNode = delegate(int idx)
+                {
+                    BoBoCustomRelay cand = order[idx].Item1;
+                    string url = order[idx].Item2;
+                    return Task.Run(async delegate
+                    {
+                        BoBoV8ResolvedPeer p = await ResolveByCodeAsync(url, deviceCode, raceCts.Token).ConfigureAwait(false);
+                        return Tuple.Create(cand, url, p);
+                    });
+                };
+
+                inFlight.Add(launchNode(nextIdx++));
+                while (inFlight.Count > 0 || nextIdx < order.Count)
+                {
+                    if (ct.IsCancellationRequested) break;
+
+                    Task staggerDelay = (nextIdx < order.Count) ? Task.Delay(120, raceCts.Token) : null;
+                    var waitList = new List<Task>(inFlight.Count + 1);
+                    for (int i = 0; i < inFlight.Count; i++) waitList.Add(inFlight[i]);
+                    if (staggerDelay != null) waitList.Add(staggerDelay);
+
+                    Task done = await Task.WhenAny(waitList).ConfigureAwait(false);
+                    if (done == staggerDelay)
+                    {
+                        if (nextIdx < order.Count && !ct.IsCancellationRequested)
+                            inFlight.Add(launchNode(nextIdx++));
+                        continue;
+                    }
+
+                    var typed = done as Task<Tuple<BoBoCustomRelay, string, BoBoV8ResolvedPeer>>;
+                    if (typed != null)
+                    {
+                        inFlight.Remove(typed);
+                        Tuple<BoBoCustomRelay, string, BoBoV8ResolvedPeer> outcome = null;
+                        try { outcome = await typed.ConfigureAwait(false); } catch { }
+                        if (outcome != null && outcome.Item3 != null && outcome.Item3.Ok && !string.IsNullOrEmpty(outcome.Item3.NodeId))
+                        {
+                            outcome.Item1.ConsecutiveFailures = 0;
+                            try { raceCts.Cancel(); } catch { }
+                            return outcome;
+                        }
+                        if (outcome != null && outcome.Item3 != null) lastErr = outcome.Item3;
+                        // Immediate launch of next node if current finished fast with miss/error
+                        if (nextIdx < order.Count && inFlight.Count < 4 && !ct.IsCancellationRequested)
+                            inFlight.Add(launchNode(nextIdx++));
+                    }
+                }
             }
             return Tuple.Create((BoBoCustomRelay)null, "", lastErr);
         }
@@ -343,7 +398,7 @@ namespace DualRemote
             return ticket;
         }
 
-        internal static async Task<List<BoBoV8PendingInvite>> PollPendingSessionsAsync(
+        internal static async Task<Tuple<int, List<BoBoV8PendingInvite>>> PollPendingSessionsExAsync(
             string baseUrl,
             string deviceCode,
             string nodeId,
@@ -384,7 +439,20 @@ namespace DualRemote
                     }
                 }
             }
-            return list;
+            return Tuple.Create(res.Item1, list);
+        }
+
+        internal static async Task<List<BoBoV8PendingInvite>> PollPendingSessionsAsync(
+            string baseUrl,
+            string deviceCode,
+            string nodeId,
+            string certThumbprint,
+            int waitMs,
+            CancellationToken ct)
+        {
+            Tuple<int, List<BoBoV8PendingInvite>> r = await PollPendingSessionsExAsync(
+                baseUrl, deviceCode, nodeId, certThumbprint, waitMs, ct).ConfigureAwait(false);
+            return r.Item2;
         }
 
         internal static async Task<TcpClient> ConnectTcpRoomAsync(

@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	relayVersion    = "8.5.3"
+	relayVersion    = "8.6.0"
 	stunMagicCookie = uint32(0x2112A442)
 )
 
@@ -34,15 +34,19 @@ type HealthSnapshot struct {
 	CPUPct            float64 `json:"cpuPct"`
 	ActiveSessions    int64   `json:"activeSessions"`
 	MaxSessions       int     `json:"maxSessions"`
-	ActiveUdpSessions int64   `json:"activeUdpSessions"`
-	MaxUdpSessions    int     `json:"maxUdpSessions,omitempty"`
-	BandwidthMbps     float64 `json:"bandwidthMbps"`
-	UdpBandwidthMbps  float64 `json:"udpBandwidthMbps"`
-	MaxBandwidthMbps  float64 `json:"maxBandwidthMbps"`
-	UdpDroppedPackets int64   `json:"udpDroppedPackets"`
-	Region            string  `json:"region"`
-	UDPPort           int     `json:"udpPort,omitempty"`
-	STUNPort          int     `json:"stunPort,omitempty"`
+	ActiveUdpSessions  int64   `json:"activeUdpSessions"`
+	MaxUdpSessions     int     `json:"maxUdpSessions,omitempty"`
+	V8UdpRooms         int64   `json:"v8UdpRooms,omitempty"`
+	BandwidthMbps      float64 `json:"bandwidthMbps"`
+	UdpBandwidthMbps   float64 `json:"udpBandwidthMbps"`
+	MaxBandwidthMbps   float64 `json:"maxBandwidthMbps"`
+	UdpDroppedPackets  int64   `json:"udpDroppedPackets"`
+	Region             string  `json:"region"`
+	ISP                string  `json:"isp,omitempty"`
+	TCPPort            int     `json:"tcpPort,omitempty"`
+	UDPPort            int     `json:"udpPort,omitempty"`
+	STUNPort           int     `json:"stunPort,omitempty"`
+	UDPProbeSupported  bool    `json:"udpProbeSupported"`
 	V8Rendezvous       bool    `json:"v8Rendezvous"`
 	V8SignalingEnabled bool    `json:"v8SignalingEnabled"`
 	TLS                bool    `json:"tls"`
@@ -78,8 +82,27 @@ type RelayConfig struct {
 	ResolveBanDuration      time.Duration
 	MaxBandwidthMbps        float64
 	Region                  string
+	ISP                     string
+	PublicHost              string
+	NodeName                string
+	PeerNodes               []RelayNodeDescriptor
 	DialTimeout             time.Duration
 	DrainTimeout            time.Duration
+}
+
+type RelayNodeDescriptor struct {
+	ID        string  `json:"id"`
+	Name      string  `json:"name"`
+	Host      string  `json:"host"`
+	Port      int     `json:"port"`
+	HealthURL string  `json:"healthUrl,omitempty"`
+	UDPPort   int     `json:"udpPort,omitempty"`
+	STUNPort  int     `json:"stunPort,omitempty"`
+	Region    string  `json:"region,omitempty"`
+	ISP       string  `json:"isp,omitempty"`
+	Weight    int     `json:"weight,omitempty"`
+	Accepting bool    `json:"accepting"`
+	Load      float64 `json:"load"`
 }
 
 type RelayServer struct {
@@ -88,6 +111,7 @@ type RelayServer struct {
 	accepting          atomic.Bool
 	active             atomic.Int64
 	udpActive          atomic.Int64
+	v8UdpRooms         atomic.Int64
 	udpMaxSessions     atomic.Int64
 	udpDroppedPackets  atomic.Int64
 
@@ -274,6 +298,7 @@ func (s *RelayServer) Start() error {
 		mux.HandleFunc("/health", s.handleHealth)
 		mux.HandleFunc("/v8/healthz", s.handleHealth)
 		mux.HandleFunc("/v8/metrics", s.handleV8Metrics)
+		mux.HandleFunc("/v8/nodes", s.handleV8Nodes)
 		mux.HandleFunc("/v8/register", s.handleV8Register)
 		mux.HandleFunc("/v8/resolve", s.handleV8Resolve)
 		mux.HandleFunc("/v8/pair-session", s.handleV8PairSession)
@@ -519,7 +544,12 @@ func computeNormalizedLoad(active int64, maxSessions int, cpuPct float64, bwMbps
 
 func (s *RelayServer) Snapshot() HealthSnapshot {
 	active := s.active.Load()
-	udpActive := s.udpActive.Load()
+	regHosts, actRooms := s.v8.counts(&s.v8UdpRooms)
+	v8Udp := s.v8UdpRooms.Load()
+	if v8Udp < 0 {
+		v8Udp = 0
+	}
+	udpActive := s.udpActive.Load() + v8Udp
 	maxUdp := int(s.udpMaxSessions.Load())
 	cpuPct := math.Round(s.cpu.Sample()*10.0) / 10.0
 	bwMbps := s.currentBandwidthMbps()
@@ -534,10 +564,11 @@ func (s *RelayServer) Snapshot() HealthSnapshot {
 			load = math.Round(udpRatio*1000.0) / 1000.0
 		}
 	}
+	bwSaturated := s.cfg.MaxBandwidthMbps > 0 && bwMbps >= s.cfg.MaxBandwidthMbps*0.98
 	acceptingNow := s.accepting.Load() &&
+		!bwSaturated &&
 		(s.cfg.MaxSessions <= 0 || active < int64(s.cfg.MaxSessions)) &&
 		(maxUdp <= 0 || udpActive < int64(maxUdp))
-	regHosts, actRooms := s.v8.counts()
 	var rateLimited, enumBlocked int64
 	if s.abuse != nil {
 		rateLimited = s.abuse.rateLimitedTotal.Load()
@@ -552,13 +583,17 @@ func (s *RelayServer) Snapshot() HealthSnapshot {
 		MaxSessions:        s.cfg.MaxSessions,
 		ActiveUdpSessions:  udpActive,
 		MaxUdpSessions:     maxUdp,
+		V8UdpRooms:         v8Udp,
 		BandwidthMbps:      bwMbps,
 		UdpBandwidthMbps:   udpBwMbps,
 		MaxBandwidthMbps:   s.cfg.MaxBandwidthMbps,
 		UdpDroppedPackets:  udpDrops,
 		Region:             s.cfg.Region,
+		ISP:                s.cfg.ISP,
+		TCPPort:            s.tcpListenPort(),
 		UDPPort:            s.udpPort,
 		STUNPort:           s.stunPort,
+		UDPProbeSupported:  s.udpConn != nil,
 		V8Rendezvous:       true,
 		V8SignalingEnabled: true,
 		TLS:                s.httpTLS,
@@ -749,6 +784,9 @@ func (s *RelayServer) serveUdpRelay(uc *net.UDPConn, target *net.UDPAddr, maxUdp
 		if n <= 0 || clientAddr == nil {
 			continue
 		}
+		if s.handleUdpQualityProbe(uc, clientAddr, buf[:n]) {
+			continue
+		}
 		if s.handleV8UdpRoomPacket(uc, clientAddr, buf[:n]) {
 			continue
 		}
@@ -903,6 +941,10 @@ func main() {
 	resolveMissBan := flag.Int("resolve-miss-ban", v8DefaultMissBanThreshold, "404 misses on /v8/resolve within 60s before temporary IP block")
 	maxBwMbps := flag.Float64("max-bandwidth-mbps", 200.0, "reference relay bandwidth capacity in Mbps")
 	region := flag.String("region", "", "optional region label reported in /bobo-relay/health")
+	isp := flag.String("isp", "", "optional ISP/carrier label (e.g. bgp, cmcc, ct, cu) reported in /bobo-relay/health and /v8/nodes")
+	publicHost := flag.String("public-host", "", "optional public host/IP advertised in /v8/nodes directory")
+	nodeName := flag.String("name", "", "optional human-friendly node name advertised in /v8/nodes")
+	peersCsv := flag.String("peers", "", "optional comma-separated peer relay descriptors: host:port[@region[/isp]]")
 	drainTimeout := flag.Duration("drain-timeout", 10*time.Second, "max wait for active TCP relay sessions during graceful shutdown")
 	showVer := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
@@ -937,6 +979,10 @@ func main() {
 		ResolveMissBanThreshold: *resolveMissBan,
 		MaxBandwidthMbps:        *maxBwMbps,
 		Region:                  strings.TrimSpace(*region),
+		ISP:                     strings.TrimSpace(*isp),
+		PublicHost:              strings.TrimSpace(*publicHost),
+		NodeName:                strings.TrimSpace(*nodeName),
+		PeerNodes:               parsePeerNodeSpecs(*peersCsv),
 		DrainTimeout:            *drainTimeout,
 	})
 	if err := srv.Start(); err != nil {

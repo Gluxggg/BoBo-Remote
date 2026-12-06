@@ -1807,7 +1807,34 @@ namespace DualRemote
                 {
                     BoBoEmbeddedTailnet.Default.SetForwardTargetPorts(boboHostServer.ListeningPort, boboHostServer.ListeningUdpPort);
                     if (customRelayStore != null)
+                    {
                         boboHostServer.SetV8SignalingRelays(customRelayStore.Relays);
+                        string dirUrl = (Environment.GetEnvironmentVariable("BOBO_RELAY_DIRECTORY_URL") ?? "").Trim();
+                        if (!isHeadlessSelfTest && dirUrl.Length > 0)
+                        {
+                            Task _dirSync = Task.Run(async delegate
+                            {
+                                try
+                                {
+                                    int added = await BoBoRelayScheduler.SyncDirectoryNodesAsync(
+                                        customRelayStore, dirUrl, 2500, System.Threading.CancellationToken.None).ConfigureAwait(false);
+                                    if (added > 0 && !IsDisposed)
+                                    {
+                                        try { boboHostServer.SetV8SignalingRelays(customRelayStore.Relays); } catch { }
+                                        try
+                                        {
+                                            BeginInvoke(new Action(delegate
+                                            {
+                                                if (!IsDisposed) { SaveCustomRelayStoreSafely(); SyncCustomRelayUi(); }
+                                            }));
+                                        }
+                                        catch { }
+                                    }
+                                }
+                                catch { }
+                            });
+                        }
+                    }
                 }
                 ApplyHostSnapshotToUi();
             }

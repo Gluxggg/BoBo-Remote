@@ -228,6 +228,13 @@ namespace DualRemote
         private BoBoUdpVideoAssembler udpAssembler;
         private BoBoUdpInputCodec udpInputCodec;
         private volatile bool udpActive;
+        private volatile bool udpBlocked;
+        private int udpEverActivated;
+        private int transportFallbackCount;
+        private readonly object rttSampleGate = new object();
+        private readonly double[] rttSampleRing = new double[256];
+        private int rttSampleHead;
+        private int rttSampleCount;
         private volatile bool udpNackNegotiated;
         private volatile bool routedViaEmbeddedTailnet;
         private BoBoStreamStartOptions lastStartOptions;
@@ -315,7 +322,42 @@ namespace DualRemote
 
         internal bool IsConnected { get { return connected; } }
         internal bool IsUdpActive { get { return udpActive; } }
+        internal bool IsUdpBlocked { get { return udpBlocked; } }
+        internal int TransportFallbackCount { get { return Volatile.Read(ref transportFallbackCount); } }
         internal bool IsDirectUdpPromoted { get { return udpActive && activeUdpPathRank >= 40; } }
+
+        private void RecordRttSample(double rttMs)
+        {
+            if (rttMs <= 0.0 || rttMs >= 10000.0) return;
+            lock (rttSampleGate)
+            {
+                rttSampleRing[rttSampleHead] = rttMs;
+                rttSampleHead = (rttSampleHead + 1) % rttSampleRing.Length;
+                if (rttSampleCount < rttSampleRing.Length) rttSampleCount++;
+            }
+        }
+
+        internal void GetRttPercentiles(out double p50, out double p95, out double p99)
+        {
+            p50 = p95 = p99 = 0.0;
+            double[] snap;
+            lock (rttSampleGate)
+            {
+                if (rttSampleCount == 0)
+                {
+                    if (latestRttMs > 0.0) p50 = p95 = p99 = Math.Round(latestRttMs, 1);
+                    return;
+                }
+                snap = new double[rttSampleCount];
+                int start = (rttSampleHead - rttSampleCount + rttSampleRing.Length) % rttSampleRing.Length;
+                for (int i = 0; i < rttSampleCount; i++)
+                    snap[i] = rttSampleRing[(start + i) % rttSampleRing.Length];
+            }
+            Array.Sort(snap);
+            p50 = Math.Round(snap[Math.Max(0, Math.Min(snap.Length - 1, (int)Math.Ceiling(0.50 * snap.Length) - 1))], 1);
+            p95 = Math.Round(snap[Math.Max(0, Math.Min(snap.Length - 1, (int)Math.Ceiling(0.95 * snap.Length) - 1))], 1);
+            p99 = Math.Round(snap[Math.Max(0, Math.Min(snap.Length - 1, (int)Math.Ceiling(0.99 * snap.Length) - 1))], 1);
+        }
         internal bool IsUdpNackActive { get { return udpActive && udpNackNegotiated; } }
         internal string ConnectedHostNodeId { get { return connectedHostNodeId ?? ""; } }
         internal string ConnectedHostThumbprint { get { return connectedHostThumbprint ?? ""; } }
@@ -2798,6 +2840,7 @@ namespace DualRemote
                                     if (!udpActive)
                                     {
                                         latestRttMs = rtt;
+                                        RecordRttSample(rtt);
                                         Action<double> rttEv = RttUpdated;
                                         if (rttEv != null) { try { rttEv(rtt); } catch { } }
                                     }
@@ -2991,6 +3034,8 @@ namespace DualRemote
             activeUdpPathKind = cand.Kind;
             activeUdpPathRank = cand.Rank;
             Interlocked.Exchange(ref lastUdpRxTicks, nowTicks);
+            udpBlocked = false;
+            Interlocked.Exchange(ref udpEverActivated, 1);
             udpActive = true;
             if (switchedEp)
             {
@@ -3621,6 +3666,7 @@ namespace DualRemote
                                 }
                                 prevUdpRttMs = rtt;
                                 latestRttMs = rtt;
+                                RecordRttSample(rtt);
                                 Action<double> rttEv = RttUpdated;
                                 if (rttEv != null) { try { rttEv(rtt); } catch { } }
                             }
@@ -3694,6 +3740,15 @@ namespace DualRemote
                 try { await Task.Delay(45, ct).ConfigureAwait(false); } catch { return; }
             }
 
+            // Fast UDP-blocked detection: if zero UDP packets arrived after ~2.0s of active ICE probing while TCP is alive,
+            // mark udpBlocked so telemetry & Network Intelligence can optimize TCP+TLS or migrate to a UDP-friendly relay.
+            if (!udpActive && Volatile.Read(ref udpEverActivated) == 0 && connected && !ct.IsCancellationRequested)
+            {
+                udpBlocked = true;
+                Interlocked.Increment(ref transportFallbackCount);
+                ConnectionTelemetry.RecordFlightEvent("udp_blocked", "no-udp-reply-initial-2s");
+            }
+
             // 2. Steady-state 200ms RTT ping + loss/ABR feedback + quality-based path switching & degraded-UDP fallback
             int tick = 0;
             int burstRemaining = 0;
@@ -3711,13 +3766,16 @@ namespace DualRemote
                         long nowTicks = Stopwatch.GetTimestamp();
                         long rxTicks = Interlocked.Read(ref lastUdpRxTicks);
                         double silenceMs = rxTicks == 0 ? 0.0 : ((nowTicks - rxTicks) * 1000.0 / Stopwatch.Frequency);
-                        if (silenceMs > 4800.0)
+                        if (silenceMs > 3200.0)
                         {
                             // UDP path dropped completely: gracefully fall back to TCP+TLS without disconnecting!
                             udpPathSelector.DemotePath(activeUdpProbeId, nowTicks);
                             Interlocked.Exchange(ref udpFallbackSuppressUntilTicks,
                                 nowTicks + (long)(Stopwatch.Frequency * 2.5));
                             udpActive = false;
+                            udpBlocked = true;
+                            Interlocked.Increment(ref transportFallbackCount);
+                            ConnectionTelemetry.RecordFlightEvent("transport_fallback", "udp-silence-3.2s");
                             activeUdpProbeId = 0;
                             activeUdpPathKind = "";
                             activeUdpPathRank = 0;
@@ -3760,6 +3818,7 @@ namespace DualRemote
                                         if (udpProbeTable.TryGetValue(decision.TargetProbeId, out nextCand) &&
                                             nextCand != null && nextCand.EndPoint != null)
                                         {
+                                            ConnectionTelemetry.RecordFlightEvent("udp_path_switch", nextCand.Kind + " (" + decision.Reason + ")");
                                             ActivateOrSwitchUdpCandidate(uc, crypto, assembler, nextCand, nextCand.EndPoint, nowTicks, hostSupportsQualityRouting);
                                         }
                                     }
@@ -3769,6 +3828,8 @@ namespace DualRemote
                                         Interlocked.Exchange(ref udpFallbackSuppressUntilTicks,
                                             nowTicks + (long)(Stopwatch.Frequency * 8.0));
                                         udpActive = false;
+                                        Interlocked.Increment(ref transportFallbackCount);
+                                        ConnectionTelemetry.RecordFlightEvent("transport_fallback", decision.Reason ?? "degraded-udp");
                                         activeUdpProbeId = 0;
                                         activeUdpPathKind = "";
                                         activeUdpPathRank = 0;
@@ -3814,7 +3875,7 @@ namespace DualRemote
                             }
                         }
                     }
-                    else if (burstRemaining > 0 || (tick % 10) == 0)
+                    else if (burstRemaining > 0 || (tick % (udpBlocked ? 25 : 10)) == 0)
                     {
                         long nowTicks = Stopwatch.GetTimestamp();
                         bool sentAny = false;
@@ -3911,6 +3972,8 @@ namespace DualRemote
             v8UdpRelayEp = null;
             v8UdpHeader21 = null;
             udpActive = false;
+            udpBlocked = false;
+            Interlocked.Exchange(ref udpEverActivated, 0);
             udpNackNegotiated = false;
             activeUdpPathKind = "";
             activeUdpPathRank = 0;
@@ -4827,8 +4890,19 @@ namespace DualRemote
                 string ctrlId = !string.IsNullOrWhiteSpace(controllerNodeId)
                     ? controllerNodeId
                     : BoBoIdentityStore.Default.NodeId;
+                var ctrlEps = new List<string>();
+                try
+                {
+                    List<string> v6 = BoBoNatTraversal.GetLocalGlobalIpv6Addresses();
+                    for (int i = 0; i < v6.Count && ctrlEps.Count < 4; i++)
+                        ctrlEps.Add(Engines.FormatHostPort(v6[i], BoBoProtocol.DefaultUdpPort));
+                    List<string> lan = BoBoProtocol.GetLocalLanIpv4Addresses();
+                    for (int i = 0; i < lan.Count && ctrlEps.Count < 6; i++)
+                        ctrlEps.Add(Engines.FormatHostPort(lan[i], BoBoProtocol.DefaultUdpPort));
+                }
+                catch { }
                 BoBoV8PairTicket ticket = await BoBoSignalingClient.RequestPairSessionAsync(
-                    v8RelayBaseUrl, v8TargetDeviceCode, ctrlId, null, ct).ConfigureAwait(false);
+                    v8RelayBaseUrl, v8TargetDeviceCode, ctrlId, ctrlEps, ct).ConfigureAwait(false);
                 if (!ticket.Ok || string.IsNullOrEmpty(ticket.SessionToken))
                 {
                     throw new IOException(string.IsNullOrEmpty(ticket.Error) ? "V8 中转房间配对失败。" : ticket.Error);

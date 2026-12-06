@@ -2297,6 +2297,47 @@ namespace DualRemote
             }
         }
 
+        internal bool OnPathSwitched(bool newIsLan, out int newBitrateKbps, out int newFps)
+        {
+            lock (gate)
+            {
+                int prevBps = currentBitrateKbps;
+                int prevFps = currentFps;
+
+                isLanLink = newIsLan;
+                bweV9.OnPathSwitched(newIsLan, Stopwatch.GetTimestamp());
+                minRttMs = -1.0;
+                currentBucketMinRtt = -1.0;
+                prevBucketMinRtt = -1.0;
+                smoothedRttMs = -1.0;
+                prevRttMs = -1.0;
+                rttWin0 = -1.0;
+                rttWin1 = -1.0;
+                rttWin2 = -1.0;
+                rttJitterMs = 0.0;
+                clientJitterMs = 0.0;
+                delayTrendMs = 0.0;
+                consecutiveOveruseTicks = 0;
+                overuseStartTicks = 0;
+                consecutiveSevereTicks = 0;
+                bottleneckCeilingKbps = 0;
+                bottleneckHoldUntilTicks = 0;
+                congestionSignal = BoBoCongestionSignal.Normal;
+
+                if (enabled)
+                {
+                    currentBitrateKbps = bweV9.CurrentWireKbps;
+                }
+                else
+                {
+                    currentBitrateKbps = targetBitrateKbps;
+                }
+                newBitrateKbps = currentBitrateKbps;
+                newFps = currentFps;
+                return currentBitrateKbps != prevBps || currentFps != prevFps;
+            }
+        }
+
         internal bool OnCongestionBackpressure(out int newBitrateKbps, out int newFps)
         {
             lock (gate)

@@ -894,3 +894,225 @@ func TestV8AbuseGuardBoundedIpTracking(t *testing.T) {
 		t.Fatalf("abuse guard map exceeded hard bound: got %d > %d", tracked, v8MaxTrackedIPs)
 	}
 }
+
+func TestBopQStatelessUdpQualityProbe(t *testing.T) {
+	srv := NewRelayServer(RelayConfig{
+		ListenAddr:       "127.0.0.1:0",
+		UDPListenAddr:    "127.0.0.1:0",
+		HealthListenAddr: "127.0.0.1:0",
+		MaxSessions:      10,
+		MaxUdpSessions:   10,
+		Region:           "cn-east",
+		ISP:              "bgp",
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	snap := fetchHealth(t, srv.HealthAddr())
+	if !snap.UDPProbeSupported || snap.ISP != "bgp" || snap.TCPPort <= 0 {
+		t.Fatalf("expected udpProbeSupported=true, isp=bgp, tcpPort>0, got %+v", snap)
+	}
+
+	conn, err := net.DialTimeout("udp", srv.UdpAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	var req [v8UdpProbeReqBytes]byte
+	copy(req[0:4], v8UdpProbeMagic)
+	binary.LittleEndian.PutUint32(req[4:8], 42)
+	binary.LittleEndian.PutUint64(req[8:16], 1234567890)
+	if _, err := conn.Write(req[:]); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var resp [64]byte
+	n, err := conn.Read(resp[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != v8UdpProbeRespBytes || string(resp[0:4]) != v8UdpProbeMagic {
+		t.Fatalf("unexpected BOPQ response: len=%d magic=%q", n, string(resp[0:4]))
+	}
+	if gotSeq := binary.LittleEndian.Uint32(resp[4:8]); gotSeq != 42 {
+		t.Fatalf("BOPQ seq mismatch: got %d want 42", gotSeq)
+	}
+	if gotStamp := binary.LittleEndian.Uint64(resp[8:16]); gotStamp != 1234567890 {
+		t.Fatalf("BOPQ stamp mismatch: got %d want 1234567890", gotStamp)
+	}
+	if resp[17] != 1 {
+		t.Fatalf("expected accepting=1 while healthy, got %d", resp[17])
+	}
+
+	// Drain mode must reflect accepting=0 in BOPQ echo immediately
+	srv.SetAccepting(false)
+	binary.LittleEndian.PutUint32(req[4:8], 43)
+	if _, err := conn.Write(req[:]); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err = conn.Read(resp[:])
+	if err != nil || n != v8UdpProbeRespBytes || resp[17] != 0 {
+		t.Fatalf("expected accepting=0 in drain BOPQ echo, got n=%d acc=%d err=%v", n, resp[17], err)
+	}
+}
+
+func TestV8UdpRoomCapacityAccountingAndAdmission(t *testing.T) {
+	srv := NewRelayServer(RelayConfig{
+		ListenAddr:       "127.0.0.1:0",
+		UDPListenAddr:    "127.0.0.1:0",
+		HealthListenAddr: "127.0.0.1:0",
+		MaxSessions:      10,
+		MaxUdpSessions:   1,
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	base := "http://" + srv.HealthAddr()
+	fp := strings.Repeat("a", 64)
+	regBody := `{"deviceCode":"555666777","nodeId":"host-cap","certThumbprint":"` + fp + `","deviceName":"CapHost","endpoints":["127.0.0.1:49810"]}`
+	resp, err := http.Post(base+"/v8/register", "application/json", strings.NewReader(regBody))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("register failed: err=%v resp=%v", err, resp)
+	}
+	_ = resp.Body.Close()
+
+	pair := func() string {
+		r, pErr := http.Post(base+"/v8/pair-session", "application/json", strings.NewReader(`{"deviceCode":"555666777","controllerNodeId":"cli-1"}`))
+		if pErr != nil || r.StatusCode != http.StatusOK {
+			t.Fatalf("pair-session failed: err=%v resp=%v", pErr, r)
+		}
+		defer r.Body.Close()
+		var out struct {
+			OK           bool   `json:"ok"`
+			SessionToken string `json:"sessionToken"`
+		}
+		if dErr := json.NewDecoder(r.Body).Decode(&out); dErr != nil || !out.OK || len(out.SessionToken) != 32 {
+			t.Fatalf("invalid pair response: %+v err=%v", out, dErr)
+		}
+		return out.SessionToken
+	}
+
+	tok1 := pair()
+	tok2 := pair()
+
+	buildBop8 := func(tokHex string, role byte, body string) []byte {
+		tokBin, _ := hex.DecodeString(tokHex)
+		pkt := make([]byte, v8UdpHeaderBytes+len(body))
+		copy(pkt[0:4], v8UdpMagic)
+		copy(pkt[4:20], tokBin)
+		pkt[20] = role
+		copy(pkt[21:], body)
+		return pkt
+	}
+
+	uHost, err := net.DialTimeout("udp", srv.UdpAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uHost.Close()
+	uCli, err := net.DialTimeout("udp", srv.UdpAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uCli.Close()
+
+	// Room 1 activates UDP slot (1/1) -> must show ActiveUdpSessions=1, V8UdpRooms=1, Accepting=false
+	_, _ = uHost.Write(buildBop8(tok1, 1, ""))
+	_, _ = uCli.Write(buildBop8(tok1, 2, "PING1"))
+	time.Sleep(40 * time.Millisecond)
+
+	snap1 := fetchHealth(t, srv.HealthAddr())
+	if snap1.ActiveUdpSessions != 1 || snap1.V8UdpRooms != 1 || snap1.Accepting {
+		t.Fatalf("expected activeUdpSessions=1, v8UdpRooms=1, accepting=false at cap=1, got %+v", snap1)
+	}
+
+	// Room 2 attempts UDP while cap=1 is saturated -> must be dropped and not exceed cap
+	_, _ = uHost.Write(buildBop8(tok2, 1, "BLOCKED"))
+	time.Sleep(40 * time.Millisecond)
+	snap2 := fetchHealth(t, srv.HealthAddr())
+	if snap2.V8UdpRooms != 1 || snap2.UdpDroppedPackets < 1 {
+		t.Fatalf("expected 2nd V8 UDP room shed at maxUdpSessions=1, got %+v", snap2)
+	}
+
+	// Splice & close room 1 TCP -> must release V8 UDP slot back to 0!
+	t1, _ := net.DialTimeout("tcp", srv.RelayAddr(), 2*time.Second)
+	t2, _ := net.DialTimeout("tcp", srv.RelayAddr(), 2*time.Second)
+	_, _ = t1.Write([]byte(v8TcpMagic + `{"token":"` + tok1 + `","role":"host"}` + "\n"))
+	_, _ = t2.Write([]byte(v8TcpMagic + `{"token":"` + tok1 + `","role":"client"}` + "\n"))
+	okBuf := make([]byte, 3)
+	_ = t1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, _ = io.ReadFull(t1, okBuf)
+	_ = t1.Close()
+	_ = t2.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if s := fetchHealth(t, srv.HealthAddr()); s.V8UdpRooms == 0 && s.ActiveUdpSessions == 0 && s.Accepting {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("V8 UDP room slot not released after room close: %+v", fetchHealth(t, srv.HealthAddr()))
+}
+
+func TestV8NodesDirectoryAndIspTags(t *testing.T) {
+	peers := parsePeerNodeSpecs("10.0.0.2:49810@cn-south/cmcc, 10.0.0.3:49810@hk/bgp")
+	if len(peers) != 2 || peers[0].Region != "cn-south" || peers[0].ISP != "cmcc" || peers[1].Region != "hk" {
+		t.Fatalf("unexpected parsed peers: %+v", peers)
+	}
+
+	srv := NewRelayServer(RelayConfig{
+		ListenAddr:       "127.0.0.1:0",
+		UDPListenAddr:    "127.0.0.1:0",
+		STUNListenAddr:   "127.0.0.1:0",
+		HealthListenAddr: "127.0.0.1:0",
+		AuthToken:        "cluster-secret",
+		Region:           "cn-north",
+		ISP:              "bgp",
+		PublicHost:       "relay-bj.example.com",
+		NodeName:         "华北 BGP-1",
+		PeerNodes:        peers,
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	// Must reject unauthorized request
+	unauth, err := http.Get("http://" + srv.HealthAddr() + "/v8/nodes")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = unauth.Body.Close()
+	if unauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth token, got %d", unauth.StatusCode)
+	}
+
+	req, _ := http.NewRequest(http.MethodGet, "http://"+srv.HealthAddr()+"/v8/nodes", nil)
+	req.Header.Set("X-BoBo-Relay-Token", "cluster-secret")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("authorized /v8/nodes failed: err=%v resp=%v", err, resp)
+	}
+	defer resp.Body.Close()
+
+	var body struct {
+		OK    bool                  `json:"ok"`
+		Nodes []RelayNodeDescriptor `json:"nodes"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if !body.OK || len(body.Nodes) != 3 {
+		t.Fatalf("expected 3 directory nodes (self+2 peers), got %+v", body)
+	}
+	if body.Nodes[0].Host != "relay-bj.example.com" || body.Nodes[0].Region != "cn-north" || body.Nodes[0].ISP != "bgp" || body.Nodes[0].UDPPort <= 0 {
+		t.Fatalf("unexpected self descriptor: %+v", body.Nodes[0])
+	}
+}

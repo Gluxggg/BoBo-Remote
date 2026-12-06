@@ -682,6 +682,7 @@ namespace DualRemote
             RunV800Lossless444SignalingAndBenchmarkSelfTests();
             RunV810LiveEndToEndWiringSelfTests();
             RunV820FastEdgeStripWeakNetAndIconCatSelfTests();
+            RunV860RelayIntelligenceSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -8635,6 +8636,292 @@ namespace DualRemote
             }
             catch (Exception ex) { rsSafeDetail = ex.Message; }
             Check("V8.5.1 RS-FEC 缓存行分片加速、越界防崩溃与损坏校验包原子拒收自检", rsSafeOk, rsSafeDetail);
+        }
+
+        private static void RunV860RelayIntelligenceSelfTests()
+        {
+            // 1. BOPQ UDP quality probe + UDP-blocked heavy penalty + lifetime-drop bug fix + /v8/nodes directory sync
+            bool bopqOk = false;
+            string bopqDetail = "";
+            try
+            {
+                BoBoRelayScheduler.ResetDropHistoryForTest();
+                using (var udpEcho = new System.Net.Sockets.UdpClient(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0)))
+                {
+                    int udpPort = ((System.Net.IPEndPoint)udpEcho.Client.LocalEndPoint).Port;
+                    var cts = new CancellationTokenSource();
+                    Task _srv = Task.Run(delegate
+                    {
+                        var sock = udpEcho.Client;
+                        byte[] buf = new byte[64];
+                        System.Net.EndPoint ep = new System.Net.IPEndPoint(System.Net.IPAddress.Any, 0);
+                        while (!cts.IsCancellationRequested)
+                        {
+                            try
+                            {
+                                if (!sock.Poll(30000, System.Net.Sockets.SelectMode.SelectRead)) continue;
+                                int n = sock.ReceiveFrom(buf, 0, buf.Length, System.Net.Sockets.SocketFlags.None, ref ep);
+                                if (n >= 16 && buf[0] == (byte)'B' && buf[1] == (byte)'O' && buf[2] == (byte)'P' && buf[3] == (byte)'Q')
+                                {
+                                    byte[] resp = new byte[20];
+                                    Buffer.BlockCopy(buf, 0, resp, 0, 16);
+                                    resp[16] = 22; // 22% load
+                                    resp[17] = 1;  // accepting
+                                    sock.SendTo(resp, 0, resp.Length, System.Net.Sockets.SocketFlags.None, ep);
+                                }
+                            }
+                            catch { break; }
+                        }
+                    });
+                    try
+                    {
+                        BoBoRelayScheduler.UdpRelayProbeResult uOk = BoBoRelayScheduler.ProbeRelayUdpQualityAsync(
+                            "127.0.0.1", udpPort, 3, 600, CancellationToken.None).GetAwaiter().GetResult();
+                        int deadUdpPort = 0;
+                        using (var tmpU = new System.Net.Sockets.UdpClient(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0)))
+                            deadUdpPort = ((System.Net.IPEndPoint)tmpU.Client.LocalEndPoint).Port;
+                        BoBoRelayScheduler.UdpRelayProbeResult uBlk = BoBoRelayScheduler.ProbeRelayUdpQualityAsync(
+                            "127.0.0.1", deadUdpPort, 2, 180, CancellationToken.None).GetAwaiter().GetResult();
+
+                        long nowT = DateTime.UtcNow.Ticks;
+                        var rGood = new BoBoCustomRelay { Id = "u_good", Host = "127.0.0.1", Port = 49810, Weight = 100 };
+                        var rBlocked = new BoBoCustomRelay { Id = "u_blk", Host = "127.0.0.1", Port = 49820, Weight = 100 };
+                        var sGood = new BoBoRelayProbeSnapshot { Relay = rGood, Reachable = true, Accepting = true, RttMs = 25.0, HasServerLoad = true, ServerLoad = 0.2, UdpProbed = true, UdpReachable = true, UdpRttMs = 26.0, UdpJitterMs = 2.0, UdpLossPct = 0.0 };
+                        var sBlocked = new BoBoRelayProbeSnapshot { Relay = rBlocked, Reachable = true, Accepting = true, RttMs = 10.0, HasServerLoad = true, ServerLoad = 0.1, UdpProbed = true, UdpReachable = false, UdpLossPct = 100.0 };
+                        sGood.Score = BoBoRelayScheduler.ComputeScore(rGood, sGood, BoBoRelaySelectionMode.DynamicLoadBalanced, nowT);
+                        sBlocked.Score = BoBoRelayScheduler.ComputeScore(rBlocked, sBlocked, BoBoRelaySelectionMode.DynamicLoadBalanced, nowT);
+                        bool blockedPenalized = sGood.Score + 200.0 < sBlocked.Score
+                            && BoBoRelayScheduler.ShouldMigrateActiveRelay(sBlocked, sGood, BoBoRelaySelectionMode.DynamicLoadBalanced);
+
+                        // Lifetime-drop bug regression: static UdpDroppedPackets=50 (delta=0) must NOT falsely trigger migration
+                        var rStatic = new BoBoCustomRelay { Id = "u_static_drop", Host = "127.0.0.1", Port = 49830, Weight = 100 };
+                        var sStatic = new BoBoRelayProbeSnapshot { Relay = rStatic, Reachable = true, Accepting = true, RttMs = 45.0, HasServerLoad = true, ServerLoad = 0.25, UdpDroppedPackets = 50 };
+                        sStatic.Score = BoBoRelayScheduler.ComputeScore(rStatic, sStatic, BoBoRelaySelectionMode.DynamicLoadBalanced, nowT);
+                        bool noFalseStaticMigrate = !BoBoRelayScheduler.ShouldMigrateActiveRelay(sStatic, sGood, BoBoRelaySelectionMode.DynamicLoadBalanced);
+
+                        // Live media degradation MUST trigger migration when candidate is clean
+                        var sHighScoreCurrent = new BoBoRelayProbeSnapshot { Relay = rStatic, Reachable = true, Accepting = true, RttMs = 60.0, HasServerLoad = true, ServerLoad = 0.30, Score = 80.0 };
+                        bool liveBadMigrates = BoBoRelayScheduler.ShouldMigrateActiveRelay(sHighScoreCurrent, sGood, BoBoRelaySelectionMode.DynamicLoadBalanced, 12.0, 65.0, false);
+
+                        // Directory merge test
+                        var dirStore = new BoBoRelayStore();
+                        int added = dirStore.MergeDirectoryNodes(new List<BoBoCustomRelay>
+                        {
+                            new BoBoCustomRelay { Id = "bj", Name = "华北-BGP", Host = "10.1.0.1", Port = 49810, LastRegion = "cn-north", LastIsp = "bgp", Weight = 100 },
+                            new BoBoCustomRelay { Id = "hk", Name = "香港-BGP", Host = "10.1.0.2", Port = 49810, LastRegion = "hk", LastIsp = "bgp", Weight = 95 },
+                            new BoBoCustomRelay { Id = "dup", Name = "重复", Host = "10.1.0.1", Port = 49810, LastRegion = "cn-north", LastIsp = "bgp", Weight = 80 }
+                        });
+
+                        bopqOk = uOk.Probed && uOk.Reachable && uOk.LossPct == 0.0 && uOk.HasServerHint && uOk.ServerAcceptingHint
+                            && uBlk.Probed && !uBlk.Reachable
+                            && blockedPenalized && noFalseStaticMigrate && liveBadMigrates && added == 2 && dirStore.Relays.Count == 2;
+                        bopqDetail = "uOk=" + uOk.Reachable + " uBlk=" + uBlk.Reachable + " blkPen=" + blockedPenalized
+                            + " noFalse=" + noFalseStaticMigrate + " liveMig=" + liveBadMigrates + " dirAdd=" + added;
+                    }
+                    finally { cts.Cancel(); }
+                }
+            }
+            catch (Exception ex) { bopqDetail = ex.Message; }
+            Check("V8.6.0 中继 BOPQ 真实 UDP 探测、阻断罚分、终生丢包防误迁与集群目录合并自检", bopqOk, bopqDetail);
+
+            // 2. Happy Eyeballs parallel endpoint race + LAN direct preference grace window + identity conflict rejection + peer memory
+            bool raceOk = false;
+            string raceDetail = "";
+            try
+            {
+                BoBoNetworkIntelligence.ResetPeerMemoryForTest();
+                var cands1 = new List<BoBoEndpointCandidate>
+                {
+                    new BoBoEndpointCandidate { Host = "10.0.0.1", Port = 49810, Category = BoBoEndpointCategory.DirectIPv4, StaggerDelayMs = 0 },
+                    new BoBoEndpointCandidate { Host = "10.0.0.2", Port = 49810, Category = BoBoEndpointCategory.V8Relay, StaggerDelayMs = 80 }
+                };
+                BoBoEndpointRaceResult r1 = BoBoNetworkIntelligence.RaceEndpointsAsync(
+                    cands1,
+                    async delegate(BoBoEndpointCandidate c, CancellationToken rct)
+                    {
+                        if (c.Host == "10.0.0.1")
+                        {
+                            await Task.Delay(3000, rct).ConfigureAwait(false);
+                            return new BoBoHostProbeResult { Reachable = false, Error = "timeout" };
+                        }
+                        await Task.Delay(25, rct).ConfigureAwait(false);
+                        return new BoBoHostProbeResult { Reachable = true, IsBoBoHost = true, AllowIncoming = true, HandshakeRttMs = 18.0 };
+                    },
+                    CancellationToken.None).GetAwaiter().GetResult();
+
+                // LAN direct arrives 55ms after relay (within 140ms grace window) -> LAN must win!
+                var cands2 = new List<BoBoEndpointCandidate>
+                {
+                    new BoBoEndpointCandidate { Host = "192.168.1.9", Port = 49810, Category = BoBoEndpointCategory.Lan, StaggerDelayMs = 0 },
+                    new BoBoEndpointCandidate { Host = "203.0.113.5", Port = 49810, Category = BoBoEndpointCategory.V8Relay, StaggerDelayMs = 0 }
+                };
+                BoBoEndpointRaceResult r2 = BoBoNetworkIntelligence.RaceEndpointsAsync(
+                    cands2,
+                    async delegate(BoBoEndpointCandidate c, CancellationToken rct)
+                    {
+                        if (c.Category == BoBoEndpointCategory.V8Relay)
+                        {
+                            await Task.Delay(15, rct).ConfigureAwait(false);
+                            return new BoBoHostProbeResult { Reachable = true, IsBoBoHost = true, AllowIncoming = true };
+                        }
+                        await Task.Delay(65, rct).ConfigureAwait(false);
+                        return new BoBoHostProbeResult { Reachable = true, IsBoBoHost = true, AllowIncoming = true };
+                    },
+                    CancellationToken.None).GetAwaiter().GetResult();
+
+                // Identity conflict must never win
+                var cands3 = new List<BoBoEndpointCandidate>
+                {
+                    new BoBoEndpointCandidate { Host = "192.168.1.50", Port = 49810, Category = BoBoEndpointCategory.Lan, StaggerDelayMs = 0 }
+                };
+                BoBoEndpointRaceResult r3 = BoBoNetworkIntelligence.RaceEndpointsAsync(
+                    cands3,
+                    delegate(BoBoEndpointCandidate c, CancellationToken rct)
+                    {
+                        return Task.FromResult(new BoBoHostProbeResult { Reachable = true, IsBoBoHost = true, IdentityConflict = true });
+                    },
+                    CancellationToken.None).GetAwaiter().GetResult();
+
+                // Peer memory accelerates V8Relay stagger after relay win
+                BoBoNetworkIntelligence.RecordPeerWin("peer-mem-1", BoBoEndpointCategory.V8Relay, "relay1:49810", "r1", 32.0);
+                BoBoPeerPathHint hint = BoBoNetworkIntelligence.TryGetPeerHint("peer-mem-1");
+                int fastStagger = BoBoNetworkIntelligence.DefaultStaggerMs(BoBoEndpointCategory.V8Relay, hint);
+                int defaultStagger = BoBoNetworkIntelligence.DefaultStaggerMs(BoBoEndpointCategory.V8Relay, null);
+
+                raceOk = r1.Winner != null && r1.Winner.Host == "10.0.0.2" && r1.ElapsedMs < 800.0
+                    && r2.Winner != null && r2.Winner.Category == BoBoEndpointCategory.Lan
+                    && r3.Winner == null && r3.IdentityConflictCount == 1
+                    && hint != null && fastStagger < defaultStagger;
+                raceDetail = "r1Ms=" + r1.ElapsedMs + " r2Cat=" + (r2.Winner != null ? r2.Winner.Category.ToString() : "null")
+                    + " r3Conf=" + r3.IdentityConflictCount + " stagger=" + fastStagger + "<" + defaultStagger;
+            }
+            catch (Exception ex) { raceDetail = ex.Message; }
+            Check("V8.6.0 Network Intelligence Happy Eyeballs 并发竞速、直连优胜宽限期与历史记忆自检", raceOk, raceDetail);
+
+            // 3. Unified Runtime Decision Engine + BWE v9 Symmetric OnPathSwitched Re-Anchor
+            bool nilOk = false;
+            string nilDetail = "";
+            try
+            {
+                BoBoNetworkDecision dSwitch = BoBoNetworkIntelligence.EvaluateRuntimeDecision(new BoBoNetworkRuntimeInput
+                {
+                    UdpActive = true,
+                    UdpSelectorDecision = new BoBoUdpPathDecision { Kind = BoBoUdpPathDecisionKind.SwitchCandidate, TargetProbeId = 9u, Reason = "better-lan" }
+                });
+                BoBoNetworkDecision dFallback = BoBoNetworkIntelligence.EvaluateRuntimeDecision(new BoBoNetworkRuntimeInput
+                {
+                    UdpActive = true,
+                    UdpSilenceMs = 3500.0
+                });
+                BoBoNetworkDecision dEscalate = BoBoNetworkIntelligence.EvaluateRuntimeDecision(new BoBoNetworkRuntimeInput
+                {
+                    UdpActive = true,
+                    IsRelayRoute = false,
+                    HasHealthyBackupRelay = true,
+                    BweLossClass = BoBoLossClass.Blackout,
+                    BestAlternateRelaySnap = new BoBoRelayProbeSnapshot { Reachable = true, Accepting = true, Score = 40.0 }
+                });
+                BoBoNetworkDecision dMigrate = BoBoNetworkIntelligence.EvaluateRuntimeDecision(new BoBoNetworkRuntimeInput
+                {
+                    UdpActive = false,
+                    UdpBlocked = true,
+                    IsRelayRoute = true,
+                    RttMs = 85.0,
+                    JitterMs = 60.0,
+                    LossPct = 9.0,
+                    OwdQueueMs = 45.0,
+                    BweState = BoBoBweState.Recover,
+                    RelaySelectionMode = BoBoRelaySelectionMode.DynamicLoadBalanced,
+                    CurrentRelaySnap = new BoBoRelayProbeSnapshot { Reachable = true, Accepting = false, Score = 2100.0 },
+                    BestAlternateRelaySnap = new BoBoRelayProbeSnapshot { Reachable = true, Accepting = true, Score = 35.0 }
+                });
+                BoBoNetworkDecision dProbeUdp = BoBoNetworkIntelligence.EvaluateRuntimeDecision(new BoBoNetworkRuntimeInput
+                {
+                    UdpActive = false,
+                    UdpBlocked = false
+                });
+
+                // BWE v9 symmetric path switch from 4ms LAN to 50ms Relay must not misinterpret 50ms base RTT as 46ms queue bloat
+                long t0 = Stopwatch.GetTimestamp();
+                var bwe = new BoBoBweV9Controller(true, 20000, 60, 4.0, true);
+                bool ch1;
+                bwe.OnTelemetry(new BoBoBweTelemetry { RttMs = 4.0, LossPct = 0.0, JitterMs = 0.5, MeasuredRecvKbps = 18000, ActualSendKbps = 18000, NowTicks = t0 + Stopwatch.Frequency }, 1920, 1080, false, true, out ch1);
+                bwe.OnPathSwitched(false, t0 + Stopwatch.Frequency * 2);
+                bool ch2;
+                BoBoMediaAllocation afterSw = bwe.OnTelemetry(new BoBoBweTelemetry { RttMs = 50.0, LossPct = 0.0, JitterMs = 2.0, MeasuredRecvKbps = 12000, ActualSendKbps = 12000, NowTicks = t0 + Stopwatch.Frequency * 3 }, 1920, 1080, false, true, out ch2);
+
+                nilOk = dSwitch.Action == BoBoNetworkActionKind.SwitchUdpCandidate && dSwitch.TargetUdpProbeId == 9u
+                    && dFallback.Action == BoBoNetworkActionKind.FallbackToTcp
+                    && dEscalate.Action == BoBoNetworkActionKind.EscalateDirectToRelay
+                    && dMigrate.Action == BoBoNetworkActionKind.MigrateRelay
+                    && dProbeUdp.Action == BoBoNetworkActionKind.ProbeUdpRecovery
+                    && afterSw.Signal == BoBoCongestionSignal.Normal && afterSw.WireBudgetKbps >= 8000;
+                nilDetail = "sw=" + dSwitch.Action + " fb=" + dFallback.Action + " esc=" + dEscalate.Action
+                    + " mig=" + dMigrate.Action + " prb=" + dProbeUdp.Action
+                    + " bweSig=" + afterSw.Signal + " wire=" + afterSw.WireBudgetKbps;
+            }
+            catch (Exception ex) { nilDetail = ex.Message; }
+            Check("V8.6.0 统一运行时网络决策引擎与 BWE v9 跨路径切换基线重锚定自检", nilOk, nilDetail);
+
+            // 4. Parallel V8 Resolve Race despite hanging primary relay
+            bool v8RaceOk = false;
+            string v8RaceDetail = "";
+            try
+            {
+                BoBoSignalingClient.ResetCircuitBreakerForTest();
+                var hangLn = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                var goodLn = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                hangLn.Start();
+                goodLn.Start();
+                var cts = new CancellationTokenSource();
+                try
+                {
+                    int hangPort = ((System.Net.IPEndPoint)hangLn.LocalEndpoint).Port;
+                    int goodPort = ((System.Net.IPEndPoint)goodLn.LocalEndpoint).Port;
+                    Task _goodSrv = Task.Run(delegate
+                    {
+                        while (!cts.IsCancellationRequested)
+                        {
+                            try
+                            {
+                                if (!goodLn.Pending()) { Thread.Sleep(10); continue; }
+                                using (var c = goodLn.AcceptTcpClient())
+                                using (var ns = c.GetStream())
+                                {
+                                    byte[] reqBuf = new byte[1024];
+                                    ns.ReadTimeout = 1000;
+                                    try { ns.Read(reqBuf, 0, reqBuf.Length); } catch { }
+                                    string body = "{\"ok\":true,\"deviceCode\":\"900111222\",\"nodeId\":\"host-fast\",\"certThumbprint\":\""
+                                        + new string('b', 64) + "\",\"deviceName\":\"FastHost\",\"endpoints\":[\"127.0.0.1:49810\"],\"hostPort\":49810,\"relayTcpPort\":49810,\"relayUdpPort\":49811}";
+                                    byte[] b = Encoding.UTF8.GetBytes(body);
+                                    byte[] hdr = Encoding.UTF8.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " + b.Length + "\r\n\r\n");
+                                    ns.Write(hdr, 0, hdr.Length);
+                                    ns.Write(b, 0, b.Length);
+                                }
+                            }
+                            catch { break; }
+                        }
+                    });
+                    var relays = new List<BoBoCustomRelay>
+                    {
+                        new BoBoCustomRelay { Id = "hang", Host = "127.0.0.1", Port = hangPort, HealthUrl = "http://127.0.0.1:" + hangPort + "/bobo-relay/health", LastScore = 10.0 },
+                        new BoBoCustomRelay { Id = "good", Host = "127.0.0.1", Port = goodPort, HealthUrl = "http://127.0.0.1:" + goodPort + "/bobo-relay/health", LastScore = 20.0 }
+                    };
+                    var sw = Stopwatch.StartNew();
+                    var res = BoBoSignalingClient.ResolveByCodeWithFailoverAsync(relays, "900111222", CancellationToken.None).GetAwaiter().GetResult();
+                    sw.Stop();
+                    v8RaceOk = res.Item1 != null && res.Item1.Id == "good" && res.Item3 != null && res.Item3.Ok && sw.ElapsedMilliseconds < 1500;
+                    v8RaceDetail = "winner=" + (res.Item1 != null ? res.Item1.Id : "null") + " ms=" + sw.ElapsedMilliseconds;
+                }
+                finally
+                {
+                    cts.Cancel();
+                    try { hangLn.Stop(); } catch { }
+                    try { goodLn.Stop(); } catch { }
+                }
+            }
+            catch (Exception ex) { v8RaceDetail = ex.Message; }
+            Check("V8.6.0 多节点 V8 信令错峰并发解析竞速（主节点卡死毫秒级容灾）自检", v8RaceOk, v8RaceDetail);
         }
 
         private static void Check(string name, bool passed, string detail)

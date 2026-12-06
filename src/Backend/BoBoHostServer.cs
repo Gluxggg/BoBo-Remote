@@ -1471,119 +1471,234 @@ namespace DualRemote
             }
         }
 
+        private readonly object v8StunCacheGate = new object();
+        private List<string> cachedV8HostStunEndpoints = new List<string>();
+        private long cachedV8HostStunUntilTicks;
+        private int v8StunRefreshInFlight;
+
+        private List<string> GetCachedV8HostStunEndpointsAndTriggerRefresh(string relayHost, int stunPort, CancellationToken ct)
+        {
+            long now = Stopwatch.GetTimestamp();
+            List<string> snapshot;
+            bool needRefresh;
+            lock (v8StunCacheGate)
+            {
+                snapshot = new List<string>(cachedV8HostStunEndpoints);
+                needRefresh = now >= cachedV8HostStunUntilTicks;
+            }
+            if (needRefresh && Interlocked.CompareExchange(ref v8StunRefreshInFlight, 1, 0) == 0)
+            {
+                Task _bg = Task.Run(async delegate
+                {
+                    try
+                    {
+                        UdpClient curUdp = mediaUdp;
+                        if (curUdp == null || curUdp.Client == null || boundUdpPort <= 0) return;
+                        var servers = BoBoNatTraversal.BuildDefaultStunServers(relayHost, stunPort);
+                        BoBoNatTraversal.StunDualProbeResult res = await hostStunSession.ProbeDualStackAsync(
+                            curUdp.Client, servers, 650, ct).ConfigureAwait(false);
+                        var outEps = new List<string>();
+                        if (res != null)
+                        {
+                            List<IPEndPoint> mapped = res.AllEndpoints();
+                            for (int i = 0; i < mapped.Count && outEps.Count < 4; i++)
+                                outEps.Add(Engines.FormatHostPort(mapped[i].Address.ToString(), mapped[i].Port));
+                        }
+                        lock (v8StunCacheGate)
+                        {
+                            cachedV8HostStunEndpoints = outEps;
+                            cachedV8HostStunUntilTicks = Stopwatch.GetTimestamp() + (long)(120.0 * Stopwatch.Frequency);
+                        }
+                    }
+                    catch { }
+                    finally { Interlocked.Exchange(ref v8StunRefreshInFlight, 0); }
+                });
+            }
+            return snapshot;
+        }
+
         private async Task V8SignalingWorkerLoopAsync(CancellationToken ct)
         {
-            while (!ct.IsCancellationRequested && running)
+            // Independent per-relay workers eliminate cross-relay head-of-line blocking:
+            // even if relay #1 hangs or is offline, relays #2..#8 wake on incoming invites in <10ms.
+            var workers = new Dictionary<string, CancellationTokenSource>(StringComparer.OrdinalIgnoreCase);
+            try
             {
-                List<V8SignalingRelayTarget> snapshot;
-                lock (v8SignalingGate)
+                while (!ct.IsCancellationRequested && running)
                 {
-                    snapshot = new List<V8SignalingRelayTarget>(v8SignalingRelays);
-                }
-                if (snapshot.Count == 0)
-                {
+                    List<V8SignalingRelayTarget> snapshot;
+                    lock (v8SignalingGate)
+                    {
+                        snapshot = new List<V8SignalingRelayTarget>(v8SignalingRelays);
+                    }
+
+                    var desired = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    for (int i = 0; i < snapshot.Count; i++)
+                    {
+                        V8SignalingRelayTarget target = snapshot[i];
+                        if (target == null || string.IsNullOrWhiteSpace(target.BaseUrl)) continue;
+                        desired.Add(target.BaseUrl);
+                        if (!workers.ContainsKey(target.BaseUrl))
+                        {
+                            CancellationTokenSource wCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                            workers[target.BaseUrl] = wCts;
+                            V8SignalingRelayTarget captured = target;
+                            Task _w = Task.Run(delegate { return RunSingleV8RelayWorkerAsync(captured, wCts.Token); });
+                        }
+                    }
+
+                    var toRemove = new List<string>();
+                    foreach (KeyValuePair<string, CancellationTokenSource> kv in workers)
+                    {
+                        if (!desired.Contains(kv.Key)) toRemove.Add(kv.Key);
+                    }
+                    for (int i = 0; i < toRemove.Count; i++)
+                    {
+                        CancellationTokenSource oldCts = workers[toRemove[i]];
+                        workers.Remove(toRemove[i]);
+                        try { oldCts.Cancel(); } catch { }
+                        try { oldCts.Dispose(); } catch { }
+                    }
+
                     try { await Task.Run(delegate { v8SignalingWake.WaitOne(1500); }, ct).ConfigureAwait(false); }
                     catch { break; }
+                }
+            }
+            finally
+            {
+                foreach (CancellationTokenSource wCts in workers.Values)
+                {
+                    try { wCts.Cancel(); } catch { }
+                    try { wCts.Dispose(); } catch { }
+                }
+                workers.Clear();
+            }
+        }
+
+        private async Task RunSingleV8RelayWorkerAsync(V8SignalingRelayTarget target, CancellationToken ct)
+        {
+            int failStreak = 0;
+            while (!ct.IsCancellationRequested && running)
+            {
+                long nowTicks = Stopwatch.GetTimestamp();
+                if (target.UnsupportedUntilTicks > nowTicks)
+                {
+                    try { await Task.Delay(2000, ct).ConfigureAwait(false); } catch { break; }
                     continue;
                 }
 
-                int portNow = boundPort > 0 ? boundPort : BoBoProtocol.DefaultTcpPort;
-                List<string> hostEps = new List<string>();
-                try
+                if (nowTicks >= target.NextRegisterTicks || !target.Registered)
                 {
-                    List<string> lanIps = BoBoProtocol.GetLocalLanIpv4Addresses();
-                    for (int i = 0; i < lanIps.Count && hostEps.Count < 4; i++)
-                        hostEps.Add(Engines.FormatHostPort(lanIps[i], portNow));
-                    List<string> v6Ips = BoBoNatTraversal.GetLocalGlobalIpv6Addresses();
-                    for (int i = 0; i < v6Ips.Count && hostEps.Count < 8; i++)
-                        hostEps.Add(Engines.FormatHostPort(v6Ips[i], portNow));
-                }
-                catch { }
-
-                long nowTicks = Stopwatch.GetTimestamp();
-                bool anyRegistered = false;
-                for (int i = 0; i < snapshot.Count && !ct.IsCancellationRequested && running; i++)
-                {
-                    V8SignalingRelayTarget target = snapshot[i];
-                    if (target.UnsupportedUntilTicks > nowTicks) continue;
-
-                    if (nowTicks >= target.NextRegisterTicks)
+                    int portNow = boundPort > 0 ? boundPort : BoBoProtocol.DefaultTcpPort;
+                    List<string> hostEps = new List<string>();
+                    try
                     {
-                        BoBoV8RegisterResult reg = await BoBoSignalingClient.RegisterHostExAsync(
-                            target.BaseUrl, identity.DeviceCode, identity.NodeId, identity.CertThumbprint,
-                            identity.DeviceName, hostEps, null, portNow, ct).ConfigureAwait(false);
-                        long afterTicks = Stopwatch.GetTimestamp();
-                        if (reg.Ok)
-                        {
-                            target.Registered = true;
-                            target.RelayTcpPort = reg.RelayTcpPort > 0 ? reg.RelayTcpPort : target.Port;
-                            target.RelayUdpPort = reg.RelayUdpPort;
-                            target.NextRegisterTicks = afterTicks + (long)(35.0 * Stopwatch.Frequency);
-                        }
-                        else if (reg.HttpStatus == 404 || reg.HttpStatus == 405)
-                        {
-                            // Legacy single-target relay without /v8/* endpoints: back off quietly
-                            target.Registered = false;
-                            target.UnsupportedUntilTicks = afterTicks + (long)(120.0 * Stopwatch.Frequency);
-                            continue;
-                        }
-                        else
-                        {
-                            target.NextRegisterTicks = afterTicks + (long)(10.0 * Stopwatch.Frequency);
-                            continue;
-                        }
+                        List<string> lanIps = BoBoProtocol.GetLocalLanIpv4Addresses();
+                        for (int i = 0; i < lanIps.Count && hostEps.Count < 4; i++)
+                            hostEps.Add(Engines.FormatHostPort(lanIps[i], portNow));
+                        List<string> v6Ips = BoBoNatTraversal.GetLocalGlobalIpv6Addresses();
+                        for (int i = 0; i < v6Ips.Count && hostEps.Count < 8; i++)
+                            hostEps.Add(Engines.FormatHostPort(v6Ips[i], portNow));
                     }
+                    catch { }
 
-                    if (!target.Registered) continue;
-                    anyRegistered = true;
-
-                    int waitMs = snapshot.Count == 1 ? 1500 : 350;
-                    List<BoBoV8PendingInvite> invites = await BoBoSignalingClient.PollPendingSessionsAsync(
-                        target.BaseUrl, identity.DeviceCode, identity.NodeId, identity.CertThumbprint, waitMs, ct).ConfigureAwait(false);
-                    for (int k = 0; k < invites.Count && !ct.IsCancellationRequested && running; k++)
+                    List<string> stunEps = GetCachedV8HostStunEndpointsAndTriggerRefresh(target.Host, 0, ct);
+                    BoBoV8RegisterResult reg = await BoBoSignalingClient.RegisterHostExAsync(
+                        target.BaseUrl, identity.DeviceCode, identity.NodeId, identity.CertThumbprint,
+                        identity.DeviceName, hostEps, stunEps, portNow, ct).ConfigureAwait(false);
+                    long afterTicks = Stopwatch.GetTimestamp();
+                    if (reg.Ok)
                     {
-                        BoBoV8PendingInvite inv = invites[k];
-                        if (inv == null || string.IsNullOrEmpty(inv.SessionToken)) continue;
-                        bool isNewToken = false;
-                        lock (v8SignalingGate)
-                        {
-                            if (recentV8RoomTokens.Add(inv.SessionToken))
-                            {
-                                isNewToken = true;
-                                recentV8RoomTokenOrder.Enqueue(inv.SessionToken);
-                                while (recentV8RoomTokenOrder.Count > 64)
-                                {
-                                    string old = recentV8RoomTokenOrder.Dequeue();
-                                    recentV8RoomTokens.Remove(old);
-                                }
-                            }
-                        }
-                        if (!isNewToken) continue;
-
-                        string rHost = target.Host;
-                        int rTcpPort = target.RelayTcpPort > 0 ? target.RelayTcpPort : target.Port;
-                        int rUdpPort = target.RelayUdpPort;
-                        string tok = inv.SessionToken;
-                        Task _join = Task.Run(async delegate
-                        {
-                            try
-                            {
-                                TcpClient roomTcp = await BoBoSignalingClient.ConnectTcpRoomAsync(rHost, rTcpPort, tok, true, ct).ConfigureAwait(false);
-                                await AcceptV8RoomClientAsync(roomTcp, rHost, rUdpPort, tok, ct).ConfigureAwait(false);
-                            }
-                            catch { }
-                        });
+                        failStreak = 0;
+                        target.Registered = true;
+                        target.RelayTcpPort = reg.RelayTcpPort > 0 ? reg.RelayTcpPort : target.Port;
+                        target.RelayUdpPort = reg.RelayUdpPort;
+                        target.NextRegisterTicks = afterTicks + (long)(35.0 * Stopwatch.Frequency);
+                    }
+                    else if (reg.HttpStatus == 404 || reg.HttpStatus == 405)
+                    {
+                        // Legacy single-target relay without /v8/* endpoints: back off quietly
+                        target.Registered = false;
+                        target.UnsupportedUntilTicks = afterTicks + (long)(120.0 * Stopwatch.Frequency);
+                        continue;
+                    }
+                    else
+                    {
+                        failStreak = Math.Min(6, failStreak + 1);
+                        int backoffSec = Math.Min(30, 3 * failStreak);
+                        target.Registered = false;
+                        target.NextRegisterTicks = afterTicks + (long)(backoffSec * Stopwatch.Frequency);
+                        try { await Task.Delay(backoffSec * 1000, ct).ConfigureAwait(false); } catch { break; }
+                        continue;
                     }
                 }
 
-                if (!anyRegistered && !ct.IsCancellationRequested && running)
+                Tuple<int, List<BoBoV8PendingInvite>> pollRes = await BoBoSignalingClient.PollPendingSessionsExAsync(
+                    target.BaseUrl, identity.DeviceCode, identity.NodeId, identity.CertThumbprint, 2000, ct).ConfigureAwait(false);
+                int pollStatus = pollRes.Item1;
+                List<BoBoV8PendingInvite> invites = pollRes.Item2;
+
+                if (pollStatus == 404 || pollStatus == 403)
                 {
-                    try { await Task.Delay(1500, ct).ConfigureAwait(false); } catch { break; }
+                    // Relay rebooted or expired host record: re-register immediately!
+                    target.Registered = false;
+                    target.NextRegisterTicks = 0;
+                    continue;
+                }
+                if (pollStatus == 0 || pollStatus >= 500 || pollStatus == 429)
+                {
+                    failStreak = Math.Min(6, failStreak + 1);
+                    int backoffMs = Math.Min(15000, 1000 * failStreak);
+                    try { await Task.Delay(backoffMs, ct).ConfigureAwait(false); } catch { break; }
+                    continue;
+                }
+                failStreak = 0;
+
+                for (int k = 0; k < invites.Count && !ct.IsCancellationRequested && running; k++)
+                {
+                    BoBoV8PendingInvite inv = invites[k];
+                    if (inv == null || string.IsNullOrEmpty(inv.SessionToken)) continue;
+                    bool isNewToken = false;
+                    lock (v8SignalingGate)
+                    {
+                        if (recentV8RoomTokens.Add(inv.SessionToken))
+                        {
+                            isNewToken = true;
+                            recentV8RoomTokenOrder.Enqueue(inv.SessionToken);
+                            while (recentV8RoomTokenOrder.Count > 64)
+                            {
+                                string old = recentV8RoomTokenOrder.Dequeue();
+                                recentV8RoomTokens.Remove(old);
+                            }
+                        }
+                    }
+                    if (!isNewToken) continue;
+
+                    string rHost = target.Host;
+                    int rTcpPort = target.RelayTcpPort > 0 ? target.RelayTcpPort : target.Port;
+                    int rUdpPort = target.RelayUdpPort;
+                    string tok = inv.SessionToken;
+                    List<string> prePunchEps = inv.ControllerEndpoints;
+                    Task _join = Task.Run(async delegate
+                    {
+                        try
+                        {
+                            TcpClient roomTcp = await BoBoSignalingClient.ConnectTcpRoomAsync(rHost, rTcpPort, tok, true, ct).ConfigureAwait(false);
+                            await AcceptV8RoomClientAsync(roomTcp, rHost, rUdpPort, tok, ct, prePunchEps).ConfigureAwait(false);
+                        }
+                        catch { }
+                    });
                 }
             }
         }
 
-        private async Task AcceptV8RoomClientAsync(TcpClient client, string relayHost, int relayUdpPort, string v8RoomToken, CancellationToken ct)
+        private async Task AcceptV8RoomClientAsync(
+            TcpClient client,
+            string relayHost,
+            int relayUdpPort,
+            string v8RoomToken,
+            CancellationToken ct,
+            List<string> prePunchClientEndpoints = null)
         {
             string remoteTag = "v8-relay:" + (relayHost ?? "");
             if (client == null) return;
@@ -1610,7 +1725,7 @@ namespace DualRemote
                 try { client.Close(); } catch { }
                 return;
             }
-            await HandleClientAsync(client, remoteTag, ct, relayHost, relayUdpPort, v8RoomToken).ConfigureAwait(false);
+            await HandleClientAsync(client, remoteTag, ct, relayHost, relayUdpPort, v8RoomToken, prePunchClientEndpoints).ConfigureAwait(false);
         }
 
         private async Task HandleClientAsync(
@@ -1619,7 +1734,8 @@ namespace DualRemote
             CancellationToken serverCt,
             string v8RelayHost = null,
             int v8RelayUdpPort = 0,
-            string v8RoomToken = null)
+            string v8RoomToken = null,
+            List<string> v8PrePunchEndpoints = null)
         {
             bool holdsPreAuthSlot = true;
             bool holdsTotalSlot = true;
@@ -2469,13 +2585,38 @@ namespace DualRemote
                                     },
                                     delegate(int promotedRank)
                                     {
-                                        if (promotedRank < 40) return;
                                         BoBoAdaptiveBitrateController abr = abrController;
+                                        BoBoSystemService.BoBoSecureDesktopBridge h = nativeHost;
+                                        HostUdpSession curU = activeUdpSession;
+                                        if (promotedRank < 0)
+                                        {
+                                            // Explicit path switch to another WAN/relay/tailnet candidate: re-anchor BWE v9 RTT/OWD cleanly
+                                            bool switchedLan = (-promotedRank) >= 60;
+                                            isLanClient = switchedLan;
+                                            wanPixelBudget = isLanClient ? long.MaxValue : (2880L * 1800L);
+                                            if (curU != null && !switchedLan) curU.ResetNonLanWarmup();
+                                            if (abr != null && h != null && hostStarted)
+                                            {
+                                                int sBps, sFps;
+                                                bool sChanged = abr.OnPathSwitched(switchedLan, out sBps, out sFps);
+                                                int effEnc = sBps;
+                                                if (curU != null) curU.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abr, curU, sBps), abr.CurrentSignal, out effEnc);
+                                                if (sChanged)
+                                                {
+                                                    Volatile.Write(ref appliedWireBps, sBps);
+                                                    Volatile.Write(ref appliedFps, sFps);
+                                                    Volatile.Write(ref lastReportedCapKbps, effEnc);
+                                                    h.SetBitrate(effEnc);
+                                                    h.SetFps(sFps);
+                                                    SendBitrateUpdated(conn, h, abr.TargetBitrateKbps, sBps, effEnc, sFps);
+                                                }
+                                            }
+                                            return;
+                                        }
+                                        if (promotedRank < 40) return;
                                         bool promotedLan = (promotedRank >= 60);
                                         if (promotedLan) isLanClient = true;
                                         wanPixelBudget = isLanClient ? long.MaxValue : (2880L * 1800L);
-                                        BoBoSystemService.BoBoSecureDesktopBridge h = nativeHost;
-                                        HostUdpSession curU = activeUdpSession;
                                         if (abr != null && h != null && hostStarted)
                                         {
                                             int pBps, pFps;
@@ -2519,6 +2660,26 @@ namespace DualRemote
                                     catch { }
                                 }
                                 List<BoBoUdpCandidate> clientInitCands = BoBoNatTraversal.ParseCandidatesFromKey(msg, "udpCandidates");
+                                if (v8PrePunchEndpoints != null && v8PrePunchEndpoints.Count > 0)
+                                {
+                                    for (int pi = 0; pi < v8PrePunchEndpoints.Count; pi++)
+                                    {
+                                        string ph;
+                                        int pp;
+                                        string perr;
+                                        if (!Engines.TryNormalizeHostAndPort(v8PrePunchEndpoints[pi], BoBoProtocol.DefaultUdpPort, out ph, out pp, out perr))
+                                            continue;
+                                        IPAddress pip;
+                                        if (!IPAddress.TryParse(ph, out pip) || !BoBoNatTraversal.IsAllowedRemoteCandidateIp(pip))
+                                            continue;
+                                        string pkind = BoBoNatTraversal.IsPrivateLanIPv4(pip)
+                                            ? BoBoUdpCandidate.KindLan
+                                            : (pip.AddressFamily == AddressFamily.InterNetworkV6
+                                                ? BoBoUdpCandidate.KindDirectIPv6
+                                                : BoBoUdpCandidate.KindDirectIPv4);
+                                        clientInitCands.Add(new BoBoUdpCandidate { Host = pip.ToString(), Port = pp, Kind = pkind });
+                                    }
+                                }
                                 if (clientInitCands.Count > 0)
                                 {
                                     uSess.UpdateRemoteCandidates(clientInitCands, ct);
@@ -5598,6 +5759,11 @@ namespace DualRemote
                             if (promotedRank >= 60 && !senderIsLan) promotedRank = sender.AddressFamily == AddressFamily.InterNetworkV6 ? 50 : 45;
                             activePathRank = promotedRank;
                             Task _pr = Task.Run(delegate { try { onPathPromoted(promotedRank); } catch { } });
+                        }
+                        else if (explicitSwitch && epChanged && !first && onPathPromoted != null)
+                        {
+                            int switchRank = Math.Max(1, incRank);
+                            Task _sw = Task.Run(delegate { try { onPathPromoted(-switchRank); } catch { } });
                         }
                     }
                     return;

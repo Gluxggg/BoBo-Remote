@@ -37,7 +37,14 @@ namespace DualRemote
         internal int NetDroppedFrames;
         internal int DecodeDroppedFrames;
         internal double AvgRttMs;
+        internal double RttP50Ms;
+        internal double RttP95Ms;
+        internal double RttP99Ms;
         internal double AvgLossPct;
+        internal bool P2pDirect;
+        internal int RelaySwitchCount;
+        internal double RelaySwitchTotalMs;
+        internal int TransportFallbackCount;
         internal bool Chroma444Active;
         internal bool AutoBitrate;
     }
@@ -164,8 +171,10 @@ namespace DualRemote
                     s.FrameP50Ms, s.FrameP95Ms, s.FrameP99Ms, s.FrameMaxMs);
                 sb.AppendFormat(CultureInfo.InvariantCulture, "\"stutter_50ms\":{0},\"freeze_250ms\":{1},\"fec_recovered\":{2},\"nack_recovered\":{3},\"net_drops\":{4},\"dec_drops\":{5},",
                     s.StutterOver50Ms, s.FreezeOver250Ms, s.FecRecovered, s.NackRecovered, s.NetDroppedFrames, s.DecodeDroppedFrames);
-                sb.AppendFormat(CultureInfo.InvariantCulture, "\"avg_rtt_ms\":{0:F1},\"avg_loss_pct\":{1:F2},\"chroma444\":{2},\"abr\":{3},",
-                    s.AvgRttMs, s.AvgLossPct, s.Chroma444Active ? "true" : "false", s.AutoBitrate ? "true" : "false");
+                sb.AppendFormat(CultureInfo.InvariantCulture, "\"avg_rtt_ms\":{0:F1},\"rtt_p50_ms\":{1:F1},\"rtt_p95_ms\":{2:F1},\"rtt_p99_ms\":{3:F1},\"avg_loss_pct\":{4:F2},\"p2p_direct\":{5},\"relay_switches\":{6},\"relay_switch_ms\":{7:F1},\"transport_fallbacks\":{8},\"chroma444\":{9},\"abr\":{10},",
+                    s.AvgRttMs, s.RttP50Ms, s.RttP95Ms, s.RttP99Ms, s.AvgLossPct,
+                    s.P2pDirect ? "true" : "false", s.RelaySwitchCount, s.RelaySwitchTotalMs, s.TransportFallbackCount,
+                    s.Chroma444Active ? "true" : "false", s.AutoBitrate ? "true" : "false");
                 sb.Append("\"app_version\":\"").Append(Escape(AppUpdater.CurrentVersion)).Append("\",");
                 sb.Append("\"created_at_utc\":\"").Append(DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture)).Append("\"");
                 sb.Append("}").Append(Environment.NewLine);

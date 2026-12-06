@@ -321,6 +321,43 @@ namespace DualRemote
         }
 
         /// <summary>
+        /// 对称跨路径切换重锚定（直连↔中继、中继A↔中继B、直连↔Tailnet）：
+        /// 清除旧路径的 minRTT / OWD / 交付率历史，防止新路径基础 RTT 高于旧路径时被误判为持续排队拥塞。
+        /// </summary>
+        internal void OnPathSwitched(bool newIsLan, long nowTicks)
+        {
+            lock (gate)
+            {
+                isLan = newIsLan;
+                minRttMs = -1.0;
+                smoothedRttMs = -1.0;
+                smoothedOwdQueueMs = 0.0;
+                smoothedOwdTrendMs = 0.0;
+                smoothedLossPct = 0.0;
+                smoothedWirelessLossPct = 0.0;
+                estBtlBwKbps = 0.0;
+                Array.Clear(deliveryBuckets, 0, deliveryBuckets.Length);
+                Array.Clear(deliveryBucketSec, 0, deliveryBucketSec.Length);
+                state = newIsLan ? BoBoBweState.Cruise : BoBoBweState.Startup;
+                signal = BoBoCongestionSignal.Normal;
+                if (autoEnabled)
+                {
+                    int safeStart = newIsLan ? targetWireKbps : Math.Min(targetWireKbps, Math.Min(currentWireKbps, 16000));
+                    currentWireKbps = Math.Max(MinWireKbps, Math.Max(4000, safeStart));
+                }
+                else
+                {
+                    currentWireKbps = targetWireKbps;
+                }
+                currentScale = 1.0;
+                stateEnteredTicks = nowTicks;
+                lastActionTicks = nowTicks;
+                lastProbeRttTicks = nowTicks;
+                lastProbeBwTicks = nowTicks;
+            }
+        }
+
+        /// <summary>
         /// 推进三层解耦 BWE 状态机一次（完全确定性，接受显式 tel.NowTicks），并返回统一的媒体预算分配结果。
         /// </summary>
         internal BoBoMediaAllocation OnTelemetry(

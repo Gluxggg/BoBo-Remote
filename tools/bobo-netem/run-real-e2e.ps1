@@ -1,11 +1,12 @@
 ﻿param(
-    [string] $BoBoExe = '.\dist\BoBo远程-Windows-x64\BoBo远程.exe',
-    [string] $Presets = 'lan-clean,wifi-random-5pct,wifi-burst-loss,isp-peak-jitter,asymmetric-uplink-spike',
+    [string] $BoBoExe = '.\ci-out\BoBoRemote.exe',
+    [string] $Presets = 'lan-clean,wifi-random-5pct,wifi-burst-loss,isp-peak-jitter,asymmetric-uplink-spike,bandwidth-cliff-50to3',
     [int] $DurationSec = 4,
     [int] $Width = 1280,
     [int] $Height = 720,
     [int] $Fps = 60,
     [int] $BitrateKbps = 12000,
+    [switch] $SkipRelayMatrix,
     [string] $ReportMd = '',
     [string] $ReportJson = ''
 )
@@ -29,6 +30,20 @@ try {
         Pop-Location
     }
 
+    $relayBin = ''
+    if (-not $SkipRelayMatrix) {
+        $relayBin = Join-Path $tmpDir 'bobo-relay.exe'
+        Write-Host '=== Building tools/bobo-relay ==='
+        Push-Location (Join-Path $repoRoot 'tools\bobo-relay')
+        try {
+            $env:CGO_ENABLED = '0'
+            go build -o $relayBin .
+            if ($LASTEXITCODE -ne 0) { throw "go build bobo-relay failed ($LASTEXITCODE)" }
+        } finally {
+            Pop-Location
+        }
+    }
+
     $runExe = Join-Path $tmpDir 'BoBoRemote-e2e.exe'
     Copy-Item -LiteralPath $exeFull -Destination $runExe -Force
     Unblock-File -LiteralPath $runExe -ErrorAction SilentlyContinue
@@ -43,6 +58,9 @@ try {
         "--fps=$Fps",
         "--bitrate-kbps=$BitrateKbps"
     )
+    if (-not [string]::IsNullOrWhiteSpace($relayBin)) {
+        $argList += "`"--relay-exe=$relayBin`""
+    }
     if (-not [string]::IsNullOrWhiteSpace($ReportMd)) {
         $mdFull = if ([System.IO.Path]::IsPathRooted($ReportMd)) { $ReportMd } else { Join-Path $repoRoot $ReportMd }
         $argList += "`"--report-md=$mdFull`""
