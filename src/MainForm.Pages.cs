@@ -161,6 +161,8 @@ namespace DualRemote
         {
             private int cachedTopBarBottom;
 
+            internal void InvalidateCachedTopBarBottom() { cachedTopBarBottom = 0; }
+
             internal BorderFramePanel()
             {
                 Dock = DockStyle.Fill;
@@ -212,6 +214,8 @@ namespace DualRemote
         private sealed class CaptionPassThroughGrid : Theme.GridPanel
         {
             private int cachedTopBarBottom;
+
+            internal void InvalidateCachedTopBarBottom() { cachedTopBarBottom = 0; }
 
             protected override void WndProc(ref Message m)
             {
@@ -301,6 +305,8 @@ namespace DualRemote
 
         private sealed class BrandHeaderControl : Control
         {
+            private static readonly Font CachedTitleFont = new Font("Microsoft YaHei UI", 10.25f, FontStyle.Bold);
+
             internal BrandHeaderControl()
             {
                 Dock = DockStyle.Fill;
@@ -338,28 +344,26 @@ namespace DualRemote
 
                 int textLeft = (int)Math.Round(left + catW + 8f * scale);
                 var titleTextRect = new Rectangle(textLeft, 0, Math.Max(10, Width - textLeft - 8), Height);
-                using (var titleFont = new Font("Microsoft YaHei UI", 10.25f, FontStyle.Bold))
+                Font titleFont = CachedTitleFont;
+                TextRenderer.DrawText(g, "BoBo远程", titleFont, titleTextRect, Theme.Ink, Theme.ChromeBg,
+                    TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                if (Theme.CurrentMode == Theme.UiDesignMode.CodexInset)
                 {
-                    TextRenderer.DrawText(g, "BoBo远程", titleFont, titleTextRect, Theme.Ink, Theme.ChromeBg,
-                        TextFormatFlags.VerticalCenter | TextFormatFlags.Left | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                    if (Theme.CurrentMode == Theme.UiDesignMode.CodexInset)
+                    Size titleSz = TextRenderer.MeasureText(g, "BoBo远程", titleFont, new Size(int.MaxValue, Height),
+                        TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    string ver = "v" + AppUpdater.CurrentVersion;
+                    Font verFont = Theme.GetFont(Theme.TextSize.Code);
+                    Size verSz = TextRenderer.MeasureText(g, ver, verFont, new Size(int.MaxValue, Height),
+                        TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                    int pillW = verSz.Width + (int)Math.Round(10 * scale);
+                    int pillH = Math.Max((int)Math.Round(18 * scale), verSz.Height + (int)Math.Round(2 * scale));
+                    int pillX = textLeft + titleSz.Width + (int)Math.Round(7 * scale);
+                    if (pillX + pillW + 4 < Width)
                     {
-                        Size titleSz = TextRenderer.MeasureText(g, "BoBo远程", titleFont, new Size(int.MaxValue, Height),
-                            TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                        string ver = "v" + AppUpdater.CurrentVersion;
-                        Font verFont = Theme.GetFont(Theme.TextSize.Code);
-                        Size verSz = TextRenderer.MeasureText(g, ver, verFont, new Size(int.MaxValue, Height),
-                            TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                        int pillW = verSz.Width + (int)Math.Round(10 * scale);
-                        int pillH = Math.Max((int)Math.Round(18 * scale), verSz.Height + (int)Math.Round(2 * scale));
-                        int pillX = textLeft + titleSz.Width + (int)Math.Round(7 * scale);
-                        if (pillX + pillW + 4 < Width)
-                        {
-                            var pillBox = new RectangleF(pillX, (Height - pillH) * 0.5f, pillW, pillH);
-                            Theme.Surface(g, pillBox, 5f * scale, Theme.SurfaceSubtle, Theme.Stroke, 1f);
-                            TextRenderer.DrawText(g, ver, verFont, Rectangle.Round(pillBox), Theme.Muted, Theme.SurfaceSubtle,
-                                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                        }
+                        var pillBox = new RectangleF(pillX, (Height - pillH) * 0.5f, pillW, pillH);
+                        Theme.Surface(g, pillBox, 5f * scale, Theme.SurfaceSubtle, Theme.Stroke, 1f);
+                        TextRenderer.DrawText(g, ver, verFont, Rectangle.Round(pillBox), Theme.Muted, Theme.SurfaceSubtle,
+                            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                     }
                 }
             }
@@ -377,9 +381,9 @@ namespace DualRemote
             navHostCard.Click += delegate
             {
                 navHostCard.TriggerCopiedFeedback();
-                ShowPage(AssistPage);
                 CopyHostAddress("本机 BoBo 设备码", BoBoIdentityStore.Default.FormattedDeviceCode);
             };
+            navHostCard.DoubleClick += delegate { ShowPage(AssistPage); };
             navHostCardRow = rail.RowCount;
             Theme.Row(rail, Theme.CurrentMode == Theme.UiDesignMode.CodexInset ? 58 : 0, navHostCard);
             navHostCard.Visible = Theme.CurrentMode == Theme.UiDesignMode.CodexInset;
@@ -535,7 +539,8 @@ namespace DualRemote
                 if (streamHost != null && streamHost.IsHandleCreated && !streamHost.Focused) streamHost.SelectionLength = 0;
                 if (remoteId != null && remoteId.IsHandleCreated && !remoteId.Focused) remoteId.SelectionLength = 0;
             }
-            if (selected == AllDevicesPage || selected == FavoritesPage) RefreshSavedDevices();
+            if (selected == FavoritesPage) RefreshSavedDevices();
+            else if (selected == AllDevicesPage) UpdateQuickDeviceShortcut();
         }
 
         private Theme.SlimScrollViewport CreatePage(int initialHeight, out TableLayoutPanel desk)
@@ -953,101 +958,51 @@ namespace DualRemote
                 settingsCrossNetBtn, 120);
             SyncSettingsCrossNetRow(BoBoEmbeddedTailnet.Default.LatestSnapshot);
 
-            settingsIncomingSwitch = BuildToggle("允许本机被控", allowIncomingControl);
-            settingsIncomingSwitch.CheckedChanged += delegate
-            {
-                if (suppressHostPermSync) return;
-                SetIncomingControlPermission(settingsIncomingSwitch.Checked);
-            };
-            AddGroupedSettingRow(list, true, Theme.Glyph.Shield, "允许本机被控 (:49810)",
-                "TLS 1.2 + AES-128-GCM 实时加密传输",
-                settingsIncomingSwitch);
-
-            settingsFileReadSwitch = BuildToggle("允许远程读取共享文件", allowRemoteFileRead);
-            settingsFileReadSwitch.CheckedChanged += delegate
-            {
-                if (suppressHostPermSync) return;
-                SetRemoteFileReadPermission(settingsFileReadSwitch.Checked);
-            };
-            AddGroupedSettingRow(list, true, Theme.Glyph.CloudDownload, "允许远程读取共享文件",
-                "允许已授权主控端浏览共享目录并拉取文件",
-                settingsFileReadSwitch);
-
-            settingsFileWriteSwitch = BuildToggle("允许接收远程文件", allowRemoteFileWrite);
-            settingsFileWriteSwitch.CheckedChanged += delegate
-            {
-                if (suppressHostPermSync) return;
-                SetRemoteFileWritePermission(settingsFileWriteSwitch.Checked);
-            };
-            AddGroupedSettingRow(list, true, Theme.Glyph.Send, "允许接收远程文件",
-                "允许已授权主控端向本机「下载\\BoBoRemote」发送文件",
-                settingsFileWriteSwitch);
-
-            settingsFullDriveSwitch = BuildToggle("允许浏览全部本地磁盘", allowFullDriveBrowse);
-            settingsFullDriveSwitch.CheckedChanged += delegate
-            {
-                if (suppressHostPermSync) return;
-                SetFullDriveBrowsePermission(settingsFullDriveSwitch.Checked);
-            };
-            AddGroupedSettingRow(list, true, Theme.Glyph.Folder, "允许浏览全部本地磁盘",
-                "关闭时仅共享「桌面 / 下载 / 文档」目录（更安全）",
-                settingsFullDriveSwitch);
+            settingsIncomingSwitch = AddHostPermSettingRow(list, Theme.Glyph.Shield, "允许本机被控 (:49810)",
+                "TLS 1.2 + AES-128-GCM 实时加密传输", "允许本机被控", allowIncomingControl, 0);
+            settingsFileReadSwitch = AddHostPermSettingRow(list, Theme.Glyph.CloudDownload, "允许远程读取共享文件",
+                "允许已授权主控端浏览共享目录并拉取文件", "允许远程读取共享文件", allowRemoteFileRead, 1);
+            settingsFileWriteSwitch = AddHostPermSettingRow(list, Theme.Glyph.Send, "允许接收远程文件",
+                "允许已授权主控端向本机「下载\\BoBoRemote」发送文件", "允许接收远程文件", allowRemoteFileWrite, 2);
+            settingsFullDriveSwitch = AddHostPermSettingRow(list, Theme.Glyph.Folder, "允许浏览全部本地磁盘",
+                "关闭时仅共享「桌面 / 下载 / 文档」目录（更安全）", "允许浏览全部本地磁盘", allowFullDriveBrowse, 3);
 
             AddGroupedSettingRow(list, true, Theme.Glyph.Key, "本机设备码：" + BoBoIdentityStore.Default.FormattedDeviceCode,
                 "管理本机已授权的远控设备名单",
                 BuildEngineActionRow(true, "管理授权", delegate { ShowAuthorizedPeersDialog(); }), 186);
 
-            bool svcInstalled, svcRunning, svcSecure;
-            string svcExe, svcVer, svcUpReason;
-            BoBoSystemService.InspectInstalledService(out svcInstalled, out svcRunning, out svcSecure, out svcExe, out svcVer);
-            bool svcNeedsUpgrade = svcRunning && BoBoSystemService.NeedsServiceUpgradeOrMigration(out svcUpReason);
-            string initBadgeText = !svcInstalled ? "未配置" : (svcNeedsUpgrade ? "需升级" : (svcRunning ? "已就绪" : "未启动"));
-            Theme.PillTone initBadgeTone = (!svcInstalled || !svcRunning)
-                ? Theme.PillTone.Neutral
-                : (svcNeedsUpgrade ? Theme.PillTone.Warning : Theme.PillTone.Success);
-            string initBtnText = !svcInstalled ? "安装/修复" : (svcNeedsUpgrade ? "升级/迁移" : (svcRunning ? "重新配置" : "安装/修复"));
-            var lockSvcBadge = new Theme.Badge(initBadgeText, initBadgeTone);
-            var lockSvcBtn = Theme.Action(initBtnText, Theme.ButtonStyle.Secondary);
+            // Avoid blocking constructor on synchronous SCM IPC; populated asynchronously post-OnShown via RefreshSystemServiceStatusAsync()
+            settingsLockSvcBadge = new Theme.Badge("检测中", Theme.PillTone.Neutral);
+            settingsLockSvcBtn = Theme.Action("安装/修复", Theme.ButtonStyle.Secondary);
             var lockSvcBox = Theme.Grid(3);
             Theme.FixedColumn(lockSvcBox, 78);
             Theme.FixedColumn(lockSvcBox, 8);
             Theme.FixedColumn(lockSvcBox, 98);
-            Theme.Row(lockSvcBox, 34, lockSvcBadge, null, lockSvcBtn);
-            Theme.TwoLineText lockSvcText = AddGroupedSettingRowWithDesc(
+            Theme.Row(lockSvcBox, 34, settingsLockSvcBadge, null, settingsLockSvcBtn);
+            settingsLockSvcText = AddGroupedSettingRowWithDesc(
                 list, true, Theme.Glyph.Server,
                 "锁屏远控与穿透服务（SYSTEM / UAC）",
-                BoBoSystemService.GetServiceStatusLabel(),
+                "正在检测系统锁屏穿透服务状态…",
                 lockSvcBox, 184);
-            lockSvcBtn.Click += delegate
+            settingsLockSvcBtn.Click += delegate
             {
-                lockSvcBtn.Enabled = false;
-                lockSvcBtn.Text = "配置中…";
+                settingsLockSvcBtn.Enabled = false;
+                settingsLockSvcBtn.Text = "配置中…";
                 System.Threading.Tasks.Task.Run(delegate
                 {
                     string svcMsg;
                     bool ok = BoBoSystemService.TryInstallOrRepairElevated(out svcMsg);
-                    if (IsDisposed || !IsHandleCreated) return;
-                    try
+                    bool nowInst, nowRun, nowSec;
+                    string nowExe, nowVer, nowUpReason;
+                    BoBoSystemService.InspectInstalledService(out nowInst, out nowRun, out nowSec, out nowExe, out nowVer);
+                    bool nowNeedsUp = nowRun && BoBoSystemService.NeedsServiceUpgradeOrMigration(out nowUpReason);
+                    string nowStatusLabel = BoBoSystemService.GetServiceStatusLabel();
+                    SafeBeginInvoke(delegate
                     {
-                        BeginInvoke((MethodInvoker)delegate
-                        {
-                            if (IsDisposed) return;
-                            bool nowInst, nowRun, nowSec;
-                            string nowExe, nowVer, nowUpReason;
-                            BoBoSystemService.InspectInstalledService(out nowInst, out nowRun, out nowSec, out nowExe, out nowVer);
-                            bool nowNeedsUp = nowRun && BoBoSystemService.NeedsServiceUpgradeOrMigration(out nowUpReason);
-                            string nowBadgeText = !nowInst ? "未配置" : (nowNeedsUp ? "需升级" : (nowRun ? "已就绪" : "未启动"));
-                            Theme.PillTone nowTone = (!nowInst || !nowRun)
-                                ? Theme.PillTone.Neutral
-                                : (nowNeedsUp ? Theme.PillTone.Warning : Theme.PillTone.Success);
-                            lockSvcBadge.UpdateStatus(nowBadgeText, nowTone);
-                            lockSvcBtn.Text = !nowInst ? "安装/修复" : (nowNeedsUp ? "升级/迁移" : (nowRun ? "重新配置" : "安装/修复"));
-                            lockSvcBtn.Enabled = true;
-                            if (lockSvcText != null) lockSvcText.SubtitleText = BoBoSystemService.GetServiceStatusLabel();
-                            ShowSettingsBanner(svcMsg, ok ? Theme.PillTone.Success : Theme.PillTone.Alert);
-                        });
-                    }
-                    catch { }
+                        ApplySystemServiceSnapshotToUi(nowInst, nowRun, nowNeedsUp, nowStatusLabel);
+                        if (settingsLockSvcBtn != null) settingsLockSvcBtn.Enabled = true;
+                        ShowSettingsBanner(svcMsg, ok ? Theme.PillTone.Success : Theme.PillTone.Alert);
+                    });
                 });
             };
 
@@ -1112,37 +1067,70 @@ namespace DualRemote
             return box;
         }
 
-        /// <summary>单列设置卡片行，左侧为图标和说明，右侧为操作控件。</summary>
-        private static void AddStandaloneSettingCard(TableLayoutPanel parent, Theme.Glyph glyph, string title, string description, Control action, int actionWidth = 108)
+        private Theme.Badge settingsLockSvcBadge;
+        private Button settingsLockSvcBtn;
+        private Theme.TwoLineText settingsLockSvcText;
+        private bool serviceStatusLoaded;
+        private bool cachedSvcInstalled;
+        private bool cachedSvcRunning;
+        private bool cachedSvcNeedsUpgrade;
+        private string cachedSvcStatusLabel = "正在检测系统锁屏穿透服务状态…";
+
+        private CheckBox AddHostPermSettingRow(TableLayoutPanel list, Theme.Glyph glyph, string title, string desc, string a11y, bool initial, int permIndex)
         {
-            AddStandaloneSettingCardWithDesc(parent, glyph, title, description, action, actionWidth);
+            var sw = BuildToggle(a11y, initial);
+            sw.CheckedChanged += delegate
+            {
+                if (suppressHostPermSync) return;
+                SetHostPermissionByIndex(permIndex, sw.Checked);
+            };
+            AddGroupedSettingRow(list, true, glyph, title, desc, sw);
+            return sw;
         }
 
-        private static Theme.TwoLineText AddStandaloneSettingCardWithDesc(TableLayoutPanel parent, Theme.Glyph glyph, string title, string description, Control action, int actionWidth = 108)
+        private void RefreshSystemServiceStatusAsync()
         {
-            bool hasDesc = !string.IsNullOrEmpty(description);
-            int cardH = hasDesc ? 76 : 62;
+            if (isHeadlessSelfTest) return;
+            System.Threading.Tasks.Task.Run(delegate
+            {
+                try
+                {
+                    bool inst, run, sec;
+                    string exe, ver, upReason;
+                    BoBoSystemService.InspectInstalledService(out inst, out run, out sec, out exe, out ver);
+                    bool needsUp = run && BoBoSystemService.NeedsServiceUpgradeOrMigration(out upReason);
+                    string label = BoBoSystemService.GetServiceStatusLabel();
+                    SafeBeginInvoke(delegate { ApplySystemServiceSnapshotToUi(inst, run, needsUp, label); });
+                }
+                catch { }
+            });
+        }
 
-            var card = new Theme.Card { Padding = new Padding(20, 12, 20, 12) };
-            var row = Theme.Grid(5);
-            Theme.FixedColumn(row, 32);
-            Theme.FixedColumn(row, 12);
-            Theme.FillColumn(row);
-            Theme.FixedColumn(row, 14);
-            Theme.FixedColumn(row, actionWidth);
+        private void ApplySystemServiceSnapshotToUi(bool inst, bool run, bool needsUp, string statusLabel)
+        {
+            serviceStatusLoaded = true;
+            cachedSvcInstalled = inst;
+            cachedSvcRunning = run;
+            cachedSvcNeedsUpgrade = needsUp;
+            cachedSvcStatusLabel = statusLabel ?? "";
 
-            var icon = new Theme.IconTile(glyph, true, Theme.SurfaceSubtle, Theme.BodyInk, 8f);
-            var textBlock = new Theme.TwoLineText(title, description, Theme.TextSize.Label, Theme.Ink, Theme.Muted);
-
-            int innerH = cardH - 24;
-            int actionPad = Math.Max(0, (innerH - 36) / 2);
-            action.Margin = new Padding(0, actionPad, 0, actionPad);
-            Theme.Row(row, innerH, icon, null, textBlock, null, action);
-            card.Controls.Add(row);
-
-            Theme.Row(parent, cardH, card);
-            Theme.Row(parent, 10);
-            return textBlock;
+            if (settingsLockSvcBadge != null && !settingsLockSvcBadge.IsDisposed)
+            {
+                string badgeText = !inst ? "未配置" : (needsUp ? "需升级" : (run ? "已就绪" : "未启动"));
+                Theme.PillTone tone = (!inst || !run)
+                    ? Theme.PillTone.Neutral
+                    : (needsUp ? Theme.PillTone.Warning : Theme.PillTone.Success);
+                settingsLockSvcBadge.UpdateStatus(badgeText, tone);
+            }
+            if (settingsLockSvcBtn != null && !settingsLockSvcBtn.IsDisposed && settingsLockSvcBtn.Enabled)
+            {
+                settingsLockSvcBtn.Text = !inst ? "安装/修复" : (needsUp ? "升级/迁移" : (run ? "重新配置" : "安装/修复"));
+            }
+            if (settingsLockSvcText != null && !settingsLockSvcText.IsDisposed)
+            {
+                settingsLockSvcText.SubtitleText = cachedSvcStatusLabel;
+            }
+            UpdateInspectorServiceStatus();
         }
 
         private void UpdateDiagnosticsUi()
@@ -1483,17 +1471,9 @@ namespace DualRemote
 
         private void ShowAboutDialog()
         {
-            float dpi = CurrentDpiScale();
-            using (var dlg = Theme.CreateUnifiedDialog("关于 BoBo远程", (int)Math.Round(560f * dpi), (int)Math.Round(332f * dpi), false, appIcon ?? Icon, dpi))
+            DialogResult res = ShowScaledDialog("关于 BoBo远程", 560, 336, delegate(Theme.UnifiedDialogForm dlg, TableLayoutPanel root)
             {
-                dlg.SuspendLayout();
-                dlg.StartPosition = FormStartPosition.CenterParent;
-                dlg.BodyHost.BackColor = Theme.Workspace;
-
-                var root = Theme.Grid(1);
-                Theme.FillColumn(root);
                 root.Padding = new Padding(24, 20, 24, 18);
-                root.BackColor = Theme.Workspace;
 
                 var hero = Theme.Grid(3);
                 Theme.FixedColumn(hero, 58);
@@ -1530,36 +1510,25 @@ namespace DualRemote
                 Theme.FixedColumn(footer, 88);
 
                 var checkUpdBtn = Theme.Action("检查更新", Theme.ButtonStyle.Secondary, Theme.Glyph.CloudDownload);
-                checkUpdBtn.Click += delegate
-                {
-                    dlg.DialogResult = DialogResult.Yes;
-                    dlg.Close();
-                };
+                checkUpdBtn.Click += delegate { dlg.DialogResult = DialogResult.Yes; dlg.Close(); };
                 var tourBtn = Theme.Action("新手使用引导", Theme.ButtonStyle.AccentSoft, Theme.Glyph.Compass);
-                tourBtn.Click += delegate
-                {
-                    dlg.DialogResult = DialogResult.Retry;
-                    dlg.Close();
-                };
+                tourBtn.Click += delegate { dlg.DialogResult = DialogResult.Retry; dlg.Close(); };
                 var okBtn = Theme.Action("确定", Theme.ButtonStyle.Primary);
                 okBtn.Click += delegate { dlg.Close(); };
 
                 Theme.Row(footer, 36, null, checkUpdBtn, null, tourBtn, null, okBtn);
                 Theme.Row(root, 36, footer);
-                dlg.BodyHost.Controls.Add(root);
+                dlg.AcceptButton = okBtn;
+                dlg.CancelButton = okBtn;
+            });
 
-                dlg.ResumeLayout(false);
-                dlg.PerformLayout();
-
-                DialogResult res = dlg.ShowDialog(this);
-                if (res == DialogResult.Retry)
-                    StartOnboardingTour(false);
-                else if (res == DialogResult.Yes)
-                {
-                    ShowPage(SettingsPage);
-                    SelectSettingsTab(0);
-                    var _ = CheckForUpdatesAsync(false);
-                }
+            if (res == DialogResult.Retry)
+                StartOnboardingTour(false);
+            else if (res == DialogResult.Yes)
+            {
+                ShowPage(SettingsPage);
+                SelectSettingsTab(0);
+                var _ = CheckForUpdatesAsync(false);
             }
         }
 
@@ -1998,25 +1967,6 @@ namespace DualRemote
             return new Theme.Badge(present ? "已就绪" : "未找到", present);
         }
 
-        private static void AddSettingRow(TableLayoutPanel parent, string title, string description, Control action, int actionWidth = 112)
-        {
-            var row = Theme.Grid(3);
-            Theme.FillColumn(row);
-            Theme.FixedColumn(row, 14);
-            Theme.FixedColumn(row, actionWidth);
-
-            var text = Theme.Grid(1);
-            Theme.FillColumn(text);
-            text.Padding = new Padding(0, 6, 0, 6);
-            Theme.Row(text, 22, Theme.Text(title, Theme.TextSize.Label, Theme.Ink));
-            Theme.Row(text, 20, Theme.Text(description, Theme.TextSize.Small, Theme.Muted));
-
-            action.Margin = new Padding(0, 10, 0, 10);
-            Theme.Row(row, 54, text, null, action);
-            Theme.Row(parent, 1, Theme.Rule());
-            Theme.Row(parent, 54, row);
-        }
-
         private static string PreferencePath { get { return Path.Combine(RecentStore.DirPath, "preferences.txt"); } }
 
         private void LoadPreferences()
@@ -2209,7 +2159,7 @@ namespace DualRemote
                 BackColor = Theme.ChromeBg
             };
 
-            var card = new Theme.Card { Padding = new Padding(14, 14, 14, 14) };
+            var card = new Theme.Card { Padding = new Padding(14, 14, 14, 14), AutoScroll = true };
             var stack = Theme.Grid(1);
             Theme.FillColumn(stack);
 
@@ -2283,45 +2233,10 @@ namespace DualRemote
             Theme.Row(stack, 20, Theme.Text("被控与文件权限", Theme.TextSize.Caption, Theme.CaptionInk));
             Theme.Row(stack, 6);
 
-            inspectorIncomingSwitch = BuildToggle("允许被控", allowIncomingControl);
-            var swIn = inspectorIncomingSwitch as Theme.Switch;
-            if (swIn != null) swIn.Compact = true;
-            inspectorIncomingSwitch.CheckedChanged += delegate
-            {
-                if (suppressHostPermSync) return;
-                SetIncomingControlPermission(inspectorIncomingSwitch.Checked);
-            };
-            AddInspectorSwitchRow(stack, "允许本机被控", inspectorIncomingSwitch);
-
-            inspectorFileReadSwitch = BuildToggle("共享目录读取", allowRemoteFileRead);
-            var swRd = inspectorFileReadSwitch as Theme.Switch;
-            if (swRd != null) swRd.Compact = true;
-            inspectorFileReadSwitch.CheckedChanged += delegate
-            {
-                if (suppressHostPermSync) return;
-                SetRemoteFileReadPermission(inspectorFileReadSwitch.Checked);
-            };
-            AddInspectorSwitchRow(stack, "共享目录读取", inspectorFileReadSwitch);
-
-            inspectorFileWriteSwitch = BuildToggle("允许接收文件", allowRemoteFileWrite);
-            var swWr = inspectorFileWriteSwitch as Theme.Switch;
-            if (swWr != null) swWr.Compact = true;
-            inspectorFileWriteSwitch.CheckedChanged += delegate
-            {
-                if (suppressHostPermSync) return;
-                SetRemoteFileWritePermission(inspectorFileWriteSwitch.Checked);
-            };
-            AddInspectorSwitchRow(stack, "允许接收文件", inspectorFileWriteSwitch);
-
-            inspectorFullDriveSwitch = BuildToggle("整盘浏览", allowFullDriveBrowse);
-            var swFd = inspectorFullDriveSwitch as Theme.Switch;
-            if (swFd != null) swFd.Compact = true;
-            inspectorFullDriveSwitch.CheckedChanged += delegate
-            {
-                if (suppressHostPermSync) return;
-                SetFullDriveBrowsePermission(inspectorFullDriveSwitch.Checked);
-            };
-            AddInspectorSwitchRow(stack, "允许整盘浏览", inspectorFullDriveSwitch);
+            inspectorIncomingSwitch = AddInspectorPermRow(stack, "允许本机被控", "允许被控", allowIncomingControl, 0);
+            inspectorFileReadSwitch = AddInspectorPermRow(stack, "共享目录读取", "共享目录读取", allowRemoteFileRead, 1);
+            inspectorFileWriteSwitch = AddInspectorPermRow(stack, "允许接收文件", "允许接收文件", allowRemoteFileWrite, 2);
+            inspectorFullDriveSwitch = AddInspectorPermRow(stack, "允许整盘浏览", "整盘浏览", allowFullDriveBrowse, 3);
 
             Theme.Row(stack, 10);
             Theme.Row(stack, 1, Theme.Rule());
@@ -2338,13 +2253,28 @@ namespace DualRemote
             Theme.Row(stack, 38, inspectorServiceText);
             Theme.Row(stack, 4);
             Theme.Row(stack, 24, svcLink);
-            Theme.FillRow(stack);
+            stack.Dock = DockStyle.Top;
+            stack.Height = SumRows(stack);
 
             card.Controls.Add(stack);
             outer.Controls.Add(card);
             UpdateInspectorServiceStatus();
             SyncSettingsCrossNetRow(BoBoEmbeddedTailnet.Default.LatestSnapshot);
             return outer;
+        }
+
+        private CheckBox AddInspectorPermRow(TableLayoutPanel stack, string title, string a11y, bool initial, int permIndex)
+        {
+            var sw = BuildToggle(a11y, initial);
+            var compactSw = sw as Theme.Switch;
+            if (compactSw != null) compactSw.Compact = true;
+            sw.CheckedChanged += delegate
+            {
+                if (suppressHostPermSync) return;
+                SetHostPermissionByIndex(permIndex, sw.Checked);
+            };
+            AddInspectorSwitchRow(stack, title, sw);
+            return sw;
         }
 
         private static void AddInspectorSwitchRow(TableLayoutPanel stack, string title, CheckBox sw)
@@ -2360,57 +2290,56 @@ namespace DualRemote
         private void UpdateInspectorServiceStatus()
         {
             if (inspectorServiceText == null) return;
-            bool svcInst, svcRun, svcSec;
-            string svcExe, svcVer;
-            BoBoSystemService.InspectInstalledService(out svcInst, out svcRun, out svcSec, out svcExe, out svcVer);
-            string svcSummary = svcRun ? "SYSTEM 穿透运行中" : (svcInst ? "穿透服务未启动" : "仅当前用户会话");
+            if (!serviceStatusLoaded)
+            {
+                inspectorServiceText.SubtitleText = "HEVC 144Hz · 正在检测服务…";
+                return;
+            }
+            string svcSummary = cachedSvcRunning ? "SYSTEM 穿透运行中" : (cachedSvcInstalled ? "穿透服务未启动" : "仅当前用户会话");
             inspectorServiceText.SubtitleText = "HEVC 144Hz · " + svcSummary;
         }
 
-        private void SetIncomingControlPermission(bool value)
+        private void SetHostPermissionByIndex(int index, bool value)
         {
-            allowIncomingControl = value;
-            if (boboHostServer != null) boboHostServer.AllowIncomingControl = value;
+            CheckBox settingsSw = null;
+            CheckBox inspectorSw = null;
+            if (index == 0)
+            {
+                allowIncomingControl = value;
+                if (boboHostServer != null) boboHostServer.AllowIncomingControl = value;
+                settingsSw = settingsIncomingSwitch;
+                inspectorSw = inspectorIncomingSwitch;
+            }
+            else if (index == 1)
+            {
+                allowRemoteFileRead = value;
+                if (boboHostServer != null) boboHostServer.AllowRemoteFileRead = value;
+                settingsSw = settingsFileReadSwitch;
+                inspectorSw = inspectorFileReadSwitch;
+            }
+            else if (index == 2)
+            {
+                allowRemoteFileWrite = value;
+                if (boboHostServer != null) boboHostServer.AllowRemoteFileWrite = value;
+                settingsSw = settingsFileWriteSwitch;
+                inspectorSw = inspectorFileWriteSwitch;
+            }
+            else if (index == 3)
+            {
+                allowFullDriveBrowse = value;
+                if (boboHostServer != null) boboHostServer.AllowFullDriveBrowse = value;
+                settingsSw = settingsFullDriveSwitch;
+                inspectorSw = inspectorFullDriveSwitch;
+            }
             suppressHostPermSync = true;
-            if (settingsIncomingSwitch != null) settingsIncomingSwitch.Checked = value;
-            if (inspectorIncomingSwitch != null) inspectorIncomingSwitch.Checked = value;
+            if (settingsSw != null) settingsSw.Checked = value;
+            if (inspectorSw != null) inspectorSw.Checked = value;
             suppressHostPermSync = false;
             SavePreferences();
-            ApplyHostSnapshotToUi();
+            if (index == 0) ApplyHostSnapshotToUi();
         }
 
-        private void SetRemoteFileReadPermission(bool value)
-        {
-            allowRemoteFileRead = value;
-            if (boboHostServer != null) boboHostServer.AllowRemoteFileRead = value;
-            suppressHostPermSync = true;
-            if (settingsFileReadSwitch != null) settingsFileReadSwitch.Checked = value;
-            if (inspectorFileReadSwitch != null) inspectorFileReadSwitch.Checked = value;
-            suppressHostPermSync = false;
-            SavePreferences();
-        }
-
-        private void SetRemoteFileWritePermission(bool value)
-        {
-            allowRemoteFileWrite = value;
-            if (boboHostServer != null) boboHostServer.AllowRemoteFileWrite = value;
-            suppressHostPermSync = true;
-            if (settingsFileWriteSwitch != null) settingsFileWriteSwitch.Checked = value;
-            if (inspectorFileWriteSwitch != null) inspectorFileWriteSwitch.Checked = value;
-            suppressHostPermSync = false;
-            SavePreferences();
-        }
-
-        private void SetFullDriveBrowsePermission(bool value)
-        {
-            allowFullDriveBrowse = value;
-            if (boboHostServer != null) boboHostServer.AllowFullDriveBrowse = value;
-            suppressHostPermSync = true;
-            if (settingsFullDriveSwitch != null) settingsFullDriveSwitch.Checked = value;
-            if (inspectorFullDriveSwitch != null) inspectorFullDriveSwitch.Checked = value;
-            suppressHostPermSync = false;
-            SavePreferences();
-        }
+        private void SetIncomingControlPermission(bool value) { SetHostPermissionByIndex(0, value); }
 
         private void TriggerCopyButtonFlash(Button btn, string restoreText)
         {
@@ -2423,7 +2352,7 @@ namespace DualRemote
             if (bodySplitGrid == null || codexInspectorPanel == null || codexInspectorCol < 0) return;
             float scale = CurrentDpiScale();
             int inspectorW = Math.Max(216, (int)Math.Round(236 * scale));
-            bool wideEnough = ClientSize.Width >= (int)Math.Round(1060 * scale);
+            bool wideEnough = ClientSize.Width >= (int)Math.Round(1180 * scale);
             bool show = Theme.CurrentMode == Theme.UiDesignMode.CodexInset && wideEnough;
             if (codexInspectorPanel.Visible != show || Math.Abs(bodySplitGrid.ColumnStyles[codexInspectorCol].Width - (show ? inspectorW : 0)) > 1f)
             {
@@ -2603,6 +2532,13 @@ namespace DualRemote
 
         private sealed class LocalHostNavPill : Control
         {
+            private static readonly StringFormat CachedTextFormat = new StringFormat
+            {
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Center,
+                Trimming = StringTrimming.EllipsisCharacter,
+                FormatFlags = StringFormatFlags.NoWrap
+            };
             private readonly UiTransition hoverTransition;
             private readonly UiTransition copiedTransition;
             private readonly Timer breathTimer;
@@ -2628,6 +2564,8 @@ namespace DualRemote
                         breathTimer.Stop();
                         return;
                     }
+                    Form host = FindForm();
+                    if (host != null && (host.WindowState == FormWindowState.Minimized || !host.Visible)) return;
                     if (Theme.AnyViewportScrolling) return;
                     breathPhaseSec += 0.05f;
                     if (breathPhaseSec >= 4.2f) breathPhaseSec -= 4.2f;
@@ -2849,17 +2787,14 @@ namespace DualRemote
                 float textLeft = orbCx + orbR + 8f * scale;
                 float textRight = actionX - 6f * scale;
                 float textW = Math.Max(20f, textRight - textLeft);
-                using (var fmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
-                {
-                    var titleRect = new RectangleF(textLeft, pillRect.Y + 5f * scale, textW, 18f * scale);
-                    using (var titleBr = new SolidBrush(Theme.Ink))
-                        g.DrawString(machineName, Theme.GetFont(Theme.TextSize.LabelBold), titleBr, titleRect, fmt);
+                var titleRect = new RectangleF(textLeft, pillRect.Y + 5f * scale, textW, 18f * scale);
+                using (var titleBr = new SolidBrush(Theme.Ink))
+                    g.DrawString(machineName, Theme.GetFont(Theme.TextSize.LabelBold), titleBr, titleRect, CachedTextFormat);
 
-                    string sub = BuildCompactSubtitle();
-                    var subRect = new RectangleF(orbCx - orbR - 1f * scale, pillRect.Y + 23.5f * scale, textRight - (orbCx - orbR) + 2f * scale, 16f * scale);
-                    using (var subBr = new SolidBrush(copiedActive ? Theme.Success : Theme.Muted))
-                        g.DrawString(sub, Theme.GetFont(Theme.TextSize.Small), subBr, subRect, fmt);
-                }
+                string sub = BuildCompactSubtitle();
+                var subRect = new RectangleF(orbCx - orbR - 1f * scale, pillRect.Y + 23.5f * scale, textRight - (orbCx - orbR) + 2f * scale, 16f * scale);
+                using (var subBr = new SolidBrush(copiedActive ? Theme.Success : Theme.Muted))
+                    g.DrawString(sub, Theme.GetFont(Theme.TextSize.Small), subBr, subRect, CachedTextFormat);
             }
         }
     }

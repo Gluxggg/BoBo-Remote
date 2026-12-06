@@ -60,11 +60,9 @@ namespace DualRemote
         private int assistBannerRowIndex = -1;
 
         private const int WanWideProfile = 0;
-        private const int WanTallProfile = 1;
         private const int WeakNetProfile = 3;
         private const int AutoQualityProfile = 9;
-        private const int Lan2K90WideProfile = 4;
-        private const int Lan2K90TallProfile = 5;
+        private const int WmDpiChanged = 0x02E0;
 
         private const int HotkeyPrivacyId = 0x51A0;
         private const int HotkeyPrivacyEnableId = 0x51A1;
@@ -105,7 +103,6 @@ namespace DualRemote
         private const int WsSysMenu = 0x00080000;
         private const uint MonitorDefaultToNearest = 2;
 
-        private const string MissingStreamEngineMessage = "内置 BoBoCore 原生内核加载异常，请重新安装或更新 BoBo远程。";
         private const int AssistPageHeight = 640;
         private const int LocalPairLifetimeSeconds = 120;
 
@@ -150,6 +147,10 @@ namespace DualRemote
         private TableLayoutPanel assistDesk;
         private Control assistLocalCard;
         private Control assistPartnerCard;
+        private Panel assistCardsHost;
+        private TableLayoutPanel assistCardsGrid;
+        private bool assistSideBySideMode;
+        private int assistCardsRow = -1;
         private Timer onboardingDelayTimer;
         private Timer updateCheckTimer;
         private WindowMessageFilter windowFilter;
@@ -558,6 +559,19 @@ namespace DualRemote
                 m.Result = IntPtr.Zero;
                 return;
             }
+            if (m.Msg == WmDpiChanged)
+            {
+                int newDpi = (int)(m.WParam.ToInt64() & 0xFFFF);
+                if (newDpi >= 96 && newDpi <= 480)
+                {
+                    appliedDpiScale = Math.Max(1f, newDpi / 96f);
+                    var bfp = borderFrame as BorderFramePanel;
+                    if (bfp != null) bfp.InvalidateCachedTopBarBottom();
+                    var tbg = topBarGrid as CaptionPassThroughGrid;
+                    if (tbg != null) tbg.InvalidateCachedTopBarBottom();
+                    SafeBeginInvoke(delegate { SyncAllPagesAfterScale(); });
+                }
+            }
             base.WndProc(ref m);
         }
 
@@ -584,6 +598,8 @@ namespace DualRemote
         protected override void OnSizeChanged(EventArgs e)
         {
             base.OnSizeChanged(e);
+            if (WindowState == FormWindowState.Minimized || ClientSize.Width <= 0 || ClientSize.Height <= 0)
+                return;
             bool maxed = WindowState == FormWindowState.Maximized;
             if (borderFrame != null)
             {
@@ -595,6 +611,41 @@ namespace DualRemote
                 maxRestoreBtn.AccessibleName = maxed ? "还原" : "最大化";
             }
             SyncCodexInspectorVisibility();
+        }
+
+        private void SafeBeginInvoke(Action action)
+        {
+            if (action == null || IsDisposed || Disposing || !IsHandleCreated) return;
+            try
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    if (!IsDisposed && !Disposing) action();
+                }));
+            }
+            catch { }
+        }
+
+        internal DialogResult ShowScaledDialog(string title, int logicalW, int logicalH, Action<Theme.UnifiedDialogForm, TableLayoutPanel> buildBody)
+        {
+            float dpi = CurrentDpiScale();
+            using (var dlg = Theme.CreateUnifiedDialog(title, (int)Math.Round(logicalW * dpi), (int)Math.Round(logicalH * dpi), false, appIcon ?? Icon, dpi))
+            {
+                dlg.SuspendLayout();
+                dlg.StartPosition = FormStartPosition.CenterParent;
+                dlg.BodyHost.BackColor = Theme.Workspace;
+
+                var root = Theme.Grid(1);
+                root.BackColor = Theme.Workspace;
+                Theme.FillColumn(root);
+                if (buildBody != null) buildBody(dlg, root);
+                if (dpi > 1.01f) root.Scale(new SizeF(dpi, dpi));
+                dlg.BodyHost.Controls.Add(root);
+
+                dlg.ResumeLayout(false);
+                dlg.PerformLayout();
+                return dlg.ShowDialog(this);
+            }
         }
 
         private void RestoreFromMaximizedAndBeginDrag(Point cursor)
@@ -650,36 +701,46 @@ namespace DualRemote
 
             if (!string.IsNullOrEmpty(updatedFromVersion))
             {
-                bool svcInstalled, svcRunning, svcSecure;
-                string svcExe, svcVer;
-                BoBoSystemService.InspectInstalledService(out svcInstalled, out svcRunning, out svcSecure, out svcExe, out svcVer);
-                string svcUpgReason;
-                bool svcIncomplete = updatedWithIncompleteService
-                    || (svcInstalled && (!svcRunning || !svcSecure || BoBoSystemService.NeedsServiceUpgradeOrMigration(out svcUpgReason)));
-                string verShown = !string.IsNullOrEmpty(AppUpdater.CurrentVersion) ? AppUpdater.CurrentVersion : updatedFromVersion;
-                if (svcIncomplete && svcInstalled)
-                {
-                    string svcVerText = string.IsNullOrEmpty(svcVer) ? "未知版本" : "v" + svcVer;
-                    string msg = "主程序已更新到 v" + verShown + "，但锁屏安全服务未完成升级或未启动（当前服务 "
-                        + svcVerText + (svcRunning ? "，运行中" : "，未运行")
-                        + "）。请前往「设置 -> 锁屏与 UAC 穿透服务」点击升级/修复服务。";
-                    deviceBanner.Set(msg, Theme.PillTone.Warning);
-                    SetStatus(msg, Theme.PillTone.Warning);
-                    ShowSettingsBanner(msg, Theme.PillTone.Warning);
-                }
-                else
-                {
-                    string svcTail = svcInstalled
-                        ? (" · 锁屏服务 " + (string.IsNullOrEmpty(svcVer) ? ("v" + verShown) : ("v" + svcVer)) + (svcRunning ? " 运行中" : ""))
-                        : "";
-                    string msg = "已自动更新到 BoBo远程 v" + verShown + svcTail + "！";
-                    deviceBanner.Set(msg, Theme.PillTone.Success);
-                    SetStatus(msg, Theme.PillTone.Success);
-                    ShowSettingsBanner(msg, Theme.PillTone.Success);
-                }
+                string capturedUpdatedFrom = updatedFromVersion;
+                bool capturedIncomplete = updatedWithIncompleteService;
                 updatedFromVersion = null;
                 updatedWithIncompleteService = false;
+                System.Threading.Tasks.Task.Run(delegate
+                {
+                    bool svcInstalled, svcRunning, svcSecure;
+                    string svcExe, svcVer;
+                    BoBoSystemService.InspectInstalledService(out svcInstalled, out svcRunning, out svcSecure, out svcExe, out svcVer);
+                    string svcUpgReason;
+                    bool svcIncomplete = capturedIncomplete
+                        || (svcInstalled && (!svcRunning || !svcSecure || BoBoSystemService.NeedsServiceUpgradeOrMigration(out svcUpgReason)));
+                    SafeBeginInvoke(delegate
+                    {
+                        string verShown = !string.IsNullOrEmpty(AppUpdater.CurrentVersion) ? AppUpdater.CurrentVersion : capturedUpdatedFrom;
+                        if (svcIncomplete && svcInstalled)
+                        {
+                            string svcVerText = string.IsNullOrEmpty(svcVer) ? "未知版本" : "v" + svcVer;
+                            string msg = "主程序已更新到 v" + verShown + "，但锁屏安全服务未完成升级或未启动（当前服务 "
+                                + svcVerText + (svcRunning ? "，运行中" : "，未运行")
+                                + "）。请前往「设置 -> 锁屏与 UAC 穿透服务」点击升级/修复服务。";
+                            SetDeviceBanner(msg, Theme.PillTone.Warning);
+                            SetStatus(msg, Theme.PillTone.Warning);
+                            ShowSettingsBanner(msg, Theme.PillTone.Warning);
+                        }
+                        else
+                        {
+                            string svcTail = svcInstalled
+                                ? (" · 锁屏服务 " + (string.IsNullOrEmpty(svcVer) ? ("v" + verShown) : ("v" + svcVer)) + (svcRunning ? " 运行中" : ""))
+                                : "";
+                            string msg = "已自动更新到 BoBo远程 v" + verShown + svcTail + "！";
+                            SetDeviceBanner(msg, Theme.PillTone.Success);
+                            SetStatus(msg, Theme.PillTone.Success);
+                            ShowSettingsBanner(msg, Theme.PillTone.Success);
+                        }
+                    });
+                });
             }
+
+            RefreshSystemServiceStatusAsync();
 
             System.Threading.Tasks.Task.Run(delegate
             {
@@ -849,6 +910,12 @@ namespace DualRemote
                 onboardingDelayTimer.Dispose();
                 onboardingDelayTimer = null;
             }
+            if (disconnectLockVerifyTimer != null)
+            {
+                try { disconnectLockVerifyTimer.Stop(); disconnectLockVerifyTimer.Dispose(); } catch { }
+                disconnectLockVerifyTimer = null;
+            }
+            try { deviceCardToolTip.Dispose(); } catch { }
             if (updateCheckTimer != null)
             {
                 updateCheckTimer.Stop();
@@ -890,6 +957,9 @@ namespace DualRemote
             if (trayIcon != null)
             {
                 trayIcon.Visible = false;
+                ContextMenuStrip trayMenu = trayIcon.ContextMenuStrip;
+                trayIcon.ContextMenuStrip = null;
+                if (trayMenu != null) try { trayMenu.Dispose(); } catch { }
                 trayIcon.Dispose();
                 trayIcon = null;
             }
@@ -913,6 +983,11 @@ namespace DualRemote
 
         // ==================== ASSIST PAGE (TWO-CARD WORKSPACE LAYOUT) ====================
 
+        internal static bool ShouldUseSideBySideAssist(int logicalContentWidth)
+        {
+            return logicalContentWidth >= 1060;
+        }
+
         private Control BuildWorkspace()
         {
             TableLayoutPanel desk;
@@ -922,25 +997,120 @@ namespace DualRemote
             AddPageHeader(desk, "远程协助", null);
             Theme.Row(desk, 18);
 
-            // Card 1: 本设备
-            var localCard = BuildLocalDeviceAssistCard();
-            assistLocalCard = localCard;
-            Theme.Row(desk, 256, localCard);
-            Theme.Row(desk, 16);
-
-            // Card 2: 远控伙伴设备（高级线路与画质默认折叠）
-            var partnerCard = BuildPartnerDeviceCard();
-            assistPartnerCard = partnerCard;
-            assistStreamCardRow = desk.RowCount;
-            Theme.Row(desk, ClientStreamCardHeight(), partnerCard);
+            // Card 1: 本设备 + Card 2: 远控伙伴设备（宽屏自动并排双列，窄屏平滑垂直堆叠）
+            assistLocalCard = BuildLocalDeviceAssistCard();
+            assistPartnerCard = BuildPartnerDeviceCard();
+            assistCardsHost = new Panel
+            {
+                Dock = DockStyle.Fill,
+                Margin = Padding.Empty,
+                Padding = Padding.Empty,
+                BackColor = Theme.Workspace
+            };
+            assistCardsRow = desk.RowCount;
+            assistStreamCardRow = assistCardsRow;
+            RebuildAssistCardsLayout(false);
+            Theme.Row(desk, ComputeAssistCardsHostHeight(), assistCardsHost);
             Theme.Row(desk, 12);
             assistBanner.Visible = false;
             assistBannerRowIndex = desk.RowCount;
             Theme.Row(desk, 0, assistBanner);
 
+            viewport.ContentWidthChanged += delegate(int contentW)
+            {
+                if (!initialScaleApplied || contentW <= 0 || WindowState == FormWindowState.Minimized) return;
+                float scale = CurrentDpiScale();
+                int logicalW = (int)Math.Round(contentW / Math.Max(1f, scale));
+                bool wantSideBySide = ShouldUseSideBySideAssist(logicalW);
+                if (wantSideBySide != assistSideBySideMode)
+                {
+                    RebuildAssistCardsLayout(wantSideBySide);
+                    LayoutAssistDesk();
+                }
+            };
+
             SelectAssistMode(0);
             LayoutAssistDesk();
             return viewport;
+        }
+
+        private int ComputeAssistCardsHostHeight()
+        {
+            int localH = initialScaleApplied ? DevicePixels(256) : 256;
+            int partnerH = ClientStreamCardHeight();
+            if (partnerH <= 0) partnerH = initialScaleApplied ? DevicePixels(290) : 290;
+            if (assistSideBySideMode) return Math.Max(localH, partnerH);
+            int gap = initialScaleApplied ? DevicePixels(16) : 16;
+            return partnerH + gap + localH;
+        }
+
+        private void RebuildAssistCardsLayout(bool sideBySide)
+        {
+            if (assistCardsHost == null || assistLocalCard == null || assistPartnerCard == null) return;
+            assistSideBySideMode = sideBySide;
+            assistCardsHost.SuspendLayout();
+            try
+            {
+                if (assistLocalCard.Parent != null) assistLocalCard.Parent.Controls.Remove(assistLocalCard);
+                if (assistPartnerCard.Parent != null) assistPartnerCard.Parent.Controls.Remove(assistPartnerCard);
+                for (int i = assistCardsHost.Controls.Count - 1; i >= 0; i--)
+                    assistCardsHost.Controls[i].Dispose();
+
+                int localH = initialScaleApplied ? DevicePixels(256) : 256;
+                int partnerH = ClientStreamCardHeight();
+                if (partnerH <= 0) partnerH = initialScaleApplied ? DevicePixels(290) : 290;
+                int gap = initialScaleApplied ? DevicePixels(16) : 16;
+
+                if (sideBySide)
+                {
+                    var grid = Theme.Grid(3);
+                    grid.BackColor = Theme.Workspace;
+                    grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 52f));
+                    Theme.FixedColumn(grid, gap);
+                    grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 48f));
+                    Theme.Row(grid, Math.Max(localH, partnerH), assistPartnerCard, null, assistLocalCard);
+                    assistCardsGrid = grid;
+                    assistCardsHost.Controls.Add(grid);
+                }
+                else
+                {
+                    var grid = Theme.Grid(1);
+                    grid.BackColor = Theme.Workspace;
+                    Theme.FillColumn(grid);
+                    Theme.Row(grid, partnerH, assistPartnerCard);
+                    Theme.Row(grid, gap);
+                    Theme.Row(grid, localH, assistLocalCard);
+                    assistCardsGrid = grid;
+                    assistCardsHost.Controls.Add(grid);
+                }
+            }
+            finally
+            {
+                assistCardsHost.ResumeLayout(true);
+            }
+        }
+
+        private void SyncAssistCardsContainerHeight()
+        {
+            if (assistDesk == null || assistCardsRow < 0 || assistCardsRow >= assistDesk.RowStyles.Count) return;
+            int localH = initialScaleApplied ? DevicePixels(256) : 256;
+            int partnerH = ClientStreamCardHeight();
+            if (partnerH <= 0) partnerH = initialScaleApplied ? DevicePixels(290) : 290;
+            int gap = initialScaleApplied ? DevicePixels(16) : 16;
+            if (assistCardsGrid != null && !assistCardsGrid.IsDisposed)
+            {
+                if (assistSideBySideMode && assistCardsGrid.RowStyles.Count >= 1)
+                {
+                    assistCardsGrid.RowStyles[0].Height = Math.Max(localH, partnerH);
+                }
+                else if (!assistSideBySideMode && assistCardsGrid.RowStyles.Count >= 3)
+                {
+                    assistCardsGrid.RowStyles[0].Height = partnerH;
+                    assistCardsGrid.RowStyles[1].Height = gap;
+                    assistCardsGrid.RowStyles[2].Height = localH;
+                }
+            }
+            assistDesk.RowStyles[assistCardsRow].Height = ComputeAssistCardsHostHeight();
         }
 
         private Control BuildLocalDeviceAssistCard()
@@ -1481,8 +1651,6 @@ namespace DualRemote
                 int panelH = SumRows(assistStreamModePanel);
                 if (panelH <= 0) panelH = DevicePixels(120);
                 clientPairCardLayout.RowStyles[assistModeHostRow].Height = panelH;
-                if (assistDesk != null && assistStreamCardRow >= 0)
-                    assistDesk.RowStyles[assistStreamCardRow].Height = ClientStreamCardHeight();
                 LayoutAssistDesk();
             }
         }
@@ -1533,8 +1701,6 @@ namespace DualRemote
                 int panelH = activePanel != null ? SumRows(activePanel) : 0;
                 if (panelH <= 0) panelH = DevicePixels(isStream ? 178 : 138);
                 clientPairCardLayout.RowStyles[assistModeHostRow].Height = panelH;
-                if (assistDesk != null && assistStreamCardRow >= 0)
-                    assistDesk.RowStyles[assistStreamCardRow].Height = ClientStreamCardHeight();
                 LayoutAssistDesk();
             }
             UpdateAssistConnectButtons();
@@ -2288,18 +2454,18 @@ namespace DualRemote
                 var btnBar = new FlowLayoutPanel
                 {
                     Dock = DockStyle.Bottom,
-                    Height = 46,
+                    Height = (int)Math.Round(46f * dpi),
                     FlowDirection = FlowDirection.RightToLeft,
-                    Padding = new Padding(0, 8, 0, 0)
+                    Padding = new Padding(0, (int)Math.Round(8f * dpi), 0, 0)
                 };
                 var closeBtn = Theme.Action("关闭", Theme.ButtonStyle.Primary);
-                closeBtn.Width = 88;
-                closeBtn.Height = 34;
+                closeBtn.Width = (int)Math.Round(88f * dpi);
+                closeBtn.Height = (int)Math.Round(34f * dpi);
                 closeBtn.Click += delegate { dlg.Close(); };
 
                 var revokeBtn = Theme.Action("撤销选中授权", Theme.ButtonStyle.Secondary);
-                revokeBtn.Width = 128;
-                revokeBtn.Height = 34;
+                revokeBtn.Width = (int)Math.Round(128f * dpi);
+                revokeBtn.Height = (int)Math.Round(34f * dpi);
                 revokeBtn.Click += delegate
                 {
                     int idx = listBox.SelectedIndex;
@@ -2604,9 +2770,9 @@ namespace DualRemote
             nativeForm.StreamConnected += delegate
             {
                 if (IsDisposed || activeNativeStreamForm != nativeForm) return;
-                BeginInvoke(new Action(delegate
+                SafeBeginInvoke(delegate
                 {
-                    if (IsDisposed || activeNativeStreamForm != nativeForm) return;
+                    if (activeNativeStreamForm != nativeForm) return;
                     if (activeStreamToolbar != null && !activeStreamToolbar.IsDisposed)
                     {
                         activeStreamToolbar.NotifyStreamConnected();
@@ -2617,7 +2783,7 @@ namespace DualRemote
                     }
                     RecordRecentSessionDisplayPeer(nativeForm);
                     Task _refreshOnConn = RefreshNetworkDevices();
-                }));
+                });
             };
 
             nativeForm.Activated += delegate
@@ -2632,38 +2798,38 @@ namespace DualRemote
             nativeForm.PlayerProcessStarted += delegate(int pid)
             {
                 if (IsDisposed || activeNativeStreamForm != nativeForm) return;
-                BeginInvoke(new Action(delegate
+                SafeBeginInvoke(delegate
                 {
-                    if (IsDisposed || activeNativeStreamForm != nativeForm) return;
+                    if (activeNativeStreamForm != nativeForm) return;
                     activeStreamPid = pid;
                     if (activeStreamToolbar != null && !activeStreamToolbar.IsDisposed)
                     {
                         activeStreamToolbar.UpdateSession(pid);
                     }
                     SyncActiveControlIndicators();
-                }));
+                });
             };
 
             nativeForm.MouseModeChanged += delegate(bool free)
             {
                 if (IsDisposed || activeNativeStreamForm != nativeForm) return;
-                BeginInvoke(new Action(delegate
+                SafeBeginInvoke(delegate
                 {
-                    if (IsDisposed || activeNativeStreamForm != nativeForm) return;
+                    if (activeNativeStreamForm != nativeForm) return;
                     useAbsoluteMouse = free;
                     if (activeStreamToolbar != null && !activeStreamToolbar.IsDisposed)
                         activeStreamToolbar.RefreshVisualState();
-                }));
+                });
             };
 
             nativeForm.ToolbarHotkeyPressed += delegate
             {
                 if (IsDisposed || activeNativeStreamForm != nativeForm) return;
-                BeginInvoke(new Action(delegate
+                SafeBeginInvoke(delegate
                 {
                     if (activeStreamToolbar != null && !activeStreamToolbar.IsDisposed)
                         activeStreamToolbar.RevealFromHotkey();
-                }));
+                });
             };
 
             nativeForm.BoundsMoved += delegate
@@ -2796,30 +2962,21 @@ namespace DualRemote
 
             nativeForm.StatusUpdated += delegate(string statusText)
             {
-                if (IsDisposed) return;
-                BeginInvoke(new Action(delegate
-                {
-                    if (!IsDisposed) SetStatus(statusText, Theme.PillTone.Info);
-                }));
+                SafeBeginInvoke(delegate { SetStatus(statusText, Theme.PillTone.Info); });
             };
 
             nativeForm.PairRequired += delegate(string targetHost)
             {
-                if (IsDisposed) return;
-                BeginInvoke(new Action(delegate
+                SafeBeginInvoke(delegate
                 {
-                    if (!IsDisposed)
-                    {
-                        RestoreFromTray();
-                        ShowClientPairPrompt(targetHost, displayName, true, "该主机需要 4 位配对码授权。", route);
-                    }
-                }));
+                    RestoreFromTray();
+                    ShowClientPairPrompt(targetHost, displayName, true, "该主机需要 4 位配对码授权。", route);
+                });
             };
 
             nativeForm.SessionEnded += delegate
             {
-                if (IsDisposed) return;
-                BeginInvoke(new Action(delegate
+                SafeBeginInvoke(delegate
                 {
                     if (activeNativeStreamForm == nativeForm)
                     {
@@ -2836,7 +2993,7 @@ namespace DualRemote
                         SyncActiveControlIndicators();
                         Task _refreshOnEnd = RefreshNetworkDevices();
                     }
-                }));
+                });
             };
 
             activeNativeStreamForm = nativeForm;
@@ -3424,13 +3581,6 @@ namespace DualRemote
         private bool UsesHevc(QualityOption profile)
         {
             return profile.Fps >= 90 || profile.Width >= 3840 || preferHevc;
-        }
-
-        private string StreamAvailabilityText()
-        {
-            return BoBoCoreInterop.IsLoaded
-                ? "BoBo V6 全内置原生内核（DXGI + MF H.264 + D3D11VA + WASAPI + TLS 1.2）"
-                : "正在初始化内置 BoBoCore 原生内核";
         }
 
         private void UpdateStreamHint()
@@ -4180,31 +4330,50 @@ namespace DualRemote
             allowBtn.AccessibleName = "允许本次临时协助文件传输";
             allowBtn.TabIndex = 1;
 
-            bool decided = false;
+            int decidedFlag = 0;
             var cdTimer = new System.Windows.Forms.Timer { Interval = 1000 };
             System.Threading.CancellationTokenRegistration cancelReg = default(System.Threading.CancellationTokenRegistration);
 
-            Action<bool> finish = delegate(bool approved)
+            Action<bool> finishOnUi = delegate(bool approved)
             {
-                if (decided) return;
-                decided = true;
+                if (System.Threading.Interlocked.Exchange(ref decidedFlag, 1) != 0) return;
                 try { cdTimer.Stop(); cdTimer.Dispose(); } catch { }
                 try { cancelReg.Dispose(); } catch { }
                 tcs.TrySetResult(approved);
                 try { if (!dlg.IsDisposed) dlg.Close(); } catch { }
             };
 
+            Action<bool> finish = delegate(bool approved)
+            {
+                try
+                {
+                    if (!dlg.IsDisposed && dlg.IsHandleCreated && dlg.InvokeRequired)
+                    {
+                        dlg.BeginInvoke(new Action(delegate { finishOnUi(approved); }));
+                        return;
+                    }
+                }
+                catch { }
+                if (!dlg.IsDisposed && dlg.InvokeRequired)
+                {
+                    // Never touch WinForms controls/timers off-thread if handle is torn down or not yet created
+                    tcs.TrySetResult(approved);
+                    return;
+                }
+                finishOnUi(approved);
+            };
+
             denyBtn.Click += delegate { finish(false); };
             allowBtn.Click += delegate { finish(true); };
-            dlg.FormClosed += delegate { finish(false); };
+            dlg.FormClosed += delegate { finishOnUi(false); };
 
             cdTimer.Tick += delegate
             {
-                if (decided || dlg.IsDisposed) { cdTimer.Stop(); return; }
+                if (System.Threading.Volatile.Read(ref decidedFlag) != 0 || dlg.IsDisposed) { cdTimer.Stop(); return; }
                 remainSec--;
                 if (remainSec <= 0)
                 {
-                    finish(false);
+                    finishOnUi(false);
                     return;
                 }
                 countLbl.Text = "等待确认 · 剩余 " + remainSec + " 秒";
@@ -4212,17 +4381,7 @@ namespace DualRemote
 
             if (cancelTok.CanBeCanceled)
             {
-                cancelReg = cancelTok.Register(delegate
-                {
-                    try
-                    {
-                        if (!dlg.IsDisposed && dlg.IsHandleCreated)
-                            dlg.BeginInvoke(new Action(delegate { finish(false); }));
-                        else
-                            finish(false);
-                    }
-                    catch { finish(false); }
-                });
+                cancelReg = cancelTok.Register(delegate { finish(false); });
             }
 
             dlg.BodyHost.Controls.Add(titleLbl);

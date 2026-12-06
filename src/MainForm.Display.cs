@@ -31,23 +31,6 @@ namespace DualRemote
         private Bitmap previewCustomImage;
         private TableLayoutPanel privacyDesk;
 
-        private Control BuildPrivacyAndDisplayPage()
-        {
-            TableLayoutPanel desk;
-            var viewport = CreatePage(980, out desk);
-            privacyViewport = viewport;
-            privacyDesk = desk;
-
-            curtainStateBadge.AlignRight = true;
-            AddPageHeader(desk, "防窥与显示", null, curtainStateBadge, 148);
-            Theme.Row(desk, 16);
-
-            Control innerTab = BuildPrivacySettingsTab(viewport);
-            Theme.Row(desk, SumRows(innerTab), innerTab);
-            desk.Height = SumRows(desk);
-            return viewport;
-        }
-
         /// <summary>在「设置 → 防窥与显示」页签中嵌入防窥壁纸预览、主题选择与安全策略开关。</summary>
         internal Control BuildPrivacySettingsTab(Theme.SlimScrollViewport hostViewport)
         {
@@ -357,7 +340,8 @@ namespace DualRemote
 
         private void ApplyPrivacyWallpaperResponsiveLayout(int contentWidth)
         {
-            if (!initialScaleApplied || wallpaperRootLayout == null || privacyDesk == null || wallpaperCardRow < 0 || wallpaperSplitRow < 0) return;
+            if (!initialScaleApplied || contentWidth <= 0 || WindowState == FormWindowState.Minimized
+                || wallpaperRootLayout == null || privacyDesk == null || wallpaperCardRow < 0 || wallpaperSplitRow < 0) return;
             float scale = CurrentDpiScale();
             bool compact = contentWidth < (int)Math.Round(760f * scale);
             if (compact != wallpaperCompactMode)

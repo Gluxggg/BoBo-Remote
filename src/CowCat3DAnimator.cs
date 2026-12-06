@@ -296,9 +296,50 @@ namespace DualRemote
             DrawSleepingOnBarCatRimOverlap(g, barRimCenter, scale, timeSec, wakeAmount, opacity);
         }
 
-        /// <summary>计算 5 节点行波渐变睡猫垂尾坐标（Upper 与 RimOverlap 严格共用，保证跨栏沿零错位）。</summary>
+        private static float s_cachedSleepTailTime = float.NaN;
+        private static float s_cachedSleepTailWake = float.NaN;
+        private static PointF[] s_cachedSleepTailNodes;
+
+        private static readonly float[] kGallopLiftPx   = { 23f,   3f,    10f,   19f,   4f,    11f };
+        private static readonly float[] kGallopPitchDeg = { -4f,   7.5f,  5.5f,  1.0f,  -9.5f, -12.5f };
+        private static readonly float[] kGallopArchPx   = { -9f,   -2f,   7.5f,  14.5f, 4.0f,  -5.5f };
+        private static readonly float[] kGallopStretchX = { 1.10f, 1.02f, 0.95f, 0.90f, 0.98f, 1.07f };
+        private static readonly float[] kGallopSquashY  = { 0.93f, 0.98f, 1.03f, 1.07f, 1.01f, 0.95f };
+        private static readonly float[] kGallopHeadDeg  = { -2.5f, 3.0f,  2.5f,  0.5f,  -3.5f, -5.0f };
+        private static readonly float[] kGallopTailDeg  = { -30f,  -18f,  -10f,  -4f,   -14f,  -25f };
+        private static readonly float[] kGallopTailCurl = { 0.58f, 0.72f, 0.84f, 0.92f, 0.78f, 0.64f };
+        private static readonly PointF[] kGallopNearFront =
+        {
+            new PointF(92f, 46f), new PointF(50f, 77f), new PointF(24f, 68f),
+            new PointF(34f, 57f), new PointF(64f, 46f), new PointF(84f, 42f)
+        };
+        private static readonly PointF[] kGallopFarFront =
+        {
+            new PointF(76f, 56f), new PointF(34f, 65f), new PointF(38f, 58f),
+            new PointF(52f, 52f), new PointF(82f, 56f), new PointF(90f, 52f)
+        };
+        private static readonly PointF[] kGallopNearHind =
+        {
+            new PointF(-96f, 48f), new PointF(-60f, 56f), new PointF(-36f, 60f),
+            new PointF(-28f, 61f), new PointF(-54f, 77f), new PointF(-84f, 68f)
+        };
+        private static readonly PointF[] kGallopFarHind =
+        {
+            new PointF(-76f, 56f), new PointF(-44f, 60f), new PointF(-32f, 58f),
+            new PointF(-44f, 56f), new PointF(-72f, 71f), new PointF(-92f, 60f)
+        };
+
+        private static Bitmap s_towerBackdropCache;
+        private static int s_towerCacheW;
+        private static int s_towerCacheH;
+        private static int s_towerCacheScaleQ;
+        private static int s_towerCacheStrokeArgb;
+
+        /// <summary>计算 5 节点行波渐变睡猫垂尾坐标（Upper 与 RimOverlap 严格共用，同帧单次计算缓存）。</summary>
         private static PointF[] ComputeSleepingTailNodes(float timeSec, float wake)
         {
+            if (s_cachedSleepTailNodes != null && s_cachedSleepTailTime == timeSec && s_cachedSleepTailWake == wake)
+                return s_cachedSleepTailNodes;
             float baseAmp = 4.8f + 2.8f * wake;
             float flick = EvaluateDreamTailFlick(timeSec) * (1f - wake * 0.55f);
             float ph = timeSec * 1.25f;
@@ -308,7 +349,7 @@ namespace DualRemote
             float s4 = (float)Math.Sin(ph - 2.55f) * baseAmp;
             float wakeCurl = wake * 4.5f;
 
-            return new[]
+            var pts = new[]
             {
                 new PointF(-72f, -13f),
                 new PointF(-95f + s1 * 0.22f, -11.5f),
@@ -316,6 +357,10 @@ namespace DualRemote
                 new PointF(-95.5f + s3 * 0.92f + flick * 3.8f, 19.2f - flick * 2.2f - wakeCurl * 0.35f),
                 new PointF(-78.5f + s4 * 1.15f + flick * 8.2f + wakeCurl * 0.6f, 23.0f - flick * 6.2f - wakeCurl)
             };
+            s_cachedSleepTailTime = timeSec;
+            s_cachedSleepTailWake = wake;
+            s_cachedSleepTailNodes = pts;
+            return pts;
         }
 
         /// <summary>
@@ -690,45 +735,15 @@ namespace DualRemote
             if (phase01 < 0f) phase01 += 1f;
 
             // Phases: 0=Extended Flight, 1=Front Touchdown, 2=Front Vault, 3=Gathered Suspension, 4=Hind Plant, 5=Hind Launch
-            float[] kLiftPx   = { 23f,   3f,    10f,   19f,   4f,    11f };
-            float[] kPitchDeg = { -4f,   7.5f,  5.5f,  1.0f,  -9.5f, -12.5f };
-            float[] kArchPx   = { -9f,   -2f,   7.5f,  14.5f, 4.0f,  -5.5f };
-            float[] kStretchX = { 1.10f, 1.02f, 0.95f, 0.90f, 0.98f, 1.07f };
-            float[] kSquashY  = { 0.93f, 0.98f, 1.03f, 1.07f, 1.01f, 0.95f };
-            float[] kHeadDeg  = { -2.5f, 3.0f,  2.5f,  0.5f,  -3.5f, -5.0f };
-            float[] kTailDeg  = { -30f,  -18f,  -10f,  -4f,   -14f,  -25f };
-            float[] kTailCurl = { 0.58f, 0.72f, 0.84f, 0.92f, 0.78f, 0.64f };
-
-            PointF[] kNearFront =
-            {
-                new PointF(92f, 46f), new PointF(50f, 77f), new PointF(24f, 68f),
-                new PointF(34f, 57f), new PointF(64f, 46f), new PointF(84f, 42f)
-            };
-            PointF[] kFarFront =
-            {
-                new PointF(76f, 56f), new PointF(34f, 65f), new PointF(38f, 58f),
-                new PointF(52f, 52f), new PointF(82f, 56f), new PointF(90f, 52f)
-            };
-            PointF[] kNearHind =
-            {
-                new PointF(-96f, 48f), new PointF(-60f, 56f), new PointF(-36f, 60f),
-                new PointF(-28f, 61f), new PointF(-54f, 77f), new PointF(-84f, 68f)
-            };
-            PointF[] kFarHind =
-            {
-                new PointF(-76f, 56f), new PointF(-44f, 60f), new PointF(-32f, 58f),
-                new PointF(-44f, 56f), new PointF(-72f, 71f), new PointF(-92f, 60f)
-            };
-
             float s = 0.245f * scale;
-            float liftPx = Math.Max(0f, EvaluateCyclicCatmullRom(kLiftPx, phase01));
+            float liftPx = Math.Max(0f, EvaluateCyclicCatmullRom(kGallopLiftPx, phase01));
             float bodyCenterY = trackPt.Y - (77f + liftPx) * s;
             float maxPawY = (trackPt.Y - bodyCenterY) / s - 1.5f;
 
-            PointF nf = ClampPawY(EvaluateCyclicCatmullRomPt(kNearFront, phase01), maxPawY);
-            PointF ff = ClampPawY(EvaluateCyclicCatmullRomPt(kFarFront, phase01), maxPawY);
-            PointF nh = ClampPawY(EvaluateCyclicCatmullRomPt(kNearHind, phase01), maxPawY);
-            PointF fh = ClampPawY(EvaluateCyclicCatmullRomPt(kFarHind, phase01), maxPawY);
+            PointF nf = ClampPawY(EvaluateCyclicCatmullRomPt(kGallopNearFront, phase01), maxPawY);
+            PointF ff = ClampPawY(EvaluateCyclicCatmullRomPt(kGallopFarFront, phase01), maxPawY);
+            PointF nh = ClampPawY(EvaluateCyclicCatmullRomPt(kGallopNearHind, phase01), maxPawY);
+            PointF fh = ClampPawY(EvaluateCyclicCatmullRomPt(kGallopFarHind, phase01), maxPawY);
 
             // Subtle push-off puff at hind launch (phases 4.6..5.7)
             if (phase01 >= 0.72f && phase01 <= 0.94f && alpha > 0.25f)
@@ -744,22 +759,22 @@ namespace DualRemote
             }
 
             float airNorm = Clamp01(liftPx / 25f);
-            float stretchX = EvaluateCyclicCatmullRom(kStretchX, phase01);
+            float stretchX = EvaluateCyclicCatmullRom(kGallopStretchX, phase01);
             float earLag = (float)Math.Sin(phase01 * Math.PI * 2.0 - 0.65) * 6.0f;
             var pose = new IconCatPose
             {
-                BodyPitchDeg = slopeDeg + EvaluateCyclicCatmullRom(kPitchDeg, phase01),
-                SpineArchPx = EvaluateCyclicCatmullRom(kArchPx, phase01),
+                BodyPitchDeg = slopeDeg + EvaluateCyclicCatmullRom(kGallopPitchDeg, phase01),
+                SpineArchPx = EvaluateCyclicCatmullRom(kGallopArchPx, phase01),
                 StretchX = stretchX,
-                SquashY = EvaluateCyclicCatmullRom(kSquashY, phase01),
-                HeadPitchDeg = slopeDeg * 0.45f + EvaluateCyclicCatmullRom(kHeadDeg, phase01),
+                SquashY = EvaluateCyclicCatmullRom(kGallopSquashY, phase01),
+                HeadPitchDeg = slopeDeg * 0.45f + EvaluateCyclicCatmullRom(kGallopHeadDeg, phase01),
                 HeadOffsetX = 4.5f * (stretchX - 1f),
                 HeadOffsetY = -2.4f * airNorm,
                 EarTwitchNearDeg = earLag,
                 EarTwitchFarDeg = earLag * 0.75f,
                 Blink = EvaluateBlink(timeSec),
-                TailBaseAngleDeg = EvaluateCyclicCatmullRom(kTailDeg, phase01),
-                TailCurlScale = Clamp01(EvaluateCyclicCatmullRom(kTailCurl, phase01)),
+                TailBaseAngleDeg = EvaluateCyclicCatmullRom(kGallopTailDeg, phase01),
+                TailCurlScale = Clamp01(EvaluateCyclicCatmullRom(kGallopTailCurl, phase01)),
                 TailWavePhase = timeSec * 8.6f,
                 TailWaveAmpPx = 8.2f,
                 TailTipFlickPx = (float)Math.Sin(phase01 * Math.PI * 2.0 - 1.2) * 5.0f,
@@ -792,22 +807,122 @@ namespace DualRemote
         // 4. CROSS-NET LOGIN STAGE: 1:1 ICO COW-CAT CLIMBING WARM-INK CAT TOWER
         // =====================================================================
 
+        private static Bitmap GetCachedTowerBackdrop(int bw, int bh, float scale)
+        {
+            int scaleQ = (int)Math.Round(scale * 100f);
+            int strokeArgb = Theme.Stroke.ToArgb();
+            if (s_towerBackdropCache != null && s_towerCacheW == bw && s_towerCacheH == bh &&
+                s_towerCacheScaleQ == scaleQ && s_towerCacheStrokeArgb == strokeArgb)
+            {
+                return s_towerBackdropCache;
+            }
+            var bmp = new Bitmap(bw, bh, System.Drawing.Imaging.PixelFormat.Format32bppPArgb);
+            try
+            {
+                using (Graphics bg = Graphics.FromImage(bmp))
+                {
+                    bg.SmoothingMode = SmoothingMode.AntiAlias;
+                    bg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                    bg.Clear(Color.Transparent);
+                    var localRect = new RectangleF(0f, 0f, bw, bh);
+                    float stageR = 10f * scale;
+                    using (var stagePath = Theme.Round(localRect, stageR))
+                    {
+                        using (var bgGrad = new LinearGradientBrush(
+                            localRect,
+                            Color.FromArgb(250, 247, 240),
+                            Color.FromArgb(241, 236, 224),
+                            LinearGradientMode.Vertical))
+                        {
+                            bg.FillPath(bgGrad, stagePath);
+                        }
+                        GraphicsState clipSave = bg.Save();
+                        bg.SetClip(stagePath);
+
+                        float floorY = localRect.Bottom - 8.5f * scale;
+                        float postX = localRect.Width * 0.55f;
+                        float postW = 9.0f * scale;
+                        float lowPlatY = localRect.Height * 0.69f;
+                        float midPlatY = localRect.Height * 0.49f;
+                        float topPlatY = localRect.Height * 0.29f;
+                        var p1Rect = new RectangleF(localRect.Width * 0.26f, lowPlatY, localRect.Width * 0.30f, 6.0f * scale);
+                        var p2Rect = new RectangleF(postX + postW * 0.30f, midPlatY, localRect.Width * 0.33f, 6.0f * scale);
+                        var topRect = new RectangleF(localRect.Width * 0.16f, topPlatY, localRect.Width * 0.48f, 6.8f * scale);
+
+                        using (var floorSh = new SolidBrush(Color.FromArgb(22, 37, 35, 31)))
+                            bg.FillEllipse(floorSh, 8f * scale, floorY - 2f * scale, localRect.Width - 16f * scale, 6.2f * scale);
+
+                        var postRect = new RectangleF(postX - postW * 0.5f, topRect.Bottom - 1f * scale, postW, Math.Max(8f, floorY - 5f * scale - (topRect.Bottom - 1f * scale)));
+                        using (var postBr = new SolidBrush(Color.FromArgb(228, 220, 204)))
+                            bg.FillRectangle(postBr, postRect);
+                        using (var ropePen = new Pen(Color.FromArgb(120, 148, 138, 120), 0.95f * scale))
+                        {
+                            for (float ry = postRect.Y + 3.5f * scale; ry < postRect.Bottom - 2.5f * scale; ry += 4.6f * scale)
+                                bg.DrawLine(ropePen, postRect.X + 0.8f, ry, postRect.Right - 0.8f, ry + 2.0f * scale);
+                        }
+                        using (var postRim = new Pen(Color.FromArgb(140, 96, 90, 80), 0.95f))
+                            bg.DrawRectangle(postRim, postRect.X, postRect.Y, postRect.Width, postRect.Height);
+
+                        DrawEditorialPlatform(bg, new RectangleF(8f * scale, floorY - 6f * scale, localRect.Width - 16f * scale, 6.0f * scale), true, scale);
+                        DrawEditorialPlatform(bg, p1Rect, false, scale);
+                        DrawEditorialPlatform(bg, p2Rect, false, scale);
+                        DrawEditorialPlatform(bg, topRect, false, scale);
+
+                        float antX = topRect.Left + 8.5f * scale;
+                        float antBaseY = topRect.Y + 0.5f * scale;
+                        float antTipY = topRect.Y - 12.2f * scale;
+                        using (var stemPen = new Pen(Color.FromArgb(95, 92, 86), 1.45f * scale) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+                            bg.DrawLine(stemPen, antX, antBaseY, antX, antTipY);
+                        using (var capBr = new SolidBrush(Color.FromArgb(130, 126, 118)))
+                            bg.FillEllipse(capBr, antX - 2.5f * scale, antBaseY - 1.3f * scale, 5.0f * scale, 2.2f * scale);
+
+                        bg.Restore(clipSave);
+                    }
+                }
+            }
+            catch
+            {
+                bmp.Dispose();
+                return null;
+            }
+            Bitmap old = s_towerBackdropCache;
+            s_towerBackdropCache = bmp;
+            s_towerCacheW = bw;
+            s_towerCacheH = bh;
+            s_towerCacheScaleQ = scaleQ;
+            s_towerCacheStrokeArgb = strokeArgb;
+            if (old != null) { try { old.Dispose(); } catch { } }
+            return bmp;
+        }
+
         /// <summary>
-        /// 绘制「跨网登录中」专属 1:1 图标奶牛猫爬猫爬架舞台（Dot Screen 暖纸与炭墨风格，5 阶段零碰撞攀爬编舞）。
+        /// 绘制「跨网登录中」专属 1:1 图标奶牛猫爬猫爬架舞台（Dot Screen 暖纸与炭墨风格，静态猫爬架离屏缓存，5 阶段零碰撞攀爬编舞）。
         /// </summary>
         internal static void DrawCatTreeClimbingScene(
             Graphics g, RectangleF stageRect, float timeSec, bool hasAuthUrl, float scale)
         {
+            if (stageRect.Width < 12f || stageRect.Height < 12f || scale <= 0.1f) return;
             float stageR = 10f * scale;
+            int bw = Math.Max(16, (int)Math.Ceiling(stageRect.Width));
+            int bh = Math.Max(16, (int)Math.Ceiling(stageRect.Height));
+            Bitmap cachedBg = GetCachedTowerBackdrop(bw, bh, scale);
+
             using (var stagePath = Theme.Round(stageRect, stageR))
             {
-                using (var bgGrad = new LinearGradientBrush(
-                    stageRect,
-                    Color.FromArgb(250, 247, 240),
-                    Color.FromArgb(241, 236, 224),
-                    LinearGradientMode.Vertical))
+                if (cachedBg != null)
                 {
-                    g.FillPath(bgGrad, stagePath);
+                    g.DrawImageUnscaled(cachedBg, (int)Math.Round(stageRect.X), (int)Math.Round(stageRect.Y));
+                }
+                else
+                {
+                    using (var bgGrad = new LinearGradientBrush(
+                        stageRect,
+                        Color.FromArgb(250, 247, 240),
+                        Color.FromArgb(241, 236, 224),
+                        LinearGradientMode.Vertical))
+                    {
+                        g.FillPath(bgGrad, stagePath);
+                    }
                 }
 
                 GraphicsState clipSave = g.Save();
@@ -826,11 +941,8 @@ namespace DualRemote
                 var p2Rect = new RectangleF(postX + postW * 0.30f, midPlatY, stageRect.Width * 0.33f, 6.0f * scale);
                 var topRect = new RectangleF(stageRect.X + stageRect.Width * 0.16f, topPlatY, stageRect.Width * 0.48f, 6.8f * scale);
 
-                using (var floorSh = new SolidBrush(Color.FromArgb(22, 37, 35, 31)))
-                    g.FillEllipse(floorSh, stageRect.X + 8f * scale, floorY - 2f * scale, stageRect.Width - 16f * scale, 6.2f * scale);
-
-                // Editorial Dot Screen warm-oak & ink cat tower
-                DrawEditorialCatTower(g, stageRect, floorY, postX, postW, p1Rect, p2Rect, topRect, timeSec, hasAuthUrl, scale);
+                // Only dynamic tower elements (swinging pom-pom toy + breathing beacon orb) redraw per frame
+                DrawEditorialCatTowerDynamic(g, p2Rect, topRect, timeSec, hasAuthUrl, scale);
 
                 float catScale = 0.165f * scale;
                 float catUnit = 16.5f * scale;
@@ -1043,21 +1155,9 @@ namespace DualRemote
             }
         }
 
-        private static void DrawEditorialCatTower(
-            Graphics g, RectangleF stageRect, float floorY, float postX, float postW,
-            RectangleF p1Rect, RectangleF p2Rect, RectangleF topRect, float timeSec, bool hasAuthUrl, float scale)
+        private static void DrawEditorialCatTowerDynamic(
+            Graphics g, RectangleF p2Rect, RectangleF topRect, float timeSec, bool hasAuthUrl, float scale)
         {
-            var postRect = new RectangleF(postX - postW * 0.5f, topRect.Bottom - 1f * scale, postW, Math.Max(8f, floorY - 5f * scale - (topRect.Bottom - 1f * scale)));
-            using (var postBr = new SolidBrush(Color.FromArgb(228, 220, 204)))
-                g.FillRectangle(postBr, postRect);
-            using (var ropePen = new Pen(Color.FromArgb(120, 148, 138, 120), 0.95f * scale))
-            {
-                for (float ry = postRect.Y + 3.5f * scale; ry < postRect.Bottom - 2.5f * scale; ry += 4.6f * scale)
-                    g.DrawLine(ropePen, postRect.X + 0.8f, ry, postRect.Right - 0.8f, ry + 2.0f * scale);
-            }
-            using (var postRim = new Pen(Color.FromArgb(140, 96, 90, 80), 0.95f))
-                g.DrawRectangle(postRim, postRect.X, postRect.Y, postRect.Width, postRect.Height);
-
             float swayRad = (float)Math.Sin(timeSec * 2.9f) * (hasAuthUrl ? 0.08f : 0.24f);
             PointF toyAnchor = new PointF(p2Rect.Right - 9f * scale, p2Rect.Bottom - 0.5f * scale);
             float cordLen = 13.0f * scale;
@@ -1072,18 +1172,8 @@ namespace DualRemote
                 g.DrawEllipse(toyPen, toyCenter.X - toyR, toyCenter.Y - toyR, toyR * 2f, toyR * 2f);
             }
 
-            DrawEditorialPlatform(g, new RectangleF(stageRect.X + 8f * scale, floorY - 6f * scale, stageRect.Width - 16f * scale, 6.0f * scale), true, scale);
-            DrawEditorialPlatform(g, p1Rect, false, scale);
-            DrawEditorialPlatform(g, p2Rect, false, scale);
-            DrawEditorialPlatform(g, topRect, false, scale);
-
             float antX = topRect.Left + 8.5f * scale;
-            float antBaseY = topRect.Y + 0.5f * scale;
             float antTipY = topRect.Y - 12.2f * scale;
-            using (var stemPen = new Pen(Color.FromArgb(95, 92, 86), 1.45f * scale) { StartCap = LineCap.Round, EndCap = LineCap.Round })
-                g.DrawLine(stemPen, antX, antBaseY, antX, antTipY);
-            using (var capBr = new SolidBrush(Color.FromArgb(130, 126, 118)))
-                g.FillEllipse(capBr, antX - 2.5f * scale, antBaseY - 1.3f * scale, 5.0f * scale, 2.2f * scale);
             Color beaconCol = hasAuthUrl ? Theme.WarningDot : Theme.Ink;
             Theme.DrawBreathOrb(g, new PointF(antX, antTipY), 2.5f * scale, beaconCol, hasAuthUrl ? timeSec : (timeSec * 0.45f), true);
         }

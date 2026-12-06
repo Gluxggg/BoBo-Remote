@@ -41,8 +41,10 @@ namespace DualRemote
         private string parentPath = "";
         private bool busy;
         private CancellationTokenSource activeCts;
+        private int transferOpGen;
         private readonly List<BoBoRemoteDirEntry> currentEntries = new List<BoBoRemoteDirEntry>();
         private readonly List<BoBoRemoteDirEntry> resumableEntries = new List<BoBoRemoteDirEntry>();
+        private readonly HashSet<string> cachedIncompletePullPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         internal Action<string> OnNotifyStreamHost;
 
@@ -256,6 +258,12 @@ namespace DualRemote
             };
         }
 
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) CancelActiveOp();
+            base.Dispose(disposing);
+        }
+
         private void CancelActiveOp()
         {
             CancellationTokenSource cts = activeCts;
@@ -264,6 +272,24 @@ namespace DualRemote
             {
                 try { cts.Cancel(); } catch { }
                 try { cts.Dispose(); } catch { }
+            }
+        }
+
+        private void RefreshIncompletePullCache()
+        {
+            cachedIncompletePullPaths.Clear();
+            string recvDir = BoBoStreamClient.GetDefaultReceiveDirectory();
+            string scope = !string.IsNullOrEmpty(pinnedNodeId) ? pinnedNodeId : primaryHost;
+            for (int i = 0; i < currentEntries.Count; i++)
+            {
+                BoBoRemoteDirEntry entry = currentEntries[i];
+                if (entry == null || entry.IsDirectory || string.IsNullOrWhiteSpace(entry.FullPath)) continue;
+                try
+                {
+                    if (BoBoStreamClient.HasIncompletePullForEntry(recvDir, scope, entry.FullPath, entry.SizeBytes, entry.LastWriteUtcTicks))
+                        cachedIncompletePullPaths.Add(entry.FullPath);
+                }
+                catch { }
             }
         }
 
@@ -287,19 +313,17 @@ namespace DualRemote
             }
             int fileCount = 0;
             bool selectedResumable = false;
-            string recvDir = BoBoStreamClient.GetDefaultReceiveDirectory();
-            string scope = !string.IsNullOrEmpty(pinnedNodeId) ? pinnedNodeId : primaryHost;
             foreach (ListViewItem item in listView.SelectedItems)
             {
                 var entry = item.Tag as BoBoRemoteDirEntry;
                 if (entry != null && !entry.IsDirectory)
                 {
                     fileCount++;
-                    if (BoBoStreamClient.HasIncompletePullForEntry(recvDir, scope, entry.FullPath, entry.SizeBytes, entry.LastWriteUtcTicks))
+                    if (!selectedResumable && !string.IsNullOrEmpty(entry.FullPath) && cachedIncompletePullPaths.Contains(entry.FullPath))
                     {
                         selectedResumable = true;
                     }
-                    else
+                    else if (!selectedResumable)
                     {
                         for (int ri = 0; ri < resumableEntries.Count; ri++)
                         {
@@ -391,6 +415,7 @@ namespace DualRemote
                 statusLabel.Text = string.IsNullOrEmpty(currentPath)
                     ? "请选择磁盘或常用目录；双击文件夹进入，多选文件后点击「取回到本机」（支持断点续传）。"
                     : ("当前目录共 " + currentEntries.Count + " 项 · 可多选文件批量取回至「下载\\BoBoRemote」");
+                RefreshIncompletePullCache();
             }
             catch (Exception ex)
             {
@@ -402,6 +427,8 @@ namespace DualRemote
             }
             finally
             {
+                if (object.ReferenceEquals(activeCts, cts)) activeCts = null;
+                try { cts.Dispose(); } catch { }
                 if (!IsDisposed) SetBusyState(false);
             }
         }
@@ -410,17 +437,20 @@ namespace DualRemote
         {
             if (IsDisposed || busy) return;
             var targets = new List<BoBoRemoteDirEntry>();
-            string recvDir = BoBoStreamClient.GetDefaultReceiveDirectory();
-            string scope = !string.IsNullOrEmpty(pinnedNodeId) ? pinnedNodeId : primaryHost;
-            foreach (ListViewItem item in listView.SelectedItems)
+            try
             {
-                var e = item.Tag as BoBoRemoteDirEntry;
-                if (e != null && !e.IsDirectory && !string.IsNullOrWhiteSpace(e.FullPath) &&
-                    BoBoStreamClient.HasIncompletePullForEntry(recvDir, scope, e.FullPath, e.SizeBytes, e.LastWriteUtcTicks))
+                RefreshIncompletePullCache();
+                foreach (ListViewItem item in listView.SelectedItems)
                 {
-                    targets.Add(e);
+                    var e = item.Tag as BoBoRemoteDirEntry;
+                    if (e != null && !e.IsDirectory && !string.IsNullOrWhiteSpace(e.FullPath) &&
+                        cachedIncompletePullPaths.Contains(e.FullPath))
+                    {
+                        targets.Add(e);
+                    }
                 }
             }
+            catch { }
             if (targets.Count == 0 && resumableEntries.Count > 0)
             {
                 targets.AddRange(resumableEntries);
@@ -454,6 +484,7 @@ namespace DualRemote
             CancelActiveOp();
             var cts = new CancellationTokenSource();
             activeCts = cts;
+            int myOpGen = Interlocked.Increment(ref transferOpGen);
             SetBusyState(true);
 
             string localSaveDir = BoBoStreamClient.GetDefaultReceiveDirectory();
@@ -510,7 +541,7 @@ namespace DualRemote
                                 BeginInvoke(new Action(delegate
                                 {
                                     Interlocked.Exchange(ref uiQueued, 0);
-                                    if (IsDisposed) return;
+                                    if (IsDisposed || Volatile.Read(ref transferOpGen) != myOpGen) return;
                                     BoBoFileTransferProgress cur = Volatile.Read(ref latestProg);
                                     if (cur == null) return;
                                     int curPct = cur.TotalBytes > 0
@@ -576,6 +607,8 @@ namespace DualRemote
                     }
                 }
 
+                Interlocked.Increment(ref transferOpGen);
+                RefreshIncompletePullCache();
                 if (!IsDisposed)
                 {
                     if (okCount == targets.Count)
@@ -611,6 +644,9 @@ namespace DualRemote
             }
             finally
             {
+                Interlocked.Increment(ref transferOpGen);
+                if (object.ReferenceEquals(activeCts, cts)) activeCts = null;
+                try { cts.Dispose(); } catch { }
                 if (!IsDisposed) SetBusyState(false);
             }
         }

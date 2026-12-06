@@ -474,6 +474,37 @@ namespace DualRemote
             this.clickFilter = new OutsideClickFilter(this);
         }
 
+        private static Point ComputeRootPopupLocation(Point anchorScreenPoint, Rectangle anchorRect, Size popupSize, Rectangle wa)
+        {
+            int gap = 8;
+            int x = anchorScreenPoint.X;
+            int y = anchorScreenPoint.Y;
+            if (!anchorRect.IsEmpty && anchorScreenPoint.X < anchorRect.Left)
+            {
+                x = anchorRect.Left - popupSize.Width - gap;
+            }
+            if (x + popupSize.Width > wa.Right - 8)
+            {
+                int leftOfAnchor = (!anchorRect.IsEmpty ? anchorRect.Left : wa.Right - 8) - popupSize.Width - gap;
+                x = leftOfAnchor >= wa.Left + 8
+                    ? leftOfAnchor
+                    : Math.Max(wa.Left + 8, (anchorRect.IsEmpty ? wa.Right - 8 : anchorRect.Right) - popupSize.Width);
+            }
+            if (x < wa.Left + 8) x = wa.Left + 8;
+
+            if (!anchorRect.IsEmpty && anchorScreenPoint.Y < anchorRect.Top)
+            {
+                y = anchorRect.Top - popupSize.Height - gap;
+            }
+            if (y + popupSize.Height > wa.Bottom - 8)
+            {
+                int aboveY = (anchorRect.IsEmpty ? anchorScreenPoint.Y : anchorRect.Top) - popupSize.Height - 6;
+                y = aboveY >= wa.Top + 8 ? aboveY : Math.Max(wa.Top + 8, wa.Bottom - popupSize.Height - 8);
+            }
+            if (y < wa.Top + 8) y = wa.Top + 8;
+            return new Point(x, y);
+        }
+
         internal void ShowAt(Point anchorScreenPoint, Rectangle anchorRect, Form ownerForm)
         {
             CloseAll();
@@ -493,19 +524,7 @@ namespace DualRemote
             {
                 var panel = new CodexStreamCommandForm(this, model, sessionDpiScale, wa);
                 activeCodexForm = panel;
-                int px = anchorScreenPoint.X;
-                int py = anchorScreenPoint.Y;
-                if (px + panel.Width > wa.Right - 8)
-                    px = Math.Max(wa.Left + 8, (anchorRect.IsEmpty ? wa.Right - 8 : anchorRect.Right) - panel.Width);
-                if (px < wa.Left + 8) px = wa.Left + 8;
-                if (py + panel.Height > wa.Bottom - 8)
-                {
-                    int aboveY = (anchorRect.IsEmpty ? anchorScreenPoint.Y : anchorRect.Top) - panel.Height - 6;
-                    py = aboveY >= wa.Top + 8 ? aboveY : Math.Max(wa.Top + 8, wa.Bottom - panel.Height - 8);
-                }
-                if (py < wa.Top + 8) py = wa.Top + 8;
-
-                panel.Location = new Point(px, py);
+                panel.Location = ComputeRootPopupLocation(anchorScreenPoint, anchorRect, panel.Size, wa);
                 Application.AddMessageFilter(clickFilter);
                 if (ownerForm != null && !ownerForm.IsDisposed && ownerForm.IsHandleCreated)
                     panel.Show(ownerForm);
@@ -520,19 +539,7 @@ namespace DualRemote
             var root = new StreamMenuPopupForm(this, 0, rootItems, false, false, model, sessionDpiScale, rootBuilder);
             activePopups.Add(root);
 
-            int x = anchorScreenPoint.X;
-            int y = anchorScreenPoint.Y;
-            if (x + root.Width > wa.Right - 8)
-                x = Math.Max(wa.Left + 8, (anchorRect.IsEmpty ? wa.Right - 8 : anchorRect.Right) - root.Width);
-            if (x < wa.Left + 8) x = wa.Left + 8;
-            if (y + root.Height > wa.Bottom - 8)
-            {
-                int aboveY = (anchorRect.IsEmpty ? anchorScreenPoint.Y : anchorRect.Top) - root.Height - 6;
-                y = aboveY >= wa.Top + 8 ? aboveY : Math.Max(wa.Top + 8, wa.Bottom - root.Height - 8);
-            }
-            if (y < wa.Top + 8) y = wa.Top + 8;
-
-            root.Location = new Point(x, y);
+            root.Location = ComputeRootPopupLocation(anchorScreenPoint, anchorRect, root.Size, wa);
             Application.AddMessageFilter(clickFilter);
             if (ownerForm != null && !ownerForm.IsDisposed && ownerForm.IsHandleCreated)
                 root.Show(ownerForm);
@@ -1665,9 +1672,10 @@ namespace DualRemote
 
         internal static void ShowShortcutsHelpDialog()
         {
-            Screen scr = Screen.FromPoint(Cursor.Position) ?? Screen.PrimaryScreen;
+            Point cursor = Cursor.Position;
+            Screen scr = Screen.FromPoint(cursor) ?? Screen.PrimaryScreen;
             Rectangle wa = scr != null ? scr.WorkingArea : new Rectangle(0, 0, 1280, 720);
-            float dpi = Theme.GetDpiScale(null);
+            float dpi = ResolveScaleForAnchor(null, new Rectangle(cursor, new Size(1, 1)));
             int descColW, keyColW, rowH;
             Size idealBody = MeasureShortcutsDialogSize(dpi, out descColW, out keyColW, out rowH);
             int hdrH = Math.Max(36, (int)Math.Round(40f * dpi));
@@ -1792,7 +1800,7 @@ namespace DualRemote
                 if (!session.IsOpen) return false;
                 if (m.Msg == WmKeyDown)
                 {
-                    Keys key = (Keys)(m.WParam.ToInt32() & 0xFFFF);
+                    Keys key = (Keys)(int)(m.WParam.ToInt64() & 0xFFFF);
                     bool shift = (Control.ModifierKeys & Keys.Shift) != 0;
                     if (key == Keys.Escape || key == Keys.Up || key == Keys.Down ||
                         key == Keys.Left || key == Keys.Right || key == Keys.Tab ||
@@ -1813,30 +1821,87 @@ namespace DualRemote
         }
     }
 
-    /// <summary>
-    /// 单个串流控制中心浅色圆角浮层菜单窗口（支持普通列表模式与「声音 → 音量滑块」模式）。
-    /// </summary>
-    internal sealed class StreamMenuPopupForm : Form
+    internal static class StreamPopupWindowHelper
     {
-        private const int WsExTopMost = 0x00000008;
-        private const int WsExToolWindow = 0x00000080;
-        private const int WsExNoActivate = 0x08000000;
-        private const int CsDropShadow = 0x00020000;
-        private const int WmMouseActivate = 0x0021;
-        private const int MaNoActivate = 3;
+        internal const int WsExTopMost = 0x00000008;
+        internal const int WsExToolWindow = 0x00000080;
+        internal const int WsExNoActivate = 0x08000000;
+        internal const int CsDropShadow = 0x00020000;
+        internal const int WmMouseActivate = 0x0021;
+        internal const int WmActivateApp = 0x001C;
+        internal const int MaNoActivate = 3;
         private const uint SwpNoMove = 0x0002;
         private const uint SwpNoSize = 0x0001;
         private const uint SwpNoActivate = 0x0010;
         private static readonly IntPtr HwndTopMost = new IntPtr(-1);
-        private const TextFormatFlags SingleLineText = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
-        private const TextFormatFlags MenuText = SingleLineText | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
-        private const TextFormatFlags SubtitleText = TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
 
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        internal static float ResolveScale()
+        {
+            try
+            {
+                using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
+                    return Math.Max(1f, Math.Min(2.5f, g.DpiX / 96f));
+            }
+            catch { return 1f; }
+        }
+
+        internal static void ApplyWindowCornersAndRegion(Form form, int radiusPx)
+        {
+            if (form == null || form.IsDisposed) return;
+            try
+            {
+                int pref = 2; // DWMWCP_ROUND
+                DwmSetWindowAttribute(form.Handle, 33, ref pref, sizeof(int));
+            }
+            catch { }
+            ApplyRoundedRegion(form, radiusPx);
+        }
+
+        internal static void ApplyRoundedRegion(Form form, int radiusPx)
+        {
+            if (form == null || form.IsDisposed || form.Width <= 4 || form.Height <= 4) return;
+            try
+            {
+                using (var path = Theme.Round(new Rectangle(0, 0, form.Width, form.Height), radiusPx))
+                {
+                    Region old = form.Region;
+                    form.Region = new Region(path);
+                    if (old != null) old.Dispose();
+                }
+            }
+            catch { }
+        }
+
+        internal static void DisposeRegion(Form form)
+        {
+            if (form == null) return;
+            Region old = form.Region;
+            form.Region = null;
+            if (old != null) try { old.Dispose(); } catch { }
+        }
+
+        internal static void EnsureTopMost(Form form)
+        {
+            if (form == null || form.IsDisposed || !form.IsHandleCreated) return;
+            try { SetWindowPos(form.Handle, HwndTopMost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate); }
+            catch { }
+        }
+    }
+
+    /// <summary>
+    /// 单个串流控制中心浅色圆角浮层菜单窗口（支持普通列表模式与「声音 → 音量滑块」模式）。
+    /// </summary>
+    internal sealed class StreamMenuPopupForm : Form
+    {
+        private const TextFormatFlags SingleLineText = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+        private const TextFormatFlags MenuText = SingleLineText | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis;
+        private const TextFormatFlags SubtitleText = TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
 
         private readonly StreamControlCenterSession session;
         internal readonly int Level;
@@ -2151,17 +2216,7 @@ namespace DualRemote
             }
         }
 
-        private static float ResolveScale()
-        {
-            try
-            {
-                using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
-                {
-                    return Math.Max(1f, Math.Min(2.5f, g.DpiX / 96f));
-                }
-            }
-            catch { return 1f; }
-        }
+        private static float ResolveScale() { return StreamPopupWindowHelper.ResolveScale(); }
 
         private int S(float px) { return Math.Max(1, (int)Math.Round(px * dpiScale)); }
 
@@ -2172,8 +2227,8 @@ namespace DualRemote
             get
             {
                 CreateParams cp = base.CreateParams;
-                cp.ExStyle |= WsExTopMost | WsExToolWindow | WsExNoActivate;
-                cp.ClassStyle |= CsDropShadow;
+                cp.ExStyle |= StreamPopupWindowHelper.WsExTopMost | StreamPopupWindowHelper.WsExToolWindow | StreamPopupWindowHelper.WsExNoActivate;
+                cp.ClassStyle |= StreamPopupWindowHelper.CsDropShadow;
                 return cp;
             }
         }
@@ -2181,45 +2236,31 @@ namespace DualRemote
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            try
-            {
-                int pref = 2; // DWMWCP_ROUND
-                DwmSetWindowAttribute(Handle, 33, ref pref, sizeof(int));
-            }
-            catch { }
-            ApplyRoundedRegion();
+            StreamPopupWindowHelper.ApplyWindowCornersAndRegion(this, S(10));
         }
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == WmMouseActivate)
+            if (m.Msg == StreamPopupWindowHelper.WmMouseActivate)
             {
-                m.Result = new IntPtr(MaNoActivate);
+                m.Result = new IntPtr(StreamPopupWindowHelper.MaNoActivate);
                 return;
+            }
+            if (m.Msg == StreamPopupWindowHelper.WmActivateApp && m.WParam == IntPtr.Zero && session != null && session.IsOpen)
+            {
+                session.CloseAll();
             }
             base.WndProc(ref m);
         }
 
-        internal void EnsureTopMost()
-        {
-            if (IsDisposed || !IsHandleCreated) return;
-            try { SetWindowPos(Handle, HwndTopMost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate); }
-            catch { }
-        }
+        internal void EnsureTopMost() { StreamPopupWindowHelper.EnsureTopMost(this); }
 
-        private void ApplyRoundedRegion()
+        private void ApplyRoundedRegion() { StreamPopupWindowHelper.ApplyRoundedRegion(this, S(10)); }
+
+        protected override void Dispose(bool disposing)
         {
-            if (Width <= 4 || Height <= 4) return;
-            try
-            {
-                using (var path = Theme.Round(new Rectangle(0, 0, Width, Height), S(10)))
-                {
-                    Region old = Region;
-                    Region = new Region(path);
-                    if (old != null) old.Dispose();
-                }
-            }
-            catch { }
+            if (disposing) StreamPopupWindowHelper.DisposeRegion(this);
+            base.Dispose(disposing);
         }
 
         private void MeasureAndLayout()
@@ -2975,23 +3016,7 @@ namespace DualRemote
     /// </summary>
     internal sealed class CodexStreamCommandForm : Form
     {
-        private const int WsExTopMost = 0x00000008;
-        private const int WsExToolWindow = 0x00000080;
-        private const int WsExNoActivate = 0x08000000;
-        private const int CsDropShadow = 0x00020000;
-        private const int WmMouseActivate = 0x0021;
-        private const int MaNoActivate = 3;
-        private const uint SwpNoMove = 0x0002;
-        private const uint SwpNoSize = 0x0001;
-        private const uint SwpNoActivate = 0x0010;
-        private static readonly IntPtr HwndTopMost = new IntPtr(-1);
         private const TextFormatFlags SingleText = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-
-        [DllImport("dwmapi.dll")]
-        private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
         private sealed class CommandHotspot
         {
@@ -3134,15 +3159,7 @@ namespace DualRemote
             lastVisualSignature = ComputeVisualSignature();
         }
 
-        private static float ResolveScale()
-        {
-            try
-            {
-                using (Graphics g = Graphics.FromHwnd(IntPtr.Zero))
-                    return Math.Max(1f, Math.Min(2.5f, g.DpiX / 96f));
-            }
-            catch { return 1f; }
-        }
+        private static float ResolveScale() { return StreamPopupWindowHelper.ResolveScale(); }
 
         private int S(float px) { return Math.Max(1, (int)Math.Round(px * dpiScale)); }
 
@@ -3155,8 +3172,8 @@ namespace DualRemote
             get
             {
                 CreateParams cp = base.CreateParams;
-                cp.ExStyle |= WsExTopMost | WsExToolWindow | WsExNoActivate;
-                cp.ClassStyle |= CsDropShadow;
+                cp.ExStyle |= StreamPopupWindowHelper.WsExTopMost | StreamPopupWindowHelper.WsExToolWindow | StreamPopupWindowHelper.WsExNoActivate;
+                cp.ClassStyle |= StreamPopupWindowHelper.CsDropShadow;
                 return cp;
             }
         }
@@ -3164,13 +3181,7 @@ namespace DualRemote
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            try
-            {
-                int pref = 2; // DWMWCP_ROUND
-                DwmSetWindowAttribute(Handle, 33, ref pref, sizeof(int));
-            }
-            catch { }
-            ApplyRoundedRegion();
+            StreamPopupWindowHelper.ApplyWindowCornersAndRegion(this, S(12));
         }
 
         protected override void OnShown(EventArgs e)
@@ -3191,34 +3202,26 @@ namespace DualRemote
 
         protected override void WndProc(ref Message m)
         {
-            if (m.Msg == WmMouseActivate)
+            if (m.Msg == StreamPopupWindowHelper.WmMouseActivate)
             {
-                m.Result = new IntPtr(MaNoActivate);
+                m.Result = new IntPtr(StreamPopupWindowHelper.MaNoActivate);
                 return;
+            }
+            if (m.Msg == StreamPopupWindowHelper.WmActivateApp && m.WParam == IntPtr.Zero && session != null && session.IsOpen)
+            {
+                session.CloseAll();
             }
             base.WndProc(ref m);
         }
 
-        internal void EnsureTopMost()
-        {
-            if (IsDisposed || !IsHandleCreated) return;
-            try { SetWindowPos(Handle, HwndTopMost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate); }
-            catch { }
-        }
+        internal void EnsureTopMost() { StreamPopupWindowHelper.EnsureTopMost(this); }
 
-        private void ApplyRoundedRegion()
+        private void ApplyRoundedRegion() { StreamPopupWindowHelper.ApplyRoundedRegion(this, S(12)); }
+
+        protected override void Dispose(bool disposing)
         {
-            if (Width <= 4 || Height <= 4) return;
-            try
-            {
-                using (var path = Theme.Round(new Rectangle(0, 0, Width, Height), S(12)))
-                {
-                    Region old = Region;
-                    Region = new Region(path);
-                    if (old != null) old.Dispose();
-                }
-            }
-            catch { }
+            if (disposing) StreamPopupWindowHelper.DisposeRegion(this);
+            base.Dispose(disposing);
         }
 
         private void BuildLayout()

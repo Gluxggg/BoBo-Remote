@@ -1,6 +1,8 @@
 using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.IO;
 using System.Reflection;
@@ -134,18 +136,36 @@ namespace DualRemote
         internal static void ApplyMode(UiDesignMode mode)
         {
             CurrentMode = mode;
+            // Shared ink, editorial status accents, and dark stream-overlay surface across both design modes
+            _ink = Color.FromArgb(26, 26, 26);              // #1A1A1A primary ink
+            _bodyInk = Color.FromArgb(58, 58, 58);          // #3A3A3A mid charcoal
+            _surfaceSubtle = Color.FromArgb(236, 230, 217); // #ECE6D9 subtle recessed stone
+            _success = Color.FromArgb(38, 99, 71);
+            _successDot = Color.FromArgb(47, 125, 87);
+            _successLight = Color.FromArgb(230, 239, 230);
+            _successBorder = Color.FromArgb(183, 206, 186);
+            _warning = Color.FromArgb(154, 91, 19);
+            _warningDot = Color.FromArgb(194, 120, 28);
+            _warningLight = Color.FromArgb(244, 235, 220);
+            _warningBorder = Color.FromArgb(222, 196, 154);
+            _alert = Color.FromArgb(166, 52, 41);
+            _alertDot = Color.FromArgb(201, 70, 56);
+            _alertLight = Color.FromArgb(244, 228, 224);
+            _alertBorder = Color.FromArgb(220, 182, 174);
+            _videoBackdrop = Color.FromArgb(26, 26, 26);    // #1A1A1A
+            _overlaySurface = Color.FromArgb(43, 43, 43);   // #2B2B2B
+            _overlayInk = Color.FromArgb(243, 239, 230);    // #F3EFE6
+            _overlayMuted = Color.FromArgb(184, 176, 160);
+
             if (mode == UiDesignMode.CodexInset)
             {
                 // Dot Screen warm archival paper & ink palette (#F3EFE6 / #E8E2D4 / #3A3A3A / #2B2B2B / #1A1A1A)
                 _chromeBg = Color.FromArgb(232, 226, 212);      // #E8E2D4 warm sand rail
                 _workspace = Color.FromArgb(243, 239, 230);     // #F3EFE6 archival cream paper
                 _paper = Color.FromArgb(250, 247, 240);         // #FAF7F0 softly lifted ivory card
-                _surfaceSubtle = Color.FromArgb(236, 230, 217); // #ECE6D9 subtle recessed stone
                 _navHover = Color.FromArgb(223, 216, 200);
                 _navActive = Color.FromArgb(215, 208, 191);
 
-                _ink = Color.FromArgb(26, 26, 26);              // #1A1A1A primary ink
-                _bodyInk = Color.FromArgb(58, 58, 58);          // #3A3A3A mid charcoal
                 _captionInk = Color.FromArgb(102, 96, 85);      // warm editorial graphite
                 _muted = Color.FromArgb(125, 118, 106);
                 _placeholder = Color.FromArgb(166, 158, 144);
@@ -163,26 +183,8 @@ namespace DualRemote
 
                 _disabledBg = Color.FromArgb(228, 222, 209);
                 _disabledText = Color.FromArgb(157, 149, 134);
-
-                // Harmonized mineral editorial status accents
-                _success = Color.FromArgb(38, 99, 71);
-                _successDot = Color.FromArgb(47, 125, 87);
-                _successLight = Color.FromArgb(230, 239, 230);
-                _successBorder = Color.FromArgb(183, 206, 186);
-                _warning = Color.FromArgb(154, 91, 19);
-                _warningDot = Color.FromArgb(194, 120, 28);
-                _warningLight = Color.FromArgb(244, 235, 220);
-                _warningBorder = Color.FromArgb(222, 196, 154);
-                _alert = Color.FromArgb(166, 52, 41);
-                _alertDot = Color.FromArgb(201, 70, 56);
-                _alertLight = Color.FromArgb(244, 228, 224);
-                _alertBorder = Color.FromArgb(220, 182, 174);
                 _switchOffTrack = Color.FromArgb(212, 204, 187);
                 _switchOffHover = Color.FromArgb(196, 187, 168);
-                _videoBackdrop = Color.FromArgb(26, 26, 26);    // #1A1A1A
-                _overlaySurface = Color.FromArgb(43, 43, 43);   // #2B2B2B
-                _overlayInk = Color.FromArgb(243, 239, 230);    // #F3EFE6
-                _overlayMuted = Color.FromArgb(184, 176, 160);
             }
             else
             {
@@ -190,12 +192,9 @@ namespace DualRemote
                 _chromeBg = Color.FromArgb(225, 218, 202);      // deeper linen rail
                 _workspace = Color.FromArgb(232, 226, 212);     // #E8E2D4 warm sand workspace
                 _paper = Color.FromArgb(243, 239, 230);         // #F3EFE6 warm paper grouped cards
-                _surfaceSubtle = Color.FromArgb(236, 230, 217); // #ECE6D9
                 _navHover = Color.FromArgb(216, 209, 192);
                 _navActive = Color.FromArgb(243, 239, 230);
 
-                _ink = Color.FromArgb(26, 26, 26);              // #1A1A1A
-                _bodyInk = Color.FromArgb(58, 58, 58);          // #3A3A3A
                 _captionInk = Color.FromArgb(96, 90, 79);
                 _muted = Color.FromArgb(118, 111, 99);
                 _placeholder = Color.FromArgb(158, 150, 136);
@@ -213,25 +212,8 @@ namespace DualRemote
 
                 _disabledBg = Color.FromArgb(222, 215, 200);
                 _disabledText = _muted;
-
-                _success = Color.FromArgb(38, 99, 71);
-                _successDot = Color.FromArgb(47, 125, 87);
-                _successLight = Color.FromArgb(230, 239, 230);
-                _successBorder = Color.FromArgb(183, 206, 186);
-                _warning = Color.FromArgb(154, 91, 19);
-                _warningDot = Color.FromArgb(194, 120, 28);
-                _warningLight = Color.FromArgb(244, 235, 220);
-                _warningBorder = Color.FromArgb(222, 196, 154);
-                _alert = Color.FromArgb(166, 52, 41);
-                _alertDot = Color.FromArgb(201, 70, 56);
-                _alertLight = Color.FromArgb(244, 228, 224);
-                _alertBorder = Color.FromArgb(220, 182, 174);
                 _switchOffTrack = Color.FromArgb(206, 198, 181);
                 _switchOffHover = Color.FromArgb(189, 180, 162);
-                _videoBackdrop = Color.FromArgb(26, 26, 26);    // #1A1A1A
-                _overlaySurface = Color.FromArgb(43, 43, 43);   // #2B2B2B
-                _overlayInk = Color.FromArgb(243, 239, 230);    // #F3EFE6
-                _overlayMuted = Color.FromArgb(184, 176, 160);
             }
             EventHandler handler = ModeChanged;
             if (handler != null) handler(null, EventArgs.Empty);
@@ -502,7 +484,7 @@ namespace DualRemote
             private TextSize titleSize;
             private Color titleColor;
             private Color subtitleColor;
-            private readonly bool titleFollowsInk;
+            private bool titleFollowsInk;
             private readonly bool subtitleFollowsMuted;
             private Color? surfaceOverride;
 
@@ -539,6 +521,7 @@ namespace DualRemote
             internal void SetTitleColor(Color color)
             {
                 titleColor = color;
+                titleFollowsInk = (color == Ink);
                 Invalidate();
             }
 
@@ -550,6 +533,7 @@ namespace DualRemote
 
             protected override void OnPaint(PaintEventArgs e)
             {
+                if (Width <= 2 || Height <= 2) return;
                 Graphics g = e.Graphics;
                 Color bg = surfaceOverride.HasValue ? surfaceOverride.Value : ResolveSurface(this, Paper);
                 g.Clear(bg);
@@ -628,37 +612,9 @@ namespace DualRemote
             {
                 Color fill, border, dotCol, fg;
                 GetTagColors(tone, out fill, out border, out dotCol, out fg);
-                float radius = 4.5f * scale;
-                Surface(g, box, radius, fill, border, 1f);
-
                 bool hasDot = tone == PillTone.Success || tone == PillTone.Warning || tone == PillTone.Alert || tone == PillTone.Neutral;
-                int leftPad = (int)Math.Round(6 * scale);
-                if (hasDot)
-                {
-                    float dot = 5.2f * scale;
-                    float dx = box.X + leftPad;
-                    float dy = box.Y + (box.Height - dot) * 0.5f;
-                    if (tone == PillTone.Success)
-                    {
-                        float halo = 8.4f * scale;
-                        using (var hb = new SolidBrush(Color.FromArgb(46, dotCol)))
-                            g.FillEllipse(hb, dx - (halo - dot) * 0.5f, box.Y + (box.Height - halo) * 0.5f, halo, halo);
-                    }
-                    using (var db = new SolidBrush(dotCol))
-                        g.FillEllipse(db, dx, dy, dot, dot);
-
-                    int textX = (int)Math.Round(dx + dot + 4.5f * scale);
-                    var textRect = new Rectangle(textX, (int)Math.Round(box.Y), Math.Max(8, (int)Math.Round(box.Right) - textX - (int)Math.Round(4 * scale)), (int)Math.Round(box.Height));
-                    TextRenderer.DrawText(g, caption, SmallFont, textRect, fg, fill,
-                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine
-                        | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                }
-                else
-                {
-                    TextRenderer.DrawText(g, caption, SmallFont, Rectangle.Round(box), fg, fill,
-                        TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine
-                        | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                }
+                DrawStatusPill(g, box, 4.5f * scale, caption, SmallFont, fill, border, dotCol, fg,
+                    hasDot, tone == PillTone.Success, scale, false, 6f, 5.2f, 4.5f);
             }
 
             protected override void OnPaint(PaintEventArgs e)
@@ -1415,6 +1371,12 @@ namespace DualRemote
                 base.OnDropDownClosed(e);
             }
 
+            protected override void OnHandleDestroyed(EventArgs e)
+            {
+                ClosePopup(false, true);
+                base.OnHandleDestroyed(e);
+            }
+
             protected override void Dispose(bool disposing)
             {
                 if (disposing)
@@ -1529,7 +1491,7 @@ namespace DualRemote
                 }
                 if (m.Msg == WmKeyDown || m.Msg == WmSysKeyDown)
                 {
-                    Keys key = (Keys)(m.WParam.ToInt32() & 0xFFFF);
+                    Keys key = (Keys)(int)(m.WParam.ToInt64() & 0xFFFF);
                     bool altDown = (Control.ModifierKeys & Keys.Alt) != 0;
                     if (key == Keys.F4 || (altDown && (key == Keys.Down || key == Keys.Up)))
                     {
@@ -1693,7 +1655,7 @@ namespace DualRemote
 
                     if (m.Msg == MsgKeyDown || m.Msg == MsgSysKeyDown)
                     {
-                        Keys key = (Keys)(m.WParam.ToInt32() & 0xFFFF);
+                        Keys key = (Keys)(int)(m.WParam.ToInt64() & 0xFFFF);
                         if (popup.HandleKeyDown(key)) return true;
                     }
                     return false;
@@ -2209,7 +2171,7 @@ namespace DualRemote
 
                 protected override void OnPaint(PaintEventArgs e)
                 {
-                    if (closing || IsDisposed || Disposing) return;
+                    if (closing || IsDisposed || Disposing || Width <= 2 || Height <= 2) return;
                     Graphics g = e.Graphics;
                     bool highContrast = SystemInformation.HighContrast;
                     Color cardBg = highContrast ? SystemColors.Window : Paper;
@@ -2339,6 +2301,17 @@ namespace DualRemote
                     {
                         g.DrawPath(pen, borderPath);
                     }
+                }
+
+                protected override void Dispose(bool disposing)
+                {
+                    if (disposing)
+                    {
+                        Region old = Region;
+                        Region = null;
+                        if (old != null) try { old.Dispose(); } catch { }
+                    }
+                    base.Dispose(disposing);
                 }
 
                 [DllImport("dwmapi.dll")]
@@ -2543,6 +2516,7 @@ namespace DualRemote
             {
                 Color parentBg = ResolveSurface(this, Paper);
                 FillBg(e.Graphics, e.ClipRectangle, parentBg);
+                if (Width <= 2 || Height <= 2) return;
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 float scale = e.Graphics.DpiX / 96f;
@@ -2618,62 +2592,120 @@ namespace DualRemote
         private static bool brandCatCutoutBuilt;
         private static Bitmap cachedFrostedNoise;
         private static readonly object cutoutLock = new object();
+        private static readonly Dictionary<long, Bitmap> scaledBrandCache = new Dictionary<long, Bitmap>(24);
+
+        private static Bitmap GetScaledBrandBitmap(int kind, Bitmap src, int w, int h, bool flipX, WrapMode wrapMode)
+        {
+            if (src == null || w <= 0 || h <= 0 || w > 256 || h > 256) return null;
+            long key = ((long)kind << 33) | ((long)(flipX ? 1 : 0) << 32) | ((long)w << 16) | (uint)h;
+            lock (cutoutLock)
+            {
+                Bitmap cached;
+                if (scaledBrandCache.TryGetValue(key, out cached)) return cached;
+                if (scaledBrandCache.Count >= 24) return null;
+                var bmp = new Bitmap(w, h, PixelFormat.Format32bppPArgb);
+                try
+                {
+                    using (var bg = Graphics.FromImage(bmp))
+                    {
+                        bg.Clear(Color.Transparent);
+                        bg.SmoothingMode = SmoothingMode.HighQuality;
+                        bg.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        bg.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        bg.CompositingQuality = CompositingQuality.HighQuality;
+                        using (var attrib = new ImageAttributes())
+                        {
+                            attrib.SetWrapMode(wrapMode);
+                            if (flipX)
+                            {
+                                PointF[] pts = new[] { new PointF(w, 0f), new PointF(0f, 0f), new PointF(w, h) };
+                                bg.DrawImage(src, pts, new RectangleF(0f, 0f, src.Width, src.Height), GraphicsUnit.Pixel, attrib);
+                            }
+                            else
+                            {
+                                bg.DrawImage(src, new Rectangle(0, 0, w, h), 0, 0, src.Width, src.Height, GraphicsUnit.Pixel, attrib);
+                            }
+                        }
+                    }
+                    scaledBrandCache[key] = bmp;
+                    return bmp;
+                }
+                catch
+                {
+                    try { bmp.Dispose(); } catch { }
+                    return null;
+                }
+            }
+        }
 
         internal static Bitmap GetBrandLogoBitmap()
         {
             if (brandLogoLoaded) return cachedBrandLogo;
-            brandLogoLoaded = true;
-            try
+            lock (cutoutLock)
             {
-                using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("DualRemote.bobo-logo.png"))
+                if (brandLogoLoaded) return cachedBrandLogo;
+                brandLogoLoaded = true;
+                try
                 {
-                    if (stream != null)
+                    using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("DualRemote.bobo-logo.png"))
                     {
-                        using (var img = Image.FromStream(stream))
-                            cachedBrandLogo = new Bitmap(img);
-                        return cachedBrandLogo;
+                        if (stream != null)
+                        {
+                            using (var img = Image.FromStream(stream))
+                                cachedBrandLogo = new Bitmap(img);
+                            return cachedBrandLogo;
+                        }
                     }
                 }
-            }
-            catch { }
+                catch { }
 
-            try
-            {
-                Icon associated = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-                if (associated != null)
+                try
                 {
-                    using (associated)
-                        cachedBrandLogo = associated.ToBitmap();
+                    Icon associated = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+                    if (associated != null)
+                    {
+                        using (associated)
+                            cachedBrandLogo = associated.ToBitmap();
+                    }
                 }
+                catch { }
+                return cachedBrandLogo;
             }
-            catch { }
-            return cachedBrandLogo;
         }
 
-        /// <summary>绘制 BoBo远程 专属奶牛猫徽章 Logo（优先加载内嵌高分资源，TileFlipXY 抗锯齿消除透明缩放杂边）。</summary>
+        /// <summary>绘制 BoBo远程 专属奶牛猫徽章 Logo（优先加载内嵌高分资源，TileFlipXY 抗锯齿消除透明缩放杂边，并缓存已缩放位图）。</summary>
         internal static void DrawBrandMark(Graphics g, RectangleF area)
         {
             if (area.Width < 2f || area.Height < 2f) return;
-            var state = g.Save();
-            g.SmoothingMode = SmoothingMode.HighQuality;
-            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
-            g.CompositingQuality = CompositingQuality.HighQuality;
-
             Bitmap logo = GetBrandLogoBitmap();
             if (logo != null)
             {
-                using (var attrib = new System.Drawing.Imaging.ImageAttributes())
+                Rectangle destRect = Rectangle.Round(area);
+                if (destRect.Width <= 0 || destRect.Height <= 0) return;
+                Bitmap scaled = GetScaledBrandBitmap(1, logo, destRect.Width, destRect.Height, false, WrapMode.TileFlipXY);
+                if (scaled != null)
+                {
+                    g.DrawImageUnscaled(scaled, destRect.X, destRect.Y);
+                    return;
+                }
+                var st = g.Save();
+                g.SmoothingMode = SmoothingMode.HighQuality;
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                g.CompositingQuality = CompositingQuality.HighQuality;
+                using (var attrib = new ImageAttributes())
                 {
                     attrib.SetWrapMode(WrapMode.TileFlipXY);
-                    Rectangle destRect = Rectangle.Round(area);
                     g.DrawImage(logo, destRect, 0, 0, logo.Width, logo.Height, GraphicsUnit.Pixel, attrib);
                 }
-                g.Restore(state);
+                g.Restore(st);
                 return;
             }
 
             // Fallback crisp circular monogram if compiled without embedded logo resource
+            var state = g.Save();
+            g.SmoothingMode = SmoothingMode.HighQuality;
+            g.PixelOffsetMode = PixelOffsetMode.HighQuality;
             Surface(g, area, area.Width * 0.24f, Paper, StrokeStrong, 1f);
             using (var pen = new Pen(Ink, Math.Max(1.4f, area.Width * 0.08f)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
             {
@@ -2684,7 +2716,7 @@ namespace DualRemote
         }
 
         /// <summary>
-        /// 从品牌图标自动抠出纯透明底的奶牛猫剪影（外围洪水填充剔除圆角白卡与灰边框，完整保留胸腹白色毛发与轮廓抗锯齿去白边）。
+        /// 从品牌图标自动抠出纯透明底的奶牛猫剪影（LockBits 内存级洪水填充剔除圆角白卡与灰边框，完整保留胸腹白色毛发与轮廓抗锯齿去白边）。
         /// </summary>
         internal static Bitmap GetBrandCatCutoutBitmap()
         {
@@ -2701,81 +2733,114 @@ namespace DualRemote
                     int h = src.Height;
                     if (w < 8 || h < 8) return null;
 
-                    bool[,] visited = new bool[w, h];
-                    var q = new System.Collections.Generic.Queue<int>(w * 4);
+                    int pixelCount = w * h;
+                    byte[] srcBytes = new byte[pixelCount * 4];
+                    BitmapData sData = src.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb);
+                    try
+                    {
+                        int stride = sData.Stride;
+                        if (stride == w * 4)
+                        {
+                            Marshal.Copy(sData.Scan0, srcBytes, 0, srcBytes.Length);
+                        }
+                        else
+                        {
+                            for (int y = 0; y < h; y++)
+                                Marshal.Copy(IntPtr.Add(sData.Scan0, y * stride), srcBytes, y * w * 4, w * 4);
+                        }
+                    }
+                    finally
+                    {
+                        src.UnlockBits(sData);
+                    }
+
+                    bool[] visited = new bool[pixelCount];
+                    int[] q = new int[pixelCount];
+                    int head = 0, tail = 0;
                     for (int x = 0; x < w; x++)
                     {
-                        visited[x, 0] = true; q.Enqueue(x);
-                        if (h > 1) { visited[x, h - 1] = true; q.Enqueue((h - 1) * w + x); }
+                        visited[x] = true; q[tail++] = x;
+                        if (h > 1)
+                        {
+                            int bi = (h - 1) * w + x;
+                            visited[bi] = true; q[tail++] = bi;
+                        }
                     }
                     for (int y = 1; y < h - 1; y++)
                     {
-                        visited[0, y] = true; q.Enqueue(y * w);
-                        if (w > 1) { visited[w - 1, y] = true; q.Enqueue(y * w + (w - 1)); }
+                        int li = y * w;
+                        visited[li] = true; q[tail++] = li;
+                        if (w > 1)
+                        {
+                            int ri = li + (w - 1);
+                            visited[ri] = true; q[tail++] = ri;
+                        }
                     }
 
-                    int[] dx = new[] { 1, -1, 0, 0 };
-                    int[] dy = new[] { 0, 0, 1, -1 };
-                    while (q.Count > 0)
+                    while (head < tail)
                     {
-                        int idx = q.Dequeue();
+                        int idx = q[head++];
                         int cx = idx % w;
                         int cy = idx / w;
+                        // Check 4 neighbors inline without array indirection
                         for (int d = 0; d < 4; d++)
                         {
-                            int nx = cx + dx[d];
-                            int ny = cy + dy[d];
-                            if (nx < 0 || nx >= w || ny < 0 || ny >= h || visited[nx, ny]) continue;
-                            Color c = src.GetPixel(nx, ny);
-                            int lum = (c.R * 299 + c.G * 587 + c.B * 114) / 1000;
-                            int maxRgb = Math.Max(c.R, Math.Max(c.G, c.B));
-                            int minRgb = Math.Min(c.R, Math.Min(c.G, c.B));
-                            if (c.A < 220 || (lum >= 165 && (maxRgb - minRgb) < 40))
+                            int nx = cx + (d == 0 ? 1 : (d == 1 ? -1 : 0));
+                            int ny = cy + (d == 2 ? 1 : (d == 3 ? -1 : 0));
+                            if ((uint)nx >= (uint)w || (uint)ny >= (uint)h) continue;
+                            int nIdx = ny * w + nx;
+                            if (visited[nIdx]) continue;
+                            int p = nIdx * 4;
+                            int b = srcBytes[p];
+                            int g = srcBytes[p + 1];
+                            int r = srcBytes[p + 2];
+                            int a = srcBytes[p + 3];
+                            int lum = (r * 299 + g * 587 + b * 114) / 1000;
+                            int maxRgb = r > g ? (r > b ? r : b) : (g > b ? g : b);
+                            int minRgb = r < g ? (r < b ? r : b) : (g < b ? g : b);
+                            if (a < 220 || (lum >= 165 && (maxRgb - minRgb) < 40))
                             {
-                                visited[nx, ny] = true;
-                                q.Enqueue(ny * w + nx);
+                                visited[nIdx] = true;
+                                q[tail++] = nIdx;
                             }
                         }
                     }
 
-                    var cut = new Bitmap(w, h, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                    byte[] outBytes = new byte[pixelCount * 4];
                     int minX = w, maxX = -1, minY = h, maxY = -1;
                     for (int y = 0; y < h; y++)
                     {
+                        int rowOff = y * w;
                         for (int x = 0; x < w; x++)
                         {
-                            if (visited[x, y])
-                            {
-                                cut.SetPixel(x, y, Color.FromArgb(0, 0, 0, 0));
-                                continue;
-                            }
-                            Color c = src.GetPixel(x, y);
-                            bool touchesExt = false;
-                            for (int d = 0; d < 4; d++)
-                            {
-                                int nx = x + dx[d];
-                                int ny = y + dy[d];
-                                if (nx >= 0 && nx < w && ny >= 0 && ny < h && visited[nx, ny])
-                                {
-                                    touchesExt = true;
-                                    break;
-                                }
-                            }
-                            Color outColor = c;
+                            int idx = rowOff + x;
+                            if (visited[idx]) continue;
+                            int p = idx * 4;
+                            int b = srcBytes[p];
+                            int g = srcBytes[p + 1];
+                            int r = srcBytes[p + 2];
+                            int a = srcBytes[p + 3];
+                            bool touchesExt =
+                                (x + 1 < w && visited[idx + 1]) ||
+                                (x > 0 && visited[idx - 1]) ||
+                                (y + 1 < h && visited[idx + w]) ||
+                                (y > 0 && visited[idx - w]);
                             if (touchesExt)
                             {
-                                int lum = (c.R * 299 + c.G * 587 + c.B * 114) / 1000;
+                                int lum = (r * 299 + g * 587 + b * 114) / 1000;
                                 if (lum >= 145)
                                 {
-                                    int newA = Math.Max(0, Math.Min(255, (int)Math.Round((238 - lum) * 255.0 / 93.0)));
-                                    int r = Math.Max(20, (int)Math.Round(c.R * 0.55));
-                                    int g = Math.Max(20, (int)Math.Round(c.G * 0.55));
-                                    int b = Math.Max(20, (int)Math.Round(c.B * 0.55));
-                                    outColor = Color.FromArgb(newA, r, g, b);
+                                    a = Math.Max(0, Math.Min(255, (int)Math.Round((238 - lum) * 255.0 / 93.0)));
+                                    r = Math.Max(20, (int)Math.Round(r * 0.55));
+                                    g = Math.Max(20, (int)Math.Round(g * 0.55));
+                                    b = Math.Max(20, (int)Math.Round(b * 0.55));
                                 }
                             }
-                            cut.SetPixel(x, y, outColor);
-                            if (outColor.A > 16)
+                            outBytes[p] = (byte)b;
+                            outBytes[p + 1] = (byte)g;
+                            outBytes[p + 2] = (byte)r;
+                            outBytes[p + 3] = (byte)a;
+                            if (a > 16)
                             {
                                 if (x < minX) minX = x;
                                 if (x > maxX) maxX = x;
@@ -2785,24 +2850,39 @@ namespace DualRemote
                         }
                     }
 
-                    if (maxX >= minX && maxY >= minY)
+                    int pad = (maxX >= minX && maxY >= minY) ? 2 : 0;
+                    int cropX = pad > 0 ? minX : 0;
+                    int cropY = pad > 0 ? minY : 0;
+                    int copyW = pad > 0 ? (maxX - minX + 1) : w;
+                    int copyH = pad > 0 ? (maxY - minY + 1) : h;
+                    int cw = copyW + pad * 2;
+                    int ch = copyH + pad * 2;
+                    var result = new Bitmap(cw, ch, PixelFormat.Format32bppArgb);
+                    try
                     {
-                        int pad = 2;
-                        int cw = (maxX - minX + 1) + pad * 2;
-                        int ch = (maxY - minY + 1) + pad * 2;
-                        var cropped = new Bitmap(cw, ch, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
-                        using (var cg = Graphics.FromImage(cropped))
+                        BitmapData dData = result.LockBits(new Rectangle(0, 0, cw, ch), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                        try
                         {
-                            cg.Clear(Color.Transparent);
-                            cg.DrawImage(cut, new Rectangle(pad, pad, maxX - minX + 1, maxY - minY + 1),
-                                new Rectangle(minX, minY, maxX - minX + 1, maxY - minY + 1), GraphicsUnit.Pixel);
+                            int dStride = dData.Stride;
+                            byte[] zeroRow = new byte[dStride];
+                            for (int y = 0; y < ch; y++)
+                                Marshal.Copy(zeroRow, 0, IntPtr.Add(dData.Scan0, y * dStride), dStride);
+                            for (int y = 0; y < copyH; y++)
+                            {
+                                int srcOff = ((cropY + y) * w + cropX) * 4;
+                                IntPtr dstPtr = IntPtr.Add(dData.Scan0, (y + pad) * dStride + pad * 4);
+                                Marshal.Copy(outBytes, srcOff, dstPtr, copyW * 4);
+                            }
                         }
-                        cut.Dispose();
-                        cachedBrandCatCutout = cropped;
+                        finally
+                        {
+                            result.UnlockBits(dData);
+                        }
+                        cachedBrandCatCutout = result;
                     }
-                    else
+                    catch
                     {
-                        cachedBrandCatCutout = cut;
+                        try { result.Dispose(); } catch { }
                     }
                 }
                 catch { }
@@ -2810,7 +2890,7 @@ namespace DualRemote
             }
         }
 
-        /// <summary>绘制抠图后的纯透明底奶牛猫（保持原比例且脚掌贴合区域底部，可选水平翻转与接触影）。</summary>
+        /// <summary>绘制抠图后的纯透明底奶牛猫（保持原比例且脚掌贴合区域底部，可选水平翻转与接触影，支持缩放位图缓存）。</summary>
         internal static void DrawBrandCatCutout(Graphics g, RectangleF area, bool flipHorizontal = false, bool drawGroundShadow = false, float opacity = 1f)
         {
             if (area.Width < 2f || area.Height < 2f || opacity <= 0.01f) return;
@@ -2832,6 +2912,34 @@ namespace DualRemote
             float dx = area.X + (area.Width - drawW) * 0.5f;
             float dy = area.Bottom - drawH;
 
+            if (drawGroundShadow)
+            {
+                float shW = drawW * 0.68f;
+                float shH = Math.Max(2f, drawH * 0.11f);
+                float shX = dx + (drawW - shW) * 0.5f;
+                float shY = area.Bottom - shH * 0.55f;
+                int shAlpha = (int)Math.Round(24f * Math.Max(0f, Math.Min(1f, opacity)));
+                if (shAlpha > 0)
+                {
+                    SmoothingMode prevSm = g.SmoothingMode;
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.FillEllipse(GetCachedBrush(Color.FromArgb(shAlpha, Ink)), shX, shY, shW, shH);
+                    g.SmoothingMode = prevSm;
+                }
+            }
+
+            if (opacity >= 0.995f)
+            {
+                int iw = Math.Max(1, (int)Math.Round(drawW));
+                int ih = Math.Max(1, (int)Math.Round(drawH));
+                Bitmap scaled = GetScaledBrandBitmap(2, cat, iw, ih, flipHorizontal, WrapMode.Clamp);
+                if (scaled != null)
+                {
+                    g.DrawImageUnscaled(scaled, (int)Math.Round(dx), (int)Math.Round(dy));
+                    return;
+                }
+            }
+
             GraphicsState state = g.Save();
             try
             {
@@ -2840,26 +2948,12 @@ namespace DualRemote
                 g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 g.CompositingQuality = CompositingQuality.HighQuality;
 
-                if (drawGroundShadow)
-                {
-                    float shW = drawW * 0.68f;
-                    float shH = Math.Max(2f, drawH * 0.11f);
-                    float shX = dx + (drawW - shW) * 0.5f;
-                    float shY = area.Bottom - shH * 0.55f;
-                    int shAlpha = (int)Math.Round(24f * Math.Max(0f, Math.Min(1f, opacity)));
-                    if (shAlpha > 0)
-                    {
-                        using (var shBr = new SolidBrush(Color.FromArgb(shAlpha, Ink)))
-                            g.FillEllipse(shBr, shX, shY, shW, shH);
-                    }
-                }
-
-                using (var attrib = new System.Drawing.Imaging.ImageAttributes())
+                using (var attrib = new ImageAttributes())
                 {
                     attrib.SetWrapMode(WrapMode.Clamp);
                     if (opacity < 0.995f)
                     {
-                        var cm = new System.Drawing.Imaging.ColorMatrix
+                        var cm = new ColorMatrix
                         {
                             Matrix33 = Math.Max(0f, Math.Min(1f, opacity))
                         };
@@ -2893,21 +2987,24 @@ namespace DualRemote
             lock (cutoutLock)
             {
                 if (cachedFrostedNoise != null) return cachedFrostedNoise;
-                var bmp = new Bitmap(32, 32, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                var bmp = new Bitmap(32, 32, PixelFormat.Format32bppArgb);
+                byte[] buf = new byte[32 * 32 * 4];
                 uint seed = 0x5A17C9B3u;
-                for (int y = 0; y < 32; y++)
+                for (int i = 0; i < 32 * 32; i++)
                 {
-                    for (int x = 0; x < 32; x++)
-                    {
-                        seed = seed * 1664525u + 1013904223u;
-                        uint v = (seed >> 24) & 0xFFu;
-                        bool bright = (v & 1u) == 0u;
-                        int alpha = 3 + (int)((v >> 5) & 0x05u);
-                        bmp.SetPixel(x, y, bright
-                            ? Color.FromArgb(alpha, 255, 255, 255)
-                            : Color.FromArgb(alpha, 24, 28, 36));
-                    }
+                    seed = seed * 1664525u + 1013904223u;
+                    uint v = (seed >> 24) & 0xFFu;
+                    bool bright = (v & 1u) == 0u;
+                    byte alpha = (byte)(3 + (int)((v >> 5) & 0x05u));
+                    int p = i * 4;
+                    buf[p] = bright ? (byte)255 : (byte)36;
+                    buf[p + 1] = bright ? (byte)255 : (byte)28;
+                    buf[p + 2] = bright ? (byte)255 : (byte)24;
+                    buf[p + 3] = alpha;
                 }
+                BitmapData bd = bmp.LockBits(new Rectangle(0, 0, 32, 32), ImageLockMode.WriteOnly, PixelFormat.Format32bppArgb);
+                try { Marshal.Copy(buf, 0, bd.Scan0, buf.Length); }
+                finally { bmp.UnlockBits(bd); }
                 cachedFrostedNoise = bmp;
                 return cachedFrostedNoise;
             }
@@ -2925,23 +3022,19 @@ namespace DualRemote
 
                 float r2 = coreRadius * (float)(1.95 * w2 + 0.55);
                 int a2 = (int)Math.Round(20.0 + 18.0 * w2);
-                using (var ring2 = new SolidBrush(Color.FromArgb(a2, dotColor)))
-                    g.FillEllipse(ring2, center.X - r2, center.Y - r2, r2 * 2f, r2 * 2f);
+                g.FillEllipse(GetCachedBrush(Color.FromArgb(a2, dotColor)), center.X - r2, center.Y - r2, r2 * 2f, r2 * 2f);
 
                 float r1 = coreRadius * (float)(1.48 * w1 + 0.35);
                 int a1 = (int)Math.Round(42.0 + 36.0 * w1);
-                using (var ring1 = new SolidBrush(Color.FromArgb(a1, dotColor)))
-                    g.FillEllipse(ring1, center.X - r1, center.Y - r1, r1 * 2f, r1 * 2f);
+                g.FillEllipse(GetCachedBrush(Color.FromArgb(a1, dotColor)), center.X - r1, center.Y - r1, r1 * 2f, r1 * 2f);
             }
             else
             {
                 float haloR = coreRadius * 1.65f;
-                using (var halo = new SolidBrush(Color.FromArgb(44, dotColor)))
-                    g.FillEllipse(halo, center.X - haloR, center.Y - haloR, haloR * 2f, haloR * 2f);
+                g.FillEllipse(GetCachedBrush(Color.FromArgb(44, dotColor)), center.X - haloR, center.Y - haloR, haloR * 2f, haloR * 2f);
             }
 
-            using (var core = new SolidBrush(dotColor))
-                g.FillEllipse(core, center.X - coreRadius, center.Y - coreRadius, coreRadius * 2f, coreRadius * 2f);
+            g.FillEllipse(GetCachedBrush(dotColor), center.X - coreRadius, center.Y - coreRadius, coreRadius * 2f, coreRadius * 2f);
         }
 
         // Adapted from https://github.com/guanmo-ai/ui-moments (MIT License) — gallery/originals/gestures.html (Step Track: active progress rail + spring node pop)
@@ -2959,13 +3052,9 @@ namespace DualRemote
             float fillFrac = (float)clamped / (totalSteps - 1);
             float trackH = Math.Max(1.6f, 2f * scale);
 
-            using (var trackBr = new SolidBrush(Stroke))
-            using (var activeBr = new SolidBrush(Accent))
-            {
-                g.FillRectangle(trackBr, leftX, cy - trackH * 0.5f, span, trackH);
-                if (fillFrac > 0f)
-                    g.FillRectangle(activeBr, leftX, cy - trackH * 0.5f, span * fillFrac, trackH);
-            }
+            g.FillRectangle(GetCachedBrush(Stroke), leftX, cy - trackH * 0.5f, span, trackH);
+            if (fillFrac > 0f)
+                g.FillRectangle(GetCachedBrush(Accent), leftX, cy - trackH * 0.5f, span * fillFrac, trackH);
 
             for (int i = 0; i < totalSteps; i++)
             {
@@ -2983,15 +3072,10 @@ namespace DualRemote
                 if (isCurrent)
                 {
                     float ringR = r + 2.5f * scale;
-                    using (var halo = new SolidBrush(Color.FromArgb(34, Accent)))
-                        g.FillEllipse(halo, x - ringR, cy - ringR, ringR * 2f, ringR * 2f);
+                    g.FillEllipse(GetCachedBrush(Color.FromArgb(34, Accent)), x - ringR, cy - ringR, ringR * 2f, ringR * 2f);
                 }
-                using (var fb = new SolidBrush(fillCol))
-                using (var pen = new Pen(rimCol, 1.2f * scale))
-                {
-                    g.FillEllipse(fb, x - r, cy - r, r * 2f, r * 2f);
-                    if (!isOn) g.DrawEllipse(pen, x - r, cy - r, r * 2f, r * 2f);
-                }
+                g.FillEllipse(GetCachedBrush(fillCol), x - r, cy - r, r * 2f, r * 2f);
+                if (!isOn) g.DrawEllipse(GetCachedPen(rimCol, 1.2f * scale), x - r, cy - r, r * 2f, r * 2f);
             }
         }
 
@@ -3049,68 +3133,89 @@ namespace DualRemote
             }
         }
 
-        internal static GraphicsPath Round(RectangleF bounds, float radius)
+        // Thread-local bounded GDI+ SolidBrush / Pen caches: zero locks, zero cross-thread corruption, zero handle churn on hot paint paths.
+        // Invariant: callers must consume the returned object immediately without calling the same cache method again before drawing finishes.
+        [ThreadStatic] private static Dictionary<int, SolidBrush> tlsSolidBrushes;
+        [ThreadStatic] private static Dictionary<long, Pen> tlsSolidPens;
+
+        private static SolidBrush GetCachedBrush(Color color)
+        {
+            if (tlsSolidBrushes == null) tlsSolidBrushes = new Dictionary<int, SolidBrush>(64);
+            int key = color.ToArgb();
+            SolidBrush brush;
+            if (tlsSolidBrushes.TryGetValue(key, out brush)) return brush;
+            if (tlsSolidBrushes.Count >= 192)
+            {
+                foreach (var kv in tlsSolidBrushes) { try { kv.Value.Dispose(); } catch { } }
+                tlsSolidBrushes.Clear();
+            }
+            brush = new SolidBrush(color);
+            tlsSolidBrushes[key] = brush;
+            return brush;
+        }
+
+        private static Pen GetCachedPen(Color color, float width)
+        {
+            if (tlsSolidPens == null) tlsSolidPens = new Dictionary<long, Pen>(64);
+            int wq = Math.Max(1, (int)Math.Round(width * 20f));
+            long key = ((long)wq << 32) | (uint)color.ToArgb();
+            Pen pen;
+            if (tlsSolidPens.TryGetValue(key, out pen)) return pen;
+            if (tlsSolidPens.Count >= 192)
+            {
+                foreach (var kv in tlsSolidPens) { try { kv.Value.Dispose(); } catch { } }
+                tlsSolidPens.Clear();
+            }
+            pen = new Pen(color, wq / 20f);
+            tlsSolidPens[key] = pen;
+            return pen;
+        }
+
+        private static GraphicsPath RoundCorners(RectangleF bounds, float radius, bool topLeft, bool topRight, bool bottomRight, bool bottomLeft)
         {
             var path = new GraphicsPath();
-            radius = Math.Min(radius, Math.Min(bounds.Width, bounds.Height) / 2f);
-            if (radius < 0.8f)
+            if (bounds.Width <= 0f || bounds.Height <= 0f) return path;
+            radius = Math.Min(radius, Math.Min(bounds.Width, bounds.Height) * 0.5f);
+            if (radius < 0.8f || (!topLeft && !topRight && !bottomRight && !bottomLeft))
             {
                 path.AddRectangle(bounds);
                 return path;
             }
-            float d = 2 * radius;
-            path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
-            path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
-            path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
-            path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
+            float d = 2f * radius;
+            if (topLeft) path.AddArc(bounds.X, bounds.Y, d, d, 180f, 90f);
+            else path.AddLine(bounds.X, bounds.Y, bounds.X, bounds.Y);
+            if (topRight) path.AddArc(bounds.Right - d, bounds.Y, d, d, 270f, 90f);
+            else path.AddLine(topLeft ? bounds.X + radius : bounds.X, bounds.Y, bounds.Right, bounds.Y);
+            if (bottomRight) path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0f, 90f);
+            else path.AddLine(bounds.Right, topRight ? bounds.Y + radius : bounds.Y, bounds.Right, bounds.Bottom);
+            if (bottomLeft) path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90f, 90f);
+            else path.AddLine(bottomRight ? bounds.Right - radius : bounds.Right, bounds.Bottom, bounds.X, bounds.Bottom);
             path.CloseFigure();
             return path;
+        }
+
+        internal static GraphicsPath Round(RectangleF bounds, float radius)
+        {
+            return RoundCorners(bounds, radius, true, true, true, true);
         }
 
         /// <summary>无抗锯齿实心填充背景（杜绝 GDI+ AntiAlias FillRectangle 在双缓冲上产生顶部/左侧黑边）。</summary>
         internal static void FillBg(Graphics g, Rectangle rect, Color color)
         {
+            if (rect.Width <= 0 || rect.Height <= 0) return;
             g.SmoothingMode = SmoothingMode.None;
             g.PixelOffsetMode = PixelOffsetMode.Default;
-            using (var brush = new SolidBrush(color)) g.FillRectangle(brush, rect);
+            g.FillRectangle(GetCachedBrush(color), rect);
         }
 
         internal static GraphicsPath RoundTop(RectangleF bounds, float radius)
         {
-            var path = new GraphicsPath();
-            radius = Math.Min(radius, Math.Min(bounds.Width, bounds.Height) / 2f);
-            if (radius < 0.8f)
-            {
-                path.AddRectangle(bounds);
-                return path;
-            }
-            float d = 2 * radius;
-            path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
-            path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
-            path.AddLine(bounds.Right, bounds.Y + radius, bounds.Right, bounds.Bottom);
-            path.AddLine(bounds.Right, bounds.Bottom, bounds.X, bounds.Bottom);
-            path.AddLine(bounds.X, bounds.Bottom, bounds.X, bounds.Y + radius);
-            path.CloseFigure();
-            return path;
+            return RoundCorners(bounds, radius, true, true, false, false);
         }
 
         internal static GraphicsPath RoundTopLeft(RectangleF bounds, float radius)
         {
-            var path = new GraphicsPath();
-            radius = Math.Min(radius, Math.Min(bounds.Width, bounds.Height) / 2f);
-            if (radius < 0.8f)
-            {
-                path.AddRectangle(bounds);
-                return path;
-            }
-            float d = 2 * radius;
-            path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
-            path.AddLine(bounds.X + radius, bounds.Y, bounds.Right, bounds.Y);
-            path.AddLine(bounds.Right, bounds.Y, bounds.Right, bounds.Bottom);
-            path.AddLine(bounds.Right, bounds.Bottom, bounds.X, bounds.Bottom);
-            path.AddLine(bounds.X, bounds.Bottom, bounds.X, bounds.Y + radius);
-            path.CloseFigure();
-            return path;
+            return RoundCorners(bounds, radius, true, false, false, false);
         }
 
         internal static void Surface(Graphics graphics, RectangleF bounds, float radius, Color background, Color border, float borderWidth = 1f)
@@ -3119,10 +3224,62 @@ namespace DualRemote
             using (var path = Round(bounds, radius))
             {
                 if (background.A > 0)
-                    using (var brush = new SolidBrush(background)) graphics.FillPath(brush, path);
+                    graphics.FillPath(GetCachedBrush(background), path);
                 if (border.A > 0)
-                    using (var pen = new Pen(border, borderWidth)) graphics.DrawPath(pen, path);
+                    graphics.DrawPath(GetCachedPen(border, borderWidth), path);
             }
+        }
+
+        private static void DrawStatusPill(
+            Graphics g, RectangleF box, float radius, string caption, Font font,
+            Color fill, Color border, Color dotCol, Color fg,
+            bool hasDot, bool drawSuccessHalo, float scale, bool ellipsis,
+            float leftPadDp, float dotDp, float textGapDp)
+        {
+            if (box.Width < 4f || box.Height < 4f) return;
+            Surface(g, box, radius, fill, border, 1f);
+            TextFormatFlags baseFlags = TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine
+                | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding
+                | (ellipsis ? TextFormatFlags.EndEllipsis : TextFormatFlags.Default);
+            if (!hasDot)
+            {
+                TextRenderer.DrawText(g, caption, font, Rectangle.Round(box), fg, fill,
+                    TextFormatFlags.HorizontalCenter | baseFlags);
+                return;
+            }
+            float dot = dotDp * scale;
+            float dx = box.X + (float)Math.Round(leftPadDp * scale);
+            float dy = box.Y + (box.Height - dot) * 0.5f;
+            if (drawSuccessHalo)
+            {
+                float halo = (dotDp + 3.4f) * scale;
+                g.FillEllipse(GetCachedBrush(Color.FromArgb(45, dotCol)),
+                    dx - (halo - dot) * 0.5f, box.Y + (box.Height - halo) * 0.5f, halo, halo);
+            }
+            g.FillEllipse(GetCachedBrush(dotCol), dx, dy, dot, dot);
+            int textX = (int)Math.Round(dx + dot + textGapDp * scale);
+            int textW = Math.Max(8, (int)Math.Round(box.Right) - textX - (int)Math.Round(4.5f * scale));
+            var textRect = new Rectangle(textX, (int)Math.Round(box.Y), textW, (int)Math.Round(box.Height));
+            TextRenderer.DrawText(g, caption, font, textRect, fg, fill, TextFormatFlags.Left | baseFlags);
+        }
+
+        private static void HookRecursiveHover(Control owner, Control root, Action<bool> setHovered)
+        {
+            if (owner == null || root == null || setHovered == null) return;
+            root.MouseEnter += delegate { setHovered(true); };
+            root.MouseLeave += delegate
+            {
+                if (!owner.IsHandleCreated || owner.IsDisposed) return;
+                Point clientPt = owner.PointToClient(Cursor.Position);
+                if (!owner.ClientRectangle.Contains(clientPt)) setHovered(false);
+            };
+            root.ControlAdded += delegate(object sender, ControlEventArgs e)
+            {
+                if (e != null && e.Control != null)
+                    HookRecursiveHover(owner, e.Control, setHovered);
+            };
+            foreach (Control child in root.Controls)
+                HookRecursiveHover(owner, child, setHovered);
         }
 
         /// <summary>
@@ -4174,18 +4331,33 @@ namespace DualRemote
         {
             private readonly UiTransition hoverTransition;
             private bool hovered;
+            private int lastChildSurfaceArgb;
             internal bool DashedBorder;
             internal bool Interactive;
 
             internal Card()
             {
-                hoverTransition = new UiTransition(this, 0f, delegate { Invalidate(true); });
+                hoverTransition = new UiTransition(this, 0f, OnHoverTick);
                 Padding = new Padding(22, 18, 22, 18);
                 Dock = DockStyle.Fill;
                 Margin = Padding.Empty;
                 BackColor = Paper;
                 ResizeRedraw = true;
                 DoubleBuffered = true;
+            }
+
+            private void OnHoverTick()
+            {
+                int argb = ActiveSurfaceColor().ToArgb();
+                if (argb != lastChildSurfaceArgb)
+                {
+                    lastChildSurfaceArgb = argb;
+                    Invalidate(true);
+                }
+                else
+                {
+                    Invalidate(false);
+                }
             }
 
             internal Color ActiveSurfaceColor()
@@ -4199,27 +4371,13 @@ namespace DualRemote
                 hovered = next;
                 if (immediate) hoverTransition.SnapTo(next ? 1f : 0f);
                 else hoverTransition.AnimateTo(next ? 1f : 0f, 140, UiEase.EaseOutQuart);
+                lastChildSurfaceArgb = ActiveSurfaceColor().ToArgb();
                 Invalidate(true);
             }
 
             internal void AttachInteractiveHover(Control target)
             {
-                if (target == null) return;
-                target.MouseEnter += delegate { SetHovered(true); };
-                target.MouseLeave += delegate
-                {
-                    if (!IsHandleCreated) return;
-                    Point clientPt = PointToClient(Cursor.Position);
-                    if (!ClientRectangle.Contains(clientPt)) SetHovered(false);
-                };
-                target.ControlAdded += delegate(object sender, ControlEventArgs e)
-                {
-                    AttachInteractiveHover(e.Control);
-                };
-                foreach (Control child in target.Controls)
-                {
-                    AttachInteractiveHover(child);
-                }
+                HookRecursiveHover(this, target, SetHovered);
             }
 
             private void SetHovered(bool next)
@@ -4228,7 +4386,7 @@ namespace DualRemote
                 if (next && IsInsideScrollingViewport(this)) return;
                 hovered = next;
                 hoverTransition.AnimateTo(next ? 1f : 0f, 140, UiEase.EaseOutQuart);
-                Invalidate(true);
+                OnHoverTick();
             }
 
             protected override void OnMouseEnter(EventArgs e)
@@ -4259,6 +4417,7 @@ namespace DualRemote
             {
                 Color bg = ResolveSurface(this, Workspace);
                 FillBg(e.Graphics, e.ClipRectangle, bg);
+                if (Width <= 2 || Height <= 2) return;
                 e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
                 e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
                 float scale = e.Graphics.DpiX / 96f;
@@ -4380,6 +4539,8 @@ namespace DualRemote
             protected override void OnHandleDestroyed(EventArgs e)
             {
                 StopSmoothScroll(false);
+                dragging = false;
+                SyncGlobalScrollingCounter();
                 base.OnHandleDestroyed(e);
             }
 
@@ -4860,7 +5021,8 @@ namespace DualRemote
                 track = new RectangleF(ClientSize.Width - reserve, top, reserve, trackHeight);
 
                 float width = (3f + 2.5f * thumbEmphasis.Value) * scale;
-                float thumbHeight = Math.Max(32f * scale, trackHeight * ClientSize.Height / Math.Max(1f, content.Height));
+                int contentH = content != null ? content.Height : 0;
+                float thumbHeight = Math.Max(32f * scale, trackHeight * ClientSize.Height / Math.Max(1f, contentH));
                 thumbHeight = Math.Min(trackHeight, (float)Math.Round(thumbHeight));
                 float travel = trackHeight - thumbHeight;
                 float thumbTop = top + travel * offset / Math.Max(1f, MaxOffset());
@@ -4923,7 +5085,7 @@ namespace DualRemote
             private Color customBg;
             private Color customFg;
             private SemanticPalette semanticPalette;
-            private readonly bool hasCustom;
+            private bool hasCustom;
             private readonly float customRadius;
             private float hoverProgress;
             private Color? surfaceOverride;
@@ -4955,6 +5117,7 @@ namespace DualRemote
             {
                 customBg = bg;
                 customFg = fg;
+                hasCustom = true;
                 if (bg == Accent && fg == Paper) semanticPalette = SemanticPalette.AccentFill;
                 else if (bg == AccentLight && fg == Accent) semanticPalette = SemanticPalette.SoftAccent;
                 else if (bg == SurfaceSubtle && fg == BodyInk) semanticPalette = SemanticPalette.SoftSubtle;
@@ -5020,14 +5183,12 @@ namespace DualRemote
                     float innerD = 6.5f * scale;
                     float dx = Math.Min(Width - ringD - 0.5f, box.Right - ringD * 0.65f);
                     float dy = Math.Min(Height - ringD - 0.5f, box.Bottom - ringD * 0.65f);
-                    using (var ringBrush = new SolidBrush(bg))
-                        g.FillEllipse(ringBrush, dx, dy, ringD, ringD);
+                    g.FillEllipse(GetCachedBrush(bg), dx, dy, ringD, ringD);
                     Color dotColor = Status == TileStatus.Online
                         ? SuccessDot
                         : (Status == TileStatus.Warning ? Warning : StrokeStrong);
                     float padDot = (ringD - innerD) * 0.5f;
-                    using (var dotBrush = new SolidBrush(dotColor))
-                        g.FillEllipse(dotBrush, dx + padDot, dy + padDot, innerD, innerD);
+                    g.FillEllipse(GetCachedBrush(dotColor), dx + padDot, dy + padDot, innerD, innerD);
                 }
             }
         }
@@ -5039,6 +5200,7 @@ namespace DualRemote
             private readonly IconTile iconTile;
             private readonly TwoLineText textBlock;
             private bool hovered;
+            private int lastChildSurfaceArgb;
 
             internal SettingRow(IconTile iconTile, TwoLineText textBlock)
             {
@@ -5054,16 +5216,21 @@ namespace DualRemote
 
             internal void HookHoverChildren(Control root)
             {
-                if (root == null) return;
-                root.MouseEnter += delegate { SetHovered(true); };
-                root.MouseLeave += delegate
-                {
-                    if (!IsHandleCreated) return;
-                    Point clientPt = PointToClient(Cursor.Position);
-                    if (!ClientRectangle.Contains(clientPt)) SetHovered(false);
-                };
-                foreach (Control child in root.Controls)
-                    HookHoverChildren(child);
+                HookRecursiveHover(this, root, SetHovered);
+            }
+
+            protected override void OnMouseEnter(EventArgs e)
+            {
+                base.OnMouseEnter(e);
+                SetHovered(true);
+            }
+
+            protected override void OnMouseLeave(EventArgs e)
+            {
+                base.OnMouseLeave(e);
+                if (!IsHandleCreated) return;
+                Point clientPt = PointToClient(Cursor.Position);
+                if (!ClientRectangle.Contains(clientPt)) SetHovered(false);
             }
 
             private void SetHovered(bool next)
@@ -5073,7 +5240,6 @@ namespace DualRemote
                 hovered = next;
                 hoverTransition.AnimateTo(next ? 1f : 0f, 150, UiEase.EaseOutCubic);
                 SyncChildSurfaces();
-                Invalidate();
             }
 
             internal Color ActiveSurfaceColor()
@@ -5091,11 +5257,21 @@ namespace DualRemote
             {
                 float t = hoverTransition != null ? hoverTransition.Value : 0f;
                 Color c = CurrentRowColor();
+                Color? surf = t > 0.005f ? (Color?)c : null;
                 if (iconTile != null && !iconTile.IsDisposed)
-                    iconTile.SetInteractiveHover(t, t > 0.005f ? (Color?)c : null);
-                if (textBlock != null && !textBlock.IsDisposed)
-                    textBlock.SetSurfaceOverride(t > 0.005f ? (Color?)c : null);
-                Invalidate(true);
+                    iconTile.SetInteractiveHover(t, surf);
+                int argb = c.ToArgb();
+                if (argb != lastChildSurfaceArgb)
+                {
+                    lastChildSurfaceArgb = argb;
+                    if (textBlock != null && !textBlock.IsDisposed)
+                        textBlock.SetSurfaceOverride(surf);
+                    Invalidate(true);
+                }
+                else
+                {
+                    Invalidate(false);
+                }
             }
 
             protected override void OnVisibleChanged(EventArgs e)
@@ -5226,6 +5402,7 @@ namespace DualRemote
 
             protected override void OnPaint(PaintEventArgs e)
             {
+                if (Width <= 2 || Height <= 2) return;
                 Graphics g = e.Graphics;
                 Color parentSurface = ResolveSurface(this, Paper);
                 g.Clear(parentSurface);
@@ -5357,6 +5534,7 @@ namespace DualRemote
 
             protected override void OnPaint(PaintEventArgs e)
             {
+                if (Width <= 2 || Height <= 2) return;
                 Graphics g = e.Graphics;
                 Color parentBg = ResolveSurface(this, Paper);
                 g.Clear(parentBg);
@@ -5385,26 +5563,8 @@ namespace DualRemote
                 int pillH = Math.Max((int)Math.Round(18 * scale), Math.Min(Height - 2, (int)Math.Round(22 * scale)));
                 float boxX = AlignRight ? Math.Max(1f, Width - pillW - 1f) : 1f;
                 var box = new RectangleF(boxX, (Height - pillH) / 2f, pillW, pillH);
-                Surface(g, box, box.Height * 0.5f, fill, border, 1f);
-
-                float dot = 5.4f * scale;
-                float dotX = box.X + (float)Math.Round(7.5f * scale);
-                float dotY = box.Y + (box.Height - dot) * 0.5f;
-                if (tone == PillTone.Success)
-                {
-                    float halo = 9f * scale;
-                    using (var hb = new SolidBrush(Color.FromArgb(44, dotCol)))
-                        g.FillEllipse(hb, dotX - (halo - dot) * 0.5f, box.Y + (box.Height - halo) * 0.5f, halo, halo);
-                }
-                using (var db = new SolidBrush(dotCol))
-                    g.FillEllipse(db, dotX, dotY, dot, dot);
-
-                int textLeft = (int)Math.Round(dotX + dot + 5f * scale);
-                int textW = Math.Max(8, (int)Math.Round(box.Right) - textLeft - (int)Math.Round(5 * scale));
-                var textRect = new Rectangle(textLeft, (int)Math.Round(box.Y), textW, (int)Math.Round(box.Height));
-                TextRenderer.DrawText(g, Text, Font, textRect, fg, fill,
-                    TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine
-                    | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+                DrawStatusPill(g, box, box.Height * 0.5f, Text, Font, fill, border, dotCol, fg,
+                    true, tone == PillTone.Success, scale, true, 7.5f, 5.4f, 5f);
             }
         }
 
@@ -5430,6 +5590,8 @@ namespace DualRemote
             private int selectedIndex;
             private int hoveredIndex = -1;
             private bool layoutDirty = true;
+            private int lastLayoutHeight = -1;
+            private int lastLayoutDpiQ = -1;
 
             internal event EventHandler SelectedIndexChanged;
 
@@ -5470,12 +5632,15 @@ namespace DualRemote
 
             private void EnsureLayout(Graphics g)
             {
-                if (!layoutDirty && g == null) return;
+                int dpiQ = g != null ? (int)Math.Round(g.DpiX) : (IsHandleCreated ? (int)Math.Round(GetDpiScale(this) * 96f) : 96);
+                if (!layoutDirty && tabBounds.Length == tabs.Length && lastLayoutHeight == Height && lastLayoutDpiQ == dpiQ)
+                    return;
                 bool ownsG = g == null;
                 if (ownsG)
                 {
                     if (!IsHandleCreated) return;
                     g = CreateGraphics();
+                    dpiQ = (int)Math.Round(g.DpiX);
                 }
                 try
                 {
@@ -5493,6 +5658,8 @@ namespace DualRemote
                         tabBounds[i] = new Rectangle(x, 0, itemW, h);
                         x += itemW + gap;
                     }
+                    lastLayoutHeight = Height;
+                    lastLayoutDpiQ = dpiQ;
                     layoutDirty = false;
                 }
                 finally
@@ -5718,6 +5885,7 @@ namespace DualRemote
             }
 
             internal string Message { get { return messageText; } }
+            internal event EventHandler MessageUpdated;
 
             internal void Set(string message, PillTone newTone = PillTone.Info)
             {
@@ -5734,6 +5902,8 @@ namespace DualRemote
                 }
                 AccessibleName = messageText;
                 Invalidate();
+                EventHandler handler = MessageUpdated;
+                if (handler != null) handler(this, EventArgs.Empty);
             }
 
             private static void GetTonePalette(PillTone which, out Color bg, out Color border, out Color dotColor, out Color textColor)
@@ -5754,6 +5924,7 @@ namespace DualRemote
 
             protected override void OnPaint(PaintEventArgs e)
             {
+                if (Width <= 2 || Height <= 2) return;
                 Graphics g = e.Graphics;
                 Color parentBg = ResolveSurface(this, Workspace);
                 g.Clear(parentBg);
@@ -6468,8 +6639,8 @@ namespace DualRemote
             protected override void OnPaint(PaintEventArgs e)
             {
                 base.OnPaint(e);
-                using (var pen = new Pen(StrokeStrong, 1f))
-                    e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+                if (Width <= 2 || Height <= 2) return;
+                e.Graphics.DrawRectangle(GetCachedPen(StrokeStrong, 1f), 0, 0, Width - 1, Height - 1);
             }
         }
 

@@ -26,7 +26,12 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v8.6.1`)
+### At a Glance (`v9.0.0`)
+
+- **Original Ergonomic Layout Architecture + 100× Frontend Render/Clock Optimization + Complete Edge-Case Hardening (`v9.0.0` Frontend Architecture Release)**:
+  - **Original Scientific Client Layout ([MainForm.Devices.cs](src/MainForm.Devices.cs) · [MainForm.cs](src/MainForm.cs) · [MainForm.Pages.cs](src/MainForm.Pages.cs))**: Preserving 100% of BoBo's signature archival-paper/ink dual design modes (`CodexInset` / `ClassicCard`), 3D CowCat animations, scenic wallpaper previews, and liquid-glass micro-interactions, upgrades `All Devices` into a unified fleet deck with a top Quick-Connect Command Strip, mounted status banner, and responsive 1/2/3-column device card grid (cutting Fitts's Law pointer travel vs. full-width single-column strips); upgrades `Remote Assist` to side-by-side dual-column layout on wide screens; raises the Codex inspector threshold to `1180px` with scroll support; and fixes sidebar device-code pill clicks to copy cleanly without hijacking navigation.
+  - **Single Shared Animation Clock + `LockBits` Brand Cutout & Thread-Local GDI Pools ([UiTransition.cs](src/UiTransition.cs) · [RemoteTheme.cs](src/RemoteTheme.cs) · [CowCat3DAnimator.cs](src/CowCat3DAnimator.cs) · [RemoteFileBrowserDialog.cs](src/RemoteFileBrowserDialog.cs))**: Consolidates per-control `UiTransition` timers into one shared UI-thread clock with per-owner invalidation coalescing and zero idle `timeBeginPeriod(1)` burn; rewrites `GetBrandCatCutoutBitmap` with `LockBits` + scaled bitmap caching; adds bounded thread-local `SolidBrush`/`Pen` pools; caches CowCat tower backdrops and gallop tables; fixes `SlidingTabStrip` per-frame text re-measurement, `O(N²)` file-browser disk I/O, and redundant peer-list rebuilds via structural fingerprinting.
+  - **Stream Overlay Consolidation, Full High-DPI Scaling & Leak/Race Elimination ([NativeStreamForm.cs](src/NativeStreamForm.cs) · [StreamControlCenter.cs](src/StreamControlCenter.cs) · [StreamToolbarOverlay.cs](src/StreamToolbarOverlay.cs) · [OnboardingTour.cs](src/OnboardingTour.cs))**: Deletes 70+ lines of duplicated layered-window P/Invokes and dead helpers, unifies 5 modal dialogs under a DPI-scaled helper eliminating 150%/200% clipping, caches all stream header/connecting-card/HUD fonts, adds HUD dirty-checking and complete `Dispose(bool)` cleanup, removes the mini-window double titlebar while preserving fullscreen restore, negotiates narrow top-bar width, adds `WM_DPICHANGED` handling, stops hidden floating-ball timers, auto-dismisses the Control Center on app deactivation, and marshals peer-probe mutations safely onto the UI thread.
 
 - **Fix `v8.6.0` Reconnect Loops & Stuck Lock-Screen Session (`v8.6.1` Bug Fix)**:
   - **Pre-Auth Concurrency Alignment with Happy Eyeballs Racing & Multi-Candidate Tailnet Wakeup Retry ([BoBoHostServer.cs](src/Backend/BoBoHostServer.cs) · [BoBoNetworkIntelligence.cs](src/Backend/BoBoNetworkIntelligence.cs) · [MainForm.Connection.cs](src/MainForm.Connection.cs))**: Raises host pre-auth limits from 3/IP (8 total) to 12/IP (24 total, 32 max connections) so concurrent `RaceEndpointsAsync` / direct LAN probes—and multiplexed `127.0.0.1` `BoBoTsNet` connections—no longer exhaust pre-auth slots and trigger silent socket drops into reconnect loops; restores single transient Tailnet wakeup retry when racing multiple endpoints.
@@ -293,7 +298,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v8.6.1`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v9.0.0`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -335,7 +340,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v8.6.1` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v9.0.0` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -348,11 +353,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v8.6.1`)
+### Shipped Architecture (`BoBo6.2` · `v9.0.0`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v8.6.1)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v9.0.0)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]

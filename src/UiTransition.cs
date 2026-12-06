@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Runtime.InteropServices;
@@ -31,6 +32,22 @@ namespace DualRemote
         private static int refreshHzCacheValue = 60;
         private static readonly float SpringSettleNorm = ComputeRawSpring(1f);
         private static readonly float UiMomentsSpringNorm = ComputeRawUiMomentsSpring(1f);
+        // Single shared UI-thread animation clock: replaces per-control timers (3-5 timers/widget) and coalesces invalidations per owner.
+        private static readonly List<UiTransition> ActiveTransitions = new List<UiTransition>(32);
+        private static readonly List<UiTransition> TickSnapshot = new List<UiTransition>(32);
+        private static readonly HashSet<Control> CoalescedInvalidates = new HashSet<Control>();
+        private static Timer sharedClock;
+        private static bool sharedClockHighRes;
+        internal static int ActiveTransitionCount { get { return ActiveTransitions.Count; } }
+
+        internal static string DescribeActiveTransitionsForTest()
+        {
+            if (ActiveTransitions.Count == 0) return "none";
+            var names = new string[ActiveTransitions.Count];
+            for (int i = 0; i < ActiveTransitions.Count; i++)
+                names[i] = ActiveTransitions[i].owner != null ? ActiveTransitions[i].owner.GetType().Name : "null";
+            return string.Join(",", names);
+        }
 
         [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -45,31 +62,23 @@ namespace DualRemote
 
         private readonly Control owner;
         private readonly Action invalidate;
-        private Timer timer;
+        private readonly bool usesDefaultOwnerInvalidate;
+        private bool running;
         private float start;
         private float target;
         private long startedAt;
         private int duration;
         private UiEase activeEase = UiEase.EaseOutQuart;
-        private bool highResAcquired;
 
         internal UiTransition(Control owner, float initial = 0f, Action invalidate = null)
         {
             this.owner = owner;
+            this.usesDefaultOwnerInvalidate = (invalidate == null);
             this.invalidate = invalidate ?? new Action(owner.Invalidate);
             Value = target = initial;
             owner.VisibleChanged += delegate { if (!owner.Visible) Finish(); };
             owner.HandleDestroyed += delegate { Finish(); };
-            owner.Disposed += delegate
-            {
-                ReleaseHighRes();
-                if (timer != null)
-                {
-                    timer.Stop();
-                    timer.Dispose();
-                    timer = null;
-                }
-            };
+            owner.Disposed += delegate { UnregisterFromSharedClock(); };
         }
 
         internal static int ActiveHighResCount
@@ -84,7 +93,7 @@ namespace DualRemote
 
         internal bool IsRunning
         {
-            get { return timer != null && timer.Enabled; }
+            get { return running; }
         }
 
         internal static bool AreAnimationsEnabled()
@@ -219,6 +228,13 @@ namespace DualRemote
             AnimateTo(next, milliseconds, UiEase.EaseOutQuart);
         }
 
+        private static bool IsOwnerEffectivelyVisible(Control c)
+        {
+            if (c == null || c.IsDisposed || c.Disposing || !c.IsHandleCreated || !c.Visible) return false;
+            Form form = c as Form ?? c.FindForm();
+            return form != null && !form.IsDisposed && form.Visible && form.WindowState != FormWindowState.Minimized;
+        }
+
         internal void AnimateTo(float next, int milliseconds, UiEase ease)
         {
             if (owner.IsDisposed || owner.Disposing) return;
@@ -226,7 +242,7 @@ namespace DualRemote
             target = next;
             activeEase = ease;
 
-            if (Value == target || milliseconds <= 0 || !owner.IsHandleCreated || !owner.Visible || !AnimationsEnabled())
+            if (Value == target || milliseconds <= 0 || !IsOwnerEffectivelyVisible(owner) || !AnimationsEnabled())
             {
                 bool changed = Value != target;
                 Finish();
@@ -237,9 +253,7 @@ namespace DualRemote
             start = Value;
             duration = milliseconds;
             startedAt = Stopwatch.GetTimestamp();
-            EnsureTimer();
-            AcquireHighRes();
-            timer.Start();
+            RegisterOnSharedClock();
         }
 
         internal void RestartFrom(float fromValue, float toValue, int milliseconds, UiEase ease)
@@ -248,7 +262,7 @@ namespace DualRemote
             target = toValue;
             activeEase = ease;
 
-            if (milliseconds <= 0 || !owner.IsHandleCreated || !owner.Visible || !AnimationsEnabled())
+            if (milliseconds <= 0 || !IsOwnerEffectivelyVisible(owner) || !AnimationsEnabled())
             {
                 bool changed = Value != target;
                 Finish();
@@ -260,9 +274,7 @@ namespace DualRemote
             start = fromValue;
             duration = milliseconds;
             startedAt = Stopwatch.GetTimestamp();
-            EnsureTimer();
-            AcquireHighRes();
-            timer.Start();
+            RegisterOnSharedClock();
             invalidate();
         }
 
@@ -270,7 +282,7 @@ namespace DualRemote
         {
             if (owner.IsDisposed || owner.Disposing)
             {
-                ReleaseHighRes();
+                UnregisterFromSharedClock();
                 return;
             }
             bool changed = Value != next;
@@ -279,13 +291,93 @@ namespace DualRemote
             if (changed) invalidate();
         }
 
-        private void EnsureTimer()
+        private void RegisterOnSharedClock()
         {
-            if (timer == null)
+            int interval = ResolveRefreshIntervalMs(owner);
+            if (!running)
             {
-                timer = new Timer { Interval = ResolveRefreshIntervalMs(owner) };
-                timer.Tick += Advance;
+                running = true;
+                ActiveTransitions.Add(this);
             }
+            if (sharedClock == null)
+            {
+                sharedClock = new Timer { Interval = interval };
+                sharedClock.Tick += OnSharedClockTick;
+            }
+            else if (sharedClock.Interval != interval)
+            {
+                sharedClock.Interval = interval;
+            }
+            if (!sharedClockHighRes)
+            {
+                AcquireGlobalHighRes();
+                sharedClockHighRes = true;
+            }
+            if (!sharedClock.Enabled) sharedClock.Start();
+        }
+
+        private void UnregisterFromSharedClock()
+        {
+            if (!running) return;
+            running = false;
+            ActiveTransitions.Remove(this);
+            if (ActiveTransitions.Count == 0)
+            {
+                if (sharedClock != null && sharedClock.Enabled) sharedClock.Stop();
+                if (sharedClockHighRes)
+                {
+                    sharedClockHighRes = false;
+                    ReleaseGlobalHighRes();
+                }
+            }
+        }
+
+        private static void OnSharedClockTick(object sender, EventArgs e)
+        {
+            if (ActiveTransitions.Count == 0)
+            {
+                if (sharedClock != null) sharedClock.Stop();
+                if (sharedClockHighRes)
+                {
+                    sharedClockHighRes = false;
+                    ReleaseGlobalHighRes();
+                }
+                return;
+            }
+            long now = Stopwatch.GetTimestamp();
+            double freq = Stopwatch.Frequency;
+            TickSnapshot.Clear();
+            for (int i = 0; i < ActiveTransitions.Count; i++) TickSnapshot.Add(ActiveTransitions[i]);
+            CoalescedInvalidates.Clear();
+
+            for (int i = 0; i < TickSnapshot.Count; i++)
+            {
+                UiTransition tr = TickSnapshot[i];
+                if (!tr.running) continue;
+                if (tr.owner.IsDisposed || tr.owner.Disposing || !tr.owner.Visible)
+                {
+                    tr.Finish();
+                    continue;
+                }
+                double elapsed = (now - tr.startedAt) * 1000.0 / freq;
+                float t = Math.Min(1f, Math.Max(0f, (float)(elapsed / Math.Max(1, tr.duration))));
+                tr.Value = tr.start + (tr.target - tr.start) * EvaluateCurve(t, tr.activeEase);
+                if (t >= 1f) tr.Finish();
+
+                if (tr.usesDefaultOwnerInvalidate)
+                {
+                    if (CoalescedInvalidates.Add(tr.owner))
+                    {
+                        try { tr.owner.Invalidate(); } catch { }
+                    }
+                }
+                else
+                {
+                    try { tr.invalidate(); } catch { }
+                }
+            }
+            TickSnapshot.Clear();
+            CoalescedInvalidates.Clear();
         }
 
         internal static void AcquireGlobalHighRes()
@@ -315,20 +407,6 @@ namespace DualRemote
             }
         }
 
-        private void AcquireHighRes()
-        {
-            if (highResAcquired) return;
-            AcquireGlobalHighRes();
-            highResAcquired = true;
-        }
-
-        private void ReleaseHighRes()
-        {
-            if (!highResAcquired) return;
-            highResAcquired = false;
-            ReleaseGlobalHighRes();
-        }
-
         private static bool AnimationsEnabled()
         {
             long now = Stopwatch.GetTimestamp();
@@ -344,24 +422,9 @@ namespace DualRemote
             return result;
         }
 
-        private void Advance(object sender, EventArgs e)
-        {
-            if (owner.IsDisposed || owner.Disposing)
-            {
-                Finish();
-                return;
-            }
-            double elapsed = (Stopwatch.GetTimestamp() - startedAt) * 1000.0 / Stopwatch.Frequency;
-            float t = Math.Min(1f, Math.Max(0f, (float)(elapsed / Math.Max(1, duration))));
-            Value = start + (target - start) * EvaluateCurve(t, activeEase);
-            if (t >= 1f) Finish();
-            invalidate();
-        }
-
         private void Finish()
         {
-            if (timer != null) timer.Stop();
-            ReleaseHighRes();
+            UnregisterFromSharedClock();
             Value = target;
         }
     }
@@ -380,6 +443,7 @@ namespace DualRemote
         private const int WmCancelMode = 0x001F;
         private const int WmKeyDown = 0x0100;
         private const int VkLButton = 0x01;
+        private const int VkRButton = 0x02;
         private const int VkEscape = 0x1B;
         private const int EnumCurrentSettings = -1;
         private const uint SwpNoSize = 0x0001u;
@@ -478,6 +542,7 @@ namespace DualRemote
 
         private readonly Form owner;
         private readonly Action<bool> onStateChanged;
+        private readonly Action flushQueuedTailAction;
         private Timer flushTimer;
         private bool isDragging;
         private bool movePending;
@@ -496,8 +561,15 @@ namespace DualRemote
         {
             this.owner = owner;
             this.onStateChanged = onStateChanged;
+            this.flushQueuedTailAction = FlushQueuedTail;
             owner.HandleDestroyed += delegate { EndDrag(false); };
             owner.Disposed += delegate { Dispose(); };
+        }
+
+        private static bool IsPrimaryDragButtonDown()
+        {
+            int vk = SystemInformation.MouseButtonsSwapped ? VkRButton : VkLButton;
+            return (GetAsyncKeyState(vk) & 0x8000) != 0;
         }
 
         internal bool IsDragging { get { return isDragging; } }
@@ -663,7 +735,7 @@ namespace DualRemote
 
             if (m.Msg == WmMouseMove)
             {
-                if ((GetAsyncKeyState(VkLButton) & 0x8000) == 0)
+                if (!IsPrimaryDragButtonDown())
                 {
                     EndDrag(true);
                     m.Result = IntPtr.Zero;
@@ -696,7 +768,7 @@ namespace DualRemote
                 return false;
             }
 
-            if (m.Msg == WmKeyDown && m.WParam.ToInt32() == VkEscape)
+            if (m.Msg == WmKeyDown && (int)(m.WParam.ToInt64() & 0xFFFF) == VkEscape)
             {
                 EndDrag(false);
                 m.Result = IntPtr.Zero;
@@ -734,13 +806,30 @@ namespace DualRemote
 
         private void FlushLiveCursor(bool force)
         {
-            NativePoint pt;
+            if (!isDragging || disposed || owner.IsDisposed || !owner.IsHandleCreated) return;
             IntPtr oldDpiCtx = EnterOwnerDpiContext();
-            bool got;
-            try { got = GetCursorPos(out pt); }
+            try
+            {
+                NativePoint pt;
+                if (!GetCursorPos(out pt)) return;
+                long now = Stopwatch.GetTimestamp();
+                if (!force && lastMoveTicks != 0 && ((now - lastMoveTicks) * 1000.0 / Stopwatch.Frequency) < minMoveIntervalMs)
+                {
+                    movePending = true;
+                    return;
+                }
+                int nx = pt.X - grabOffsetX;
+                int ny = pt.Y - grabOffsetY;
+                lastMoveTicks = now;
+                movePending = false;
+                if (nx == lastX && ny == lastY) return;
+                SetWindowPos(owner.Handle, IntPtr.Zero, nx, ny, 0, 0,
+                    SwpNoSize | SwpNoZOrder | SwpNoActivate | SwpNoOwnerZOrder | SwpNoCopyBits);
+                lastX = nx;
+                lastY = ny;
+                moveApplyCount++;
+            }
             finally { RestoreDpiContext(oldDpiCtx); }
-            if (!got) return;
-            StepToCursor(new Point(pt.X, pt.Y), force);
         }
 
         private void QueueImmediateTailFlush()
@@ -749,7 +838,7 @@ namespace DualRemote
             asyncFlushQueued = true;
             try
             {
-                owner.BeginInvoke(new Action(FlushQueuedTail));
+                owner.BeginInvoke(flushQueuedTailAction);
             }
             catch
             {
@@ -761,7 +850,7 @@ namespace DualRemote
         {
             asyncFlushQueued = false;
             if (!isDragging || !movePending || disposed || owner.IsDisposed || !owner.IsHandleCreated) return;
-            if ((GetAsyncKeyState(VkLButton) & 0x8000) == 0)
+            if (!IsPrimaryDragButtonDown())
             {
                 EndDrag(true);
                 return;
@@ -784,23 +873,12 @@ namespace DualRemote
                     EndDrag(false);
                     return;
                 }
-                if ((GetAsyncKeyState(VkLButton) & 0x8000) == 0)
+                if (!IsPrimaryDragButtonDown())
                 {
                     EndDrag(true);
                     return;
                 }
-                NativePoint pt;
-                IntPtr oldDpiCtx = EnterOwnerDpiContext();
-                bool got;
-                try { got = GetCursorPos(out pt); }
-                finally { RestoreDpiContext(oldDpiCtx); }
-                if (got)
-                {
-                    int nx = pt.X - grabOffsetX;
-                    int ny = pt.Y - grabOffsetY;
-                    if (movePending || nx != lastX || ny != lastY)
-                        StepToCursor(new Point(pt.X, pt.Y), true);
-                }
+                FlushLiveCursor(true);
             };
         }
 

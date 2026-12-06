@@ -266,10 +266,32 @@ namespace DualRemote
             Owner = owner;
 
             cardWindow = new OnboardingCardContentForm(this);
+            cardWindow.FormClosed += delegate { if (!finished) CloseTour(false); };
 
-            hostForm.LocationChanged += OnHostGeometryChanged;
+            hostForm.LocationChanged += OnHostLocationChanged;
             hostForm.SizeChanged += OnHostGeometryChanged;
             hostForm.FormClosing += OnHostClosing;
+        }
+
+        private bool tourStarted;
+        private Size lastHostClientSize;
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                try
+                {
+                    if (hostForm != null)
+                    {
+                        hostForm.LocationChanged -= OnHostLocationChanged;
+                        hostForm.SizeChanged -= OnHostGeometryChanged;
+                        hostForm.FormClosing -= OnHostClosing;
+                    }
+                }
+                catch { }
+            }
+            base.Dispose(disposing);
         }
 
         protected override CreateParams CreateParams
@@ -306,20 +328,52 @@ namespace DualRemote
                 CloseTour(false);
                 return;
             }
+            tourStarted = true;
+            lastHostClientSize = hostForm.ClientSize;
             SyncBoundsToHost();
             Show(hostForm);
             GoToStep(0);
         }
 
-        private void OnHostGeometryChanged(object sender, EventArgs e)
+        private void OnHostLocationChanged(object sender, EventArgs e)
         {
-            if (finished || IsDisposed || hostForm == null || hostForm.IsDisposed) return;
+            if (!tourStarted || finished || IsDisposed || hostForm == null || hostForm.IsDisposed) return;
             if (hostForm.WindowState == FormWindowState.Minimized)
             {
                 if (cardWindow != null && !cardWindow.IsDisposed && cardWindow.Visible) cardWindow.Hide();
                 if (Visible) Hide();
                 return;
             }
+            // Pure window move: reposition overlay & card window without reallocating full-screen 32bpp Bitmap!
+            if (hostForm.ClientSize == lastHostClientSize && Visible && IsHandleCreated)
+            {
+                Point oldOrigin = Location;
+                SyncBoundsToHost();
+                if (cardWindow != null && !cardWindow.IsDisposed && cardWindow.Visible)
+                {
+                    int dx = Location.X - oldOrigin.X;
+                    int dy = Location.Y - oldOrigin.Y;
+                    if (dx != 0 || dy != 0)
+                    {
+                        var shifted = new Rectangle(cardWindow.Left + dx, cardWindow.Top + dy, cardWindow.Width, cardWindow.Height);
+                        cardWindow.ApplyExactBounds(shifted);
+                    }
+                }
+                return;
+            }
+            OnHostGeometryChanged(sender, e);
+        }
+
+        private void OnHostGeometryChanged(object sender, EventArgs e)
+        {
+            if (!tourStarted || finished || IsDisposed || hostForm == null || hostForm.IsDisposed) return;
+            if (hostForm.WindowState == FormWindowState.Minimized)
+            {
+                if (cardWindow != null && !cardWindow.IsDisposed && cardWindow.Visible) cardWindow.Hide();
+                if (Visible) Hide();
+                return;
+            }
+            lastHostClientSize = hostForm.ClientSize;
             if (!Visible) Show(hostForm);
             if (cardWindow != null && !cardWindow.IsDisposed && !cardWindow.Visible) cardWindow.Show(this);
             SyncBoundsToHost();
@@ -347,7 +401,7 @@ namespace DualRemote
 
         private void ScheduleRefreshStepVisual()
         {
-            if (syncPending || IsDisposed) return;
+            if (syncPending || IsDisposed || !IsHandleCreated) return;
             syncPending = true;
             BeginInvoke((MethodInvoker)delegate
             {
@@ -455,7 +509,7 @@ namespace DualRemote
             {
                 if (hostForm != null)
                 {
-                    hostForm.LocationChanged -= OnHostGeometryChanged;
+                    hostForm.LocationChanged -= OnHostLocationChanged;
                     hostForm.SizeChanged -= OnHostGeometryChanged;
                     hostForm.FormClosing -= OnHostClosing;
                 }
@@ -732,7 +786,11 @@ namespace DualRemote
 
         private static Bitmap RenderScrimAndShell(Size viewport, float scale, Rectangle target, CardLayoutResult layout, bool roundOuterCorners)
         {
-            var bmp = new Bitmap(viewport.Width, viewport.Height, PixelFormat.Format32bppPArgb);
+            int vw = Math.Max(1, viewport.Width);
+            int vh = Math.Max(1, viewport.Height);
+            var bmp = new Bitmap(vw, vh, PixelFormat.Format32bppPArgb);
+            try
+            {
             using (Graphics g = Graphics.FromImage(bmp))
             {
                 g.Clear(Color.FromArgb(0, 0, 0, 0));
@@ -808,6 +866,12 @@ namespace DualRemote
                 }
             }
             return bmp;
+            }
+            catch
+            {
+                bmp.Dispose();
+                throw;
+            }
         }
 
         internal static void PaintCardContentSurface(
@@ -1134,6 +1198,7 @@ namespace DualRemote
                 if (skipRect.Contains(pt)) return OnboardingHitTarget.Skip;
                 for (int i = 0; i < dotRects.Length; i++)
                 {
+                    if (dotRects[i].IsEmpty) continue;
                     if (Rectangle.Inflate(dotRects[i], 3, 6).Contains(pt))
                     {
                         dotIdx = i;
@@ -1160,6 +1225,17 @@ namespace DualRemote
             protected override void OnMouseLeave(EventArgs e)
             {
                 base.OnMouseLeave(e);
+                ResetPointerState();
+            }
+
+            protected override void OnMouseCaptureChanged(EventArgs e)
+            {
+                base.OnMouseCaptureChanged(e);
+                ResetPointerState();
+            }
+
+            private void ResetPointerState()
+            {
                 if (hoverTarget != OnboardingHitTarget.None || pressedTarget != OnboardingHitTarget.None)
                 {
                     hoverTarget = OnboardingHitTarget.None;

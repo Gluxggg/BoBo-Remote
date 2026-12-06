@@ -318,15 +318,28 @@ namespace DualRemote
 
         protected override void WndProc(ref Message m)
         {
+            const int WmDpiChanged = 0x02E0;
             if (m.Msg == WmMouseActivate)
             {
                 m.Result = new IntPtr(MaNoActivate);
                 return;
             }
-            if (m.Msg == WmHotkey && m.WParam.ToInt32() == HotkeyShowToolbarId)
+            if (m.Msg == WmHotkey && (int)(m.WParam.ToInt64() & 0xFFFF) == HotkeyShowToolbarId)
             {
                 RevealAndOpenControlCenter();
                 return;
+            }
+            if (m.Msg == WmDpiChanged)
+            {
+                int newDpi = (int)(m.WParam.ToInt64() & 0xFFFF);
+                if (newDpi >= 96 && newDpi <= 480)
+                {
+                    cachedDpiScale = Math.Max(1f, newDpi / 96f);
+                    lastRgnW = 0;
+                    lastRgnH = 0;
+                    lastRgnRadius = 0;
+                    ApplyDockedGeometry(false);
+                }
             }
             base.WndProc(ref m);
         }
@@ -441,6 +454,9 @@ namespace DualRemote
                     else
                         Show();
                 }
+                if (!proximityTimer.Enabled) proximityTimer.Start();
+                if (!freeMouseTimer.Enabled) freeMouseTimer.Start();
+                if (trackedPid > 0 && !processWatchTimer.Enabled) processWatchTimer.Start();
                 EnsureTopMostNoActivate();
                 Invalidate();
                 if (sessionConnected && !hiddenAtEdge && !menuOpen && !dragging && !Bounds.Contains(Cursor.Position))
@@ -451,6 +467,10 @@ namespace DualRemote
             else
             {
                 CloseControlCenter();
+                edgeHideTimer.Stop();
+                proximityTimer.Stop();
+                freeMouseTimer.Stop();
+                processWatchTimer.Stop();
                 if (Visible) Hide();
             }
         }
@@ -489,7 +509,6 @@ namespace DualRemote
         {
             if (IsDisposed) return;
             freeMouseGuardEnabled = getFreeMouseActive == null || getFreeMouseActive();
-            BuildQuickRightMenu();
             Invalidate();
         }
 
@@ -519,33 +538,44 @@ namespace DualRemote
             }
         }
 
-        protected override void OnFormClosed(FormClosedEventArgs e)
+        private bool resourcesCleanedUp;
+
+        private void CleanupOverlayResources()
         {
+            if (resourcesCleanedUp) return;
+            resourcesCleanedUp = true;
             CloseControlCenter();
-            edgeHideTimer.Stop();
-            processWatchTimer.Stop();
-            freeMouseTimer.Stop();
-            proximityTimer.Stop();
+            try { edgeHideTimer.Stop(); edgeHideTimer.Dispose(); } catch { }
+            try { processWatchTimer.Stop(); processWatchTimer.Dispose(); } catch { }
+            try { freeMouseTimer.Stop(); freeMouseTimer.Dispose(); } catch { }
+            try { proximityTimer.Stop(); proximityTimer.Dispose(); } catch { }
             Engines.ReleaseCursorClip();
-            edgeHideTimer.Dispose();
-            processWatchTimer.Dispose();
-            freeMouseTimer.Dispose();
-            proximityTimer.Dispose();
-            quickRightMenu.Dispose();
+            try { quickRightMenu.Dispose(); } catch { }
             if (Region != null)
             {
                 Region r = Region;
                 Region = null;
-                r.Dispose();
+                try { r.Dispose(); } catch { }
             }
             lastRgnW = 0;
             lastRgnH = 0;
             lastRgnRadius = 0;
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            CleanupOverlayResources();
             base.OnFormClosed(e);
             if (onClosed != null)
             {
                 try { onClosed(); } catch { }
             }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) CleanupOverlayResources();
+            base.Dispose(disposing);
         }
 
         internal void EnsureTopMostNoActivate()
@@ -838,21 +868,23 @@ namespace DualRemote
             });
 
             float s = cachedDpiScale >= 1f ? cachedDpiScale : Theme.GetDpiScale(this);
+            int gap = (int)Math.Round(8 * s);
             Point anchor;
             switch (dockEdge)
             {
                 case FloatDockEdge.Left:
-                    anchor = new Point(Right + (int)Math.Round(8 * s), Top);
+                    anchor = new Point(Right + gap, Top);
                     break;
                 case FloatDockEdge.Right:
-                    anchor = new Point(Left - (int)Math.Round(452 * s), Top);
+                    // Pass right-edge anchor; ShowAt aligns popup cleanly against anchorRect.Left using actual popup width
+                    anchor = new Point(Left - gap, Top);
                     break;
                 case FloatDockEdge.Bottom:
-                    anchor = new Point(Left, Top - (int)Math.Round(480 * s));
+                    anchor = new Point(Left, Top - gap);
                     break;
                 case FloatDockEdge.Top:
                 default:
-                    anchor = new Point(Left, Bottom + (int)Math.Round(8 * s));
+                    anchor = new Point(Left, Bottom + gap);
                     break;
             }
             activeMenuSession.ShowAt(anchor, Bounds, ownerStreamForm ?? this);

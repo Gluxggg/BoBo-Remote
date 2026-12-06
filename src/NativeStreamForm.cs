@@ -99,7 +99,12 @@ namespace DualRemote
         private bool hideFloatBallInFullscreen;
         private bool showFloatBallInWindowed;
         private bool hasSavedPreMiniBounds;
+        private bool wasFullscreenBeforeMini;
         private Rectangle savedPreMiniBounds;
+        private static readonly Font CachedTopBarTitleFont = new Font("Microsoft YaHei UI", 9.2f, FontStyle.Bold);
+        private static readonly Font CachedTopBarBtnFont = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold);
+        private FlowLayoutPanel topBarActionsPanel;
+        private bool uiResourcesCleanedUp;
         private double lastRttMs;
         private bool autoClipboardSync = true;
         private int sharpnessOverridePct = -1;
@@ -525,7 +530,7 @@ namespace DualRemote
             {
                 AutoSize = true,
                 TextAlign = ContentAlignment.MiddleLeft,
-                Font = new Font("Microsoft YaHei UI", 9.2f, FontStyle.Bold),
+                Font = CachedTopBarTitleFont,
                 ForeColor = Theme.Ink,
                 BackColor = Color.Transparent,
                 Margin = new Padding(0, (int)Math.Round(6 * dpi), (int)Math.Round(10 * dpi), 0)
@@ -562,6 +567,7 @@ namespace DualRemote
                 Margin = Padding.Empty,
                 Padding = Padding.Empty
             };
+            topBarActionsPanel = topBarActions;
 
             topBarMuteBtn = CreateTopBarButton("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Volume, dpi);
             topBarMuteBtn.Width = (int)Math.Round(34 * dpi);
@@ -737,6 +743,7 @@ namespace DualRemote
                 CenterStatusOverlay();
                 SyncChildViewportSize();
                 SyncCompactOverlayModes();
+                SyncTopBarResponsiveVisibility();
                 UpdateHudPosition();
                 if (BoundsMoved != null) { try { BoundsMoved(); } catch { } }
             };
@@ -745,7 +752,8 @@ namespace DualRemote
             {
                 if ((hudVisible && hudOverlay != null && hudOverlay.Visible) ||
                     (weakNetBanner != null && weakNetBanner.Visible) ||
-                    (fileTransferCard != null && fileTransferCard.Visible))
+                    (fileTransferCard != null && fileTransferCard.Visible) ||
+                    (hintToast != null && hintToast.Visible))
                     UpdateHudPosition();
                 if (windowDragger != null && windowDragger.IsDragging)
                     return;
@@ -861,19 +869,41 @@ namespace DualRemote
 
             FormClosed += delegate
             {
-                reconfigureAckTimer.Dispose();
-                privacyAckTimer.Dispose();
-                muteHostAckTimer.Dispose();
-                clipboardSyncAckTimer.Dispose();
-                disconnectPolicyAckTimer.Dispose();
-                displayScaleAckTimer.Dispose();
-                superDisplayResizeTimer.Dispose();
-                Engines.ReleaseCursorClip();
+                CleanupFormUiResources();
                 if (SessionEnded != null)
                 {
                     try { SessionEnded(); } catch { }
                 }
             };
+        }
+
+        private void CleanupFormUiResources()
+        {
+            if (uiResourcesCleanedUp) return;
+            uiResourcesCleanedUp = true;
+            try { CloseTopBarControlCenter(); } catch { }
+            try { reconfigureAckTimer.Stop(); reconfigureAckTimer.Dispose(); } catch { }
+            try { privacyAckTimer.Stop(); privacyAckTimer.Dispose(); } catch { }
+            try { muteHostAckTimer.Stop(); muteHostAckTimer.Dispose(); } catch { }
+            try { clipboardSyncAckTimer.Stop(); clipboardSyncAckTimer.Dispose(); } catch { }
+            try { disconnectPolicyAckTimer.Stop(); disconnectPolicyAckTimer.Dispose(); } catch { }
+            try { displayScaleAckTimer.Stop(); displayScaleAckTimer.Dispose(); } catch { }
+            try { superDisplayResizeTimer.Stop(); superDisplayResizeTimer.Dispose(); } catch { }
+            if (windowDragger != null) { try { windowDragger.Dispose(); } catch { } }
+            CancellationTokenSource ftCts = sessionFileTransferCts;
+            sessionFileTransferCts = null;
+            if (ftCts != null) { try { ftCts.Cancel(); ftCts.Dispose(); } catch { } }
+            try { if (hudOverlay != null && !hudOverlay.IsDisposed) { hudOverlay.Close(); hudOverlay.Dispose(); } } catch { }
+            try { if (hintToast != null && !hintToast.IsDisposed) { hintToast.Close(); hintToast.Dispose(); } } catch { }
+            try { if (weakNetBanner != null && !weakNetBanner.IsDisposed) { weakNetBanner.Close(); weakNetBanner.Dispose(); } } catch { }
+            try { if (fileTransferCard != null && !fileTransferCard.IsDisposed) { fileTransferCard.Close(); fileTransferCard.Dispose(); } } catch { }
+            Engines.ReleaseCursorClip();
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) CleanupFormUiResources();
+            base.Dispose(disposing);
         }
 
         private static Button CreateTopBarButton(string text, Theme.ButtonStyle style, Theme.Glyph glyph, float dpi)
@@ -883,7 +913,7 @@ namespace DualRemote
             // The native Button measurement sees the caption, so include room for the painted glyph in its padding.
             int horizontalPadding = (int)Math.Round((glyph == Theme.Glyph.None ? 8 : 17) * dpi);
             btn.Dock = DockStyle.None;
-            btn.Font = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold);
+            btn.Font = CachedTopBarBtnFont;
             btn.AutoSize = !string.IsNullOrEmpty(text);
             btn.AutoSizeMode = AutoSizeMode.GrowAndShrink;
             btn.Size = new Size(btn.Width, height);
@@ -1798,6 +1828,7 @@ namespace DualRemote
             miniWindowMode = !miniWindowMode;
             if (miniWindowMode)
             {
+                wasFullscreenBeforeMini = !windowedMode;
                 if (!windowedMode)
                 {
                     windowedMode = true;
@@ -1813,7 +1844,7 @@ namespace DualRemote
                 int mw = Math.Min(wa.Width - 32, (int)Math.Round(520 * dpi));
                 int mh = Math.Min(wa.Height - 32, (int)Math.Round(330 * dpi));
                 WindowState = FormWindowState.Normal;
-                FormBorderStyle = FormBorderStyle.SizableToolWindow;
+                FormBorderStyle = FormBorderStyle.Sizable;
                 TopMost = true;
                 Opacity = miniWindowOpacity / 100.0;
                 Bounds = new Rectangle(wa.Right - mw - 18, wa.Bottom - mh - 18, mw, mh);
@@ -1823,11 +1854,20 @@ namespace DualRemote
             {
                 Opacity = 1.0;
                 TopMost = false;
-                FormBorderStyle = windowedMode ? FormBorderStyle.Sizable : FormBorderStyle.None;
-                if (hasSavedPreMiniBounds && savedPreMiniBounds.Width >= 640 && savedPreMiniBounds.Height >= 400)
-                    Bounds = savedPreMiniBounds;
+                if (wasFullscreenBeforeMini)
+                {
+                    wasFullscreenBeforeMini = false;
+                    windowedMode = false;
+                    ApplyWindowStyle(false, false);
+                }
                 else
-                    ApplyWindowStyle(windowedMode, false);
+                {
+                    FormBorderStyle = windowedMode ? FormBorderStyle.Sizable : FormBorderStyle.None;
+                    if (hasSavedPreMiniBounds && savedPreMiniBounds.Width >= 640 && savedPreMiniBounds.Height >= 400)
+                        Bounds = savedPreMiniBounds;
+                    else
+                        ApplyWindowStyle(windowedMode, false);
+                }
                 ShowToastHint("已退出小窗模式");
             }
             SyncUnifiedWindowChrome();
@@ -3936,7 +3976,7 @@ namespace DualRemote
 
         private bool UseUnifiedWindowChrome
         {
-            get { return windowedMode && !miniWindowMode && FormBorderStyle == FormBorderStyle.Sizable; }
+            get { return (windowedMode || miniWindowMode) && FormBorderStyle == FormBorderStyle.Sizable; }
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -4516,6 +4556,8 @@ namespace DualRemote
 
             if (m.Msg == WmDpiChanged)
             {
+                int newDpiRaw = (int)(m.WParam.ToInt64() & 0xFFFF);
+                float nextDpi = newDpiRaw >= 96 && newDpiRaw <= 480 ? (newDpiRaw / 96f) : Theme.GetDpiScale(this);
                 if (windowedMode && !miniWindowMode && m.LParam != IntPtr.Zero)
                 {
                     NativeRect suggested = (NativeRect)Marshal.PtrToStructure(m.LParam, typeof(NativeRect));
@@ -4524,7 +4566,12 @@ namespace DualRemote
                         Bounds = Rectangle.FromLTRB(suggested.Left, suggested.Top, suggested.Right, suggested.Bottom);
                     }
                 }
+                if (nativeTopBar != null && !nativeTopBar.IsDisposed)
+                    nativeTopBar.Height = Math.Max(36, (int)Math.Round(38f * nextDpi));
+                if (topBarTelemetryPill != null && !topBarTelemetryPill.IsDisposed)
+                    topBarTelemetryPill.UpdateDpiScale(nextDpi);
                 CenterStatusOverlay();
+                RefreshTopBarVisuals();
                 UpdateHudPosition();
                 SyncChildViewportSize();
                 m.Result = IntPtr.Zero;
@@ -5176,7 +5223,37 @@ namespace DualRemote
                         topBarMousePillBtn.Visible = false;
                     }
                 }
+                SyncTopBarResponsiveVisibility();
             });
+        }
+
+        private void SyncTopBarResponsiveVisibility()
+        {
+            if (IsDisposed || nativeTopBar == null || !nativeTopBar.Visible) return;
+            int barW = nativeTopBar.ClientSize.Width;
+            if (barW <= 0) return;
+            int rightW = topBarActionsPanel != null ? topBarActionsPanel.Width : 240;
+            int logoW = topBarLogo != null ? (topBarLogo.Width + topBarLogo.Margin.Horizontal) : 28;
+            int mouseW = (topBarMousePillBtn != null && topBarMousePillBtn.Visible) ? (topBarMousePillBtn.Width + 8) : 0;
+            int availLeft = barW - rightW - logoW - mouseW - 24;
+            int titleW = topBarTitleLabel != null ? (topBarTitleLabel.PreferredWidth + 10) : 80;
+            int pillW = topBarTelemetryPill != null ? (topBarTelemetryPill.Width + 10) : 140;
+
+            if (topBarTelemetryPill != null && !topBarTelemetryPill.IsDisposed)
+            {
+                bool showPill = compactWeakNetActive
+                    ? availLeft >= pillW
+                    : availLeft >= (titleW + pillW);
+                if (topBarTelemetryPill.Visible != showPill)
+                    topBarTelemetryPill.Visible = showPill;
+            }
+            if (topBarTitleLabel != null && !topBarTitleLabel.IsDisposed)
+            {
+                bool showTitle = !compactWeakNetActive || availLeft >= (titleW + pillW);
+                if (availLeft < 70) showTitle = false;
+                if (topBarTitleLabel.Visible != showTitle)
+                    topBarTitleLabel.Visible = showTitle;
+            }
         }
 
         private void MaybeUpgradeBitrateForActualResolution(int actualW, int actualH, int fps)
@@ -5823,6 +5900,18 @@ namespace DualRemote
         /// </summary>
         private sealed class ConnectingOverlayCard : Control
         {
+            private static readonly Font CachedBtnFont = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+            private static readonly Font CachedFootFont = new Font("Consolas", 7.2f, FontStyle.Regular);
+            private static readonly Font CachedMicroFont = new Font("Consolas", 7.0f, FontStyle.Bold);
+            private static readonly Font CachedNodeNameFont = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold);
+            private static readonly Font CachedTitleFont = new Font("Microsoft YaHei UI", 13.0f, FontStyle.Bold);
+            private static readonly Font CachedTagFont = new Font("Microsoft YaHei UI", 8.6f, FontStyle.Regular);
+            private static readonly Font CachedDetailFont = new Font("Microsoft YaHei UI", 9.4f, FontStyle.Regular);
+            private static readonly Font CachedTipTitleFont = new Font("Microsoft YaHei UI", 8.3f, FontStyle.Bold);
+            private static readonly Font CachedTipKeyFont = new Font("Consolas", 8.4f, FontStyle.Bold);
+            private static readonly Font CachedTipDescFont = new Font("Microsoft YaHei UI", 8.4f, FontStyle.Regular);
+            private static readonly StringFormat CachedLeftFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Near, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+            private static readonly StringFormat CachedCenterFmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap };
             private readonly Button retryBtn;
             private readonly Button cancelBtn;
             private readonly System.Windows.Forms.Timer animTimer;
@@ -5856,7 +5945,7 @@ namespace DualRemote
 
                 retryBtn = Theme.Action("立即重试", Theme.ButtonStyle.Primary);
                 retryBtn.Dock = DockStyle.None;
-                retryBtn.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+                retryBtn.Font = CachedBtnFont;
                 retryBtn.TabStop = false;
                 retryBtn.Visible = false;
                 retryBtn.Click += delegate { if (onRetry != null) onRetry(); };
@@ -5864,12 +5953,12 @@ namespace DualRemote
 
                 cancelBtn = Theme.Action("取消并退出", Theme.ButtonStyle.Secondary);
                 cancelBtn.Dock = DockStyle.None;
-                cancelBtn.Font = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+                cancelBtn.Font = CachedBtnFont;
                 cancelBtn.TabStop = false;
                 cancelBtn.Click += delegate { if (onCancel != null) onCancel(); };
                 Controls.Add(cancelBtn);
 
-                animTimer = new System.Windows.Forms.Timer { Interval = 10 };
+                animTimer = new System.Windows.Forms.Timer { Interval = 16 };
                 animTimer.Tick += delegate
                 {
                     if (IsDisposed || !Visible || errorState || !UiTransition.AreAnimationsEnabled())
@@ -6003,6 +6092,9 @@ namespace DualRemote
                 if (disposing)
                 {
                     try { StopAnimTimer(); animTimer.Dispose(); } catch { }
+                    Region old = Region;
+                    Region = null;
+                    if (old != null) try { old.Dispose(); } catch { }
                 }
                 base.Dispose(disposing);
             }
@@ -6155,12 +6247,10 @@ namespace DualRemote
                     string footLabel = errorState
                         ? "LINK INTERRUPTED  ·  点击重试或返回设备列表"
                         : (warnTone ? "ADAPTIVE ROUTE  ·  多路探测与加密重连" : "BOBO 6.2  ·  AES-128-GCM ENCRYPTED");
-                    using (var footFont = new Font("Consolas", 7.2f, FontStyle.Regular))
                     using (var footBr = new SolidBrush(Theme.Muted))
-                    using (var footFmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
                     {
-                        g.DrawString(footLabel, footFont, footBr,
-                            new RectangleF(stageRect.X + 8f * scale, stageRect.Bottom - 16f * scale, stageRect.Width - 16f * scale, 13f * scale), footFmt);
+                        g.DrawString(footLabel, CachedFootFont, footBr,
+                            new RectangleF(stageRect.X + 8f * scale, stageRect.Bottom - 16f * scale, stageRect.Width - 16f * scale, 13f * scale), CachedCenterFmt);
                     }
 
                     g.Restore(clipSave);
@@ -6194,11 +6284,8 @@ namespace DualRemote
                 }
 
                 float pad = 10f * scale;
-                using (var microFont = new Font("Consolas", 7.0f, FontStyle.Bold))
-                using (var nameFont = new Font("Microsoft YaHei UI", 8.8f, FontStyle.Bold))
                 using (var microBr = new SolidBrush(Theme.Muted))
                 using (var nameBr = new SolidBrush(Theme.Ink))
-                using (var fmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Near, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
                 {
                     float dotR = 2.3f * scale;
                     float dotX = rect.X + pad;
@@ -6206,10 +6293,10 @@ namespace DualRemote
                     using (var dotBr = new SolidBrush(isLeft ? Theme.Ink : dotColor))
                         g.FillEllipse(dotBr, dotX, dotY - dotR, dotR * 2f, dotR * 2f);
 
-                    g.DrawString(microLabel, microFont, microBr,
-                        new RectangleF(dotX + dotR * 2f + 5f * scale, rect.Y + 5.5f * scale, rect.Width - pad * 2f - 10f * scale, 13f * scale), fmt);
-                    g.DrawString(nameLabel, nameFont, nameBr,
-                        new RectangleF(rect.X + pad, rect.Y + 19.5f * scale, rect.Width - pad * 2f, 20f * scale), fmt);
+                    g.DrawString(microLabel, CachedMicroFont, microBr,
+                        new RectangleF(dotX + dotR * 2f + 5f * scale, rect.Y + 5.5f * scale, rect.Width - pad * 2f - 10f * scale, 13f * scale), CachedLeftFmt);
+                    g.DrawString(nameLabel, CachedNodeNameFont, nameBr,
+                        new RectangleF(rect.X + pad, rect.Y + 19.5f * scale, rect.Width - pad * 2f, 20f * scale), CachedLeftFmt);
                 }
             }
 
@@ -6250,20 +6337,13 @@ namespace DualRemote
 
                 int textX = padX + logoSize + (int)Math.Round(14 * scale);
                 int textW = Width - textX - padX;
-                using (var titleFont = new Font("Microsoft YaHei UI", 13.0f, FontStyle.Bold))
-                using (var tagFont = new Font("Microsoft YaHei UI", 8.6f, FontStyle.Regular))
-                using (var detailFont = new Font("Microsoft YaHei UI", 9.4f, FontStyle.Regular))
-                using (var tipTitleFont = new Font("Microsoft YaHei UI", 8.3f, FontStyle.Bold))
-                using (var tipKeyFont = new Font("Consolas", 8.4f, FontStyle.Bold))
-                using (var tipDescFont = new Font("Microsoft YaHei UI", 8.4f, FontStyle.Regular))
-                using (var leftFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Near, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
                 {
                     using (var tb = new SolidBrush(Theme.Ink))
-                        g.DrawString(titleText, titleFont, tb, new RectangleF(textX, topY, textW, 25f * scale), leftFmt);
+                        g.DrawString(titleText, CachedTitleFont, tb, new RectangleF(textX, topY, textW, 25f * scale), CachedLeftFmt);
 
                     string subtitlePill = string.IsNullOrEmpty(modeTag) ? "BoBo 6.2 原生 D3D11VA 硬解" : ("原生 D3D11VA 硬解  ·  " + modeTag);
                     using (var mb = new SolidBrush(Theme.Muted))
-                        g.DrawString(subtitlePill, tagFont, mb, new RectangleF(textX, topY + 24f * scale, textW, 18f * scale), leftFmt);
+                        g.DrawString(subtitlePill, CachedTagFont, mb, new RectangleF(textX, topY + 24f * scale, textW, 18f * scale), CachedLeftFmt);
 
                     // 2. Optical Elastic Bezier Node Flow + Magnetic Micro-Dot Vector Stage
                     int progW = Width - padX * 2;
@@ -6274,7 +6354,7 @@ namespace DualRemote
 
                     int detailY = stageY + stageH + (int)Math.Round(10 * scale);
                     using (var db = new SolidBrush(errorState ? Theme.Alert : Theme.BodyInk))
-                        g.DrawString(detailText, detailFont, db, new RectangleF(padX, detailY, progW, 36f * scale));
+                        g.DrawString(detailText, CachedDetailFont, db, new RectangleF(padX, detailY, progW, 36f * scale));
 
                     // 3. Clean Shortcuts Quick-Tips Box
                     int tipY = detailY + (int)Math.Round(38 * scale);
@@ -6299,7 +6379,6 @@ namespace DualRemote
                     using (var keyBd = new Pen(Theme.StrokeStrong, 1f))
                     using (var keyBr = new SolidBrush(Theme.Accent))
                     using (var descBr = new SolidBrush(Theme.BodyInk))
-                    using (var centerFmt = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
                     {
                         for (int i = 0; i < 3; i++)
                         {
@@ -6310,16 +6389,16 @@ namespace DualRemote
                                 g.FillPath(keyBg, kp);
                                 g.DrawPath(keyBd, kp);
                             }
-                            g.DrawString(tips[i, 0], tipKeyFont, keyBr, kRect, centerFmt);
-                            g.DrawString(tips[i, 1], tipDescFont, descBr,
-                                new RectangleF(tipBox.X + colW * i, tipBox.Y + 25f * scale, colW, 18f * scale), centerFmt);
+                            g.DrawString(tips[i, 0], CachedTipKeyFont, keyBr, kRect, CachedCenterFmt);
+                            g.DrawString(tips[i, 1], CachedTipDescFont, descBr,
+                                new RectangleF(tipBox.X + colW * i, tipBox.Y + 25f * scale, colW, 18f * scale), CachedCenterFmt);
                         }
                     }
 
                     // Bottom left hint
                     using (var hb = new SolidBrush(Theme.Muted))
-                        g.DrawString("全屏模式支持拖动四边贴边悬浮球打开控制中心", tipTitleFont, hb,
-                            new RectangleF(padX, Height - 42f * scale, progW - 150f * scale, 22f * scale), leftFmt);
+                        g.DrawString("全屏模式支持拖动四边贴边悬浮球打开控制中心", CachedTipTitleFont, hb,
+                            new RectangleF(padX, Height - 42f * scale, progW - 150f * scale, 22f * scale), CachedLeftFmt);
                 }
             }
         }
@@ -7134,7 +7213,7 @@ namespace DualRemote
         private sealed class TopBarTelemetryPill : Control
         {
             private const TextFormatFlags SingleText = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding | TextFormatFlags.VerticalCenter;
-            private readonly float dpi;
+            private float dpi;
             private string text = "";
             private int dotState;
             private bool hudActive;
@@ -7151,6 +7230,19 @@ namespace DualRemote
                 Width = (int)Math.Round(140 * dpi);
                 Margin = new Padding(0, (int)Math.Round(2 * dpi), (int)Math.Round(8 * dpi), 0);
                 AccessibleName = "实时遥测（点击切换性能监测浮层）";
+            }
+
+            internal void UpdateDpiScale(float nextDpi)
+            {
+                float clamped = Math.Max(1f, Math.Min(3f, nextDpi));
+                if (Math.Abs(clamped - dpi) < 0.02f) return;
+                dpi = clamped;
+                Height = Math.Max(26, (int)Math.Round(27 * dpi));
+                Margin = new Padding(0, (int)Math.Round(2 * dpi), (int)Math.Round(8 * dpi), 0);
+                Font f = Theme.GetFont(Theme.TextSize.Small);
+                Size sz = TextRenderer.MeasureText(text, f, new Size(520, Height), SingleText);
+                Width = Math.Max((int)Math.Round(102 * dpi), Math.Min((int)Math.Round(390 * dpi), sz.Width + (int)Math.Round(34 * dpi)));
+                Invalidate();
             }
 
             internal void UpdateTelemetry(string label, int state, bool hudOn)
@@ -7570,6 +7662,14 @@ namespace DualRemote
         /// <summary>轻量化、抗锯齿浅色磨砂玻璃性能监控浮层（覆盖于 D3D11 视口左上角，不抢焦点、点击穿透）。</summary>
         private sealed class NativeHudOverlay : Form
         {
+            private static readonly Font CachedHeaderFont = new Font("Consolas", 9.0f, FontStyle.Bold);
+            private static readonly StringFormat CachedLeftFmt = new StringFormat
+            {
+                Alignment = StringAlignment.Near,
+                LineAlignment = StringAlignment.Center,
+                Trimming = StringTrimming.EllipsisCharacter,
+                FormatFlags = StringFormatFlags.NoWrap
+            };
             private const int WsExTransparent = 0x00000020;
             private const int WsExToolWindow = 0x00000080;
             private const int WsExNoActivate = 0x08000000;
@@ -7582,8 +7682,10 @@ namespace DualRemote
             private bool line3Warn;
             private RectangleF cardRect;
             private int shadowPadPx = 8;
+            private int layeredRenderCount;
 
             internal int ShadowPaddingPx { get { return shadowPadPx; } }
+            internal int LayeredRenderCountForTest { get { return layeredRenderCount; } }
 
             internal NativeHudOverlay()
             {
@@ -7639,10 +7741,9 @@ namespace DualRemote
                 {
                     bmp.SetResolution(96f * s, 96f * s);
                     using (Graphics g = Graphics.FromImage(bmp))
-                    using (Font f1 = new Font("Consolas", 9.0f, FontStyle.Bold))
                     {
                         Font f2 = Theme.GetFont(Theme.TextSize.Small);
-                        float w1 = g.MeasureString(line1 ?? "", f1, 1600, StringFormat.GenericTypographic).Width + 18f * s;
+                        float w1 = g.MeasureString(line1 ?? "", CachedHeaderFont, 1600, StringFormat.GenericTypographic).Width + 18f * s;
                         float w2 = g.MeasureString(line2 ?? "", f2, 1600, StringFormat.GenericTypographic).Width;
                         float w3 = g.MeasureString(line3 ?? "", f2, 1600, StringFormat.GenericTypographic).Width;
                         float maxW = Math.Max(w1, Math.Max(w2, w3));
@@ -7760,10 +7861,21 @@ namespace DualRemote
             internal void UpdateStats(NativeStreamStats s, string modeTag)
             {
                 if (s == null || IsDisposed) return;
-                line1 = FormatHudHeaderLine(s);
-                line2 = FormatHudMetricsLine(s);
-                line3 = FormatHudPipelineLine(s);
-                line3Warn = s.VideoStalled || s.WaitingForKeyframe || s.QueueDepth >= 6 || s.MaxQueueWaitMs >= 120.0;
+                string next1 = FormatHudHeaderLine(s);
+                string next2 = FormatHudMetricsLine(s);
+                string next3 = FormatHudPipelineLine(s);
+                bool nextWarn = s.VideoStalled || s.WaitingForKeyframe || s.QueueDepth >= 6 || s.MaxQueueWaitMs >= 120.0;
+                if (nextWarn == line3Warn
+                    && string.Equals(next1, line1, StringComparison.Ordinal)
+                    && string.Equals(next2, line2, StringComparison.Ordinal)
+                    && string.Equals(next3, line3, StringComparison.Ordinal))
+                {
+                    return;
+                }
+                line1 = next1;
+                line2 = next2;
+                line3 = next3;
+                line3Warn = nextWarn;
                 ApplyHudSize();
                 if (Visible && IsHandleCreated) RenderLayered();
             }
@@ -7802,24 +7914,17 @@ namespace DualRemote
                             g.FillEllipse(core, dotX, dotY, dotD, dotD);
 
                         Font f2 = Theme.GetFont(Theme.TextSize.Small);
-                        using (var sf = new StringFormat
-                        {
-                            Alignment = StringAlignment.Near,
-                            LineAlignment = StringAlignment.Center,
-                            Trimming = StringTrimming.EllipsisCharacter,
-                            FormatFlags = StringFormatFlags.NoWrap
-                        })
-                        using (var f1 = new Font("Consolas", 9.0f, FontStyle.Bold))
                         using (var b1 = new SolidBrush(Theme.Ink))
                         using (var b2 = new SolidBrush(Theme.Muted))
                         using (var b3 = new SolidBrush(line3Warn ? Theme.Warning : Theme.Muted))
                         {
-                            g.DrawString(line1, f1, b1, new RectangleF(dotX + dotD + 7f * s, line1Y, Math.Max(20f, textW - dotD - 7f * s), lineH), sf);
-                            g.DrawString(line2, f2, b2, new RectangleF(cardRect.X + padX, line2Y, textW, lineH), sf);
-                            g.DrawString(line3, f2, b3, new RectangleF(cardRect.X + padX, line3Y, textW, lineH), sf);
+                            g.DrawString(line1, CachedHeaderFont, b1, new RectangleF(dotX + dotD + 7f * s, line1Y, Math.Max(20f, textW - dotD - 7f * s), lineH), CachedLeftFmt);
+                            g.DrawString(line2, f2, b2, new RectangleF(cardRect.X + padX, line2Y, textW, lineH), CachedLeftFmt);
+                            g.DrawString(line3, f2, b3, new RectangleF(cardRect.X + padX, line3Y, textW, lineH), CachedLeftFmt);
                         }
                     }
                     LayeredGlassHost.Present(Handle, bmp, 246);
+                    layeredRenderCount++;
                 }
             }
         }
@@ -8157,39 +8262,13 @@ namespace DualRemote
             private const int WsExLayered = 0x00080000;
             private const int WmMouseActivate = 0x0021;
             private const int MaNoActivate = 3;
-            private const byte AcSrcOver = 0x00;
-            private const byte AcSrcAlpha = 0x01;
-            private const int UlwAlpha = 0x00000002;
-
-            [StructLayout(LayoutKind.Sequential)]
-            private struct NativeSize { public int cx; public int cy; }
-            [StructLayout(LayoutKind.Sequential)]
-            private struct NativePt { public int x; public int y; }
-            [StructLayout(LayoutKind.Sequential, Pack = 1)]
-            private struct BlendFunction
+            private static readonly Font CachedBtnFont = new Font("Microsoft YaHei UI", 8.25f, FontStyle.Bold);
+            private static readonly StringFormat CachedBtnFmt = new StringFormat
             {
-                public byte BlendOp;
-                public byte BlendFlags;
-                public byte SourceConstantAlpha;
-                public byte AlphaFormat;
-            }
-
-            [DllImport("user32.dll", SetLastError = true)]
-            private static extern bool UpdateLayeredWindow(
-                IntPtr hwnd, IntPtr hdcDst, IntPtr pptDst, ref NativeSize psize,
-                IntPtr hdcSrc, ref NativePt pptSrc, int crKey, ref BlendFunction pblend, int dwFlags);
-            [DllImport("user32.dll", SetLastError = true)]
-            private static extern IntPtr GetDC(IntPtr hWnd);
-            [DllImport("user32.dll")]
-            private static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
-            [DllImport("gdi32.dll", SetLastError = true)]
-            private static extern IntPtr CreateCompatibleDC(IntPtr hDC);
-            [DllImport("gdi32.dll", SetLastError = true)]
-            private static extern bool DeleteDC(IntPtr hdc);
-            [DllImport("gdi32.dll")]
-            private static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
-            [DllImport("gdi32.dll", SetLastError = true)]
-            private static extern bool DeleteObject(IntPtr hObject);
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoWrap
+            };
 
             [DllImport("user32.dll", SetLastError = true)]
             private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
@@ -8545,16 +8624,9 @@ namespace DualRemote
                             g.FillPath(btnBr, btnPath);
                         }
                         Theme.DrawLiquidGlassOptics(g, btnR, btnR.Height * 0.5f, true, hoverAction ? 0.95f : 0.68f, false);
-                        using (var sfBtn = new StringFormat
-                        {
-                            Alignment = StringAlignment.Center,
-                            LineAlignment = StringAlignment.Center,
-                            FormatFlags = StringFormatFlags.NoWrap
-                        })
-                        using (var btnFont = new Font("Microsoft YaHei UI", 8.25f, FontStyle.Bold))
                         using (var btnTextBr = new SolidBrush(Theme.Paper))
                         {
-                            g.DrawString(curActionLabel, btnFont, btnTextBr, btnR, sfBtn);
+                            g.DrawString(curActionLabel, CachedBtnFont, btnTextBr, btnR, CachedBtnFmt);
                         }
 
                         // 5. Translucent circular dismiss orb with vector glyph
@@ -8574,34 +8646,9 @@ namespace DualRemote
                         Theme.DrawGlyph(g, Theme.Glyph.Close, iconRect, (hoverClose || pressClose) ? Theme.Ink : Theme.Muted);
                     }
 
-                    IntPtr screenDc = GetDC(IntPtr.Zero);
-                    IntPtr memDc = CreateCompatibleDC(screenDc);
-                    IntPtr hBmp = IntPtr.Zero;
-                    IntPtr oldBmp = IntPtr.Zero;
-                    try
-                    {
-                        hBmp = bmp.GetHbitmap(Color.FromArgb(0));
-                        oldBmp = SelectObject(memDc, hBmp);
-                        var size = new NativeSize { cx = Width, cy = Height };
-                        var srcPt = new NativePt { x = 0, y = 0 };
-                        byte alphaByte = (byte)Math.Max(1, Math.Min(255, (int)Math.Round(255f * Math.Max(0f, Math.Min(1f, fadeAlpha)))));
-                        var blend = new BlendFunction
-                        {
-                            BlendOp = AcSrcOver,
-                            BlendFlags = 0,
-                            SourceConstantAlpha = alphaByte,
-                            AlphaFormat = AcSrcAlpha
-                        };
-                        UpdateLayeredWindow(Handle, screenDc, IntPtr.Zero, ref size, memDc, ref srcPt, 0, ref blend, UlwAlpha);
-                        layeredPresentCount++;
-                    }
-                    finally
-                    {
-                        if (oldBmp != IntPtr.Zero) SelectObject(memDc, oldBmp);
-                        if (hBmp != IntPtr.Zero) DeleteObject(hBmp);
-                        if (memDc != IntPtr.Zero) DeleteDC(memDc);
-                        if (screenDc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, screenDc);
-                    }
+                    byte alphaByte = (byte)Math.Max(1, Math.Min(255, (int)Math.Round(255f * Math.Max(0f, Math.Min(1f, fadeAlpha)))));
+                    LayeredGlassHost.Present(Handle, bmp, alphaByte);
+                    layeredPresentCount++;
                 }
             }
 

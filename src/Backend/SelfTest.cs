@@ -684,6 +684,7 @@ namespace DualRemote
             RunV820FastEdgeStripWeakNetAndIconCatSelfTests();
             RunV860RelayIntelligenceSelfTests();
             RunV861ReconnectAndLockscreenSelfTests();
+            RunV900FrontendArchitectureAndPerfSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -9128,6 +9129,130 @@ namespace DualRemote
             catch { }
             Check("V8.6.1 DesktopHelper 锁屏光标 RPC、安全桌面防隐身兜底与多候选跨网瞬态唤醒标记自检",
                 cursorRpcOk && transientMultiOk, cursorDetail + " multiTransient=" + transientMultiOk);
+        }
+
+        private static void RunV900FrontendArchitectureAndPerfSelfTests()
+        {
+            Log("—— v9.0.0 前端架构布局、共享动画时钟、LockBits 抠图与边界防护自检 ——");
+
+            // 1. Shared UiTransition single-clock registration & zero ActiveHighResCount leak
+            bool sharedClockOk = false;
+            string clockDetail = "";
+            try
+            {
+                using (var hostForm = new System.Windows.Forms.Form
+                {
+                    ShowInTaskbar = false,
+                    FormBorderStyle = System.Windows.Forms.FormBorderStyle.None,
+                    StartPosition = System.Windows.Forms.FormStartPosition.Manual,
+                    Location = new System.Drawing.Point(-3200, -3200),
+                    Size = new System.Drawing.Size(160, 60)
+                })
+                using (var host = new System.Windows.Forms.Panel { Size = new System.Drawing.Size(120, 40) })
+                {
+                    hostForm.Controls.Add(host);
+                    hostForm.Show();
+                    var transitions = new UiTransition[10];
+                    for (int i = 0; i < transitions.Length; i++)
+                    {
+                        transitions[i] = new UiTransition(host, 0f);
+                        transitions[i].AnimateTo(1f, 80, UiEase.EaseOutQuint);
+                    }
+                    int activeDuring = UiTransition.ActiveTransitionCount;
+                    for (int i = 0; i < transitions.Length; i++) transitions[i].SnapTo(1f);
+                    int activeAfter = UiTransition.ActiveTransitionCount;
+                    int hiResAfter = UiTransition.ActiveHighResCount;
+                    hostForm.Close();
+                    sharedClockOk = activeAfter == 0 && hiResAfter == 0
+                        && (!UiTransition.AreAnimationsEnabled() || activeDuring == 10);
+                    clockDetail = "during=" + activeDuring + " after=" + activeAfter + " hiRes=" + hiResAfter;
+                }
+            }
+            catch (Exception ex) { clockDetail = ex.Message; }
+            Check("V9.0.0 UiTransition 全局单时钟调度、零高精时钟泄漏自检", sharedClockOk, clockDetail);
+
+            // 2. LockBits GetBrandCatCutoutBitmap + TwoLineText/IconTile custom color + zero-size paint safety
+            bool paintSafetyOk = false;
+            string paintDetail = "";
+            try
+            {
+                System.Drawing.Bitmap cutout = RemoteTheme.GetBrandCatCutoutBitmap();
+                bool cutoutOk = cutout != null && cutout.Width >= 8 && cutout.Height >= 8
+                    && cutout.GetPixel(0, 0).A == 0;
+                if (cutoutOk)
+                {
+                    bool hasOpaque = false;
+                    for (int y = 0; y < cutout.Height && !hasOpaque; y += 2)
+                        for (int x = 0; x < cutout.Width && !hasOpaque; x += 2)
+                            if (cutout.GetPixel(x, y).A > 200) hasOpaque = true;
+                    cutoutOk = hasOpaque;
+                }
+
+                using (var tinyBmp = new System.Drawing.Bitmap(2, 2))
+                using (var gTiny = System.Drawing.Graphics.FromImage(tinyBmp))
+                using (var twoLine = new RemoteTheme.TwoLineText("主标题", "副标题"))
+                using (var tile = new RemoteTheme.IconTile(RemoteTheme.Glyph.Bolt, true))
+                using (var card = new RemoteTheme.Card { Size = new System.Drawing.Size(1, 1) })
+                using (var sw = new RemoteTheme.Switch { Size = new System.Drawing.Size(1, 1) })
+                using (var badge = new RemoteTheme.Badge("在线", RemoteTheme.PillTone.Success) { Size = new System.Drawing.Size(1, 1) })
+                using (var banner = new RemoteTheme.StatusBanner("提示") { Size = new System.Drawing.Size(1, 1) })
+                {
+                    twoLine.SetTitleColor(RemoteTheme.Alert);
+                    tile.SetColors(RemoteTheme.SuccessLight, RemoteTheme.Success);
+                    twoLine.Size = new System.Drawing.Size(1, 1);
+                    tile.Size = new System.Drawing.Size(1, 1);
+
+                    // Must never throw GDI+ ArgumentException on zero/1px sizes
+                    CowCat3DAnimator.DrawCatTreeClimbingScene(gTiny, System.Drawing.RectangleF.Empty, 0.5f, false, 1f);
+                    CowCat3DAnimator.DrawCatTreeClimbingScene(gTiny, new System.Drawing.RectangleF(0, 0, 1f, 1f), 0.5f, false, 1f);
+                    using (var normBmp = new System.Drawing.Bitmap(96, 36))
+                    {
+                        twoLine.Size = new System.Drawing.Size(96, 36);
+                        twoLine.DrawToBitmap(normBmp, new System.Drawing.Rectangle(0, 0, 96, 36));
+                        tile.Size = new System.Drawing.Size(36, 36);
+                        tile.DrawToBitmap(normBmp, new System.Drawing.Rectangle(0, 0, 36, 36));
+                    }
+                    // Verify zero-size DrawToBitmap doesn't crash on StatusBanner/Card/Switch/Badge
+                    using (var zBmp = new System.Drawing.Bitmap(2, 2))
+                    {
+                        card.DrawToBitmap(zBmp, new System.Drawing.Rectangle(0, 0, 1, 1));
+                        sw.DrawToBitmap(zBmp, new System.Drawing.Rectangle(0, 0, 1, 1));
+                        badge.DrawToBitmap(zBmp, new System.Drawing.Rectangle(0, 0, 1, 1));
+                        banner.DrawToBitmap(zBmp, new System.Drawing.Rectangle(0, 0, 1, 1));
+                    }
+                }
+                paintSafetyOk = cutoutOk;
+                paintDetail = "cutout=" + (cutout != null ? (cutout.Width + "x" + cutout.Height) : "null");
+            }
+            catch (Exception ex) { paintDetail = ex.Message; }
+            Check("V9.0.0 LockBits 奶牛猫抠图、控件动态着色与零尺寸防崩溃绘制自检", paintSafetyOk, paintDetail);
+
+            // 3. Responsive Fleet Grid & Side-by-Side Assist thresholds + mounted deviceBanner & Quick-Connect Command Strip
+            bool layoutOk = false;
+            string layoutDetail = "";
+            try
+            {
+                bool colsOk = MainForm.CalculateDeviceGridColumns(640) == 1
+                    && MainForm.CalculateDeviceGridColumns(820) == 2
+                    && MainForm.CalculateDeviceGridColumns(1200) == 3;
+                bool assistOk = !MainForm.ShouldUseSideBySideAssist(920)
+                    && MainForm.ShouldUseSideBySideAssist(1120);
+                int hiBefore = UiTransition.ActiveHighResCount;
+                using (var mf = new MainForm(false, null, false, true))
+                {
+                    bool bannerMounted = mf.IsDeviceBannerMountedForTest;
+                    bool quickConnectMounted = mf.HasQuickConnectBarForTest;
+                    int hiDuring = UiTransition.ActiveHighResCount;
+                    string activeNames = UiTransition.DescribeActiveTransitionsForTest();
+                    bool zeroIdleHiRes = hiDuring == 0;
+                    layoutOk = colsOk && assistOk && bannerMounted && quickConnectMounted && zeroIdleHiRes;
+                    layoutDetail = "cols=" + colsOk + " assist=" + assistOk
+                        + " banner=" + bannerMounted + " quickBar=" + quickConnectMounted
+                        + " hiBefore=" + hiBefore + " hiDuring=" + hiDuring + " active=" + activeNames;
+                }
+            }
+            catch (Exception ex) { layoutDetail = ex.Message; }
+            Check("V9.0.0 主窗口 1/2/3 列设备网格、一键直连栏、状态横幅挂载与零空转高精时钟自检", layoutOk, layoutDetail);
         }
 
         private static void Check(string name, bool passed, string detail)

@@ -631,7 +631,13 @@ namespace DualRemote
                 bool refreshing = false;
                 timer.Tick += async delegate
                 {
-                    if (refreshing || IsDisposed || session.IsDisposed || activeNativeStreamForm != session) return;
+                    if (IsDisposed || session.IsDisposed || activeNativeStreamForm != session)
+                    {
+                        timer.Stop();
+                        timer.Dispose();
+                        return;
+                    }
+                    if (refreshing) return;
                     refreshing = true;
                     try
                     {
@@ -667,7 +673,13 @@ namespace DualRemote
                 long lastMigrationUtcTicks = DateTime.UtcNow.Ticks;
                 relayTimer.Tick += async delegate
                 {
-                    if (checking || IsDisposed || session.IsDisposed || activeNativeStreamForm != session) return;
+                    if (IsDisposed || session.IsDisposed || activeNativeStreamForm != session)
+                    {
+                        relayTimer.Stop();
+                        relayTimer.Dispose();
+                        return;
+                    }
+                    if (checking) return;
                     if (customRelayStore == null || customRelayStore.Relays.Count < 2 || customRelayStore.SelectionMode == BoBoRelaySelectionMode.Manual)
                         return;
 
@@ -858,7 +870,7 @@ namespace DualRemote
             clientPairPinText = Theme.InputBox("4 位配对码", "");
             clientPairPinText.MaxLength = 4;
             clientPairPinText.TextAlign = HorizontalAlignment.Center;
-            clientPairPinText.Font = new Font("Consolas", 14f, FontStyle.Bold);
+            clientPairPinText.Font = Theme.GetFont(Theme.TextSize.BigCode);
             clientPairPinText.KeyPress += delegate(object sender, KeyPressEventArgs args)
             {
                 if (!char.IsControl(args.KeyChar) && !char.IsDigit(args.KeyChar)) args.Handled = true;
@@ -912,8 +924,6 @@ namespace DualRemote
             clientPairPanel.Visible = visible;
             clientPairCardLayout.RowStyles[clientPairPanelRow].Height =
                 visible ? SumRows(clientPairPanelLayout) : 0;
-            if (assistDesk != null && assistStreamCardRow >= 0)
-                assistDesk.RowStyles[assistStreamCardRow].Height = ClientStreamCardHeight();
             if (visible) SetClientPairBusyUi(clientPairBusy);
             LayoutAssistDesk();
         }
@@ -921,6 +931,7 @@ namespace DualRemote
         private void LayoutAssistDesk()
         {
             if (assistDesk == null) return;
+            SyncAssistCardsContainerHeight();
             assistDesk.Height = SumRows(assistDesk);
             assistDesk.PerformLayout();
             if (pages != null && AssistPage >= 0 && AssistPage < pages.Length)
@@ -1152,18 +1163,6 @@ namespace DualRemote
                 }
             }
             return true;
-        }
-
-        private string ResolveBoBoHostTarget(string rawInput)
-        {
-            if (string.IsNullOrWhiteSpace(rawInput)) return "";
-            string h;
-            int p;
-            System.Collections.Generic.List<string> alts;
-            string err;
-            if (ResolveBoBoTargetEndpoint(rawInput, null, out h, out p, out alts, out err))
-                return Engines.FormatHostPort(h, p);
-            return rawInput.Trim();
         }
 
         internal static string FormatActionableProbeFailure(BoBoHostProbeResult probe, string targetHost, int targetPort, int totalTriedCount)
