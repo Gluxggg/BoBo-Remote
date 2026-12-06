@@ -2,6 +2,10 @@
     [string] $BoBoExe = '.\dist\BoBo远程-Windows-x64\BoBo远程.exe',
     [string] $Presets = 'lan-clean,wifi-random-5pct,wifi-burst-loss,isp-peak-jitter,asymmetric-uplink-spike',
     [int] $DurationSec = 4,
+    [int] $Width = 1280,
+    [int] $Height = 720,
+    [int] $Fps = 60,
+    [int] $BitrateKbps = 12000,
     [string] $ReportMd = '',
     [string] $ReportJson = ''
 )
@@ -33,7 +37,11 @@ try {
         '--netem-e2e',
         "`"--netem-exe=$netemBin`"",
         "`"--presets=$Presets`"",
-        "--duration-sec=$DurationSec"
+        "--duration-sec=$DurationSec",
+        "--width=$Width",
+        "--height=$Height",
+        "--fps=$Fps",
+        "--bitrate-kbps=$BitrateKbps"
     )
     if (-not [string]::IsNullOrWhiteSpace($ReportMd)) {
         $mdFull = if ([System.IO.Path]::IsPathRooted($ReportMd)) { $ReportMd } else { Join-Path $repoRoot $ReportMd }

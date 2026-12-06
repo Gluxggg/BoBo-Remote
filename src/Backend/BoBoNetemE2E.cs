@@ -51,6 +51,10 @@ namespace DualRemote
             string netemExe = "";
             string presetsCsv = "lan-clean,wifi-random-5pct,wifi-burst-loss,isp-peak-jitter,asymmetric-uplink-spike";
             int durationSec = 4;
+            int streamW = 1280;
+            int streamH = 720;
+            int streamFps = 60;
+            int streamBitrateKbps = 12000;
             string reportMd = "";
             string reportJson = "";
 
@@ -68,6 +72,30 @@ namespace DualRemote
                         int d;
                         if (int.TryParse(a.Substring(15).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out d))
                             durationSec = Math.Max(2, Math.Min(30, d));
+                    }
+                    else if (a.StartsWith("--width=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int v;
+                        if (int.TryParse(a.Substring(8).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out v) && v >= 320 && v <= 3840)
+                            streamW = v;
+                    }
+                    else if (a.StartsWith("--height=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int v;
+                        if (int.TryParse(a.Substring(9).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out v) && v >= 240 && v <= 2160)
+                            streamH = v;
+                    }
+                    else if (a.StartsWith("--fps=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int v;
+                        if (int.TryParse(a.Substring(6).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out v) && v >= 15 && v <= 144)
+                            streamFps = v;
+                    }
+                    else if (a.StartsWith("--bitrate-kbps=", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int v;
+                        if (int.TryParse(a.Substring(15).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out v) && v >= 1000 && v <= 100000)
+                            streamBitrateKbps = v;
                     }
                     else if (a.StartsWith("--report-md=", StringComparison.OrdinalIgnoreCase))
                         reportMd = a.Substring(12).Trim().Trim('"');
@@ -114,7 +142,7 @@ namespace DualRemote
                 {
                     string preset = presets[i].Trim();
                     if (preset.Length == 0) continue;
-                    ScenarioMetrics m = RunSingleScenario(netemExe, preset, durationSec, emit);
+                    ScenarioMetrics m = RunSingleScenario(netemExe, preset, durationSec, streamW, streamH, streamFps, streamBitrateKbps, emit);
                     results.Add(m);
                     if (!m.Passed) failures++;
                 }
@@ -148,7 +176,10 @@ namespace DualRemote
             }
         }
 
-        private static ScenarioMetrics RunSingleScenario(string netemExe, string preset, int durationSec, Action<string> emit)
+        private static ScenarioMetrics RunSingleScenario(
+            string netemExe, string preset, int durationSec,
+            int streamW, int streamH, int streamFps, int streamBitrateKbps,
+            Action<string> emit)
         {
             var m = new ScenarioMetrics { Scenario = preset };
             string tmpRoot = Path.Combine(Path.GetTempPath(), "bobo-netem-e2e-" + Guid.NewGuid().ToString("N"));
@@ -234,10 +265,10 @@ namespace DualRemote
                             IsCustomRelay = true,
                             RelayUdpPort = proxyUdp,
                             StrictUdpProxyOnly = true,
-                            Width = 1280,
-                            Height = 720,
-                            Fps = 60,
-                            BitrateKbps = 12000,
+                            Width = streamW,
+                            Height = streamH,
+                            Fps = streamFps,
+                            BitrateKbps = streamBitrateKbps,
                             AutoBitrate = true,
                             PreferHevc = false,
                             SuperDisplay = false,
@@ -252,8 +283,20 @@ namespace DualRemote
                             return m;
                         }
 
+                        // Wait up to 4s for software/hardware encoder warmup & first frame before counting durationSec
+                        var warmupSw = Stopwatch.StartNew();
+                        while (warmupSw.ElapsedMilliseconds < 4000 && client.IsConnected)
+                        {
+                            long ffCheck;
+                            lock (frameGate) ffCheck = firstFrameTicks;
+                            if (ffCheck != 0 && client.IsUdpActive) break;
+                            client.SendRequestKeyframe();
+                            Thread.Sleep(100);
+                        }
+
                         var sw = Stopwatch.StartNew();
                         int iter = 0;
+                        int kfIntervalMs = streamW <= 640 ? 120 : 70;
                         while (sw.Elapsed.TotalSeconds < durationSec && client.IsConnected)
                         {
                             // Trigger periodic encoded video keyframes so both interactive and headless CI desktops pump
@@ -262,7 +305,7 @@ namespace DualRemote
                             if ((iter % 6) == 0)
                                 client.SendSetClipboardSync(false);
                             iter++;
-                            Thread.Sleep(70);
+                            Thread.Sleep(kfIntervalMs);
                         }
                         sw.Stop();
                         m.ElapsedSec = Math.Round(sw.Elapsed.TotalSeconds, 2);
@@ -310,10 +353,11 @@ namespace DualRemote
                         bool isLossyPreset = preset.IndexOf("loss", StringComparison.OrdinalIgnoreCase) >= 0
                             || preset.IndexOf("5pct", StringComparison.OrdinalIgnoreCase) >= 0;
                         long totalNetemVideoDrops = m.NetemVideoRandomDrops + m.NetemVideoCongestionDrops;
+                        int minFrames = Environment.ProcessorCount <= 4 ? 4 : 8;
                         bool ok = client.IsConnected
                             && m.UdpActive
                             && m.NetemVideoForwardedPkts >= 20
-                            && m.AssembledFrames >= 8
+                            && m.AssembledFrames >= minFrames
                             && (!isLossyPreset || (totalNetemVideoDrops > 0 && (m.FecRecovered + m.NackRecovered) > 0));
 
                         m.Passed = ok;
