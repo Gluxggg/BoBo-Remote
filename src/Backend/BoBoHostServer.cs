@@ -1766,6 +1766,8 @@ namespace DualRemote
                     ack["monitors"] = BoBoProtocol.SerializeMonitors(monitors);
                     ack["lanIps"] = BoBoProtocol.GetLocalLanIpv4Addresses().ToArray();
                     ack["publicIpv6s"] = BoBoNatTraversal.GetLocalGlobalIpv6Addresses().ToArray();
+                    string localMac = BoBoWakeOnLan.GetPrimaryLocalMacAddress();
+                    if (!string.IsNullOrEmpty(localMac)) ack["macAddress"] = localMac;
                     ack["tcpPort"] = boundPort;
                     ack["udpPort"] = boundUdpPort;
                     ack["udpSupported"] = (boundUdpPort > 0);
@@ -2410,9 +2412,10 @@ namespace DualRemote
                                         int nextBps, nextFps;
                                         int effEnc;
                                         bool changed;
-                                        double owdQueueMs, owdTrendMs;
-                                        int maxBurstLen;
-                                        if (curU != null && curU.TryGetLatestOwdFeedback(out owdQueueMs, out owdTrendMs, out maxBurstLen))
+                                        double owdQueueMs = 0.0, owdTrendMs = 0.0;
+                                        int maxBurstLen = 0;
+                                        bool hasOwdNow = curU != null && curU.TryGetLatestOwdFeedback(out owdQueueMs, out owdTrendMs, out maxBurstLen);
+                                        if (curU != null && (hasOwdNow || curU.IsV9FeedbackPeer))
                                         {
                                             var bweTel = new BoBoBweTelemetry
                                             {
@@ -2421,7 +2424,7 @@ namespace DualRemote
                                                 JitterMs = jitterMs,
                                                 MeasuredRecvKbps = recvKbps,
                                                 ActualSendKbps = actualSendKbps,
-                                                HasOwdMetrics = true,
+                                                HasOwdMetrics = hasOwdNow,
                                                 OwdQueueMs = owdQueueMs,
                                                 OwdTrendMs = owdTrendMs,
                                                 MaxLossBurstLen = maxBurstLen,
@@ -3109,6 +3112,10 @@ namespace DualRemote
                                     prevTelTcpBytes = curTcpBytes;
                                 }
                                 HostUdpSession curU = activeUdpSession;
+                                // Prevent split-brain: when BoBo-BWE v9 is authoritative over active UDP Feedback,
+                                // do not let legacy TCP NET_TELEMETRY run old v8.2 loss/RTT slashes over BWE v9!
+                                if (curU != null && curU.IsActivated && (abrController.IsV9Active || curU.IsV9FeedbackPeer))
+                                    continue;
                                 int actualSendKbps = (curU != null && curU.IsActivated) ? curU.GetRecentSendKbps(telNow) : cachedTcpSendKbps;
                                 int nextBps, nextFps;
                                 bool changed = abrController.OnTelemetry(rttMs, lossPct, 0.0, recvKbps, actualSendKbps, telNow, out nextBps, out nextFps);
@@ -3533,7 +3540,7 @@ namespace DualRemote
                                 offerTotalBytes < 0 || offerTotalBytes > BoBoProtocol.MaxFileTransferBytes ||
                                 !BoBoProtocol.IsValidHexSha256(offerSha))
                             {
-                                await SendErrorAsync(conn, "FILE_REJECTED", "文件传输参数无效、体积超过 2 GiB 上限或缺少有效的 SHA-256 摘要。", ct).ConfigureAwait(false);
+                                await SendErrorAsync(conn, "FILE_REJECTED", "文件传输参数无效、体积超过 1 TiB 上限或缺少有效的 SHA-256 摘要。", ct).ConfigureAwait(false);
                                 continue;
                             }
 
@@ -4560,7 +4567,7 @@ namespace DualRemote
                         if (totalBytes < 0 || totalBytes > BoBoProtocol.MaxFileTransferBytes)
                         {
                             offer["ok"] = false;
-                            offer["error"] = "单文件大小超出 2 GiB 上限。";
+                            offer["error"] = "单文件大小超出 1 TiB 上限。";
                             await conn.SendJsonSafeAsync(offer, ct).ConfigureAwait(false);
                             return;
                         }
@@ -4953,6 +4960,8 @@ namespace DualRemote
             ActiveClientConnection conn)
         {
             if (abr == null || host == null) return;
+            // When BoBo-BWE v9 owns active UDP media pacing & RS-FEC, avoid stomping it with legacy v8.2 backpressure slashes.
+            if (udpSess != null && udpSess.IsActivated && (abr.IsV9Active || udpSess.IsV9FeedbackPeer)) return;
             int nextBps, nextFps;
             if (abr.OnCongestionBackpressure(out nextBps, out nextFps))
             {
@@ -5058,6 +5067,7 @@ namespace DualRemote
             private volatile int activeRsStripeK;
             private volatile int activeRsParityM;
             private int hasOwdFeedback;
+            private int v9FeedbackPeer;
             private double latestOwdQueueMs;
             private double latestOwdTrendMs;
             private int latestMaxBurstLen;
@@ -5188,6 +5198,8 @@ namespace DualRemote
             {
                 rsFecEnabled = enabled;
             }
+
+            internal bool IsV9FeedbackPeer { get { return Volatile.Read(ref v9FeedbackPeer) != 0; } }
 
             internal bool TryGetLatestOwdFeedback(out double owdQueueMs, out double owdTrendMs, out int maxBurstLen)
             {
@@ -5609,6 +5621,10 @@ namespace DualRemote
                     double jitterMs = BoBoUdpCrypto.ReadUInt16LE(plain, 4) / 10.0;
                     byte flags = plain[10];
                     int recvKbps = (plain.Length >= 15) ? (int)Math.Min(int.MaxValue, BoBoUdpCrypto.ReadUInt32LE(plain, 11)) : 0;
+                    if (plain.Length >= 21 && (plain[20] & 2) != 0)
+                    {
+                        Volatile.Write(ref v9FeedbackPeer, 1);
+                    }
                     if (plain.Length >= 21 && (plain[20] & 1) != 0)
                     {
                         short owdTrendX10 = unchecked((short)BoBoUdpCrypto.ReadUInt16LE(plain, 15));

@@ -110,7 +110,7 @@ object BoBoProtocol {
     const val MAX_CONTROL_PAYLOAD_BYTES = 2 * 1024 * 1024
     const val MAX_VIDEO_PAYLOAD_BYTES = 16 * 1024 * 1024
     const val MAX_FILE_CHUNK_PAYLOAD_BYTES = 512 * 1024
-    const val MAX_FILE_TRANSFER_BYTES = 2L * 1024L * 1024L * 1024L
+    const val MAX_FILE_TRANSFER_BYTES = 1024L * 1024L * 1024L * 1024L // 1 TiB 64-bit streaming cap
 
     private val WINDOWS_RESERVED_NAMES = setOf(
         "CON", "PRN", "AUX", "NUL",

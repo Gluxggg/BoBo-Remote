@@ -2467,15 +2467,25 @@ namespace DualRemote
             };
             deviceCardToolTip.SetToolTip(titleCtrl, primaryPill + " · " + endpoint + " · " + peer.LinkText);
 
-            string btnText = directReady ? "连接" : (needsVerify ? "验证连接" : (isHostNotReady ? "重试" : (isUnverified ? "连接" : "离线")));
+            string peerMac = ResolvePeerMacAddress(peer);
+            bool canWake = !canConnect && !string.IsNullOrEmpty(peerMac);
+            string btnText = directReady ? "连接" : (needsVerify ? "验证连接" : (isHostNotReady ? "重试" : (isUnverified ? "连接" : (canWake ? "唤醒" : "离线"))));
             Theme.ButtonStyle btnStyle = directReady ? Theme.ButtonStyle.AccentSoft
                 : (needsVerify ? Theme.ButtonStyle.WarningSoft : Theme.ButtonStyle.Secondary);
-            Theme.Glyph btnGlyph = needsVerify ? Theme.Glyph.Key : (canConnect ? Theme.Glyph.Arrow : Theme.Glyph.None);
+            Theme.Glyph btnGlyph = needsVerify ? Theme.Glyph.Key : (canConnect ? Theme.Glyph.Arrow : (canWake ? Theme.Glyph.Power : Theme.Glyph.None));
 
             var connectBtn = Theme.Action(btnText, btnStyle, btnGlyph);
-            connectBtn.Enabled = canConnect;
+            connectBtn.Enabled = canConnect || canWake;
             connectBtn.Margin = new Padding(0, 3, 0, 3);
-            connectBtn.Click += async delegate { await ConnectToDeviceAsync(endpoint, displayName, peer); };
+            connectBtn.Click += async delegate
+            {
+                if (canWake)
+                {
+                    TriggerWakeOnLan(displayName, peerMac);
+                    return;
+                }
+                await ConnectToDeviceAsync(endpoint, displayName, peer);
+            };
 
             var infoBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Info);
             infoBtn.AccessibleName = "管理此设备";
@@ -2559,6 +2569,11 @@ namespace DualRemote
                 AddPopupItem(menu, presence == DevicePresenceState.HostNotReady ? "重新检测并连接" : "连接远程桌面",
                     async delegate { await ConnectToDeviceAsync(endpoint, displayName, peer); }, Theme.Glyph.Arrow);
             }
+            string menuMac = ResolvePeerMacAddress(peer);
+            if (!string.IsNullOrEmpty(menuMac))
+            {
+                AddPopupItem(menu, "远程开机唤醒 (WoL · " + menuMac + ")", delegate { TriggerWakeOnLan(displayName, menuMac); }, Theme.Glyph.Power);
+            }
             AddPopupItem(menu, "发送文件到此设备", delegate
             {
                 remoteId.Text = endpoint;
@@ -2613,6 +2628,47 @@ namespace DualRemote
             DrawPeerRows(cachedPeers);
             UpdateQuickDeviceShortcut();
             SetDevicesHint("已移除「" + displayName + "」（在本机 (i) 菜单中可随时恢复）。", Theme.Muted);
+        }
+
+        private string ResolvePeerMacAddress(TsPeer peer)
+        {
+            if (peer == null) return "";
+            try
+            {
+                List<BoBoAuthorizedPeer> saved = BoBoIdentityStore.Default.ListAuthorizedPeers();
+                if (saved == null) return "";
+                string peerIp = (peer.Ip ?? "").Trim();
+                string peerCode = BoBoIdentityStore.NormalizeDeviceCode(peer.DeviceCode ?? "");
+                string peerNode = (peer.NodeId ?? "").Trim();
+                for (int i = 0; i < saved.Count; i++)
+                {
+                    BoBoAuthorizedPeer sp = saved[i];
+                    if (sp == null || string.IsNullOrEmpty(sp.MacAddress)) continue;
+                    if ((!string.IsNullOrEmpty(peerNode) && string.Equals(sp.NodeId, peerNode, StringComparison.OrdinalIgnoreCase)) ||
+                        (peerCode.Length == 9 && string.Equals(BoBoIdentityStore.NormalizeDeviceCode(sp.DeviceCode), peerCode, StringComparison.Ordinal)) ||
+                        (!string.IsNullOrEmpty(peerIp) && string.Equals(sp.LastHost, peerIp, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        return sp.MacAddress;
+                    }
+                }
+            }
+            catch { }
+            return "";
+        }
+
+        private void TriggerWakeOnLan(string displayName, string macAddress)
+        {
+            Tuple<bool, int, string> res = BoBoWakeOnLan.SendMagicPacket(macAddress);
+            if (res.Item1)
+            {
+                SetDevicesHint("已向「" + displayName + "」(" + macAddress + ") 发送远程唤醒包（" + res.Item2 + " 路局域网广播），请稍候刷新。", Theme.Success);
+                SetStatus("已发送远程开机唤醒包：" + displayName + " (" + macAddress + ")", Theme.PillTone.Success);
+            }
+            else
+            {
+                SetDevicesHint(res.Item3, Theme.Warning);
+                SetStatus(res.Item3, Theme.PillTone.Warning);
+            }
         }
 
         private void ShowAddDeviceDialog()

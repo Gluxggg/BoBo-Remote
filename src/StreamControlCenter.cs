@@ -4115,16 +4115,10 @@ namespace DualRemote
                 }
             }
 
-            // Header: clipped warm-framed cow-cat badge + host title + complete non-truncated live stats
-            using (var logoClip = Theme.Round(headerLogoRect, S(7)))
-            {
-                GraphicsState logoSt = g.Save();
-                g.SetClip(logoClip);
-                Theme.DrawBrandMark(g, headerLogoRect);
-                g.Restore(logoSt);
-                using (var logoBorder = new Pen(Theme.Stroke, 1f))
-                    g.DrawPath(logoBorder, logoClip);
-            }
+            // Header: pure transparent cow-cat cutout (no white .ico box) + host title + complete non-truncated live stats
+            Theme.DrawBrandCatCutout(g,
+                new RectangleF(headerLogoRect.X - S(1), headerLogoRect.Y + S(1), headerLogoRect.Width + S(2), headerLogoRect.Height - S(1)),
+                false, true);
             int maxTitleW = Math.Max(80, headerCloseX - S(6) - S(56) - S(8) - headerTextLeft);
             TextRenderer.DrawText(g, model.HostDisplayName ?? "远程桌面", Theme.GetFont(Theme.TextSize.LabelBold),
                 new Rectangle(headerTextLeft, S(10), maxTitleW, S(18)), Theme.Ink, Color.Transparent, SingleText | TextFormatFlags.EndEllipsis);

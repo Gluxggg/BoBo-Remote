@@ -71,6 +71,7 @@ namespace DualRemote
         internal bool ClientFullscreen;
         internal bool IsCustomRelay = false;
         internal int RelayUdpPort = 0;
+        internal bool StrictUdpProxyOnly = false;
         internal string V8RelayBaseUrl = "";
         internal string V8TargetDeviceCode = "";
         internal string CustomStunHost = "";
@@ -943,7 +944,7 @@ namespace DualRemote
                 prog.TotalBytes = fi.Length;
                 if (prog.TotalBytes > BoBoProtocol.MaxFileTransferBytes)
                 {
-                    prog.Error = "单文件大小超出 2 GiB 上限。";
+                    prog.Error = "单文件大小超出 1 TiB 上限。";
                     return prog;
                 }
                 string shaHex = ComputeFileSha256(localFilePath);
@@ -2353,6 +2354,7 @@ namespace DualRemote
                     IsSessionOnly = ackSessionOnly;
                     if (!string.IsNullOrEmpty(hostNodeId))
                     {
+                        string hostMac = BoBoWakeOnLan.NormalizeMacAddress(BoBoProtocol.GetStr(ack, "macAddress", ""));
                         var peerRec = new BoBoAuthorizedPeer
                         {
                             NodeId = hostNodeId,
@@ -2361,6 +2363,7 @@ namespace DualRemote
                             CertThumbprint = serverThumb,
                             LastHost = options.Host,
                             LastPort = targetPort,
+                            MacAddress = hostMac,
                             IsSessionOnly = ackSessionOnly
                         };
                         if (ackSessionOnly)
@@ -3063,6 +3066,7 @@ namespace DualRemote
         private List<UdpProbeCandidate> RegisterCandidateList(List<BoBoUdpCandidate> candidates)
         {
             var newlyAdded = new List<UdpProbeCandidate>();
+            if (lastStartOptions != null && lastStartOptions.StrictUdpProxyOnly) return newlyAdded;
             if (candidates == null || candidates.Count == 0) return newlyAdded;
             List<BoBoUdpCandidate> expanded = BoBoNatTraversal.ExpandCandidatesWithPortPrediction(candidates, 48);
             for (int i = 0; i < expanded.Count; i++)
@@ -3319,7 +3323,7 @@ namespace DualRemote
                         bool symHint = stunRes != null && stunRes.IsSymmetricIPv4;
                         int delta = stunRes != null ? stunRes.ObservedPortDelta : 0;
                         List<BoBoUdpCandidate> localCands = BoBoNatTraversal.GatherLocalCandidates(localUdpPort, mappedList, symHint, delta);
-                        if (localCands.Count > 0)
+                        if (localCands.Count > 0 && !(lastStartOptions != null && lastStartOptions.StrictUdpProxyOnly))
                         {
                             var candMsg = new Dictionary<string, object>();
                             candMsg["type"] = "UDP_CANDIDATES";
@@ -3393,7 +3397,8 @@ namespace DualRemote
                     IPEndPoint pktSender = BoBoNatTraversal.NormalizeRemoteEndPoint(remoteEp);
                     if (crypto.TryVerifyStatelessPunchProbe(buf, n))
                     {
-                        if (pktSender != null && !IPAddress.IsLoopback(pktSender.Address) &&
+                        if (!(lastStartOptions != null && lastStartOptions.StrictUdpProxyOnly) &&
+                            pktSender != null && !IPAddress.IsLoopback(pktSender.Address) &&
                             BoBoNatTraversal.IsAllowedRemoteCandidateIp(pktSender.Address))
                         {
                             string dynKind = pktSender.AddressFamily == AddressFamily.InterNetworkV6
@@ -3419,7 +3424,8 @@ namespace DualRemote
 
                     if (ptype == BoBoUdpPacketType.Ping)
                     {
-                        if (pktSender != null && !IPAddress.IsLoopback(pktSender.Address) &&
+                        if (!(lastStartOptions != null && lastStartOptions.StrictUdpProxyOnly) &&
+                            pktSender != null && !IPAddress.IsLoopback(pktSender.Address) &&
                             BoBoNatTraversal.IsAllowedRemoteCandidateIp(pktSender.Address))
                         {
                             string dynKind = pktSender.AddressFamily == AddressFamily.InterNetworkV6

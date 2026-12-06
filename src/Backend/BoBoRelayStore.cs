@@ -525,10 +525,52 @@ namespace DualRemote
             try
             {
                 if (File.Exists(FilePath))
-                    return Parse(File.ReadAllText(FilePath, Encoding.UTF8));
+                {
+                    BoBoRelayStore loaded = Parse(File.ReadAllText(FilePath, Encoding.UTF8));
+                    if (loaded.Relays.Count > 0) return loaded;
+                }
             }
             catch { }
-            return new BoBoRelayStore();
+            var store = new BoBoRelayStore();
+            ApplyBootstrapRelaysFromEnv(store);
+            return store;
+        }
+
+        internal static void ApplyBootstrapRelaysFromEnv(BoBoRelayStore store)
+        {
+            if (store == null) return;
+            string raw = Environment.GetEnvironmentVariable("BOBO_BOOTSTRAP_RELAYS");
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            string[] items = raw.Split(new[] { ',', ';', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < items.Length && store.Relays.Count < MaxRelays; i++)
+            {
+                string entry = items[i].Trim();
+                if (entry.Length == 0) continue;
+                string healthUrl = "";
+                string endpointText = entry;
+                Uri u;
+                if ((entry.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || entry.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+                    && Uri.TryCreate(entry, UriKind.Absolute, out u) && !string.IsNullOrEmpty(u.Host))
+                {
+                    healthUrl = u.GetLeftPart(UriPartial.Authority) + "/bobo-relay/health";
+                    endpointText = FormatHostForUrl(u.Host) + ":" + (u.IsDefaultPort ? BoBoProtocol.DefaultTcpPort : u.Port).ToString(CultureInfo.InvariantCulture);
+                }
+                string host;
+                int port;
+                string err;
+                if (!TryParseEndpoint(endpointText, out host, out port, out err)) continue;
+                store.Relays.Add(new BoBoCustomRelay
+                {
+                    Id = "boot_" + (store.Relays.Count + 1).ToString(CultureInfo.InvariantCulture),
+                    Name = "集群节点 " + (store.Relays.Count + 1).ToString(CultureInfo.InvariantCulture),
+                    Host = host,
+                    Port = port,
+                    HealthUrl = healthUrl,
+                    Weight = 100
+                });
+            }
+            if (string.IsNullOrEmpty(store.ActiveRelayId) && store.Relays.Count > 0)
+                store.ActiveRelayId = store.Relays[0].Id;
         }
 
         internal void Save()

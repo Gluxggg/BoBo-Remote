@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"io"
@@ -16,15 +17,176 @@ import (
 )
 
 const (
-	v8HostTTL         = 90 * time.Second
-	v8RoomIdleTTL     = 90 * time.Second
-	v8MaxHosts        = 4096
-	v8MaxRooms        = 1024
-	v8MaxInvitesHost  = 16
-	v8TcpMagic        = "BOBOR8\r\n"
-	v8UdpMagic        = "BOP8"
-	v8UdpHeaderBytes  = 21 // 4B magic + 16B token + 1B role (1=host, 2=client)
+	v8HostTTL                 = 90 * time.Second
+	v8RoomIdleTTL             = 90 * time.Second
+	v8MaxHosts                = 4096
+	v8MaxRooms                = 1024
+	v8DefaultMaxRoomsPerIP    = 16
+	v8DefaultResolveRPM       = 20
+	v8DefaultPairRPM          = 30
+	v8DefaultMissBanThreshold = 8
+	v8DefaultBanDuration      = 60 * time.Second
+	v8MaxInvitesHost          = 16
+	v8MaxTrackedIPs           = 8192
+	v8TcpMagic                = "BOBOR8\r\n"
+	v8UdpMagic                = "BOP8"
+	v8UdpHeaderBytes          = 21 // 4B magic + 16B token + 1B role (1=host, 2=client)
 )
+
+type v8IPState struct {
+	resolveTokens float64
+	resolveLast   time.Time
+	pairTokens    float64
+	pairLast      time.Time
+	regTokens     float64
+	regLast       time.Time
+	missCount     int
+	missWindowEnd time.Time
+	bannedUntil   time.Time
+	lastSeen      time.Time
+}
+
+type v8AbuseGuard struct {
+	mu               sync.Mutex
+	ips              map[string]*v8IPState
+	resolveRPM       float64
+	pairRPM          float64
+	missBanThreshold int
+	banDuration      time.Duration
+	rateLimitedTotal atomic.Int64
+	enumBlockedTotal atomic.Int64
+}
+
+func newV8AbuseGuard(cfg RelayConfig) *v8AbuseGuard {
+	rRPM := cfg.ResolvePerMinPerIP
+	if rRPM <= 0 {
+		rRPM = v8DefaultResolveRPM
+	}
+	pRPM := cfg.PairPerMinPerIP
+	if pRPM <= 0 {
+		pRPM = v8DefaultPairRPM
+	}
+	missTh := cfg.ResolveMissBanThreshold
+	if missTh <= 0 {
+		missTh = v8DefaultMissBanThreshold
+	}
+	banDur := cfg.ResolveBanDuration
+	if banDur <= 0 {
+		banDur = v8DefaultBanDuration
+	}
+	return &v8AbuseGuard{
+		ips:              make(map[string]*v8IPState),
+		resolveRPM:       float64(rRPM),
+		pairRPM:          float64(pRPM),
+		missBanThreshold: missTh,
+		banDuration:      banDur,
+	}
+}
+
+func (g *v8AbuseGuard) getOrCreateLocked(ip string, now time.Time) *v8IPState {
+	if len(g.ips) >= v8MaxTrackedIPs {
+		cutoff := now.Add(-5 * time.Minute)
+		for k, st := range g.ips {
+			if st.lastSeen.Before(cutoff) && now.After(st.bannedUntil) {
+				delete(g.ips, k)
+			}
+		}
+	}
+	st, ok := g.ips[ip]
+	if !ok {
+		st = &v8IPState{
+			resolveTokens: g.resolveRPM,
+			resolveLast:   now,
+			pairTokens:    g.pairRPM,
+			pairLast:      now,
+			regTokens:     60,
+			regLast:       now,
+		}
+		g.ips[ip] = st
+	}
+	st.lastSeen = now
+	return st
+}
+
+func consumeToken(tokens *float64, last *time.Time, rpm float64, now time.Time) (bool, int) {
+	elapsed := now.Sub(*last).Seconds()
+	if elapsed > 0 {
+		*tokens += elapsed * (rpm / 60.0)
+		if *tokens > rpm {
+			*tokens = rpm
+		}
+		*last = now
+	}
+	if *tokens >= 1.0 {
+		*tokens -= 1.0
+		return true, 0
+	}
+	needSec := (1.0 - *tokens) / (rpm / 60.0)
+	retry := int(needSec) + 1
+	if retry < 1 {
+		retry = 1
+	}
+	return false, retry
+}
+
+func (g *v8AbuseGuard) allowResolve(ip string, now time.Time) (bool, int, string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.getOrCreateLocked(ip, now)
+	if now.Before(st.bannedUntil) {
+		g.enumBlockedTotal.Add(1)
+		retry := int(st.bannedUntil.Sub(now).Seconds()) + 1
+		return false, retry, "too many unknown device code lookups; temporarily blocked"
+	}
+	ok, retry := consumeToken(&st.resolveTokens, &st.resolveLast, g.resolveRPM, now)
+	if !ok {
+		g.rateLimitedTotal.Add(1)
+		return false, retry, "resolve rate limit exceeded"
+	}
+	return true, 0, ""
+}
+
+func (g *v8AbuseGuard) recordResolveMiss(ip string, now time.Time) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.getOrCreateLocked(ip, now)
+	if now.After(st.missWindowEnd) {
+		st.missCount = 0
+		st.missWindowEnd = now.Add(60 * time.Second)
+	}
+	st.missCount++
+	if st.missCount >= g.missBanThreshold {
+		st.bannedUntil = now.Add(g.banDuration)
+		st.missCount = 0
+		g.enumBlockedTotal.Add(1)
+	}
+}
+
+func (g *v8AbuseGuard) allowPair(ip string, now time.Time) (bool, int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.getOrCreateLocked(ip, now)
+	if now.Before(st.bannedUntil) {
+		g.enumBlockedTotal.Add(1)
+		return false, int(st.bannedUntil.Sub(now).Seconds()) + 1
+	}
+	ok, retry := consumeToken(&st.pairTokens, &st.pairLast, g.pairRPM, now)
+	if !ok {
+		g.rateLimitedTotal.Add(1)
+	}
+	return ok, retry
+}
+
+func (g *v8AbuseGuard) allowRegister(ip string, now time.Time) (bool, int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.getOrCreateLocked(ip, now)
+	ok, retry := consumeToken(&st.regTokens, &st.regLast, 60.0, now)
+	if !ok {
+		g.rateLimitedTotal.Add(1)
+	}
+	return ok, retry
+}
 
 type v8HostRecord struct {
 	DeviceCode     string
@@ -53,6 +215,7 @@ type v8RelayRoom struct {
 	Token      string
 	TokenBytes [16]byte
 	DeviceCode string
+	CreatorIP  string
 	CreatedAt  time.Time
 	LastUnix   atomic.Int64
 
@@ -158,8 +321,21 @@ func (reg *v8Registry) counts() (int, int) {
 func writeJson(w http.ResponseWriter, status int, v interface{}) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeRateLimited(w http.ResponseWriter, retrySec int, msg string) {
+	if retrySec < 1 {
+		retrySec = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+	writeJson(w, http.StatusTooManyRequests, map[string]interface{}{
+		"ok":          false,
+		"error":       msg,
+		"retryAfterS": retrySec,
+	})
 }
 
 func extractRemoteIp(r *http.Request) string {
@@ -168,6 +344,47 @@ func extractRemoteIp(r *http.Request) string {
 		return host
 	}
 	return strings.TrimSpace(r.RemoteAddr)
+}
+
+func (s *RelayServer) clientIp(r *http.Request) string {
+	if s.cfg.TrustProxy {
+		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+			first := strings.TrimSpace(strings.Split(xff, ",")[0])
+			if ip := net.ParseIP(first); ip != nil {
+				return ip.String()
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if ip := net.ParseIP(xri); ip != nil {
+				return ip.String()
+			}
+		}
+	}
+	return extractRemoteIp(r)
+}
+
+func (s *RelayServer) checkAuthToken(w http.ResponseWriter, r *http.Request) bool {
+	expected := s.cfg.AuthToken
+	if expected == "" {
+		return true
+	}
+	got := strings.TrimSpace(r.Header.Get("X-BoBo-Relay-Token"))
+	if len(got) != len(expected) || subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+		writeJson(w, http.StatusUnauthorized, map[string]interface{}{"ok": false, "error": "relay auth token required"})
+		return false
+	}
+	return true
+}
+
+func (s *RelayServer) handleV8Metrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.checkAuthToken(w, r) {
+		return
+	}
+	writeJson(w, http.StatusOK, s.Snapshot())
 }
 
 func (s *RelayServer) tcpListenPort() int {
@@ -184,6 +401,17 @@ func (s *RelayServer) handleV8Register(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
+	}
+	if !s.checkAuthToken(w, r) {
+		return
+	}
+	obsIp := s.clientIp(r)
+	now := time.Now()
+	if s.abuse != nil {
+		if ok, retry := s.abuse.allowRegister(obsIp, now); !ok {
+			writeRateLimited(w, retry, "register rate limit exceeded")
+			return
+		}
 	}
 	var req struct {
 		DeviceCode     string   `json:"deviceCode"`
@@ -206,8 +434,6 @@ func (s *RelayServer) handleV8Register(w http.ResponseWriter, r *http.Request) {
 		writeJson(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "invalid deviceCode, nodeId, or certThumbprint"})
 		return
 	}
-	obsIp := extractRemoteIp(r)
-	now := time.Now()
 
 	s.v8.mu.Lock()
 	s.v8.pruneLocked(now)
@@ -218,7 +444,7 @@ func (s *RelayServer) handleV8Register(w http.ResponseWriter, r *http.Request) {
 			writeJson(w, http.StatusConflict, map[string]interface{}{"ok": false, "error": "deviceCode already bound to another host identity"})
 			return
 		}
-	} else if existing == nil && len(s.v8.hosts) >= v8MaxHosts {
+	} else if existing == nil && len(s.v8.hosts) >= s.cfg.MaxHosts {
 		s.v8.mu.Unlock()
 		writeJson(w, http.StatusServiceUnavailable, map[string]interface{}{"ok": false, "error": "registry full"})
 		return
@@ -265,17 +491,30 @@ func (s *RelayServer) handleV8Resolve(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.checkAuthToken(w, r) {
+		return
+	}
+	ip := s.clientIp(r)
+	now := time.Now()
+	if s.abuse != nil {
+		if ok, retry, reason := s.abuse.allowResolve(ip, now); !ok {
+			writeRateLimited(w, retry, reason)
+			return
+		}
+	}
 	code := strings.ReplaceAll(strings.TrimSpace(r.URL.Query().Get("code")), " ", "")
 	if !isValidDeviceCode(code) {
 		writeJson(w, http.StatusBadRequest, map[string]interface{}{"ok": false, "error": "invalid device code"})
 		return
 	}
-	now := time.Now()
 	s.v8.mu.Lock()
 	s.v8.pruneLocked(now)
 	rec := s.v8.hosts[code]
 	if rec == nil || now.After(rec.ExpiresAt) {
 		s.v8.mu.Unlock()
+		if s.abuse != nil {
+			s.abuse.recordResolveMiss(ip, now)
+		}
 		writeJson(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": "host offline or not registered"})
 		return
 	}
@@ -303,9 +542,20 @@ func (s *RelayServer) handleV8PairSession(w http.ResponseWriter, r *http.Request
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
+	if !s.checkAuthToken(w, r) {
+		return
+	}
 	if !s.accepting.Load() {
 		writeJson(w, http.StatusServiceUnavailable, map[string]interface{}{"ok": false, "error": "relay draining"})
 		return
+	}
+	ip := s.clientIp(r)
+	now := time.Now()
+	if s.abuse != nil {
+		if ok, retry := s.abuse.allowPair(ip, now); !ok {
+			writeRateLimited(w, retry, "pair-session rate limit exceeded")
+			return
+		}
 	}
 	var req struct {
 		DeviceCode          string   `json:"deviceCode"`
@@ -328,25 +578,44 @@ func (s *RelayServer) handleV8PairSession(w http.ResponseWriter, r *http.Request
 		return
 	}
 	tokenHex := hex.EncodeToString(tokenBin[:])
-	now := time.Now()
 
 	s.v8.mu.Lock()
 	s.v8.pruneLocked(now)
 	rec := s.v8.hosts[code]
 	if rec == nil || now.After(rec.ExpiresAt) {
 		s.v8.mu.Unlock()
+		if s.abuse != nil {
+			s.abuse.recordResolveMiss(ip, now)
+		}
 		writeJson(w, http.StatusNotFound, map[string]interface{}{"ok": false, "error": "host offline"})
 		return
 	}
-	if len(s.v8.roomsByHex) >= v8MaxRooms {
+	if len(s.v8.roomsByHex) >= s.cfg.MaxRooms {
 		s.v8.mu.Unlock()
 		writeJson(w, http.StatusServiceUnavailable, map[string]interface{}{"ok": false, "error": "relay rooms full"})
 		return
+	}
+	if s.cfg.MaxRoomsPerIP > 0 {
+		ipRooms := 0
+		for _, rm := range s.v8.roomsByHex {
+			if rm.CreatorIP == ip {
+				ipRooms++
+			}
+		}
+		if ipRooms >= s.cfg.MaxRoomsPerIP {
+			s.v8.mu.Unlock()
+			if s.abuse != nil {
+				s.abuse.rateLimitedTotal.Add(1)
+			}
+			writeRateLimited(w, 10, "per-IP active room quota exceeded")
+			return
+		}
 	}
 	room := &v8RelayRoom{
 		Token:      tokenHex,
 		TokenBytes: tokenBin,
 		DeviceCode: code,
+		CreatorIP:  ip,
 		CreatedAt:  now,
 		pairedCh:   make(chan struct{}),
 		doneCh:     make(chan struct{}),
@@ -381,6 +650,9 @@ func (s *RelayServer) handleV8PairSession(w http.ResponseWriter, r *http.Request
 func (s *RelayServer) handleV8Poll(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	if !s.checkAuthToken(w, r) {
 		return
 	}
 	q := r.URL.Query()

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -22,7 +23,7 @@ import (
 )
 
 const (
-	relayVersion    = "8.4.2"
+	relayVersion    = "8.5.0"
 	stunMagicCookie = uint32(0x2112A442)
 )
 
@@ -44,25 +45,41 @@ type HealthSnapshot struct {
 	STUNPort          int     `json:"stunPort,omitempty"`
 	V8Rendezvous       bool    `json:"v8Rendezvous"`
 	V8SignalingEnabled bool    `json:"v8SignalingEnabled"`
-	RegisteredHosts   int     `json:"registeredHosts"`
-	ActiveRooms       int     `json:"activeRooms"`
-	UptimeSeconds     int64   `json:"uptimeSeconds"`
-	Version           string  `json:"version"`
+	TLS                bool    `json:"tls"`
+	RegisteredHosts    int     `json:"registeredHosts"`
+	MaxHosts           int     `json:"maxHosts"`
+	ActiveRooms        int     `json:"activeRooms"`
+	MaxRooms           int     `json:"maxRooms"`
+	RateLimitedTotal   int64   `json:"rateLimitedTotal"`
+	EnumBlockedTotal   int64   `json:"enumBlockedTotal"`
+	UptimeSeconds      int64   `json:"uptimeSeconds"`
+	Version            string  `json:"version"`
 }
 
 type RelayConfig struct {
-	ListenAddr       string
-	TargetAddr       string
-	UDPListenAddr    string
-	UDPTargetAddr    string
-	STUNListenAddr   string
-	HealthListenAddr string
-	MaxSessions      int
-	MaxUdpSessions   int
-	MaxBandwidthMbps float64
-	Region           string
-	DialTimeout      time.Duration
-	DrainTimeout     time.Duration
+	ListenAddr              string
+	TargetAddr              string
+	UDPListenAddr           string
+	UDPTargetAddr           string
+	STUNListenAddr          string
+	HealthListenAddr        string
+	TLSCertFile             string
+	TLSKeyFile              string
+	TrustProxy              bool
+	AuthToken               string
+	MaxSessions             int
+	MaxUdpSessions          int
+	MaxHosts                int
+	MaxRooms                int
+	MaxRoomsPerIP           int
+	ResolvePerMinPerIP      int
+	PairPerMinPerIP         int
+	ResolveMissBanThreshold int
+	ResolveBanDuration      time.Duration
+	MaxBandwidthMbps        float64
+	Region                  string
+	DialTimeout             time.Duration
+	DrainTimeout            time.Duration
 }
 
 type RelayServer struct {
@@ -89,8 +106,9 @@ type RelayServer struct {
 	stunConn  *net.UDPConn
 	udpPort   int
 	stunPort  int
-	httpSrv   *http.Server
-	httpLn    net.Listener
+	httpSrv     *http.Server
+	httpLn      net.Listener
+	httpTLS     bool
 	stopCh      chan struct{}
 	stopOnce    sync.Once
 	wg          sync.WaitGroup
@@ -98,6 +116,7 @@ type RelayServer struct {
 	connsClosed bool
 	activeConns map[net.Conn]struct{}
 	v8          *v8Registry
+	abuse       *v8AbuseGuard
 }
 
 func deriveUdpTargetAddr(tcpTarget, explicitUdp string) string {
@@ -123,12 +142,34 @@ func NewRelayServer(cfg RelayConfig) *RelayServer {
 	if cfg.DrainTimeout <= 0 {
 		cfg.DrainTimeout = 10 * time.Second
 	}
+	if cfg.MaxHosts <= 0 {
+		cfg.MaxHosts = v8MaxHosts
+	}
+	if cfg.MaxRooms <= 0 {
+		cfg.MaxRooms = v8MaxRooms
+	}
+	if cfg.MaxRoomsPerIP <= 0 {
+		cfg.MaxRoomsPerIP = v8DefaultMaxRoomsPerIP
+	}
+	if cfg.ResolvePerMinPerIP <= 0 {
+		cfg.ResolvePerMinPerIP = v8DefaultResolveRPM
+	}
+	if cfg.PairPerMinPerIP <= 0 {
+		cfg.PairPerMinPerIP = v8DefaultPairRPM
+	}
+	if cfg.ResolveMissBanThreshold <= 0 {
+		cfg.ResolveMissBanThreshold = v8DefaultMissBanThreshold
+	}
+	if cfg.ResolveBanDuration <= 0 {
+		cfg.ResolveBanDuration = v8DefaultBanDuration
+	}
 	s := &RelayServer{
 		cfg:         cfg,
 		startedAt:   time.Now(),
 		stopCh:      make(chan struct{}),
 		activeConns: make(map[net.Conn]struct{}),
 		v8:          newV8Registry(),
+		abuse:       newV8AbuseGuard(cfg),
 	}
 	s.accepting.Store(true)
 	return s
@@ -206,18 +247,46 @@ func (s *RelayServer) Start() error {
 			return err
 		}
 		s.httpLn = hLn
+		serveLn := hLn
+		certPath := strings.TrimSpace(s.cfg.TLSCertFile)
+		keyPath := strings.TrimSpace(s.cfg.TLSKeyFile)
+		if certPath != "" || keyPath != "" {
+			cert, tErr := tls.LoadX509KeyPair(certPath, keyPath)
+			if tErr != nil {
+				_ = hLn.Close()
+				if s.stunConn != nil {
+					_ = s.stunConn.Close()
+				}
+				if s.udpConn != nil {
+					_ = s.udpConn.Close()
+				}
+				_ = ln.Close()
+				return fmt.Errorf("load TLS keypair: %w", tErr)
+			}
+			serveLn = tls.NewListener(hLn, &tls.Config{
+				MinVersion:   tls.VersionTLS12,
+				Certificates: []tls.Certificate{cert},
+			})
+			s.httpTLS = true
+		}
 		mux := http.NewServeMux()
 		mux.HandleFunc("/bobo-relay/health", s.handleHealth)
 		mux.HandleFunc("/health", s.handleHealth)
+		mux.HandleFunc("/v8/healthz", s.handleHealth)
+		mux.HandleFunc("/v8/metrics", s.handleV8Metrics)
 		mux.HandleFunc("/v8/register", s.handleV8Register)
 		mux.HandleFunc("/v8/resolve", s.handleV8Resolve)
 		mux.HandleFunc("/v8/pair-session", s.handleV8PairSession)
 		mux.HandleFunc("/v8/poll", s.handleV8Poll)
-		s.httpSrv = &http.Server{Handler: mux}
+		s.httpSrv = &http.Server{
+			Handler:           mux,
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			_ = s.httpSrv.Serve(hLn)
+			_ = s.httpSrv.Serve(serveLn)
 		}()
 	}
 
@@ -469,28 +538,38 @@ func (s *RelayServer) Snapshot() HealthSnapshot {
 		(s.cfg.MaxSessions <= 0 || active < int64(s.cfg.MaxSessions)) &&
 		(maxUdp <= 0 || udpActive < int64(maxUdp))
 	regHosts, actRooms := s.v8.counts()
+	var rateLimited, enumBlocked int64
+	if s.abuse != nil {
+		rateLimited = s.abuse.rateLimitedTotal.Load()
+		enumBlocked = s.abuse.enumBlockedTotal.Load()
+	}
 	return HealthSnapshot{
-		OK:                true,
-		Accepting:         acceptingNow,
-		Load:              load,
-		CPUPct:            cpuPct,
-		ActiveSessions:    active,
-		MaxSessions:       s.cfg.MaxSessions,
-		ActiveUdpSessions: udpActive,
-		MaxUdpSessions:    maxUdp,
-		BandwidthMbps:     bwMbps,
-		UdpBandwidthMbps:  udpBwMbps,
-		MaxBandwidthMbps:  s.cfg.MaxBandwidthMbps,
-		UdpDroppedPackets: udpDrops,
-		Region:            s.cfg.Region,
-		UDPPort:           s.udpPort,
-		STUNPort:          s.stunPort,
+		OK:                 true,
+		Accepting:          acceptingNow,
+		Load:               load,
+		CPUPct:             cpuPct,
+		ActiveSessions:     active,
+		MaxSessions:        s.cfg.MaxSessions,
+		ActiveUdpSessions:  udpActive,
+		MaxUdpSessions:     maxUdp,
+		BandwidthMbps:      bwMbps,
+		UdpBandwidthMbps:   udpBwMbps,
+		MaxBandwidthMbps:   s.cfg.MaxBandwidthMbps,
+		UdpDroppedPackets:  udpDrops,
+		Region:             s.cfg.Region,
+		UDPPort:            s.udpPort,
+		STUNPort:           s.stunPort,
 		V8Rendezvous:       true,
 		V8SignalingEnabled: true,
-		RegisteredHosts:   regHosts,
-		ActiveRooms:       actRooms,
-		UptimeSeconds:     int64(time.Since(s.startedAt).Seconds()),
-		Version:           relayVersion,
+		TLS:                s.httpTLS,
+		RegisteredHosts:    regHosts,
+		MaxHosts:           s.cfg.MaxHosts,
+		ActiveRooms:        actRooms,
+		MaxRooms:           s.cfg.MaxRooms,
+		RateLimitedTotal:   rateLimited,
+		EnumBlockedTotal:   enumBlocked,
+		UptimeSeconds:      int64(time.Since(s.startedAt).Seconds()),
+		Version:            relayVersion,
 	}
 }
 
@@ -810,8 +889,18 @@ func main() {
 	udpListenAddr := flag.String("udp-listen", ":49811", "UDP relay listen address (BOP8 multi-tenant + optional legacy forward)")
 	udpTargetAddr := flag.String("udp-target", "", "optional legacy upstream BoBo UDP host:port (default derived as target port+1)")
 	stunListenAddr := flag.String("stun-listen", ":49812", "built-in RFC 5389 STUN UDP listen address (empty to disable)")
-	healthAddr := flag.String("health-listen", ":49811", "HTTP load/health & V8 signaling listen address (empty to disable)")
+	healthAddr := flag.String("health-listen", ":49811", "HTTP/HTTPS load/health & V8 signaling listen address (empty to disable)")
+	tlsCert := flag.String("tls-cert", "", "optional TLS certificate PEM path to enable native HTTPS on signaling/health")
+	tlsKey := flag.String("tls-key", "", "optional TLS private key PEM path to enable native HTTPS on signaling/health")
+	trustProxy := flag.Bool("trust-proxy", false, "trust X-Forwarded-For / X-Real-IP headers from a reverse proxy (Caddy/Nginx)")
+	authToken := flag.String("auth-token", "", "optional shared bearer token (X-BoBo-Relay-Token) for private relay clusters")
 	maxSessions := flag.Int("max-sessions", 128, "maximum concurrent relayed sessions (<=0 unlimited)")
+	maxHosts := flag.Int("max-hosts", v8MaxHosts, "maximum registered V8 host records")
+	maxRooms := flag.Int("max-rooms", v8MaxRooms, "maximum active dynamic V8 relay rooms")
+	maxRoomsPerIP := flag.Int("max-rooms-per-ip", v8DefaultMaxRoomsPerIP, "maximum active dynamic rooms created per client IP")
+	resolveRPM := flag.Int("resolve-rpm", v8DefaultResolveRPM, "per-IP requests/min limit on /v8/resolve (anti-enumeration)")
+	pairRPM := flag.Int("pair-rpm", v8DefaultPairRPM, "per-IP requests/min limit on /v8/pair-session")
+	resolveMissBan := flag.Int("resolve-miss-ban", v8DefaultMissBanThreshold, "404 misses on /v8/resolve within 60s before temporary IP block")
 	maxBwMbps := flag.Float64("max-bandwidth-mbps", 200.0, "reference relay bandwidth capacity in Mbps")
 	region := flag.String("region", "", "optional region label reported in /bobo-relay/health")
 	drainTimeout := flag.Duration("drain-timeout", 10*time.Second, "max wait for active TCP relay sessions during graceful shutdown")
@@ -829,22 +918,32 @@ func main() {
 	}
 
 	srv := NewRelayServer(RelayConfig{
-		ListenAddr:       *listenAddr,
-		TargetAddr:       targetTrim,
-		UDPListenAddr:    strings.TrimSpace(*udpListenAddr),
-		UDPTargetAddr:    strings.TrimSpace(*udpTargetAddr),
-		STUNListenAddr:   strings.TrimSpace(*stunListenAddr),
-		HealthListenAddr: *healthAddr,
-		MaxSessions:      *maxSessions,
-		MaxBandwidthMbps: *maxBwMbps,
-		Region:           strings.TrimSpace(*region),
-		DrainTimeout:     *drainTimeout,
+		ListenAddr:              *listenAddr,
+		TargetAddr:              targetTrim,
+		UDPListenAddr:           strings.TrimSpace(*udpListenAddr),
+		UDPTargetAddr:           strings.TrimSpace(*udpTargetAddr),
+		STUNListenAddr:          strings.TrimSpace(*stunListenAddr),
+		HealthListenAddr:        *healthAddr,
+		TLSCertFile:             strings.TrimSpace(*tlsCert),
+		TLSKeyFile:              strings.TrimSpace(*tlsKey),
+		TrustProxy:              *trustProxy,
+		AuthToken:               strings.TrimSpace(*authToken),
+		MaxSessions:             *maxSessions,
+		MaxHosts:                *maxHosts,
+		MaxRooms:                *maxRooms,
+		MaxRoomsPerIP:           *maxRoomsPerIP,
+		ResolvePerMinPerIP:      *resolveRPM,
+		PairPerMinPerIP:         *pairRPM,
+		ResolveMissBanThreshold: *resolveMissBan,
+		MaxBandwidthMbps:        *maxBwMbps,
+		Region:                  strings.TrimSpace(*region),
+		DrainTimeout:            *drainTimeout,
 	})
 	if err := srv.Start(); err != nil {
 		log.Fatalf("start bobo-relay failed: %v", err)
 	}
-	log.Printf("bobo-relay %s mode=%s tcp=%s udp=%s stun=%s health=%s max_sessions=%d max_bw=%.0fMbps",
-		relayVersion, modeLabel, srv.RelayAddr(), srv.UdpAddr(), srv.StunAddr(), srv.HealthAddr(), *maxSessions, *maxBwMbps)
+	log.Printf("bobo-relay %s mode=%s tls=%v trust_proxy=%v tcp=%s udp=%s stun=%s health=%s max_sessions=%d max_rooms=%d resolve_rpm=%d",
+		relayVersion, modeLabel, srv.httpTLS, *trustProxy, srv.RelayAddr(), srv.UdpAddr(), srv.StunAddr(), srv.HealthAddr(), *maxSessions, *maxRooms, *resolveRPM)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)

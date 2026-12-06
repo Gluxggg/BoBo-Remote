@@ -35,6 +35,10 @@ jobs:
         shell: powershell
         run: .\ci\build.ps1
 
+      - name: Real End-to-End Verification (BoBoHostServer -> bobo-netem -> BoBoStreamClient)
+        shell: powershell
+        run: .\tools\bobo-netem\run-real-e2e.ps1 -BoBoExe .\ci-out\BoBoRemote.exe -Presets "lan-clean,wifi-random-5pct,wifi-burst-loss" -DurationSec 4
+
       - name: Upload Windows EXE Artifact
         if: always()
         uses: actions/upload-artifact@v4

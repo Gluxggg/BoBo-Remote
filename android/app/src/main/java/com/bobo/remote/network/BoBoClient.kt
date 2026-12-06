@@ -774,7 +774,7 @@ class BoBoStreamClient(private val identity: BoBoIdentityStore) {
         ): Pair<Boolean, String> {
             if (!file.exists() || !file.isFile) return Pair(false, "文件不存在")
             val total = file.length()
-            if (total > BoBoProtocol.MAX_FILE_TRANSFER_BYTES) return Pair(false, "单文件大小超出 2 GiB 上限")
+            if (total > BoBoProtocol.MAX_FILE_TRANSFER_BYTES) return Pair(false, "单文件大小超出 1 TiB 上限")
             identity.ensureLoaded()
             val targetPort = if (port > 0) port else BoBoProtocol.DEFAULT_TCP_PORT
             var sock: SSLSocket? = null

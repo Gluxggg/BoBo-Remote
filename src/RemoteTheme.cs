@@ -6091,11 +6091,11 @@ namespace DualRemote
                     int logoSz = (int)Math.Round(18f * DpiScale);
                     int logoX = (int)Math.Round(12f * DpiScale);
                     int logoY = (HeaderBar.Height - logoSz) / 2;
-                    DrawBrandMark(pe.Graphics, new RectangleF(logoX, logoY, logoSz, logoSz));
+                    DrawBrandCatCutout(pe.Graphics, new RectangleF(logoX, logoY, logoSz, logoSz), false, true);
                     int textX = logoX + logoSz + (int)Math.Round(8f * DpiScale);
                     int textW = Math.Max(40, HeaderBar.Width - textX - (int)Math.Round(46f * DpiScale));
                     TextRenderer.DrawText(pe.Graphics, Text, GetFont(TextSize.LabelBold),
-                        new Rectangle(textX, 0, textW, HeaderBar.Height), Ink, ChromeBg,
+                        new Rectangle(textX, 0, textW, HeaderBar.Height), Ink, Color.Transparent,
                         TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                     using (var pen = new Pen(Divider, 1f))
                         pe.Graphics.DrawLine(pen, 0, HeaderBar.Height - 1, HeaderBar.Width, HeaderBar.Height - 1);

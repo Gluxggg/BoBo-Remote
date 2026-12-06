@@ -169,7 +169,7 @@ namespace DualRemote
         internal const int MaxControlPayloadBytes = 2 * 1024 * 1024;
         internal const int MaxVideoPayloadBytes = 16 * 1024 * 1024;
         internal const int MaxFileChunkPayloadBytes = 512 * 1024;
-        internal const long MaxFileTransferBytes = 2L * 1024L * 1024L * 1024L;
+        internal const long MaxFileTransferBytes = 1024L * 1024L * 1024L * 1024L; // 1 TiB 64-bit streaming cap
 
         private static readonly HashSet<string> WindowsReservedFileNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {

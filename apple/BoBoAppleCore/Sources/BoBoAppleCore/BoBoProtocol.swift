@@ -155,7 +155,7 @@ public struct BoBoFileChunk: Equatable, Sendable {
 public enum BoBoProtocol {
     public static let protocolMagic = "BOBO6"
     public static let protocolVersion = "6.2"
-    public static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "8.4.2"
+    public static let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "8.5.0"
     public static let tlsSniHost = "BoBoRemote-V6-Node"
 
     public static let platformWindows = "windows"
@@ -173,7 +173,7 @@ public enum BoBoProtocol {
     public static let maxFileChunkPayloadBytes: Int = 512 * 1024
     public static let maxControlPayloadBytes: Int = 2 * 1024 * 1024
     public static let maxVideoPayloadBytes: Int = 16 * 1024 * 1024
-    public static let maxFileTransferBytes: Int64 = 2 * 1024 * 1024 * 1024
+    public static let maxFileTransferBytes: Int64 = 1024 * 1024 * 1024 * 1024 // 1 TiB 64-bit streaming cap
 
     public static let inputKindMouseAbs: UInt8 = 1
     public static let inputKindMouseRel: UInt8 = 2

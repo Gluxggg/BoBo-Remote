@@ -1099,20 +1099,13 @@ namespace DualRemote
                     g.DrawPath(bd, cardPath);
             }
 
-            // Centered BoBo cow-cat mascot badge with TileFlipXY anti-aliased edge smoothing
-            Bitmap logo = Theme.GetBrandLogoBitmap();
-            if (logo != null)
+            // Centered pure transparent cow-cat cutout directly inside the frosted quartz orb (no white .ico square)
+            if (Theme.GetBrandCatCutoutBitmap() != null || Theme.GetBrandLogoBitmap() != null)
             {
-                int logoSize = (int)Math.Round(28 * s);
-                int lx = (Width - logoSize) / 2;
-                int ly = (Height - logoSize) / 2;
-                using (var clip = Theme.Round(new Rectangle(lx, ly, logoSize, logoSize), 7f * s))
-                {
-                    var state = g.Save();
-                    g.SetClip(clip);
-                    Theme.DrawBrandMark(g, new RectangleF(lx, ly, logoSize, logoSize));
-                    g.Restore(state);
-                }
+                float logoSize = 27f * s;
+                float lx = (Width - logoSize) * 0.5f;
+                float ly = (Height - logoSize) * 0.5f;
+                Theme.DrawBrandCatCutout(g, new RectangleF(lx, ly, logoSize, logoSize), false, true);
             }
             else
             {

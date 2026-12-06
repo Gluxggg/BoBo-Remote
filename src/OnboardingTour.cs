@@ -833,7 +833,7 @@ namespace DualRemote
                 if (stepIndex == 0)
                 {
                     int logoD = (int)Math.Round(24f * scale);
-                    Theme.DrawBrandMark(g, new RectangleF(badgeX, m.HeaderRect.Top + (m.HeaderRect.Height - logoD) * 0.5f, logoD, logoD));
+                    Theme.DrawBrandCatCutout(g, new RectangleF(badgeX, m.HeaderRect.Top + (m.HeaderRect.Height - logoD) * 0.5f, logoD, logoD), false, true);
                     badgeX += logoD + (int)Math.Round(8f * scale);
                 }
 

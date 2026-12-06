@@ -1770,7 +1770,7 @@ namespace DualRemote
                 e.Graphics.Clear(Theme.Workspace);
                 float side = Math.Min(Width, Height) - 2f;
                 if (side < 8f) return;
-                Theme.DrawBrandMark(e.Graphics, new RectangleF((Width - side) * 0.5f, (Height - side) * 0.5f, side, side));
+                Theme.DrawBrandCatCutout(e.Graphics, new RectangleF((Width - side) * 0.5f, (Height - side) * 0.5f, side, side), false, true);
             }
         }
 

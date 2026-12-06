@@ -38,6 +38,12 @@ type udpSession struct {
 }
 
 func StartUdpChaosProxy(listenAddr, targetAddr string, profile Profile) (*UdpChaosProxy, error) {
+	return StartUdpChaosProxyWithDir(listenAddr, targetAddr, profile, false)
+}
+
+// StartUdpChaosProxyWithDir allows mapping the forward (video) impairer onto upstream->client
+// traffic when proxying BoBo Host -> Client streams through a local chaos proxy.
+func StartUdpChaosProxyWithDir(listenAddr, targetAddr string, profile Profile, videoFromUpstream bool) (*UdpChaosProxy, error) {
 	lAddr, err := net.ResolveUDPAddr("udp", listenAddr)
 	if err != nil {
 		return nil, err
@@ -54,11 +60,13 @@ func StartUdpChaosProxy(listenAddr, targetAddr string, profile Profile) (*UdpCha
 	_ = lc.SetWriteBuffer(4 * 1024 * 1024)
 
 	nowNs := time.Now().UnixNano()
+	clientToUp := NewLinkImpairer(profile, videoFromUpstream, nowNs)
+	upToClient := NewLinkImpairer(profile, !videoFromUpstream, nowNs)
 	p := &UdpChaosProxy{
 		listenConn: lc,
 		targetAddr: tAddr,
-		fwd:        NewLinkImpairer(profile, false, nowNs),
-		rev:        NewLinkImpairer(profile, true, nowNs),
+		fwd:        clientToUp,
+		rev:        upToClient,
 		sched:      NewDelayScheduler(),
 		stopCh:     make(chan struct{}),
 		sessions:   make(map[string]*udpSession),
@@ -261,6 +269,7 @@ func main() {
 	tcpListen := flag.String("tcp-listen", "", "TCP listen address (optional)")
 	tcpTarget := flag.String("tcp-target", "", "TCP target address (optional)")
 	adminAddr := flag.String("admin", "", "Optional HTTP metrics endpoint (e.g. 127.0.0.1:59819)")
+	videoFromUpstream := flag.Bool("video-from-upstream", false, "Apply forward (video) impairment to upstream->client UDP traffic and reverse (ACK) to client->upstream")
 	flag.Parse()
 
 	if *listPresets {
@@ -285,7 +294,7 @@ func main() {
 	var udpProxy *UdpChaosProxy
 	if *udpListen != "" && *udpTarget != "" {
 		var err error
-		udpProxy, err = StartUdpChaosProxy(*udpListen, *udpTarget, profile)
+		udpProxy, err = StartUdpChaosProxyWithDir(*udpListen, *udpTarget, profile, *videoFromUpstream)
 		if err != nil {
 			log.Fatalf("udp proxy failed: %v", err)
 		}

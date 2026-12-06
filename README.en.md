@@ -26,7 +26,13 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v8.4.2`)
+### At a Glance (`v8.5.0`)
+
+- **Real OS-Socket `Host → bobo-netem → Client` E2E Verification + Live BWE v9 Split-Brain Fix + Hardened TLS Signaling Relay + 1 TiB Streaming Files & Native Wake-on-LAN + Pure Cutout Mascot (`v8.5.0`)**:
+  - **Real End-to-End OS-Socket Network Verification ([BoBoNetemE2E.cs](src/Backend/BoBoNetemE2E.cs) · [REAL-NETEM-VERIFICATION.md](docs/REAL-NETEM-VERIFICATION.md))**: Moves beyond deterministic simulation with `--netem-e2e` and [run-real-e2e.ps1](tools/bobo-netem/run-real-e2e.ps1) (wired directly into GitHub Actions Windows CI), streaming real `BoBoHostServer` (`BoBoCore.dll` MF H.264 + `BoBo-BWE v9` + `GF(2^8)` RS-FEC + AES-128-GCM UDP) through real `bobo-netem` OS UDP/TCP impairment sockets to a real `BoBoStreamClient`. Live socket testing immediately uncovered and eliminated two real-world `BoBoHostServer` split-brain bugs (legacy TCP `NET_TELEMETRY` and `NotifyAbrBackpressure` overriding active `BoBo-BWE v9`) plus a cold-start `appLimited` collapse—lifting live socket `wifi-random-5pct` encoder bitrate **~10× (`610 → 5,405–6,589 kbps`)** with `263/320` dropped packets recovered live via RS-FEC + NACK and `2.0ms` max queue.
+  - **Production Relay Hardening & Multi-Node Client Failover**: Hardens [tools/bobo-relay](tools/bobo-relay/main.go) with native TLS 1.2+ (`-tls-cert/-tls-key`), `-trust-proxy`, per-IP token-bucket rate limits on `/v8/resolve` and `/v8/pair-session`, anti-enumeration `404` temporary IP lockout (`429 Retry-After`), per-IP active room quotas (`-max-rooms-per-ip`), optional cluster auth (`-auth-token`), `/v8/metrics`, and a turnkey `Dockerfile` + `docker-compose.yml` + auto-HTTPS `Caddyfile` pack; adds multi-node failover & `5xx`/`429` circuit-breaker cooldown in [BoBoSignalingClient.cs](src/Backend/BoBoSignalingClient.cs) plus optional `BOBO_BOOTSTRAP_RELAYS` pool bootstrap.
+  - **1 TiB 64-Bit Streaming File Transfer + Native Wake-on-LAN + Faster 4:4:4 Text Snap**: Lifts the single-file transfer cap from `2 GiB` to `1 TiB` uniformly across Windows, Android, Apple, and `BoBo6.2` spec; adds [BoBoWakeOnLan.cs](src/Backend/BoBoWakeOnLan.cs) (cached physical NIC MAC exchange, DPAPI peer MAC persistence, 102-byte IEEE Magic Packet subnet broadcaster, and one-click Wake-on-LAN on offline device rows/menus); tightens 4:4:4 lossless text settle latency from `140ms → 85ms` in [bobo_core.cpp](native/bobo-core/src/bobo_core.cpp).
+  - **Unified Pure Transparent Cow-Cat Cutout**: Replaces boxed white `.ico` tiles with `DrawBrandCatCutout` across `CodexStreamCommandForm` ([StreamControlCenter.cs](src/StreamControlCenter.cs)), the stream top bar ([NativeStreamForm.cs](src/NativeStreamForm.cs)), the frosted Liquid Glass orb ([StreamToolbarOverlay.cs](src/StreamToolbarOverlay.cs)), About, Onboarding, and unified dialogs.
 
 - **Refined Obsidian Optical Craft + Transparent ClearType Text Compositing + Floating Control Center & Inspector Micro-Interaction Polish (`v8.4.2`)**:
   - **Restrained Obsidian Optics & Truthful Luminance Detection**: Redesigns `DrawLiquidGlassOptics` in [RemoteTheme.cs](src/RemoteTheme.cs) with a restrained satin falloff and single hairline top edge on dark surfaces, and derives `darkBody` from actual background perceptual luminance across `ActionButton` and [StreamControlCenter.cs](src/StreamControlCenter.cs)—eliminating harsh silver top glare on hovered dark controls (`检查更新`, `复制 IP`, `H.265`).
@@ -262,7 +268,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v8.4.2`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v8.5.0`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -304,7 +310,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v8.4.2` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v8.5.0` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -317,11 +323,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v8.4.2`)
+### Shipped Architecture (`BoBo6.2` · `v8.5.0`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v8.4.2)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v8.5.0)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]
@@ -421,7 +427,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**Verified Test Coverage (`v8.4.2`)**
+**Verified Test Coverage (`v8.5.0`)** (strictly separating deterministic simulation from real OS-socket `Host → bobo-netem → Client` E2E results in [REAL-NETEM-VERIFICATION.md](docs/REAL-NETEM-VERIFICATION.md))
 - **Local Windows & Pure-Go suite**:
   - **`33/33`** native `BoBoCore.dll` self-tests (on unlocked Windows CI; `MSVC /W4 /WX` zero warnings, covering **`v8.0.0`** true RGB 4:4:4 dirty-tile lossless codec/fuzz guard/HLSL BGRA 4:4:4 render/Waitable SwapChain `MaxLatency=1` & P50–Max summary, **`v7.8.2`** DXGI 56B pacing & P99 drop attribution, and `v7.7.9` WASAPI anti-click/drift compression & 8000Hz coalescing)
   - **`12/12`** pure-Go `native/bobo-tsnet` unit tests + `--self-test`, and **`8/8`** pure-Go `tools/bobo-relay` unit tests (including V8 multi-tenant 9-digit register/`409` anti-hijack/resolve/pair/`403` auth poll + `BOBOR8` TCP room splice + `BOP8` UDP room relay)

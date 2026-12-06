@@ -1233,55 +1233,52 @@ namespace DualRemote
                     bool resolvedViaV8 = false;
                     if (!string.IsNullOrEmpty(requestedNineDigitCode) && customRelayStore != null && customRelayStore.Relays.Count > 0)
                     {
-                        SetStatus("正在经 V8 多租户信令节点查询 9 位设备码 " + requestedNineDigitCode + "…", Theme.PillTone.Info);
-                        for (int ri = 0; ri < customRelayStore.Relays.Count; ri++)
+                        SetStatus("正在经 V8 多节点信令集群（自动熔断/故障转移）查询 9 位设备码 " + requestedNineDigitCode + "…", Theme.PillTone.Info);
+                        Tuple<BoBoCustomRelay, string, BoBoV8ResolvedPeer> resolvedTuple =
+                            await BoBoSignalingClient.ResolveByCodeWithFailoverAsync(customRelayStore.Relays, requestedNineDigitCode, CancellationToken.None);
+                        BoBoCustomRelay candRelay = resolvedTuple.Item1;
+                        string bUrl = resolvedTuple.Item2;
+                        BoBoV8ResolvedPeer peerInfo = resolvedTuple.Item3;
+                        if (candRelay != null && peerInfo != null && peerInfo.Ok && !string.IsNullOrEmpty(peerInfo.NodeId))
                         {
-                            BoBoCustomRelay candRelay = customRelayStore.Relays[ri];
-                            string bUrl = BoBoSignalingClient.DeriveBaseUrl(candRelay);
-                            if (string.IsNullOrEmpty(bUrl)) continue;
-                            BoBoV8ResolvedPeer peerInfo = await BoBoSignalingClient.ResolveByCodeAsync(bUrl, requestedNineDigitCode, CancellationToken.None);
-                            if (peerInfo != null && peerInfo.Ok && !string.IsNullOrEmpty(peerInfo.NodeId))
+                            if ((!string.IsNullOrEmpty(resolvedExpectedNodeId) &&
+                                 !string.Equals(resolvedExpectedNodeId, peerInfo.NodeId, StringComparison.OrdinalIgnoreCase)) ||
+                                (!string.IsNullOrEmpty(resolvedExpectedThumbprint) &&
+                                 !string.IsNullOrEmpty(peerInfo.CertThumbprint) &&
+                                 !BoBoIdentityStore.FixedTimeEqualsHex(resolvedExpectedThumbprint, peerInfo.CertThumbprint)))
                             {
-                                if ((!string.IsNullOrEmpty(resolvedExpectedNodeId) &&
-                                     !string.Equals(resolvedExpectedNodeId, peerInfo.NodeId, StringComparison.OrdinalIgnoreCase)) ||
-                                    (!string.IsNullOrEmpty(resolvedExpectedThumbprint) &&
-                                     !string.IsNullOrEmpty(peerInfo.CertThumbprint) &&
-                                     !BoBoIdentityStore.FixedTimeEqualsHex(resolvedExpectedThumbprint, peerInfo.CertThumbprint)))
+                                SetStatus("V8 信令返回的设备身份与本地已保存记录不一致，已拒绝连接。", Theme.PillTone.Alert);
+                                return;
+                            }
+                            v8ResolvedRelay = candRelay;
+                            v8ResolvedBaseUrl = bUrl;
+                            v8ResolvedPeer = peerInfo;
+                            resolvedExpectedNodeId = peerInfo.NodeId;
+                            if (BoBoProtocol.IsValidHexSha256(peerInfo.CertThumbprint))
+                                resolvedExpectedThumbprint = peerInfo.CertThumbprint;
+                            if (string.IsNullOrEmpty(hostName) && !string.IsNullOrEmpty(peerInfo.DeviceName))
+                                hostName = peerInfo.DeviceName;
+                            if (peerInfo.Endpoints != null)
+                            {
+                                for (int ei = 0; ei < peerInfo.Endpoints.Count; ei++)
                                 {
-                                    SetStatus("V8 信令返回的设备身份与本地已保存记录不一致，已拒绝连接。", Theme.PillTone.Alert);
-                                    return;
-                                }
-                                v8ResolvedRelay = candRelay;
-                                v8ResolvedBaseUrl = bUrl;
-                                v8ResolvedPeer = peerInfo;
-                                resolvedExpectedNodeId = peerInfo.NodeId;
-                                if (BoBoProtocol.IsValidHexSha256(peerInfo.CertThumbprint))
-                                    resolvedExpectedThumbprint = peerInfo.CertThumbprint;
-                                if (string.IsNullOrEmpty(hostName) && !string.IsNullOrEmpty(peerInfo.DeviceName))
-                                    hostName = peerInfo.DeviceName;
-                                if (peerInfo.Endpoints != null)
-                                {
-                                    for (int ei = 0; ei < peerInfo.Endpoints.Count; ei++)
+                                    string eh;
+                                    int ep;
+                                    string eerr;
+                                    if (Engines.TryNormalizeHostAndPort(peerInfo.Endpoints[ei], peerInfo.HostPort > 0 ? peerInfo.HostPort : BoBoProtocol.DefaultTcpPort, out eh, out ep, out eerr))
                                     {
-                                        string eh;
-                                        int ep;
-                                        string eerr;
-                                        if (Engines.TryNormalizeHostAndPort(peerInfo.Endpoints[ei], peerInfo.HostPort > 0 ? peerInfo.HostPort : BoBoProtocol.DefaultTcpPort, out eh, out ep, out eerr))
-                                        {
-                                            if (string.IsNullOrEmpty(cleanHost)) { cleanHost = eh; targetPort = ep; }
-                                            else AddUniqueEndpoint(alternateEndpoints, eh, ep, Engines.FormatHostPort(cleanHost, targetPort));
-                                        }
+                                        if (string.IsNullOrEmpty(cleanHost)) { cleanHost = eh; targetPort = ep; }
+                                        else AddUniqueEndpoint(alternateEndpoints, eh, ep, Engines.FormatHostPort(cleanHost, targetPort));
                                     }
                                 }
-                                if (string.IsNullOrEmpty(cleanHost))
-                                {
-                                    cleanHost = candRelay.Host;
-                                    targetPort = peerInfo.RelayTcpPort > 0 ? peerInfo.RelayTcpPort : candRelay.Port;
-                                    v8DirectRoomOnly = true;
-                                }
-                                resolvedViaV8 = true;
-                                break;
                             }
+                            if (string.IsNullOrEmpty(cleanHost))
+                            {
+                                cleanHost = candRelay.Host;
+                                targetPort = peerInfo.RelayTcpPort > 0 ? peerInfo.RelayTcpPort : candRelay.Port;
+                                v8DirectRoomOnly = true;
+                            }
+                            resolvedViaV8 = true;
                         }
                     }
                     if (!resolvedViaV8)

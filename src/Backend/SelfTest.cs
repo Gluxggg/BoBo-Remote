@@ -8124,6 +8124,145 @@ namespace DualRemote
             }
             catch (Exception ex) { ccPolishDetail = ex.Message; }
             Check("V8.4.2 浮窗控制中心头栏防截断与深色胶囊无灰斑/无贴片像素校验（H.265 + 遥测行）", ccPolishOk, ccPolishDetail);
+
+            // 10. V8.5.0: Transparent cow-cat cutout (no white .ico box), Wake-on-LAN real UDP loopback, 1 TiB 64-bit file chunks & V8 multi-node failover
+            Log("—— v8.5.0 奶牛猫纯抠图无白框 + 原生 Wake-on-LAN + 1 TiB 64位文件分块 + 多节点信令故障转移自检 ——");
+            bool cutoutNoBoxOk = false;
+            string cutoutDetail = "";
+            try
+            {
+                using (var cfCut = new CodexStreamCommandForm(null, new StreamControlCenterModel { HostDisplayName = "GLUX-WERRIHT", CurrentWidth = 1920, CurrentHeight = 1200, TrueColor = true }, 1.0f, new System.Drawing.Rectangle(0, 0, 1920, 1080)))
+                using (var bmp = new System.Drawing.Bitmap(cfCut.Width, cfCut.Height, System.Drawing.Imaging.PixelFormat.Format32bppArgb))
+                {
+                    cfCut.DrawToBitmap(bmp, new System.Drawing.Rectangle(0, 0, cfCut.Width, cfCut.Height));
+                    // Corner of headerLogoRect (16, 14) must match warm frosted panel background (10, 14), NOT a bright white #FFFFFF .ico card!
+                    var panelBg = bmp.GetPixel(10, 14);
+                    var logoCorner = bmp.GetPixel(16, 14);
+                    int cornerDiff = Math.Max(Math.Abs(panelBg.R - logoCorner.R),
+                        Math.Max(Math.Abs(panelBg.G - logoCorner.G), Math.Abs(panelBg.B - logoCorner.B)));
+                    int darkCatPx = 0;
+                    for (int y = 14; y < 42; y++)
+                        for (int x = 15; x < 45; x++)
+                        {
+                            var px = bmp.GetPixel(x, y);
+                            if ((px.R * 299 + px.G * 587 + px.B * 114) / 1000 < 85) darkCatPx++;
+                        }
+                    cutoutNoBoxOk = cornerDiff <= 14 && darkCatPx >= 30;
+                    cutoutDetail = "cornerDiff=" + cornerDiff + " darkCatPx=" + darkCatPx;
+                }
+            }
+            catch (Exception ex) { cutoutDetail = ex.Message; }
+            Check("V8.5.0 控制中心头栏纯透明奶牛猫抠图（零白底 .ico 框 + 清晰黑猫轮廓）", cutoutNoBoxOk, cutoutDetail);
+
+            bool wolOk = false;
+            string wolDetail = "";
+            try
+            {
+                string norm = BoBoWakeOnLan.NormalizeMacAddress("aa-bb-cc-dd-ee-01");
+                bool badRej = string.IsNullOrEmpty(BoBoWakeOnLan.NormalizeMacAddress("00:00:00:00:00:00"))
+                    && string.IsNullOrEmpty(BoBoWakeOnLan.NormalizeMacAddress("FF:FF:FF:FF:FF:FF"));
+                using (var rx = new System.Net.Sockets.UdpClient(new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 0)))
+                {
+                    int rxPort = ((System.Net.IPEndPoint)rx.Client.LocalEndPoint).Port;
+                    rx.Client.ReceiveTimeout = 2000;
+                    var sendRes = BoBoWakeOnLan.SendMagicPacket(norm, "127.0.0.1", rxPort);
+                    var anyEp = new System.Net.IPEndPoint(System.Net.IPAddress.Any, 0);
+                    byte[] recvBytes = rx.Receive(ref anyEp);
+                    string parsedMac;
+                    bool parsedOk = BoBoWakeOnLan.TryParseMagicPacket(recvBytes, out parsedMac);
+                    wolOk = badRej && sendRes.Item1 && recvBytes.Length == 102 && parsedOk && parsedMac == "AA:BB:CC:DD:EE:01";
+                    wolDetail = "sent=" + sendRes.Item2 + " len=" + recvBytes.Length + " parsed=" + parsedMac;
+                }
+            }
+            catch (Exception ex) { wolDetail = ex.Message; }
+            Check("V8.5.0 原生 Wake-on-LAN 102B IEEE Magic Packet 真实 UDP 环回收发与 MAC 校验", wolOk, wolDetail);
+
+            bool file64Ok = false;
+            string file64Detail = "";
+            try
+            {
+                long offset5GiB = 5L * 1024L * 1024L * 1024L + 12345L;
+                byte[] sample = new byte[] { 0x42, 0x6F, 0x42, 0x6F, 0x38, 0x35 };
+                byte[] wire = BoBoProtocol.BuildFileChunkPayload("T850LARGEFILE001", offset5GiB, sample, sample.Length);
+                string outTid;
+                long outOff;
+                byte[] outData;
+                bool parseOk = BoBoProtocol.ParseFileChunkPayload(wire, out outTid, out outOff, out outData);
+                file64Ok = BoBoProtocol.MaxFileTransferBytes == (1024L * 1024L * 1024L * 1024L)
+                    && parseOk && outOff == offset5GiB && outData != null && outData.Length == sample.Length && outData[0] == 0x42;
+                file64Detail = "capTiB=" + (BoBoProtocol.MaxFileTransferBytes / (1024L * 1024L * 1024L * 1024L)) + " off5G=" + outOff;
+            }
+            catch (Exception ex) { file64Detail = ex.Message; }
+            Check("V8.5.0 突破 2GiB 限制至 1 TiB 64位流式文件分块（5 GiB 偏移量往返校验）", file64Ok, file64Detail);
+
+            bool failoverOk = false;
+            string failoverDetail = "";
+            System.Net.Sockets.TcpListener failLn = null;
+            System.Net.Sockets.TcpListener goodLn = null;
+            try
+            {
+                BoBoSignalingClient.ResetCircuitBreakerForTest();
+                failLn = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                goodLn = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+                failLn.Start();
+                goodLn.Start();
+                int failPort = ((System.Net.IPEndPoint)failLn.LocalEndpoint).Port;
+                int goodPort = ((System.Net.IPEndPoint)goodLn.LocalEndpoint).Port;
+
+                var tFail = System.Threading.Tasks.Task.Run(delegate
+                {
+                    try
+                    {
+                        using (var c = failLn.AcceptTcpClient())
+                        using (var ns = c.GetStream())
+                        {
+                            byte[] buf = new byte[1024];
+                            ns.Read(buf, 0, buf.Length);
+                            byte[] resp = Encoding.ASCII.GetBytes("HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: 31\r\nConnection: close\r\n\r\n{\"ok\":false,\"error\":\"draining\"}");
+                            ns.Write(resp, 0, resp.Length);
+                        }
+                    }
+                    catch { }
+                });
+                var tGood = System.Threading.Tasks.Task.Run(delegate
+                {
+                    try
+                    {
+                        using (var c = goodLn.AcceptTcpClient())
+                        using (var ns = c.GetStream())
+                        {
+                            byte[] buf = new byte[1024];
+                            ns.Read(buf, 0, buf.Length);
+                            string body = "{\"ok\":true,\"deviceCode\":\"850123456\",\"nodeId\":\"bobo-v85\",\"certThumbprint\":\"" + new string('a', 64) + "\",\"deviceName\":\"NodeB\",\"platform\":\"windows\",\"hostPort\":49810,\"relayTcpPort\":49810,\"relayUdpPort\":49811}";
+                            byte[] bodyB = Encoding.UTF8.GetBytes(body);
+                            byte[] hdr = Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + bodyB.Length + "\r\nConnection: close\r\n\r\n");
+                            ns.Write(hdr, 0, hdr.Length);
+                            ns.Write(bodyB, 0, bodyB.Length);
+                        }
+                    }
+                    catch { }
+                });
+
+                var relays = new List<BoBoCustomRelay>
+                {
+                    new BoBoCustomRelay { Id = "r1", Host = "127.0.0.1", Port = 49810, HealthUrl = "http://127.0.0.1:" + failPort + "/bobo-relay/health", LastRttMs = 5 },
+                    new BoBoCustomRelay { Id = "r2", Host = "127.0.0.1", Port = 49810, HealthUrl = "http://127.0.0.1:" + goodPort + "/bobo-relay/health", LastRttMs = 15 }
+                };
+                var res = BoBoSignalingClient.ResolveByCodeWithFailoverAsync(relays, "850123456", System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                bool trippedR1 = BoBoSignalingClient.IsCircuitOpen("http://127.0.0.1:" + failPort);
+                bool healthyR2 = !BoBoSignalingClient.IsCircuitOpen("http://127.0.0.1:" + goodPort);
+                failoverOk = res.Item1 != null && res.Item1.Id == "r2" && res.Item3 != null && res.Item3.Ok
+                    && res.Item3.NodeId == "bobo-v85" && trippedR1 && healthyR2;
+                failoverDetail = "winner=" + (res.Item1 != null ? res.Item1.Id : "none") + " trippedR1=" + trippedR1 + " healthyR2=" + healthyR2;
+                BoBoSignalingClient.ResetCircuitBreakerForTest();
+            }
+            catch (Exception ex) { failoverDetail = ex.Message; }
+            finally
+            {
+                try { if (failLn != null) failLn.Stop(); } catch { }
+                try { if (goodLn != null) goodLn.Stop(); } catch { }
+            }
+            Check("V8.5.0 多节点 V8 信令自动故障转移与 503/429 熔断冷却校验", failoverOk, failoverDetail);
         }
 
         private static void Check(string name, bool passed, string detail)

@@ -1,0 +1,34 @@
+services:
+  bobo-relay:
+    build: .
+    container_name: bobo-relay
+    restart: unless-stopped
+    command:
+      - "-listen=:49810"
+      - "-udp-listen=:49811"
+      - "-stun-listen=:49812"
+      - "-health-listen=127.0.0.1:49819"
+      - "-trust-proxy"
+      - "-max-sessions=512"
+      - "-max-rooms=2048"
+      - "-max-rooms-per-ip=16"
+      - "-resolve-rpm=20"
+      - "-resolve-miss-ban=8"
+      - "-region=${BOBO_RELAY_REGION:-cn-edge}"
+    network_mode: host
+
+  caddy:
+    image: caddy:2.8-alpine
+    container_name: bobo-relay-caddy
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      - BOBO_RELAY_DOMAIN=${BOBO_RELAY_DOMAIN:?set BOBO_RELAY_DOMAIN e.g. relay.example.com}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

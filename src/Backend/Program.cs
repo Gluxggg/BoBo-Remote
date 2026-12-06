@@ -27,6 +27,7 @@ namespace DualRemote
         internal static int Main(string[] args)
         {
             bool selfTest = false;
+            bool netemE2E = false;
             bool smokeCheck = false;
             bool forceTour = false;
             bool applyUpdate = false;
@@ -45,6 +46,10 @@ namespace DualRemote
                 if (string.Equals(arg, "--self-test", StringComparison.OrdinalIgnoreCase))
                 {
                     selfTest = true;
+                }
+                else if (string.Equals(arg, "--netem-e2e", StringComparison.OrdinalIgnoreCase))
+                {
+                    netemE2E = true;
                 }
                 else if (string.Equals(arg, "--smoke-check", StringComparison.OrdinalIgnoreCase))
                 {
@@ -149,6 +154,11 @@ namespace DualRemote
             if (applyUpdate)
             {
                 return AppUpdater.RunApplyUpdate(args);
+            }
+            if (netemE2E)
+            {
+                AttachConsole(AttachParentProcess);
+                return BoBoNetemE2E.Run(args);
             }
             if (selfTest)
             {

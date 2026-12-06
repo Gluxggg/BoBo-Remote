@@ -469,7 +469,7 @@ namespace DualRemote
                 BackColor = Color.Transparent,
                 Margin = new Padding(0, (int)Math.Round(4 * dpi), (int)Math.Round(8 * dpi), 0)
             };
-            Bitmap brandBmp = Theme.GetBrandLogoBitmap();
+            Bitmap brandBmp = Theme.GetBrandCatCutoutBitmap() ?? Theme.GetBrandLogoBitmap();
             if (brandBmp != null) topBarLogo.Image = brandBmp;
             leftFlow.Controls.Add(topBarLogo);
 

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -24,6 +25,7 @@ namespace DualRemote
     internal sealed class BoBoV8ResolvedPeer
     {
         internal bool Ok;
+        internal int HttpStatus;
         internal string DeviceCode = "";
         internal string NodeId = "";
         internal string CertThumbprint = "";
@@ -42,6 +44,7 @@ namespace DualRemote
     internal sealed class BoBoV8PairTicket
     {
         internal bool Ok;
+        internal int HttpStatus;
         internal string SessionToken = "";
         internal int RelayTcpPort;
         internal int RelayUdpPort;
@@ -67,14 +70,62 @@ namespace DualRemote
         private static readonly byte[] TcpRoomMagic = Encoding.ASCII.GetBytes("BOBOR8\r\n");
         private static readonly byte[] UdpRoomMagic = Encoding.ASCII.GetBytes("BOP8");
 
+        private sealed class CircuitEntry
+        {
+            internal int ConsecutiveFailures;
+            internal long OpenUntilUtcTicks;
+        }
+
+        private static readonly ConcurrentDictionary<string, CircuitEntry> circuitStates =
+            new ConcurrentDictionary<string, CircuitEntry>(StringComparer.OrdinalIgnoreCase);
+
         static BoBoSignalingClient()
         {
             try
             {
+                ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
                 if (ServicePointManager.DefaultConnectionLimit < 16)
                     ServicePointManager.DefaultConnectionLimit = 16;
             }
             catch { }
+        }
+
+        internal static void ResetCircuitBreakerForTest()
+        {
+            circuitStates.Clear();
+        }
+
+        internal static bool IsCircuitOpen(string baseUrl)
+        {
+            string key = NormalizeBaseUrl(baseUrl);
+            if (string.IsNullOrEmpty(key)) return false;
+            CircuitEntry ce;
+            if (!circuitStates.TryGetValue(key, out ce) || ce == null) return false;
+            return DateTime.UtcNow.Ticks < ce.OpenUntilUtcTicks;
+        }
+
+        private static void RecordOutcome(string baseUrl, int httpStatus, bool ok, int retryAfterSec = 0)
+        {
+            string key = NormalizeBaseUrl(baseUrl);
+            if (string.IsNullOrEmpty(key)) return;
+            if (ok)
+            {
+                CircuitEntry ignored;
+                circuitStates.TryRemove(key, out ignored);
+                return;
+            }
+            // Only trip circuit on transport/timeout (0), 429 rate-limit, or 5xx server failure; 404 means host is simply offline on this node
+            bool hardFail = httpStatus == 0 || httpStatus == 429 || httpStatus >= 500;
+            if (!hardFail) return;
+            CircuitEntry ce = circuitStates.GetOrAdd(key, delegate { return new CircuitEntry(); });
+            int fails = Interlocked.Increment(ref ce.ConsecutiveFailures);
+            if (httpStatus == 429 || httpStatus == 503 || fails >= 2)
+            {
+                int cooldownSec = retryAfterSec > 0
+                    ? Math.Min(120, retryAfterSec)
+                    : Math.Min(60, 10 * Math.Min(6, fails));
+                Interlocked.Exchange(ref ce.OpenUntilUtcTicks, DateTime.UtcNow.AddSeconds(cooldownSec).Ticks);
+            }
         }
 
         internal static string DeriveBaseUrl(BoBoCustomRelay relay)
@@ -89,11 +140,90 @@ namespace DualRemote
                     return u.GetLeftPart(UriPartial.Authority);
                 }
             }
-            int port = relay.Port > 0 && relay.Port < 65535 ? (relay.Port + 1) : 49811;
             string host = relay.Host.Trim();
             if (host.IndexOf(':') >= 0 && !host.StartsWith("[", StringComparison.Ordinal))
                 host = "[" + host + "]";
+            if (relay.Port == 443)
+                return "https://" + host;
+            int port = relay.Port > 0 && relay.Port < 65535 ? (relay.Port + 1) : 49811;
             return "http://" + host + ":" + port;
+        }
+
+        /// <summary>
+        /// Multi-node V8 resolve with circuit-breaker failover: tries healthy lowest-score relay nodes first,
+        /// skipping recently tripped nodes and falling back cleanly when a primary relay times out or returns 5xx/429.
+        /// </summary>
+        internal static async Task<Tuple<BoBoCustomRelay, string, BoBoV8ResolvedPeer>> ResolveByCodeWithFailoverAsync(
+            IList<BoBoCustomRelay> relays, string deviceCode, CancellationToken ct)
+        {
+            if (relays == null || relays.Count == 0)
+                return Tuple.Create((BoBoCustomRelay)null, "", new BoBoV8ResolvedPeer { Ok = false, Error = "no relay configured" });
+
+            var healthy = new List<Tuple<BoBoCustomRelay, string>>();
+            var tripped = new List<Tuple<BoBoCustomRelay, string>>();
+            var sorted = new List<BoBoCustomRelay>(relays);
+            sorted.Sort(delegate(BoBoCustomRelay a, BoBoCustomRelay b)
+            {
+                double sa = (a != null && !double.IsInfinity(a.LastScore)) ? a.LastScore : (a != null && a.LastRttMs > 0 ? a.LastRttMs : 5000.0);
+                double sb = (b != null && !double.IsInfinity(b.LastScore)) ? b.LastScore : (b != null && b.LastRttMs > 0 ? b.LastRttMs : 5000.0);
+                return sa.CompareTo(sb);
+            });
+            for (int i = 0; i < sorted.Count; i++)
+            {
+                BoBoCustomRelay r = sorted[i];
+                string bUrl = DeriveBaseUrl(r);
+                if (string.IsNullOrEmpty(bUrl)) continue;
+                if (IsCircuitOpen(bUrl)) tripped.Add(Tuple.Create(r, bUrl));
+                else healthy.Add(Tuple.Create(r, bUrl));
+            }
+            // Try healthy nodes first; if all are tripped, give tripped nodes one fallback attempt
+            List<Tuple<BoBoCustomRelay, string>> order = healthy.Count > 0 ? healthy : tripped;
+            BoBoV8ResolvedPeer lastErr = new BoBoV8ResolvedPeer { Ok = false, Error = "host offline" };
+            for (int i = 0; i < order.Count; i++)
+            {
+                if (ct.IsCancellationRequested) break;
+                BoBoCustomRelay cand = order[i].Item1;
+                string url = order[i].Item2;
+                BoBoV8ResolvedPeer peer = await ResolveByCodeAsync(url, deviceCode, ct).ConfigureAwait(false);
+                if (peer != null && peer.Ok && !string.IsNullOrEmpty(peer.NodeId))
+                {
+                    cand.ConsecutiveFailures = 0;
+                    return Tuple.Create(cand, url, peer);
+                }
+                if (peer != null) lastErr = peer;
+            }
+            return Tuple.Create((BoBoCustomRelay)null, "", lastErr);
+        }
+
+        internal static async Task<Tuple<string, BoBoV8PairTicket>> RequestPairSessionWithFailoverAsync(
+            IList<string> baseUrls,
+            string deviceCode,
+            string controllerNodeId,
+            List<string> controllerEndpoints,
+            CancellationToken ct)
+        {
+            if (baseUrls == null || baseUrls.Count == 0)
+                return Tuple.Create("", new BoBoV8PairTicket { Ok = false, Error = "no relay url" });
+            var healthy = new List<string>();
+            var tripped = new List<string>();
+            for (int i = 0; i < baseUrls.Count; i++)
+            {
+                string u = NormalizeBaseUrl(baseUrls[i]);
+                if (string.IsNullOrEmpty(u)) continue;
+                if (IsCircuitOpen(u)) tripped.Add(u);
+                else healthy.Add(u);
+            }
+            List<string> order = healthy.Count > 0 ? healthy : tripped;
+            BoBoV8PairTicket last = new BoBoV8PairTicket { Ok = false, Error = "pair failed" };
+            for (int i = 0; i < order.Count; i++)
+            {
+                if (ct.IsCancellationRequested) break;
+                BoBoV8PairTicket t = await RequestPairSessionAsync(order[i], deviceCode, controllerNodeId, controllerEndpoints, ct).ConfigureAwait(false);
+                if (t != null && t.Ok && !string.IsNullOrEmpty(t.SessionToken))
+                    return Tuple.Create(order[i], t);
+                if (t != null) last = t;
+            }
+            return Tuple.Create("", last);
         }
 
         internal static async Task<Tuple<bool, string, string>> RegisterHostAsync(
@@ -157,8 +287,10 @@ namespace DualRemote
             string cleanCode = (deviceCode ?? "").Replace(" ", "").Trim();
             string url = NormalizeBaseUrl(baseUrl) + "/v8/resolve?code=" + Uri.EscapeDataString(cleanCode);
             Tuple<int, Dictionary<string, object>, string> res = await GetJsonAsync(url, 4000, ct).ConfigureAwait(false);
+            result.HttpStatus = res.Item1;
             if (res.Item1 == 200 && res.Item2 != null && BoBoProtocol.GetBool(res.Item2, "ok", false))
             {
+                RecordOutcome(baseUrl, 200, true);
                 result.Ok = true;
                 result.DeviceCode = BoBoProtocol.GetStr(res.Item2, "deviceCode", cleanCode);
                 result.NodeId = BoBoProtocol.GetStr(res.Item2, "nodeId", "");
@@ -174,6 +306,8 @@ namespace DualRemote
                 result.StunPort = BoBoProtocol.GetInt(res.Item2, "stunPort", 0);
                 return result;
             }
+            int retrySec = res.Item2 != null ? BoBoProtocol.GetInt(res.Item2, "retryAfterS", 0) : 0;
+            RecordOutcome(baseUrl, res.Item1, false, retrySec);
             result.Error = res.Item2 != null ? BoBoProtocol.GetStr(res.Item2, "error", res.Item3) : res.Item3;
             return result;
         }
@@ -192,8 +326,10 @@ namespace DualRemote
             payload["controllerNodeId"] = controllerNodeId ?? "";
             payload["controllerEndpoints"] = controllerEndpoints ?? new List<string>();
             Tuple<int, Dictionary<string, object>, string> res = await PostJsonAsync(url, payload, 4000, ct).ConfigureAwait(false);
+            ticket.HttpStatus = res.Item1;
             if (res.Item1 == 200 && res.Item2 != null && BoBoProtocol.GetBool(res.Item2, "ok", false))
             {
+                RecordOutcome(baseUrl, 200, true);
                 ticket.Ok = true;
                 ticket.SessionToken = BoBoProtocol.GetStr(res.Item2, "sessionToken", "");
                 ticket.RelayTcpPort = BoBoProtocol.GetInt(res.Item2, "relayTcpPort", 0);
@@ -201,6 +337,8 @@ namespace DualRemote
                 ticket.StunPort = BoBoProtocol.GetInt(res.Item2, "stunPort", 0);
                 return ticket;
             }
+            int retrySec = res.Item2 != null ? BoBoProtocol.GetInt(res.Item2, "retryAfterS", 0) : 0;
+            RecordOutcome(baseUrl, res.Item1, false, retrySec);
             ticket.Error = res.Item2 != null ? BoBoProtocol.GetStr(res.Item2, "error", res.Item3) : res.Item3;
             return ticket;
         }
@@ -372,6 +510,9 @@ namespace DualRemote
                 req.KeepAlive = true;
                 req.ServicePoint.Expect100Continue = false;
                 req.ServicePoint.ConnectionLeaseTimeout = 60000;
+                string authTok = Environment.GetEnvironmentVariable("BOBO_RELAY_AUTH_TOKEN");
+                if (!string.IsNullOrWhiteSpace(authTok))
+                    req.Headers["X-BoBo-Relay-Token"] = authTok.Trim();
                 using (ct.Register(delegate { try { req.Abort(); } catch { } }))
                 {
                     if (body != null)

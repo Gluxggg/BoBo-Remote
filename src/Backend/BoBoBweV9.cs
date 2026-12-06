@@ -376,8 +376,8 @@ namespace DualRemote
                     smoothedRecvKbps = smoothedRecvKbps <= 1.0 ? tel.MeasuredRecvKbps : (smoothedRecvKbps * 0.40 + tel.MeasuredRecvKbps * 0.60);
                 }
 
-                // Explicit App-Limited detection (static desktop / low-motion frames)
-                bool appLimited = hasSend && (tel.ActualSendKbps < currentWireKbps * 0.72);
+                // Explicit App-Limited detection (cold-start before send-rate window OR static desktop / low-motion frames)
+                bool appLimited = !hasSend || tel.ActualSendKbps < 300 || (tel.ActualSendKbps < currentWireKbps * 0.72);
 
                 // Effective physical link delivery capacity estimate (compensating for wireless random loss so BtlBw tracks true wire cap!)
                 double grossDeliveredKbps = 0.0;

@@ -18,6 +18,7 @@ namespace DualRemote
         internal string CertThumbprint = "";
         internal string LastHost = "";
         internal int LastPort = BoBoProtocol.DefaultTcpPort;
+        internal string MacAddress = "";
         internal List<string> KnownEndpoints = new List<string>();
         internal string PairedAtUtc = "";
         internal string LastConnectedUtc = "";
@@ -448,6 +449,7 @@ namespace DualRemote
                     CertThumbprint = thumb,
                     LastHost = lastHost,
                     LastPort = lastPort,
+                    MacAddress = BoBoWakeOnLan.NormalizeMacAddress(ReadStr(m, "macAddress")),
                     KnownEndpoints = knownEps,
                     PairedAtUtc = ReadStr(m, "pairedAtUtc"),
                     LastConnectedUtc = ReadStr(m, "lastConnectedUtc")
@@ -538,6 +540,8 @@ namespace DualRemote
                     m["certThumbprint"] = p.CertThumbprint ?? "";
                     m["lastHost"] = p.LastHost ?? "";
                     m["lastPort"] = (p.LastPort > 0 && p.LastPort <= 65535) ? p.LastPort : BoBoProtocol.DefaultTcpPort;
+                    if (!string.IsNullOrWhiteSpace(p.MacAddress))
+                        m["macAddress"] = p.MacAddress;
                     if (p.KnownEndpoints != null && p.KnownEndpoints.Count > 0)
                         m["knownEndpoints"] = p.KnownEndpoints.ToArray();
                     m["pairedAtUtc"] = p.PairedAtUtc ?? "";
@@ -659,6 +663,7 @@ namespace DualRemote
                         if (!string.IsNullOrWhiteSpace(peer.DeviceCode)) sessionPeers[i].DeviceCode = peer.DeviceCode;
                         if (!string.IsNullOrWhiteSpace(peer.LastHost)) sessionPeers[i].LastHost = peer.LastHost;
                         if (peer.LastPort > 0 && peer.LastPort <= 65535) sessionPeers[i].LastPort = peer.LastPort;
+                        if (!string.IsNullOrWhiteSpace(peer.MacAddress)) sessionPeers[i].MacAddress = BoBoWakeOnLan.NormalizeMacAddress(peer.MacAddress);
                         if (sessionPeers[i].KnownEndpoints == null) sessionPeers[i].KnownEndpoints = new List<string>();
                         if (!string.IsNullOrWhiteSpace(sessionPeers[i].LastHost))
                             PrependUniqueEndpoint(sessionPeers[i].KnownEndpoints, Engines.FormatHostPort(sessionPeers[i].LastHost, sessionPeers[i].LastPort));
@@ -687,6 +692,7 @@ namespace DualRemote
                     CertThumbprint = peer.CertThumbprint,
                     LastHost = peer.LastHost ?? "",
                     LastPort = spPort,
+                    MacAddress = BoBoWakeOnLan.NormalizeMacAddress(peer.MacAddress),
                     KnownEndpoints = spEndpoints,
                     IsSessionOnly = true
                 });
@@ -728,6 +734,8 @@ namespace DualRemote
                 {
                     if (!string.IsNullOrWhiteSpace(peer.DeviceCode)) existing.DeviceCode = peer.DeviceCode;
                     if (!string.IsNullOrWhiteSpace(peer.DeviceName)) existing.DeviceName = peer.DeviceName;
+                    string normMac = BoBoWakeOnLan.NormalizeMacAddress(peer.MacAddress);
+                    if (!string.IsNullOrEmpty(normMac)) existing.MacAddress = normMac;
                     if (!string.IsNullOrWhiteSpace(peer.LastHost))
                     {
                         existing.LastHost = peer.LastHost;
@@ -758,6 +766,7 @@ namespace DualRemote
                         CertThumbprint = peer.CertThumbprint,
                         LastHost = peer.LastHost ?? "",
                         LastPort = effPort,
+                        MacAddress = BoBoWakeOnLan.NormalizeMacAddress(peer.MacAddress),
                         KnownEndpoints = eps,
                         PairedAtUtc = string.IsNullOrWhiteSpace(peer.PairedAtUtc) ? nowIso : peer.PairedAtUtc,
                         LastConnectedUtc = nowIso

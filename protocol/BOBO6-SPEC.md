@@ -53,7 +53,7 @@ Offset  Size  Type      Field
 | `0x02` | `VideoH264` | `[0..1] uint16 LE width`, `[2..3] uint16 LE height`, `[4] uint8 keyframeFlag (bit0=1 表示 IDR)`, `[5..] H.264 Annex-B 码流 (00 00 00 01 起始码，IDR 前必须含 SPS+PPS)` |
 | `0x03` | `AudioAdpcm` | `[0..3] int32 LE sampleRate (48000)`, `[4] uint8 channels (2)`, `[5..6] uint16 LE sampleCount`, `[7..] IMA-ADPCM 立体声数据` |
 | `0x04` | `InputEvent` | 固定 6 字节：`[0] uint8 kind`, `[1] uint8 flags`, `[2..3] int16 LE a`, `[4..5] int16 LE b` |
-| `0x05` | `FileChunk` | `[0..15] 16B ASCII transferId (右补 0x00)`, `[16..23] int64 LE fileOffset`, `[24..] 文件块原始字节`（单块 `<= 512 KiB`，单文件 `<= 2 GiB`，强制校验 `offset >= 0 && offset + len <= totalBytes` 及必填 64 位 SHA-256） |
+| `0x05` | `FileChunk` | `[0..15] 16B ASCII transferId (右补 0x00)`, `[16..23] int64 LE fileOffset`, `[24..] 文件块原始字节`（单块 `<= 512 KiB`，单文件 `<= 1 TiB` 64 位流式传输，强制校验 `offset >= 0 && offset + len <= totalBytes` 及必填 64 位 SHA-256） |
 | `0x06` | `CursorShape` | `[0] uint8 standardCursorId (0=Hidden, 1=Arrow, 2=IBeam, ... 13=Help)`。客户端在 `START_STREAM` 声明 `cursorMetrics: true` 后，主机可追加 `[1] uint8 width`、`[2] uint8 height`，单位为主机桌面像素，每边最大 128。UDP 类型的载荷在此格式前另带 4 字节小端序号。旧端只发送和读取光标编号。 |
 | `0x07` | `AudioAac` | `[0..3] int32 LE sampleRate (48000)`, `[4] uint8 channels (2)`, `[5..6] uint16 LE sampleCount`, `[7..] ADTS 封装 AAC-LC 音频帧（当 `START_STREAM.audioCodecs` 协商 `"aac"` 时启用，否则保持 `0x03` IMA-ADPCM）` |
 | `0x08` | `VideoHevc` | `v7.4.0+`：帧结构同 `0x02`，`[5..]` 为 H.265 (HEVC) Annex-B 码流（IRAP 前含 VPS+SPS+PPS，当双方协商 `"hevc"` 时启用，不兼容设备无感回落 `0x02 VideoH264`） |
@@ -118,7 +118,7 @@ Host → Client:
   "deviceCode": "987654321",
   "deviceName": "Workstation",
   "certThumbprint": "<64-hex>",
-  "version": "8.4.2",
+  "version": "8.5.0",
   "allowIncoming": true,
   "authorized": true,
   "tcpPort": 49810,
@@ -168,7 +168,7 @@ Host → Client:
 | `HOST_NOTICE` | H → C | `v7.6.0+`：`code`（如 `"LOCK_SERVICE_NEEDED"`）, `message`。当宿主未安装 `BoBoRemoteService` 且进入 `Winlogon`/UAC 安全桌面时节流提示控制端 |
 | `CLIPBOARD_TEXT` | C → H | `text`, `injectUnicode` |
 | `PING` / `PONG` | C ↔ H | `ts`（回传相同数值） |
-| `FILE_OFFER` → `FILE_ACCEPT` → `0x05 FileChunk*` → `FILE_DONE` → `FILE_ACK` | C ↔ H | `transferId` (16B ASCII), `fileName`, `totalBytes` (`<= 2 GiB`), `sha256` (必填 64-hex), `ok`, `savedPath`, `error`；`v7.6.11+` `FILE_ACCEPT` 新增 `resumeOffset` 与 `alreadyCompleted` 支持断线续传与 20 分钟幂等去重 |
+| `FILE_OFFER` → `FILE_ACCEPT` → `0x05 FileChunk*` → `FILE_DONE` → `FILE_ACK` | C ↔ H | `transferId` (16B ASCII), `fileName`, `totalBytes` (`<= 1 TiB`), `sha256` (必填 64-hex), `ok`, `savedPath`, `error`；`v7.6.11+` `FILE_ACCEPT` 新增 `resumeOffset` 与 `alreadyCompleted` 支持断线续传与 20 分钟幂等去重 |
 | `FILE_LIST_REQ` → `FILE_LIST_RESP` · `FILE_PULL_REQ` → `FILE_PULL_OFFER` → `0x05 FileChunk*` → `FILE_PULL_DONE` | C ↔ H | `v7.6.11+`：会话内双向浏览与从被控端拉取文件。`FILE_LIST_REQ{path}` / `FILE_LIST_RESP{ok, currentPath, parentPath, entries[]}`；`FILE_PULL_REQ{transferId, path, resumeOffset, knownSha256}` / `FILE_PULL_OFFER{ok, transferId, fileName, totalBytes, sha256, resumeOffset}` / `FILE_PULL_DONE{ok, transferId, totalBytes, sha256}`；拒绝重解析点及 `node.pfx`/`authorized-peers.dpapi` 等受保护状态目录；`v7.6.12+` 默认仅共享桌面/下载/文档及显式授权目录，并在打开句柄后校验 `GetFinalPathNameByHandleW` 真实路径；`v7.6.13+` 新增 `FILE_PULL_PREPARING{transferId, hashedBytes, totalBytes}` 异步分块哈希准备进度心跳，并在哈希、发包与收尾阶段全程复核共享目录范围与读写开关 |
 | `SESSION_ENDED` | H → C | `v7.6.12+`（`v7.6.26+` 四端互通）：`code`（如 `HOST_USER_DISCONNECT` / `HOST_DISABLED` / `AUTH_REVOKED` / `SESSION_SUPERSEDED` / `HOST_SHUTDOWN`）、`reason`、`allowAutoReconnect`。用于区分被控主动断开/撤权/会话抢占与普通网络中断，禁止主动结束会话触发自动重连 |
 | `DISCONNECT` | 双向 | 优雅断开（`v7.6.8+` `C → H` 可选携带 `lockOnDisconnect`、`restoreHostAudio`；`v7.6.10+` 保证在取消连接令牌前通过 `BypassCancellation` 入队冲洗并 `Shutdown(Send)`） |

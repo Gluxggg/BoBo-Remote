@@ -862,11 +862,11 @@ struct BoBoHostSession {
             }
 
             if (capOk && !changed && !forceProduce) {
-                // V8 True RGB 4:4:4 Bit-Exact Lossless Refinement:
-                // Triggers only after desktop motion settles >=140ms (zero interference with 120-240Hz motion)
+                // V8.5 True RGB 4:4:4 Bit-Exact Lossless Refinement:
+                // Snaps crisp text after 85ms idle settle (zero interference with active 120-240Hz motion)
                 if (chroma444Enabled.load(std::memory_order_acquire) &&
                     hasEmittedAnyRealFrame && !chroma444SentForStatic && effBacklogMs < 35 &&
-                    (nowMs - lastMotionFrameMs) >= 140 && (nowMs - lastChroma444SentMs) >= 160) {
+                    (nowMs - lastMotionFrameMs) >= 85 && (nowMs - lastChroma444SentMs) >= 110) {
                     BoBoVideoFrameCallback cb444 = nullptr;
                     {
                         std::lock_guard<std::mutex> clk(chroma444CbMutex);

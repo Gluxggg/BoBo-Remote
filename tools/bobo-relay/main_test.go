@@ -2,12 +2,21 @@ package main
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -606,5 +615,177 @@ func TestV8MultiTenantSignalingAndDynamicTcpUdpRelay(t *testing.T) {
 	snap := fetchHealth(t, srv.HealthAddr())
 	if !snap.V8Rendezvous || snap.RegisteredHosts < 1 {
 		t.Fatalf("expected V8 health telemetry, got %+v", snap)
+	}
+}
+
+func TestV8AntiAbuseRateLimitAndEnumLockout(t *testing.T) {
+	srv := NewRelayServer(RelayConfig{
+		ListenAddr:              "127.0.0.1:0",
+		HealthListenAddr:        "127.0.0.1:0",
+		TrustProxy:              true,
+		ResolvePerMinPerIP:      12,
+		ResolveMissBanThreshold: 3,
+		ResolveBanDuration:      30 * time.Second,
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	base := "http://" + srv.HealthAddr()
+	doResolve := func(ip, code string) *http.Response {
+		req, _ := http.NewRequest(http.MethodGet, base+"/v8/resolve?code="+code, nil)
+		req.Header.Set("X-Forwarded-For", ip)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// 3 consecutive unknown-code misses from attacker IP should trigger anti-enumeration ban
+	for i := 0; i < 3; i++ {
+		resp := doResolve("203.0.113.10", "999999991")
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("miss %d expected 404, got %d", i+1, resp.StatusCode)
+		}
+		resp.Body.Close()
+	}
+	blocked := doResolve("203.0.113.10", "999999992")
+	defer blocked.Body.Close()
+	if blocked.StatusCode != http.StatusTooManyRequests || blocked.Header.Get("Retry-After") == "" {
+		t.Fatalf("expected 429 + Retry-After after 3 enumeration misses, got status=%d retry=%q",
+			blocked.StatusCode, blocked.Header.Get("Retry-After"))
+	}
+
+	// Clean IP must remain unaffected
+	clean := doResolve("198.51.100.7", "999999993")
+	defer clean.Body.Close()
+	if clean.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected clean IP to receive 404 (not banned), got %d", clean.StatusCode)
+	}
+
+	snap := fetchHealth(t, srv.HealthAddr())
+	if snap.EnumBlockedTotal < 1 {
+		t.Fatalf("expected EnumBlockedTotal >= 1, got %+v", snap)
+	}
+}
+
+func TestV8PerIPRoomQuotaAndAuthToken(t *testing.T) {
+	srv := NewRelayServer(RelayConfig{
+		ListenAddr:       "127.0.0.1:0",
+		HealthListenAddr: "127.0.0.1:0",
+		AuthToken:        "cluster-secret-v85",
+		MaxRoomsPerIP:    2,
+		PairPerMinPerIP:  50,
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	base := "http://" + srv.HealthAddr()
+	regBody := `{"deviceCode":"555666777","nodeId":"bobo-h1","certThumbprint":"` + strings.Repeat("b", 64) + `","deviceName":"H1","platform":"windows","hostPort":49810}`
+
+	// Unauthenticated request rejected with 401
+	unauth, err := http.Post(base+"/v8/register", "application/json", strings.NewReader(regBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauth.Body.Close()
+	if unauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without auth token, got %d", unauth.StatusCode)
+	}
+
+	// Authenticated registration succeeds
+	reqReg, _ := http.NewRequest(http.MethodPost, base+"/v8/register", strings.NewReader(regBody))
+	reqReg.Header.Set("Content-Type", "application/json")
+	reqReg.Header.Set("X-BoBo-Relay-Token", "cluster-secret-v85")
+	respReg, err := http.DefaultClient.Do(reqReg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respReg.Body.Close()
+	if respReg.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with valid auth token, got %d", respReg.StatusCode)
+	}
+
+	// 2 rooms succeed; 3rd room from same IP hits per-IP quota 429
+	pairBody := `{"deviceCode":"555666777","controllerNodeId":"bobo-c1"}`
+	for i := 0; i < 3; i++ {
+		reqP, _ := http.NewRequest(http.MethodPost, base+"/v8/pair-session", strings.NewReader(pairBody))
+		reqP.Header.Set("Content-Type", "application/json")
+		reqP.Header.Set("X-BoBo-Relay-Token", "cluster-secret-v85")
+		rp, err := http.DefaultClient.Do(reqP)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rp.Body.Close()
+		want := http.StatusOK
+		if i == 2 {
+			want = http.StatusTooManyRequests
+		}
+		if rp.StatusCode != want {
+			t.Fatalf("pair attempt %d expected %d, got %d", i+1, want, rp.StatusCode)
+		}
+	}
+}
+
+func TestV8NativeTLSSignalingAndMetrics(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpDir := t.TempDir()
+	certFile := filepath.Join(tmpDir, "relay.crt")
+	keyFile := filepath.Join(tmpDir, "relay.key")
+	_ = os.WriteFile(certFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600)
+	_ = os.WriteFile(keyFile, pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(priv)}), 0600)
+
+	srv := NewRelayServer(RelayConfig{
+		ListenAddr:       "127.0.0.1:0",
+		HealthListenAddr: "127.0.0.1:0",
+		TLSCertFile:      certFile,
+		TLSKeyFile:       keyFile,
+		Region:           "tls-test",
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	hc := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12},
+		},
+		Timeout: 3 * time.Second,
+	}
+	resp, err := hc.Get("https://" + srv.HealthAddr() + "/v8/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on HTTPS /v8/metrics, got %d", resp.StatusCode)
+	}
+	var snap HealthSnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+		t.Fatal(err)
+	}
+	if !snap.OK || !snap.TLS || !snap.V8SignalingEnabled || snap.Region != "tls-test" {
+		t.Fatalf("unexpected TLS metrics snapshot: %+v", snap)
 	}
 }
