@@ -26,7 +26,12 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v8.4.0`)
+### At a Glance (`v8.4.1`)
+
+- **Instant Floating Control Center Apply + Translucent Liquid Glass Weak-Net Auto-Match Capsule + Liquid Glass Tactile Craft & UI De-duplication (`v8.4.1`)**:
+  - **Zero-Lag Immediate Floating Controls**: Connects [StreamToolbarOverlay.cs](src/StreamToolbarOverlay.cs) and the top-bar control center through unified live model sync (`ExternalControlCenterProvider` in [NativeStreamForm.cs](src/NativeStreamForm.cs)), completes all missing `RefreshLiveModel` fields, adds 1s live header telemetry sync, disables `StandardDoubleClick` click-swallowing, and handles capture loss cleanly—every toggle/preset applies and reflects immediately without closing and reopening.
+  - **Translucent Liquid Glass Weak-Net Capsule with 1-Click Precision Auto-Match**: Rebuilds `WeakNetworkBanner` as a translucent warm-quartz floating capsule (entire body clickable outside close orb, enforced TopMost over D3D11); upgrades `WeakNetworkAdvisoryEvaluator` to catch sustained `BoBo-BWE v9` severe bandwidth throttling (while keeping strict anti-false-alarm silence on spikes and steady WAN) and adds `ComputeSmartMatchProfile` to auto-match exact aspect-preserving resolution, refresh rate, and bitrate in one click with zero follow-up picking.
+  - **Liquid Glass Optical Micro-Interactions & Frontend Simplification**: Adds `DrawLiquidGlassOptics` / `DrawLiquidGlassCapsule` in [RemoteTheme.cs](src/RemoteTheme.cs) (harmonized with `#F3EFE6 / #E8E2D4 / #1A1A1A`), bringing traveling glass lens tabs (`SlidingTabStrip`), refractive mid-flight knob swell (`Switch`), morphing glass lens sliders ([StreamControlCenter.cs](src/StreamControlCenter.cs)), and translucent frosted stream overlays while removing redundant top-bar, settings, and control-center buttons.
 
 - **v9.0 Roadmap Phase 2: 3-Layer Decoupled `BoBo-BWE v9` Congestion Control + `GF(2^8)` Systematic Cauchy Reed-Solomon FEC (`v8.4.0`)**:
   - **3-Layer Decoupled `BoBo-BWE v9` (Forward OWD Trendline + BBR Max-Filtered Delivery Rate + Gilbert-Elliott Loss Separation)**: Adds [BoBoBweV9.cs](src/Backend/BoBoBweV9.cs) (`BoBoOwdObserver` + `BoBoBweV9Controller`) and backward-compatible 23-byte extended UDP `Feedback` ([BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs) · [BoBoHostServer.cs](src/Backend/BoBoHostServer.cs)), isolating forward queueing delay from reverse ACK jitter and clock skew, separating wireless random loss from router queue overflow, adding active `ProbeRtt` anti-bufferbloat draining, and solving BPP-normalized FPS/scale budgets.
@@ -252,7 +257,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v8.4.0`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v8.4.1`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -294,7 +299,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v8.4.0` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v8.4.1` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -307,11 +312,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v8.4.0`)
+### Shipped Architecture (`BoBo6.2` · `v8.4.1`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v8.4.0)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v8.4.1)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]
@@ -411,7 +416,7 @@ if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-**Verified Test Coverage (`v8.4.0`)**
+**Verified Test Coverage (`v8.4.1`)**
 - **Local Windows & Pure-Go suite**:
   - **`33/33`** native `BoBoCore.dll` self-tests (on unlocked Windows CI; `MSVC /W4 /WX` zero warnings, covering **`v8.0.0`** true RGB 4:4:4 dirty-tile lossless codec/fuzz guard/HLSL BGRA 4:4:4 render/Waitable SwapChain `MaxLatency=1` & P50–Max summary, **`v7.8.2`** DXGI 56B pacing & P99 drop attribution, and `v7.7.9` WASAPI anti-click/drift compression & 8000Hz coalescing)
   - **`12/12`** pure-Go `native/bobo-tsnet` unit tests + `--self-test`, and **`8/8`** pure-Go `tools/bobo-relay` unit tests (including V8 multi-tenant 9-digit register/`409` anti-hijack/resolve/pair/`403` auth poll + `BOBOR8` TCP room splice + `BOP8` UDP room relay)

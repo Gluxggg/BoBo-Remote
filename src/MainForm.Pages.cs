@@ -38,11 +38,7 @@ namespace DualRemote
         private Button topDisconnectBtn;
         private int topDisconnectCol = -1;
         private int topDisconnectGapCol = -1;
-        private Button topUiModeBtn;
-        private int topUiModeCol = -1;
-        private int topUiModeGapCol = -1;
         private ComboBox settingsUiModeCombo;
-        private Button topGuideBtn;
         private Button topPrivacyBtn;
         private Button topStatusBtn;
         private Button topMenuBtn;
@@ -241,7 +237,7 @@ namespace DualRemote
 
         private Control BuildTopBar()
         {
-            var bar = new CaptionPassThroughGrid { ColumnCount = 17, RowCount = 0, Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = Padding.Empty };
+            var bar = new CaptionPassThroughGrid { ColumnCount = 13, RowCount = 0, Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = Padding.Empty };
             topBarGrid = bar;
             Theme.FixedColumn(bar, 212);
             Theme.FillColumn(bar);
@@ -249,12 +245,6 @@ namespace DualRemote
             Theme.FixedColumn(bar, 0);
             topDisconnectGapCol = bar.ColumnStyles.Count;
             Theme.FixedColumn(bar, 0);
-            topUiModeCol = bar.ColumnStyles.Count;
-            Theme.FixedColumn(bar, 102);
-            topUiModeGapCol = bar.ColumnStyles.Count;
-            Theme.FixedColumn(bar, 8);
-            Theme.FixedColumn(bar, 36);
-            Theme.FixedColumn(bar, 4);
             Theme.FixedColumn(bar, 36);
             Theme.FixedColumn(bar, 4);
             Theme.FixedColumn(bar, 36);
@@ -275,16 +265,6 @@ namespace DualRemote
             topDisconnectBtn.Margin = new Padding(0, 9, 0, 9);
             topDisconnectBtn.Visible = false;
             topDisconnectBtn.Click += delegate { DisconnectAllRemoteSessionsFromUi(); };
-
-            topUiModeBtn = Theme.Action("极简画布", Theme.ButtonStyle.Chip, Theme.Glyph.LayoutSwitch);
-            topUiModeBtn.AccessibleName = "切换桌面端前端风格（Codex 极简内嵌画布 / 经典分组白卡）";
-            topUiModeBtn.Margin = new Padding(0, 10, 0, 10);
-            topUiModeBtn.Click += delegate { ToggleUiDesignMode(); };
-
-            topGuideBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Compass);
-            topGuideBtn.AccessibleName = "新手使用引导";
-            topGuideBtn.Margin = new Padding(0, 7, 0, 7);
-            topGuideBtn.Click += delegate { StartOnboardingTour(false); };
 
             topPrivacyBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Privacy);
             topPrivacyBtn.AccessibleName = "防窥壁纸快捷开关";
@@ -316,7 +296,7 @@ namespace DualRemote
             closeBtn.AccessibleName = "关闭";
             closeBtn.Click += delegate { Close(); };
 
-            Theme.Row(bar, 48, brand, dragSpace, topDisconnectBtn, null, topUiModeBtn, null, topGuideBtn, null, topPrivacyBtn, null, topStatusBtn, null, topMenuBtn, sepWrap, minBtn, maxRestoreBtn, closeBtn);
+            Theme.Row(bar, 48, brand, dragSpace, topDisconnectBtn, null, topPrivacyBtn, null, topStatusBtn, null, topMenuBtn, sepWrap, minBtn, maxRestoreBtn, closeBtn);
             return bar;
         }
 
@@ -909,10 +889,8 @@ namespace DualRemote
             Theme.Row(h, 52, diagDetailsLabel);
             Theme.Row(h, 10);
 
-            var btnBar = Theme.Grid(6);
+            var btnBar = Theme.Grid(4);
             Theme.FixedColumn(btnBar, 114);
-            Theme.FixedColumn(btnBar, 10);
-            Theme.FixedColumn(btnBar, 128);
             Theme.FixedColumn(btnBar, 10);
             Theme.FixedColumn(btnBar, 146);
             Theme.FillColumn(btnBar);
@@ -923,8 +901,6 @@ namespace DualRemote
                 try { await RefreshHostDiagnosticsAsync(); }
                 finally { if (!IsDisposed) refreshDiag.Enabled = true; }
             };
-            var openGuide = Theme.Action("查看使用指南", Theme.ButtonStyle.Secondary, Theme.Glyph.Help);
-            openGuide.Click += delegate { OpenGuide("README.md"); };
             var exportDiag = Theme.Action("导出脱敏诊断包", Theme.ButtonStyle.Secondary, Theme.Glyph.CloudDownload);
             exportDiag.Click += async delegate
             {
@@ -949,7 +925,7 @@ namespace DualRemote
                 }
                 finally { if (!IsDisposed) exportDiag.Enabled = true; }
             };
-            Theme.Row(btnBar, 36, refreshDiag, null, openGuide, null, exportDiag, null);
+            Theme.Row(btnBar, 36, refreshDiag, null, exportDiag, null);
             Theme.Row(h, 36, btnBar);
             hostCard.Controls.Add(h);
 
@@ -970,10 +946,6 @@ namespace DualRemote
                 "免装虚拟网卡 · 双端同账号即可异地直连",
                 settingsCrossNetBtn, 120);
             SyncSettingsCrossNetRow(BoBoEmbeddedTailnet.Default.LatestSnapshot);
-
-            AddGroupedSettingRow(list, true, Theme.Glyph.Cpu, "BoBoCore 原生内核",
-                "DXGI / MF / D3D11 / WASAPI 单文件全内置",
-                BuildEngineActionRow(BoBoCoreInterop.IsLoaded, "运行自检", delegate { RunNativeCoreSelfTestDialog(); }), 186);
 
             settingsIncomingSwitch = BuildToggle("允许本机被控", allowIncomingControl);
             settingsIncomingSwitch.CheckedChanged += delegate
@@ -1018,10 +990,6 @@ namespace DualRemote
             AddGroupedSettingRow(list, true, Theme.Glyph.Key, "本机设备码：" + BoBoIdentityStore.Default.FormattedDeviceCode,
                 "管理本机已授权的远控设备名单",
                 BuildEngineActionRow(true, "管理授权", delegate { ShowAuthorizedPeersDialog(); }), 186);
-
-            AddGroupedSettingRow(list, true, Theme.Glyph.Terminal, "外部 Tailscale CLI",
-                "可选命令行组网补充（优先使用内置通道）",
-                EngineAvailability(Engines.TailscalePresent), 98);
 
             bool svcInstalled, svcRunning, svcSecure;
             string svcExe, svcVer, svcUpReason;
@@ -1288,7 +1256,6 @@ namespace DualRemote
             AddPopupItem(menu,
                 uiDesignMode == Theme.UiDesignMode.CodexInset ? "切换界面风格：暖砂深炭 · 经典分组卡" : "切换界面风格：暖纸墨韵 · 极简画布",
                 delegate { ToggleUiDesignMode(); }, Theme.Glyph.LayoutSwitch);
-            AddPopupItem(menu, "切换防窥屏壁纸 (Ctrl+Alt+Shift+P)", delegate { TogglePrivacyCurtain(false); }, Theme.Glyph.Privacy);
             AddPopupItem(menu, "新手引导使用教程", delegate { StartOnboardingTour(false); }, Theme.Glyph.Compass);
             AddPopupItem(menu, "检查软件更新（当前 v" + AppUpdater.CurrentVersion + "）", delegate
             {
@@ -1952,15 +1919,15 @@ namespace DualRemote
                 new OnboardingStep
                 {
                     Title = "顶部快捷工具栏 · 随时重看引导",
-                    Description = "右上角快捷栏整合了「新手引导 (?)」、「一键防窥」、「本机状态与跨网账号」和「更多功能菜单」。",
-                    Tip = "引导完成后不再自动弹出；以后点右上角「?」随时可重新查看！",
+                    Description = "右上角精简快捷栏保留了高频入口：「一键防窥」、「本机状态与跨网账号」和「更多功能菜单」（含新手引导与风格切换）。",
+                    Tip = "引导完成后不再自动弹出；以后在右上角「更多」或「设置」中随时可重新查看！",
                     PaddingPx = 6,
                     Prepare = delegate
                     {
                         ShowPage(AllDevicesPage);
                         ResetPageScroll(AllDevicesPage);
                     },
-                    ResolveTargetClientRect = delegate { return GetClientRectForSpan(topGuideBtn, topMenuBtn); }
+                    ResolveTargetClientRect = delegate { return GetClientRectForSpan(topPrivacyBtn, topMenuBtn); }
                 }
             };
         }
@@ -2486,11 +2453,6 @@ namespace DualRemote
         private void SyncUiModeControls()
         {
             bool codex = uiDesignMode == Theme.UiDesignMode.CodexInset;
-            if (topUiModeBtn != null)
-            {
-                topUiModeBtn.Text = codex ? "极简画布" : "经典界面";
-                Theme.Highlight(topUiModeBtn, codex);
-            }
             if (settingsUiModeCombo != null)
             {
                 suppressUiModeSync = true;

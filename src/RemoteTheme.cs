@@ -3119,6 +3119,147 @@ namespace DualRemote
             }
         }
 
+        /// <summary>
+        /// Liquid Glass optical lens overlay harmonized with Warm Archival Paper (#F3EFE6 / #E8E2D4 / #1A1A1A).
+        /// Draws a top caustic meniscus sheen, optional frosted quartz grain, and dual-angle Fresnel rim refraction
+        /// without breaking high-contrast accessibility or creating harsh dark edges.
+        /// </summary>
+        internal static void DrawLiquidGlassOptics(Graphics g, RectangleF bounds, float radius, bool darkInkBody, float intensity, bool frostedGrain = false)
+        {
+            if (SystemInformation.HighContrast || bounds.Width < 6f || bounds.Height < 6f) return;
+            float clamped = Math.Max(0f, Math.Min(1f, intensity));
+            if (clamped <= 0.02f) return;
+            float r = Math.Max(1.5f, Math.Min(radius, Math.Min(bounds.Width, bounds.Height) * 0.5f));
+
+            using (var clipPath = Round(bounds, r))
+            {
+                GraphicsState st = g.Save();
+                try
+                {
+                    g.SetClip(clipPath, CombineMode.Intersect);
+                    if (frostedGrain)
+                    {
+                        Bitmap noise = GetFrostedNoiseBitmap();
+                        if (noise != null)
+                        {
+                            using (var tb = new TextureBrush(noise, WrapMode.Tile))
+                                g.FillRectangle(tb, bounds);
+                        }
+                    }
+
+                    // Upper curved caustic meniscus sheen
+                    float sheenH = Math.Max(2f, bounds.Height * 0.48f);
+                    var sheenRect = new RectangleF(bounds.X, bounds.Y, bounds.Width, sheenH);
+                    int sheenAlpha = (int)Math.Round((darkInkBody ? 44f : 118f) * clamped);
+                    if (sheenAlpha > 2)
+                    {
+                        using (var sheenGrad = new LinearGradientBrush(
+                            sheenRect,
+                            Color.FromArgb(sheenAlpha, 255, 253, 248),
+                            Color.FromArgb(0, 255, 253, 248),
+                            LinearGradientMode.Vertical))
+                        {
+                            g.FillRectangle(sheenGrad, sheenRect);
+                        }
+                    }
+
+                    // Bottom gentle counter-refraction lift
+                    float liftH = Math.Max(2f, bounds.Height * 0.24f);
+                    var liftRect = new RectangleF(bounds.X, bounds.Bottom - liftH, bounds.Width, liftH);
+                    int liftAlpha = (int)Math.Round((darkInkBody ? 24f : 42f) * clamped);
+                    if (liftAlpha > 2)
+                    {
+                        using (var liftGrad = new LinearGradientBrush(
+                            liftRect,
+                            Color.FromArgb(0, 255, 253, 248),
+                            Color.FromArgb(liftAlpha, darkInkBody ? 240 : 255, darkInkBody ? 236 : 252, darkInkBody ? 226 : 244),
+                            LinearGradientMode.Vertical))
+                        {
+                            g.FillRectangle(liftGrad, liftRect);
+                        }
+                    }
+                }
+                finally
+                {
+                    g.Restore(st);
+                }
+
+                // Dual-angle Fresnel refractive inner rim (top-left bright caustic -> subtle stone counter-reflection)
+                RectangleF rimRect = RectangleF.Inflate(bounds, -0.75f, -0.75f);
+                if (rimRect.Width > 3f && rimRect.Height > 3f)
+                {
+                    using (var rimPath = Round(rimRect, Math.Max(1.2f, r - 0.75f)))
+                    using (var rimBrush = new LinearGradientBrush(rimRect, Color.White, Color.White, 132f))
+                    {
+                        var cb = new ColorBlend(3);
+                        cb.Positions = new[] { 0f, 0.48f, 1f };
+                        cb.Colors = darkInkBody
+                            ? new[]
+                            {
+                                Color.FromArgb((int)Math.Round(108f * clamped), 255, 252, 245),
+                                Color.FromArgb((int)Math.Round(12f * clamped), 255, 252, 245),
+                                Color.FromArgb((int)Math.Round(64f * clamped), 216, 208, 194)
+                            }
+                            : new[]
+                            {
+                                Color.FromArgb((int)Math.Round(218f * clamped), 255, 254, 250),
+                                Color.FromArgb((int)Math.Round(18f * clamped), 255, 254, 250),
+                                Color.FromArgb((int)Math.Round(110f * clamped), 192, 183, 165)
+                            };
+                        rimBrush.InterpolationColors = cb;
+                        using (var rimPen = new Pen(rimBrush, 1.05f))
+                            g.DrawPath(rimPen, rimPath);
+                    }
+                }
+            }
+        }
+
+        /// <summary>Draws a translucent frosted Liquid Glass capsule/panel suitable for floating over live video.</summary>
+        internal static void DrawLiquidGlassCapsule(Graphics g, RectangleF rect, float radius, float scale, bool warmAlertTint = false, float hoverGlow = 0f)
+        {
+            if (rect.Width < 8f || rect.Height < 8f) return;
+            float r = Math.Max(4f, Math.Min(radius, Math.Min(rect.Width, rect.Height) * 0.5f));
+
+            // Multi-layer airy ambient drop shadow (zero harsh dark box)
+            for (int layer = 3; layer >= 1; layer--)
+            {
+                float spread = layer * 2.1f * scale;
+                float yOff = layer * 1.45f * scale;
+                int a = layer == 1 ? 26 : (layer == 2 ? 14 : 7);
+                var sr = new RectangleF(rect.X - spread * 0.42f, rect.Y + yOff, rect.Width + spread * 0.84f, rect.Height + spread * 0.35f);
+                using (var sp = Round(sr, Math.Min(sr.Height * 0.5f, r + spread * 0.32f)))
+                using (var sb = new SolidBrush(Color.FromArgb(a, 24, 22, 18)))
+                    g.FillPath(sb, sp);
+            }
+
+            // Translucent warm quartz body so remote video gently breathes through while keeping text razor-legible
+            int topAlpha = Math.Min(232, (int)Math.Round(206f + 16f * hoverGlow));
+            int botAlpha = Math.Min(222, (int)Math.Round(192f + 16f * hoverGlow));
+            Color topGlass = warmAlertTint
+                ? Color.FromArgb(topAlpha, 252, 247, 236)
+                : Color.FromArgb(topAlpha, 250, 247, 240);
+            Color botGlass = warmAlertTint
+                ? Color.FromArgb(botAlpha, 238, 229, 210)
+                : Color.FromArgb(botAlpha, 234, 228, 214);
+
+            using (var path = Round(rect, r))
+            {
+                using (var bodyGrad = new LinearGradientBrush(rect, topGlass, botGlass, LinearGradientMode.Vertical))
+                    g.FillPath(bodyGrad, path);
+
+                DrawLiquidGlassOptics(g, rect, r, false, 0.82f + 0.18f * hoverGlow, true);
+
+                // Crisp translucent outer crystal edge
+                using (var outerGrad = new LinearGradientBrush(
+                    rect,
+                    Color.FromArgb(228, 255, 254, 250),
+                    Color.FromArgb(168, 176, 167, 150),
+                    LinearGradientMode.Vertical))
+                using (var outerPen = new Pen(outerGrad, 1.05f))
+                    g.DrawPath(outerPen, path);
+            }
+        }
+
         internal static void DrawRotatedChevron(Graphics graphics, RectangleF bounds, Color color, float openProgress)
         {
             if (openProgress <= 0.001f)
@@ -3683,6 +3824,19 @@ namespace DualRemote
                     if (style != ButtonStyle.UnderlineTab && style != ButtonStyle.Link)
                     {
                         Surface(g, surfaceRect, radius, background, stroke);
+                        bool glassTactile = !SystemInformation.HighContrast && radius > 2f &&
+                            (style == ButtonStyle.Primary || style == ButtonStyle.Secondary || style == ButtonStyle.AccentSoft
+                             || style == ButtonStyle.Chip || style == ButtonStyle.DangerPill || style == ButtonStyle.DangerSoft
+                             || style == ButtonStyle.WarningSoft);
+                        if (glassTactile && Enabled)
+                        {
+                            bool darkBody = style == ButtonStyle.Primary || style == ButtonStyle.DangerPill
+                                || ((style == ButtonStyle.Chip || style == ButtonStyle.AccentSoft) && CurrentMode == UiDesignMode.CodexInset && activeT >= 0.45f);
+                            float glassIntensity = (style == ButtonStyle.Primary || style == ButtonStyle.Chip || style == ButtonStyle.DangerPill)
+                                ? (0.48f + 0.42f * glowT)
+                                : (0.28f + 0.55f * Math.Max(glowT, activeT));
+                            DrawLiquidGlassOptics(g, surfaceRect, radius, darkBody, glassIntensity, false);
+                        }
                         if (rippleVisible && !SystemInformation.HighContrast && style != ButtonStyle.Caption && style != ButtonStyle.Close)
                         {
                             Color rippleTint = (style == ButtonStyle.Primary || style == ButtonStyle.DangerPill) ? Paper
@@ -4754,20 +4908,34 @@ namespace DualRemote
                 float pad = (float)Math.Round((Compact ? 2.2f : 2.5f) * scale);
                 float diameter = h - pad * 2f;
                 float flight = Math.Max(0f, 4f * clampedP * (1f - clampedP));
-                float stretch = (2.8f * press + 2.4f * flight) * scale;
+                float lensMorph = Math.Min(1f, flight * 0.95f + press * 0.85f);
+                float stretch = (3.4f * press + 3.2f * flight) * scale;
                 float thumbW = Math.Min(w - pad * 2f, diameter + Math.Max(0f, stretch));
+                float thumbH = diameter + (1.3f * lensMorph) * scale;
                 float travel = w - pad * 2f - thumbW;
                 float rawX = x + pad + travel * progress;
-                float thumbX = Math.Max(x + 1.5f * scale, Math.Min(x + w - 1.5f * scale - thumbW, rawX));
+                float thumbX = Math.Max(x + 1.2f * scale, Math.Min(x + w - 1.2f * scale - thumbW, rawX));
+                float thumbY = y + (h - thumbH) * 0.5f;
 
                 if (!SystemInformation.HighContrast)
                 {
-                    Surface(g, new RectangleF(thumbX, y + pad + 0.85f * scale, thumbW, diameter),
-                        diameter * 0.5f, Color.FromArgb(Enabled ? 34 : 12, Ink), Color.Transparent);
+                    Surface(g, new RectangleF(thumbX, thumbY + 0.9f * scale, thumbW, thumbH),
+                        thumbH * 0.5f, Color.FromArgb(Enabled ? 34 : 12, Ink), Color.Transparent);
                 }
-                Color thumbFill = Enabled ? Paper : SurfaceSubtle;
-                Color thumbRing = Color.FromArgb(20, Ink);
-                Surface(g, new RectangleF(thumbX, y + pad, thumbW, diameter), diameter * 0.5f, thumbFill, thumbRing, 1f);
+                // Liquid Glass Switch verb: knob swells into translucent refractive lens while crossing track, then settles crisp ivory
+                int knobAlpha = (Enabled && !SystemInformation.HighContrast)
+                    ? (int)Math.Round(255f - 78f * lensMorph)
+                    : 255;
+                Color thumbFill = Enabled ? Color.FromArgb(knobAlpha, Paper) : SurfaceSubtle;
+                Color thumbRing = lensMorph > 0.08f
+                    ? Color.FromArgb((int)Math.Round(200f * lensMorph + 36f), 255, 254, 250)
+                    : Color.FromArgb(24, Ink);
+                var thumbRect = new RectangleF(thumbX, thumbY, thumbW, thumbH);
+                Surface(g, thumbRect, thumbH * 0.5f, thumbFill, thumbRing, lensMorph > 0.08f ? 1.15f : 1f);
+                if (Enabled && !SystemInformation.HighContrast)
+                {
+                    DrawLiquidGlassOptics(g, thumbRect, thumbH * 0.5f, false, 0.32f + 0.68f * Math.Max(lensMorph, hover * 0.5f), false);
+                }
 
                 // ui-moments Ink-Drop micro core bloom inside knob when active
                 if (Enabled && clampedP > 0.55f && !SystemInformation.HighContrast)
@@ -4775,7 +4943,7 @@ namespace DualRemote
                     float coreT = (clampedP - 0.55f) / 0.45f;
                     float coreD = Math.Max(2.5f, diameter * 0.28f * coreT);
                     float cx = thumbX + thumbW * 0.5f;
-                    float cy = y + pad + diameter * 0.5f;
+                    float cy = thumbY + thumbH * 0.5f;
                     using (var inkCore = new SolidBrush(Color.FromArgb((int)Math.Round(110f * coreT), Accent)))
                         g.FillEllipse(inkCore, cx - coreD * 0.5f, cy - coreD * 0.5f, coreD, coreD);
                 }
@@ -5105,23 +5273,40 @@ namespace DualRemote
                 using (var basePen = new Pen(Divider, 1f))
                     g.DrawLine(basePen, 0, Height - 1, Width, Height - 1);
 
+                // Liquid Glass Tabs verb: traveling glass lens pill that glides with spring physics across options
+                float barW = indicatorW.Value;
+                float stretchT = travelStretch.Value;
+                float flightWave = (float)Math.Sin(Math.PI * Math.Max(0f, Math.Min(1f, stretchT)));
+                RectangleF lensRect = RectangleF.Empty;
+                Color lensFill = CurrentMode == UiDesignMode.CodexInset ? Paper : Mix(bg, AccentLight, 0.78f);
+                if (barW > 1f)
+                {
+                    float insetPad = 10f * scale;
+                    float extraStretch = flightWave * (6f * scale);
+                    float lx = indicatorX.Value - insetPad + 2f - extraStretch * 0.5f;
+                    float lw = barW + insetPad * 2f - 4f + extraStretch;
+                    float lh = Math.Max(20f * scale, Height - 8f * scale);
+                    lensRect = new RectangleF(lx, 2.5f * scale, lw, lh);
+                    if (!SystemInformation.HighContrast)
+                    {
+                        var shR = new RectangleF(lensRect.X + 0.5f, lensRect.Y + 1.2f * scale, lensRect.Width - 1f, lensRect.Height);
+                        Surface(g, shR, 8f * scale, Color.FromArgb(18, Ink), Color.Transparent);
+                    }
+                    Surface(g, lensRect, 8f * scale, lensFill, CurrentMode == UiDesignMode.CodexInset ? StrokeStrong : AccentBorder, 1f);
+                    DrawLiquidGlassOptics(g, lensRect, 8f * scale, false, 0.65f + 0.35f * flightWave, false);
+                }
+
                 for (int i = 0; i < tabs.Length; i++)
                 {
                     Rectangle itemRect = tabBounds[i];
                     bool active = i == selectedIndex;
                     bool hot = i == hoveredIndex;
-                    Color itemBg = bg;
-                    if (active)
-                    {
-                        itemBg = CurrentMode == UiDesignMode.CodexInset ? SurfaceSubtle : Mix(bg, AccentLight, 0.75f);
-                        var activePill = new RectangleF(itemRect.X + 2f, itemRect.Y + 3f * scale, itemRect.Width - 4f, itemRect.Height - 9f * scale);
-                        Surface(g, activePill, 7f * scale, itemBg, CurrentMode == UiDesignMode.CodexInset ? Stroke : AccentBorder, 1f);
-                    }
-                    else if (hot)
+                    Color itemBg = active ? lensFill : bg;
+                    if (!active && hot)
                     {
                         itemBg = Mix(bg, SurfaceSubtle, 0.9f);
                         var pillRect = new RectangleF(itemRect.X + 2f, itemRect.Y + 3f * scale, itemRect.Width - 4f, itemRect.Height - 9f * scale);
-                        Surface(g, pillRect, 7f * scale, itemBg, Color.Transparent);
+                        Surface(g, pillRect, 8f * scale, itemBg, Color.Transparent);
                     }
 
                     Color fg = active ? Accent : (hot ? BodyInk : Muted);
@@ -5141,15 +5326,13 @@ namespace DualRemote
                         TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                 }
 
-                // Smooth gliding active indicator with gentle mid-flight expansion
-                float barW = indicatorW.Value;
+                // Refined obsidian accent notch beneath the traveling glass lens
                 if (barW > 1f)
                 {
-                    float barH = Math.Max(2.8f, 3f * scale);
-                    float stretchT = travelStretch.Value;
-                    float extraStretch = (float)Math.Sin(Math.PI * Math.Max(0f, Math.Min(1f, stretchT))) * (7f * scale);
-                    float drawW = barW + extraStretch;
-                    float drawX = indicatorX.Value - extraStretch * 0.5f;
+                    float barH = Math.Max(2.2f, 2.5f * scale);
+                    float extraStretch = flightWave * (5f * scale);
+                    float drawW = Math.Max(14f * scale, barW * 0.72f + extraStretch);
+                    float drawX = indicatorX.Value + (barW - drawW) * 0.5f;
                     var barRect = new RectangleF(drawX, Height - barH - 0.5f, drawW, barH);
                     Surface(g, barRect, barH * 0.5f, Accent, Color.Transparent);
                 }

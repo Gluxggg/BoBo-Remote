@@ -2526,6 +2526,17 @@ namespace DualRemote
                     ? activeStreamToolbar.Bounds
                     : Rectangle.Empty;
             };
+            nativeForm.ExternalControlCenterProvider = delegate
+            {
+                return (activeStreamToolbar != null && !activeStreamToolbar.IsDisposed)
+                    ? activeStreamToolbar.ActiveMenuSession
+                    : null;
+            };
+            nativeForm.CloseExternalControlCenterRequested = delegate
+            {
+                if (activeStreamToolbar != null && !activeStreamToolbar.IsDisposed)
+                    activeStreamToolbar.CloseControlCenter();
+            };
 
             nativeForm.StreamConnected += delegate
             {
@@ -2943,6 +2954,11 @@ namespace DualRemote
                     }
                     SyncActiveControlIndicators();
                 });
+            activeStreamToolbar.MenuOpening += delegate
+            {
+                if (activeNativeStreamForm != null && !activeNativeStreamForm.IsDisposed)
+                    activeNativeStreamForm.CloseTopBarControlCenter();
+            };
             if (ownerForm != null) activeStreamToolbar.SetOwnerForm(ownerForm);
             if (activeNativeStreamForm != null && !activeNativeStreamForm.IsDisposed)
                 activeStreamToolbar.SetVisibleByMode(activeNativeStreamForm.ShouldShowFloatingSquare);

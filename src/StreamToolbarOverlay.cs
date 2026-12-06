@@ -142,6 +142,19 @@ namespace DualRemote
         internal const int DockAnimDurationMs = 115;
 
         private StreamControlCenterSession activeMenuSession;
+        internal event Action MenuOpening;
+        internal StreamControlCenterSession ActiveMenuSession
+        {
+            get { return (activeMenuSession != null && activeMenuSession.IsOpen) ? activeMenuSession : null; }
+        }
+        internal void RefreshOpenMenu(StreamControlCenterModel updated)
+        {
+            StreamControlCenterSession s = activeMenuSession;
+            if (s != null && s.IsOpen && updated != null)
+            {
+                try { s.RefreshLiveModel(updated); } catch { }
+            }
+        }
         private readonly ContextMenuStrip quickRightMenu = new ContextMenuStrip();
         private readonly Timer edgeHideTimer = new Timer();
         private readonly Timer processWatchTimer = new Timer();
@@ -799,6 +812,10 @@ namespace DualRemote
             SetEdgeHidden(false);
             edgeHideTimer.Stop();
             Engines.ReleaseCursorClip();
+            if (MenuOpening != null)
+            {
+                try { MenuOpening(); } catch { }
+            }
 
             StreamControlCenterModel model = buildControlCenterModel != null ? buildControlCenterModel() : new StreamControlCenterModel();
             menuOpen = true;
@@ -1039,7 +1056,7 @@ namespace DualRemote
                 g.Clear(Theme.SurfaceSubtle);
                 var edgeRect = new RectangleF(0.5f, 0.5f, Math.Max(3f, Width - 1.5f), Math.Max(3f, Height - 1.5f));
                 Theme.Surface(g, edgeRect, 5f * s, Theme.SurfaceSubtle, Theme.StrokeStrong);
-                DrawDualFresnelRim(g, edgeRect, 5f * s, 0.45f);
+                Theme.DrawLiquidGlassOptics(g, edgeRect, 5f * s, false, 0.72f, true);
                 using (var grip = new Pen(Theme.Muted, Math.Max(1.6f, 1.6f * s)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
                 using (var dot = new SolidBrush(statusDot))
                 {
@@ -1076,15 +1093,7 @@ namespace DualRemote
                 using (var bodyGrad = new LinearGradientBrush(cardRect, topTone, bottomTone, LinearGradientMode.Vertical))
                     g.FillPath(bodyGrad, cardPath);
 
-                // Subtle top warm-ivory specular sheen band
-                var sheenRect = new RectangleF(cardRect.X + 1.2f, cardRect.Y + 1.0f, Math.Max(2f, cardRect.Width - 2.4f), Math.Max(2f, cardRect.Height * 0.40f));
-                using (var sheenGrad = new LinearGradientBrush(sheenRect, Color.FromArgb(140, 252, 250, 245), Color.FromArgb(0, 252, 250, 245), LinearGradientMode.Vertical))
-                {
-                    var st = g.Save();
-                    g.SetClip(cardPath);
-                    g.FillRectangle(sheenGrad, sheenRect);
-                    g.Restore(st);
-                }
+                Theme.DrawLiquidGlassOptics(g, cardRect, cardRadius, false, 0.72f + 0.28f * activeOptics, true);
 
                 using (var bd = new Pen(cardBorder, 1f))
                     g.DrawPath(bd, cardPath);

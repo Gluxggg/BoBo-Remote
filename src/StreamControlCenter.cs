@@ -362,6 +362,12 @@ namespace DualRemote
         internal CodexStreamCommandForm ActiveCodexForm { get { return activeCodexForm; } }
         internal int ActivePopupCount { get { return activePopups.Count; } }
 
+        internal void AttachCodexFormForTest(CodexStreamCommandForm form)
+        {
+            activeCodexForm = form;
+            closed = form == null;
+        }
+
         internal StreamControlCenterSession(StreamControlCenterModel model, Action onClosed)
         {
             this.model = model ?? new StreamControlCenterModel();
@@ -626,7 +632,18 @@ namespace DualRemote
             model.ShowNetworkStats = updated.ShowNetworkStats;
             model.LockHostOnDisconnect = updated.LockHostOnDisconnect;
             model.SuperDisplayActive = updated.SuperDisplayActive;
+            model.ResolutionMode = updated.ResolutionMode;
+            model.DisplayScalePercent = updated.DisplayScalePercent;
+            model.HostNativeWidth = updated.HostNativeWidth;
+            model.HostNativeHeight = updated.HostNativeHeight;
+            model.VolumePercent = updated.VolumePercent;
+            model.AudioMuted = updated.AudioMuted;
+            model.IsFullscreen = updated.IsFullscreen;
+            model.MiniWindowMode = updated.MiniWindowMode;
             model.SelectedMonitorIndex = updated.SelectedMonitorIndex;
+            if (updated.RemoteMonitors != null) model.RemoteMonitors = updated.RemoteMonitors;
+            if (!string.IsNullOrEmpty(updated.DisplayDeviceName)) model.DisplayDeviceName = updated.DisplayDeviceName;
+            if (!string.IsNullOrEmpty(updated.SuperDisplayStatus)) model.SuperDisplayStatus = updated.SuperDisplayStatus;
             if (activeCodexForm != null && !activeCodexForm.IsDisposed)
             {
                 activeCodexForm.RefreshFromModel();
@@ -2997,6 +3014,7 @@ namespace DualRemote
             BackColor = Theme.Paper;
             DoubleBuffered = true;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+            SetStyle(ControlStyles.StandardDoubleClick, false);
 
             BuildLayout();
         }
@@ -3043,15 +3061,16 @@ namespace DualRemote
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+            float targetOp = SystemInformation.HighContrast ? 1.0f : 0.965f;
             if (UiTransition.AreAnimationsEnabled() && Left > -2000 && Top > -2000)
             {
-                Opacity = 0.85;
-                entranceOpacity.RestartFrom(0.85f, 1f, 95, UiEase.EaseOutQuint);
+                Opacity = 0.82;
+                entranceOpacity.RestartFrom(0.82f, targetOp, 110, UiEase.EaseOutQuint);
             }
             else
             {
-                Opacity = 1.0;
-                entranceOpacity.SnapTo(1f);
+                Opacity = targetOp;
+                entranceOpacity.SnapTo(targetOp);
             }
         }
 
@@ -3131,6 +3150,7 @@ namespace DualRemote
                     if (model.OnSelectTrueColor != null) model.OnSelectTrueColor(next);
                     BuildLayout();
                     Invalidate();
+                    Update();
                 }
             });
             y += S(38);
@@ -3153,15 +3173,30 @@ namespace DualRemote
                 Active = model.QualityScenario == 1,
                 OnClick = delegate
                 {
+                    int reqFps = Math.Max(60, Math.Min(120, model.Fps > 0 ? model.Fps : 60));
+                    int refW = model.HostNativeWidth > 0 ? model.HostNativeWidth : model.CurrentWidth;
+                    int refH = model.HostNativeHeight > 0 ? model.HostNativeHeight : model.CurrentHeight;
+                    Size origSz = StreamControlCenterModel.ResolveQualityTierSize(ControlQualityTier.Original, refW, refH);
+                    int targetBps = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.Original, origSz.Width, origSz.Height, reqFps);
                     model.QualityScenario = 1;
                     model.Chroma444Enabled = true;
                     model.PacingMode = 0;
                     model.SharpnessPreset = 46;
                     model.QualityTier = ControlQualityTier.Original;
                     model.AutoBitrate = false;
+                    model.Fps = reqFps;
+                    model.BitrateKbps = targetBps;
+                    pendingMbps = Math.Max(1, Math.Min(200, (int)Math.Round(targetBps / 1000.0)));
+                    bitratePos.MoveTo((pendingMbps - 1) / 199f, 90);
+                    model.ReconfigurePending = true;
+                    model.PendingQualityTier = ControlQualityTier.Original;
+                    model.PendingAutoBitrate = false;
+                    model.PendingFps = reqFps;
+                    model.PendingBitrateKbps = targetBps;
                     if (model.OnSelectQualityScenario != null) model.OnSelectQualityScenario(1);
                     BuildLayout();
                     Invalidate();
+                    Update();
                 }
             });
             hotspots.Add(new CommandHotspot
@@ -3172,15 +3207,33 @@ namespace DualRemote
                 Active = model.QualityScenario == 2,
                 OnClick = delegate
                 {
+                    int capHz = model.HostDisplayHz >= 60
+                        ? (model.LocalDisplayHz >= 60 ? Math.Min(model.HostDisplayHz, model.LocalDisplayHz) : model.HostDisplayHz)
+                        : (model.LocalDisplayHz >= 90 ? Math.Min(144, model.LocalDisplayHz) : 120);
+                    int reqFps = capHz >= 144 ? 144 : (capHz >= 120 ? 120 : (capHz >= 90 ? 90 : 60));
+                    int refW = model.HostNativeWidth > 0 ? model.HostNativeWidth : model.CurrentWidth;
+                    int refH = model.HostNativeHeight > 0 ? model.HostNativeHeight : model.CurrentHeight;
+                    Size ultraSz = StreamControlCenterModel.ResolveQualityTierSize(ControlQualityTier.UltraHd, refW, refH);
+                    int targetBps = StreamControlCenterModel.ComputeTierBitrateKbps(ControlQualityTier.UltraHd, ultraSz.Width, ultraSz.Height, reqFps);
                     model.QualityScenario = 2;
                     model.Chroma444Enabled = false;
                     model.PacingMode = 1;
                     model.SharpnessPreset = 0;
                     model.QualityTier = ControlQualityTier.UltraHd;
                     model.AutoBitrate = false;
+                    model.Fps = reqFps;
+                    model.BitrateKbps = targetBps;
+                    pendingMbps = Math.Max(1, Math.Min(200, (int)Math.Round(targetBps / 1000.0)));
+                    bitratePos.MoveTo((pendingMbps - 1) / 199f, 90);
+                    model.ReconfigurePending = true;
+                    model.PendingQualityTier = ControlQualityTier.UltraHd;
+                    model.PendingAutoBitrate = false;
+                    model.PendingFps = reqFps;
+                    model.PendingBitrateKbps = targetBps;
                     if (model.OnSelectQualityScenario != null) model.OnSelectQualityScenario(2);
                     BuildLayout();
                     Invalidate();
+                    Update();
                 }
             });
             hotspots.Add(new CommandHotspot
@@ -3193,9 +3246,11 @@ namespace DualRemote
                 {
                     bool next444 = !model.Chroma444Enabled;
                     model.Chroma444Enabled = next444;
+                    if (!next444) model.Chroma444Active = false;
                     if (model.OnToggleChroma444 != null) model.OnToggleChroma444(next444);
                     BuildLayout();
                     Invalidate();
+                    Update();
                 }
             });
             hotspots.Add(new CommandHotspot
@@ -3211,6 +3266,7 @@ namespace DualRemote
                     if (model.OnSelectPacingMode != null) model.OnSelectPacingMode(nextPacing);
                     BuildLayout();
                     Invalidate();
+                    Update();
                 }
             });
             y += S(29);
@@ -3262,6 +3318,7 @@ namespace DualRemote
                         if (model.OnSelectQualityTier != null) model.OnSelectQualityTier(tier, kbps);
                         BuildLayout();
                         Invalidate();
+                        Update();
                     }
                 });
             }
@@ -3305,6 +3362,7 @@ namespace DualRemote
                         if (model.OnSelectFps != null) model.OnSelectFps(fpsVal);
                         BuildLayout();
                         Invalidate();
+                        Update();
                     }
                 });
             }
@@ -3328,6 +3386,7 @@ namespace DualRemote
                         if (model.OnSelectDisplayScale != null) model.OnSelectDisplayScale(pct);
                         BuildLayout();
                         Invalidate();
+                        Update();
                     }
                 });
             }
@@ -3346,19 +3405,20 @@ namespace DualRemote
                     if (model.OnSelectDisplayScale != null) model.OnSelectDisplayScale(nextPct);
                     BuildLayout();
                     Invalidate();
+                    Update();
                 }
             });
             y += S(30);
 
-            // Row 4b: Display Adaptation (跟随被控 / 跟随主控 / 超级屏)
+            // Row 4b: Display Adaptation — deduplicated 2-choice segmented control (跟随被控原分辨率 / 跟随主控超级屏)
             displayModeRowY = y;
-            int dispPillW = (segW - segGap * 2) / 3;
-            int dispPillLastW = Math.Max(dispPillW, segW - 2 * (dispPillW + segGap));
+            int dispPillW = (segW - segGap) / 2;
+            int dispPillLastW = Math.Max(dispPillW, segW - (dispPillW + segGap));
             hotspots.Add(new CommandHotspot
             {
                 Id = "disp_follow_host",
-                Rect = new Rectangle(segLeft + 0 * (dispPillW + segGap), y, dispPillW, S(24)),
-                Label = "跟随被控",
+                Rect = new Rectangle(segLeft, y, dispPillW, S(24)),
+                Label = "跟随被控（原屏）",
                 Active = model.ResolutionMode == ControlResolutionMode.FollowHost && !model.SuperDisplayActive,
                 OnClick = delegate
                 {
@@ -3369,14 +3429,15 @@ namespace DualRemote
                     if (model.OnSelectResolution != null) model.OnSelectResolution(hw, hh, ControlResolutionMode.FollowHost);
                     BuildLayout();
                     Invalidate();
+                    Update();
                 }
             });
             hotspots.Add(new CommandHotspot
             {
                 Id = "disp_follow_local",
-                Rect = new Rectangle(segLeft + 1 * (dispPillW + segGap), y, dispPillW, S(24)),
-                Label = "跟随主控",
-                Active = model.ResolutionMode == ControlResolutionMode.FollowLocal,
+                Rect = new Rectangle(segLeft + dispPillW + segGap, y, dispPillLastW, S(24)),
+                Label = "跟随主控（超级屏）",
+                Active = model.ResolutionMode == ControlResolutionMode.FollowLocal || model.SuperDisplayActive,
                 OnClick = delegate
                 {
                     int lw = model.LocalDisplayWidth > 0 ? model.LocalDisplayWidth : 1920;
@@ -3386,22 +3447,7 @@ namespace DualRemote
                     if (model.OnSelectResolution != null) model.OnSelectResolution(lw, lh, ControlResolutionMode.FollowLocal);
                     BuildLayout();
                     Invalidate();
-                }
-            });
-            hotspots.Add(new CommandHotspot
-            {
-                Id = "disp_super_toggle",
-                Rect = new Rectangle(segLeft + 2 * (dispPillW + segGap), y, dispPillLastW, S(24)),
-                Label = model.SuperDisplayActive ? "超级屏开" : "超级屏关",
-                Active = model.SuperDisplayActive,
-                OnClick = delegate
-                {
-                    bool nextSuper = !model.SuperDisplayActive;
-                    model.SuperDisplayActive = nextSuper;
-                    model.ResolutionMode = nextSuper ? ControlResolutionMode.FollowLocal : ControlResolutionMode.FollowHost;
-                    if (model.OnToggleSuperDisplay != null) model.OnToggleSuperDisplay();
-                    BuildLayout();
-                    Invalidate();
+                    Update();
                 }
             });
             y += S(30);
@@ -3428,6 +3474,7 @@ namespace DualRemote
                         if (model.OnSelectSharpnessPreset != null) model.OnSelectSharpnessPreset(sharpVal);
                         BuildLayout();
                         Invalidate();
+                        Update();
                     }
                 });
             }
@@ -3458,9 +3505,12 @@ namespace DualRemote
                 {
                     if (model.PrivacyPending) return;
                     bool next = !model.RemotePrivacyActive;
+                    model.PrivacyPending = true;
+                    model.PrivacyPendingTarget = next;
                     if (model.OnSetRemotePrivacyNow != null) model.OnSetRemotePrivacyNow(next);
                     BuildLayout();
                     Invalidate();
+                    Update();
                 });
 
             string scaleModeText = model.ScaleMode == 2 ? "铺满画面" : (model.ScaleMode == 0 ? "1:1 像素" : "等比居中");
@@ -3473,6 +3523,7 @@ namespace DualRemote
                     if (model.OnSelectScaleMode != null) model.OnSelectScaleMode(nextScale);
                     BuildLayout();
                     Invalidate();
+                    Update();
                 });
 
             AddActionSpot(padX + 2 * (actW + actGap), y, actW, actH, "act_mouse",
@@ -3484,6 +3535,7 @@ namespace DualRemote
                     if (model.OnSelectMouseMode != null) model.OnSelectMouseMode(next);
                     BuildLayout();
                     Invalidate();
+                    Update();
                 });
 
             bool multiMon = model.RemoteMonitors != null && model.RemoteMonitors.Count > 1;
@@ -3500,17 +3552,21 @@ namespace DualRemote
                 {
                     if (multiMon && model.OnSwitchNextDisplay != null)
                     {
+                        model.SelectedMonitorIndex = (model.SelectedMonitorIndex + 1) % model.RemoteMonitors.Count;
                         model.OnSwitchNextDisplay();
                     }
                     else
                     {
                         if (model.ClipboardSyncPending) return;
                         bool nextClip = !model.AutoClipboardSync;
+                        model.ClipboardSyncPending = true;
+                        model.ClipboardSyncPendingTarget = nextClip;
                         if (model.OnToggleAutoClipboardSync != null) model.OnToggleAutoClipboardSync(nextClip);
                         else if (nextClip && model.OnSendClipboardText != null) model.OnSendClipboardText();
                     }
                     BuildLayout();
                     Invalidate();
+                    Update();
                 });
             y += actH + actGap;
 
@@ -3542,6 +3598,7 @@ namespace DualRemote
                     if (model.OnToggleNetworkStats != null) model.OnToggleNetworkStats(next);
                     BuildLayout();
                     Invalidate();
+                    Update();
                 });
 
             AddActionSpot(padX + 1 * (actW + actGap), y, actW, actH, "act_cad",
@@ -3561,6 +3618,7 @@ namespace DualRemote
                     if (model.OnToggleLockHostOnDisconnect != null) model.OnToggleLockHostOnDisconnect(next);
                     BuildLayout();
                     Invalidate();
+                    Update();
                 });
             y += actH + S(10);
             divList.Add(new Rectangle(padX, y, innerW, 1));
@@ -3728,9 +3786,31 @@ namespace DualRemote
             Capture = false;
             int hit = HitHotspot(e.Location);
             Invalidate();
-            if (armed >= 0 && armed == hit && armed < hotspots.Count)
+            bool matched = armed >= 0 && armed < hotspots.Count &&
+                (armed == hit || (!hotspots[armed].Danger && Rectangle.Inflate(hotspots[armed].Rect, S(4), S(4)).Contains(e.Location)));
+            if (matched)
             {
                 ExecuteHotspot(armed);
+            }
+        }
+
+        protected override void OnMouseCaptureChanged(EventArgs e)
+        {
+            base.OnMouseCaptureChanged(e);
+            if (Capture) return;
+            if (draggingWhich != 0)
+            {
+                int ended = draggingWhich;
+                draggingWhich = 0;
+                if (ended == 1) CommitCustomBitrate(pendingMbps, true);
+                else if (ended == 2) ApplyVolume(EffectiveVolume, true);
+                Invalidate();
+            }
+            if (pressedHotspotIndex != -1 || pressedMute)
+            {
+                pressedHotspotIndex = -1;
+                pressedMute = false;
+                Invalidate();
             }
         }
 
@@ -3754,8 +3834,11 @@ namespace DualRemote
                 : (model.CustomBitrateKbps > 0 ? model.CustomBitrateKbps : 14000);
             pendingMbps = Math.Max(1, Math.Min(200, (int)Math.Round(initKbps / 1000.0)));
             bitratePos.MoveTo((pendingMbps - 1) / 199f, 90);
+            if (model.VolumePercent > 0) lastNonZeroVol = model.VolumePercent;
+            volumePos.MoveTo(EffectiveVolume / 100f, 80);
             BuildLayout();
             Invalidate();
+            Update();
         }
 
         protected override AccessibleObject CreateAccessibilityInstance()
@@ -4004,7 +4087,23 @@ namespace DualRemote
             g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
 
             g.Clear(Theme.Paper);
-            Theme.Surface(g, new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f), S(12), Theme.Paper, Theme.StrokeStrong, 1f);
+            var panelRect = new RectangleF(0.5f, 0.5f, Width - 1.5f, Height - 1.5f);
+            float panelR = S(12);
+            if (!SystemInformation.HighContrast)
+            {
+                using (var panelPath = Theme.Round(panelRect, panelR))
+                using (var panelGrad = new LinearGradientBrush(panelRect, Color.FromArgb(252, 249, 242), Color.FromArgb(241, 236, 224), LinearGradientMode.Vertical))
+                {
+                    g.FillPath(panelGrad, panelPath);
+                    Theme.DrawLiquidGlassOptics(g, panelRect, panelR, false, 0.62f, true);
+                    using (var borderPen = new Pen(Theme.StrokeStrong, 1f))
+                        g.DrawPath(borderPen, panelPath);
+                }
+            }
+            else
+            {
+                Theme.Surface(g, panelRect, panelR, Theme.Paper, Theme.StrokeStrong, 1f);
+            }
 
             // Dividers
             if (yDividers != null)
@@ -4108,6 +4207,11 @@ namespace DualRemote
                     : hs.Active ? Theme.Paper : (hs.Pending ? Theme.Warning : (hot ? Theme.Ink : Theme.BodyInk));
 
                 Theme.Surface(g, hs.Rect, S(7), bg, border, focused ? 1.8f : (hs.Pending ? 1.4f : 1f));
+                if (!SystemInformation.HighContrast && (hs.Active || hot || hs.Danger))
+                {
+                    bool darkPill = hs.Active || (hs.Danger && (hot || pressed));
+                    Theme.DrawLiquidGlassOptics(g, hs.Rect, S(7), darkPill, hs.Active ? (hot ? 0.86f : 0.64f) : 0.52f, false);
+                }
 
                 if (hs.Glyph != Theme.Glyph.None && string.IsNullOrEmpty(hs.Label))
                 {
@@ -4140,8 +4244,9 @@ namespace DualRemote
         private void PaintSlider(Graphics g, Rectangle track, float pos, float emphasis, bool dragging)
         {
             float clamped = Math.Max(0f, Math.Min(1f, pos));
-            // Razor-clean Dot Screen editorial track + solid obsidian ink thumb
-            float sleekH = Math.Max(2.5f, 3.2f * dpiScale);
+            // Liquid Glass RangeSlider verb: razor-clean editorial track + thumb that swells into a wide translucent lens when held/hovered
+            float lensT = dragging ? 1f : Math.Max(0f, Math.Min(1f, emphasis));
+            float sleekH = Math.Max(2.8f, (3.4f + 0.9f * lensT) * dpiScale);
             var sleekTrack = new RectangleF(track.Left, track.Top + (track.Height - sleekH) * 0.5f, track.Width, sleekH);
             Theme.Surface(g, sleekTrack, sleekH * 0.5f, Theme.SwitchOffTrack, Color.Transparent);
             int thumbX = track.Left + (int)Math.Round(track.Width * clamped);
@@ -4152,19 +4257,32 @@ namespace DualRemote
                 Theme.Surface(g, fillRect, sleekH * 0.5f, Theme.Accent, Color.Transparent);
             }
             float cy = track.Top + track.Height * 0.5f;
-            float r = (5.6f + emphasis * 0.9f) * dpiScale;
-            if (emphasis > 0.01f)
+            float baseR = 5.6f * dpiScale;
+            float thumbW = baseR * (2.0f + 1.45f * lensT);
+            float thumbH = baseR * (2.0f + 0.28f * lensT);
+            var thumbRect = new RectangleF(thumbX - thumbW * 0.5f, cy - thumbH * 0.5f, thumbW, thumbH);
+            if (lensT > 0.04f && !SystemInformation.HighContrast)
             {
-                float halo = r + 2.5f * dpiScale;
-                using (var hb = new SolidBrush(Color.FromArgb((int)Math.Round(30f * emphasis), Theme.Accent)))
-                    g.FillEllipse(hb, thumbX - halo, cy - halo, halo * 2f, halo * 2f);
+                var shRect = new RectangleF(thumbRect.X, thumbRect.Y + 1.2f * dpiScale, thumbRect.Width, thumbRect.Height);
+                Theme.Surface(g, shRect, thumbRect.Height * 0.5f, Color.FromArgb((int)Math.Round(34f * lensT), Theme.Ink), Color.Transparent);
+                // Translucent quartz lens revealing the track beneath while hovered/dragged
+                Color glassCore = Color.FromArgb((int)Math.Round(244f - 54f * lensT), 252, 249, 242);
+                Color glassRim = Color.FromArgb((int)Math.Round(195f * lensT + 40f), Theme.Accent);
+                Theme.Surface(g, thumbRect, thumbRect.Height * 0.5f, glassCore, glassRim, 1.25f * dpiScale);
+                Theme.DrawLiquidGlassOptics(g, thumbRect, thumbRect.Height * 0.5f, false, 0.92f, false);
+                // Tiny centered ink core line for razor-sharp alignment feedback
+                float coreW = Math.Max(2f, 2.2f * dpiScale);
+                float coreH = Math.Max(4f, thumbH * 0.44f);
+                Theme.Surface(g, new RectangleF(thumbX - coreW * 0.5f, cy - coreH * 0.5f, coreW, coreH), coreW * 0.5f, Theme.Accent, Color.Transparent);
             }
-            using (var fill = new SolidBrush(dragging ? Theme.AccentPressed : Theme.Accent))
-            using (var ring = new Pen(Theme.Paper, 1.5f * dpiScale))
+            else
             {
-                var thumb = new RectangleF(thumbX - r, cy - r, r * 2f, r * 2f);
-                g.FillEllipse(fill, thumb);
-                g.DrawEllipse(ring, thumb);
+                using (var fill = new SolidBrush(Theme.Accent))
+                using (var ring = new Pen(Theme.Paper, 1.5f * dpiScale))
+                {
+                    g.FillEllipse(fill, thumbRect);
+                    g.DrawEllipse(ring, thumbRect);
+                }
             }
         }
 

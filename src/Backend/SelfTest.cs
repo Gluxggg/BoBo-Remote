@@ -7856,6 +7856,142 @@ namespace DualRemote
                 && v9AsymUtil >= 80.0 && v9AsymFps >= 90 && v9CampusUtil >= 55.0
                 && v9BloatQ95 <= 35.0 && v9CliffSec >= 0.0 && v9CliffSec <= 1.5,
                 "wifi=" + v9WifiUtil + "%/" + v9WifiFps + "fps asym=" + v9AsymUtil + "%/" + v9AsymFps + "fps campus=" + v9CampusUtil + "% bloatQ95=" + v9BloatQ95 + "ms cliff=" + v9CliffSec + "s");
+
+            // 8. V8.4.1: Floating Control Center immediate apply & live dual-session sync + Weak-Net smart auto-match + Liquid Glass optics
+            Log("—— v8.4.1 小浮窗全选项即刻生效与实时同步 + 弱网精准一键适配胶囊 + Liquid Glass 光学交互自检 ——");
+            bool ccImmOk = false;
+            string ccImmDetail = "";
+            try
+            {
+                bool privCalled = false, clipCalled = false, dispLocalCalled = false;
+                var liveModel = new StreamControlCenterModel
+                {
+                    HostDisplayName = "V841Live",
+                    HostNativeWidth = 2560,
+                    HostNativeHeight = 1600,
+                    LocalDisplayWidth = 1920,
+                    LocalDisplayHeight = 1200,
+                    CurrentWidth = 2560,
+                    CurrentHeight = 1600,
+                    Fps = 120,
+                    QualityTier = ControlQualityTier.Original,
+                    AutoBitrate = false,
+                    BitrateKbps = 60000,
+                    ResolutionMode = ControlResolutionMode.FollowHost,
+                    SuperDisplayActive = false,
+                    DisplayScalePercent = 100,
+                    VolumePercent = 80,
+                    AutoClipboardSync = true,
+                    OnSetRemotePrivacyNow = delegate { privCalled = true; },
+                    OnToggleAutoClipboardSync = delegate { clipCalled = true; },
+                    OnSelectResolution = delegate(int w, int h, ControlResolutionMode rm) { if (rm == ControlResolutionMode.FollowLocal) dispLocalCalled = true; }
+                };
+                var sess = new StreamControlCenterSession(liveModel, null);
+                using (var cf = new CodexStreamCommandForm(sess, liveModel, 1.25f, new System.Drawing.Rectangle(0, 0, 1920, 1080)))
+                {
+                    sess.AttachCodexFormForTest(cf);
+                    string vMsg;
+                    bool layoutOk = cf.ValidateLayoutAndHitTest(out vMsg);
+                    bool aOldSuper, pOldSuper; string lOldSuper;
+                    bool noDupSuper = !cf.GetHotspotStateForTest("disp_super_toggle", out aOldSuper, out pOldSuper, out lOldSuper);
+                    cf.TriggerHotspotForTest("act_privacy");
+                    bool aPriv, pPriv; string lPriv;
+                    cf.GetHotspotStateForTest("act_privacy", out aPriv, out pPriv, out lPriv);
+                    bool privImmPending = privCalled && lPriv == "开启中…";
+
+                    cf.TriggerHotspotForTest("act_disp");
+                    bool aClip, pClip; string lClip;
+                    cf.GetHotspotStateForTest("act_disp", out aClip, out pClip, out lClip);
+                    bool clipImmPending = clipCalled && lClip == "剪贴确认中";
+
+                    cf.TriggerHotspotForTest("disp_follow_local");
+                    bool aLoc, pLoc; string lLoc;
+                    cf.GetHotspotStateForTest("disp_follow_local", out aLoc, out pLoc, out lLoc);
+
+                    // Simulate Host ACK live refresh without closing & reopening the floating panel
+                    var ackModel = new StreamControlCenterModel
+                    {
+                        RemotePrivacyActive = true,
+                        PrivacyPending = false,
+                        AutoClipboardSync = false,
+                        ClipboardSyncPending = false,
+                        ResolutionMode = ControlResolutionMode.FollowLocal,
+                        SuperDisplayActive = true,
+                        DisplayScalePercent = 150,
+                        VolumePercent = 45,
+                        QualityTier = ControlQualityTier.StandardHd,
+                        AutoBitrate = false,
+                        BitrateKbps = 12000,
+                        Fps = 60,
+                        HostNativeWidth = 2560,
+                        HostNativeHeight = 1600
+                    };
+                    sess.RefreshLiveModel(ackModel);
+                    cf.GetHotspotStateForTest("act_privacy", out aPriv, out pPriv, out lPriv);
+                    cf.GetHotspotStateForTest("act_disp", out aClip, out pClip, out lClip);
+                    bool aScale150, pScale150; string lScale150;
+                    cf.GetHotspotStateForTest("scale_150", out aScale150, out pScale150, out lScale150);
+                    ccImmOk = layoutOk && noDupSuper && privImmPending && clipImmPending && dispLocalCalled && aLoc
+                        && aPriv && lPriv == "防窥开启" && !aClip && lClip == "剪贴暂停" && aScale150;
+                    ccImmDetail = "layout=" + layoutOk + " noDupSuper=" + noDupSuper + " priv=" + lPriv + " clip=" + lClip + " scale150=" + aScale150 + " " + vMsg;
+                }
+            }
+            catch (Exception ex) { ccImmDetail = ex.Message; }
+            Check("V8.4.1 小浮窗全选项点击即刻生效与无关闭热刷新（防窥/剪贴/超显/DPI 零滞后 + 超级屏重复项已合并）", ccImmOk, ccImmDetail);
+
+            // Weak-net smart precision auto-match (aspect-preserving multi-tier matching) + BoBo-BWE v9 sustained throttle detection
+            var m12 = NativeStreamForm.WeakNetworkAdvisoryEvaluator.ComputeSmartMatchProfile(12500, 12000, 140.0, 2.0, 20.0, 2560, 1600, 2560, 1600, 120, ControlQualityTier.Original);
+            var m6 = NativeStreamForm.WeakNetworkAdvisoryEvaluator.ComputeSmartMatchProfile(6800, 6200, 150.0, 2.5, 25.0, 2560, 1600, 1920, 1200, 90, ControlQualityTier.UltraHd);
+            var m2 = NativeStreamForm.WeakNetworkAdvisoryEvaluator.ComputeSmartMatchProfile(1800, 1600, 390.0, 11.0, 90.0, 1920, 1080, 1920, 1080, 60, ControlQualityTier.StandardHd);
+            var bweEval = new NativeStreamForm.WeakNetworkAdvisoryEvaluator();
+            string bweReason = "";
+            bool bweTriggered = false;
+            for (int i = 0; i < 34; i++)
+            {
+                var stBwe = new NativeStreamStats
+                {
+                    RttMs = 235.0,
+                    JitterMs = 45.0,
+                    PacketLossPct = 5.5,
+                    BandwidthLimited = true,
+                    TargetBitrateKbps = 45000,
+                    EncoderBitrateKbps = 8000,
+                    MeasuredSendKbps = 8000,
+                    MeasuredRecvKbps = 7600,
+                    TargetFps = 120,
+                    Fps = 42.0,
+                    Height = 1440
+                };
+                if (bweEval.EvaluateSample(stBwe, t0 + (long)(i * 0.5 * Stopwatch.Frequency), out bweReason)) bweTriggered = true;
+            }
+            bool smartMatchOk = m12.Height == 1080 && m12.Width == 1728 && m12.Fps == 60
+                && m6.Height == 900 && m6.Width == 1440 && m6.Fps == 60
+                && m2.Height == 720 && m2.Fps == 30 && m2.BitrateKbps <= 3000
+                && bweTriggered && !string.IsNullOrEmpty(bweReason);
+            Check("V8.4.1 弱网智能精准匹配（16:10等比多档自适应画质与帧率）+ BoBo-BWE v9 持续重度限速感知",
+                smartMatchOk,
+                "12M=" + m12.Width + "x" + m12.Height + "@" + m12.Fps + " 6.8M=" + m6.Width + "x" + m6.Height + "@" + m6.Fps
+                + " 1.8M=" + m2.Width + "x" + m2.Height + "@" + m2.Fps + "/" + m2.BitrateKbps + " bweTrig=" + bweTriggered + " " + bweReason);
+
+            // Liquid Glass optical renderer smoke test across DPIs (non-zero translucent pixels, zero GDI exceptions)
+            bool glassOk = false;
+            int glassLitPx = 0;
+            using (var gBmp = new System.Drawing.Bitmap(220, 64, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
+            {
+                using (var gg = System.Drawing.Graphics.FromImage(gBmp))
+                {
+                    gg.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                    gg.Clear(System.Drawing.Color.Transparent);
+                    RemoteTheme.DrawLiquidGlassCapsule(gg, new System.Drawing.RectangleF(10, 10, 200, 40), 20f, 1.25f, true, 0.8f);
+                }
+                var centerPx = gBmp.GetPixel(110, 30);
+                for (int y = 10; y < 50; y++)
+                    for (int x = 10; x < 210; x++)
+                        if (gBmp.GetPixel(x, y).A > 140 && gBmp.GetPixel(x, y).A < 252) glassLitPx++;
+                glassOk = centerPx.A >= 170 && centerPx.A <= 245 && glassLitPx > 4000;
+            }
+            Check("V8.4.1 Liquid Glass 暖纸半透明悬浮胶囊与折射光学渲染校验（真半透明 Alpha 通道）",
+                glassOk, "translucentPx=" + glassLitPx);
         }
 
         private static void Check(string name, bool passed, string detail)

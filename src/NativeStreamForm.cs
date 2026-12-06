@@ -260,6 +260,11 @@ namespace DualRemote
         internal Func<bool> LocalPrivacyActiveProvider;
         internal Func<string> ConnectionRouteLabelProvider { get; set; }
         internal Func<Rectangle> FloatBallBoundsProvider;
+        internal Func<StreamControlCenterSession> ExternalControlCenterProvider;
+        internal Action CloseExternalControlCenterRequested;
+        private double lastPacketLossPct;
+        private double lastJitterMs;
+        private long lastControlCenterStatsRefreshTicks;
 
         internal string Host { get { return host; } }
         internal int TargetPort { get { return targetPort; } }
@@ -1185,6 +1190,7 @@ namespace DualRemote
                         : (sharpnessOverridePct == 0
                             ? "已关闭 RCAS 画面锐化（纯 GPU Lanczos-2 采样）"
                             : ("RCAS 画面锐化已实时切换为 " + sharpnessOverridePct + "%"));
+                    RefreshOpenControlCenter();
                     ShowToastHint(desc);
                 },
                 OnSelectQualityScenario = async delegate(int scen)
@@ -1325,6 +1331,7 @@ namespace DualRemote
                     if (volumePercent > 0) lastNonZeroVolume = volumePercent;
                     ApplyVolumeToNative();
                     RefreshTopBarVisuals();
+                    RefreshOpenControlCenter();
                     if (VolumePreferenceChanged != null)
                         try { VolumePreferenceChanged(audioMuted ? 0 : volumePercent); } catch { }
                 },
@@ -1340,6 +1347,7 @@ namespace DualRemote
                         pendingPolicyAckToast = true;
                         sc.SendDisconnectPolicy(lockHostOnDisconnect, restoreHostAudioOnDisconnect);
                     }
+                    RefreshOpenControlCenter();
                     ShowToastHint(on ? "已请求：断开远控后被控端将自动锁屏（等待被控端确认）" : "已关闭：断开远控后不自动锁屏（等待被控端确认）");
                 },
                 OnToggleMuteHostAudio = delegate(bool muteHost)
@@ -1478,12 +1486,45 @@ namespace DualRemote
             };
         }
 
+        private StreamControlCenterSession GetExternalControlCenterSession()
+        {
+            Func<StreamControlCenterSession> provider = ExternalControlCenterProvider;
+            if (provider == null) return null;
+            try
+            {
+                StreamControlCenterSession ext = provider();
+                return (ext != null && ext.IsOpen) ? ext : null;
+            }
+            catch { return null; }
+        }
+
+        private bool IsAnyControlCenterOpen
+        {
+            get
+            {
+                if (topBarMenuSession != null && topBarMenuSession.IsOpen) return true;
+                return GetExternalControlCenterSession() != null;
+            }
+        }
+
+        private Rectangle GetActiveControlCenterBounds()
+        {
+            if (topBarMenuSession != null && topBarMenuSession.IsOpen)
+                return topBarMenuSession.ActiveScreenBounds;
+            StreamControlCenterSession ext = GetExternalControlCenterSession();
+            return ext != null ? ext.ActiveScreenBounds : Rectangle.Empty;
+        }
+
         private void ToggleTopBarControlCenter()
         {
             if (topBarMenuSession != null && topBarMenuSession.IsOpen)
             {
                 CloseTopBarControlCenter();
                 return;
+            }
+            if (CloseExternalControlCenterRequested != null)
+            {
+                try { CloseExternalControlCenterRequested(); } catch { }
             }
             Engines.ReleaseCursorClip();
             StreamControlCenterModel model = BuildControlCenterModel();
@@ -1503,7 +1544,7 @@ namespace DualRemote
             UpdateHudPosition();
         }
 
-        private void CloseTopBarControlCenter()
+        internal void CloseTopBarControlCenter()
         {
             if (topBarMenuSession != null)
             {
@@ -1516,10 +1557,17 @@ namespace DualRemote
         private void RefreshOpenControlCenter()
         {
             if (IsDisposed) return;
-            StreamControlCenterSession s = topBarMenuSession;
-            if (s != null && s.IsOpen)
+            StreamControlCenterSession topSess = (topBarMenuSession != null && topBarMenuSession.IsOpen) ? topBarMenuSession : null;
+            StreamControlCenterSession extSess = GetExternalControlCenterSession();
+            if (topSess == null && extSess == null) return;
+            StreamControlCenterModel live = BuildControlCenterModel();
+            if (topSess != null)
             {
-                try { s.RefreshLiveModel(BuildControlCenterModel()); } catch { }
+                try { topSess.RefreshLiveModel(live); } catch { }
+            }
+            if (extSess != null && !object.ReferenceEquals(extSess, topSess))
+            {
+                try { extSess.RefreshLiveModel(live); } catch { }
             }
         }
 
@@ -1564,6 +1612,7 @@ namespace DualRemote
             }
             showDisplayResult = showHint && enabled;
             SendViewportIfChanged(true);
+            RefreshOpenControlCenter();
             if (showHint)
             {
                 Size monSz = GetLocalMonitorResolution();
@@ -1596,6 +1645,7 @@ namespace DualRemote
             scaleMode = mode;
             BoBoCoreInterop.BoBoClientNativeHandle nc = nativeClient;
             if (nc != null) nc.SetScaleMode(mode);
+            RefreshOpenControlCenter();
             if (mode == 2) ShowToastHint("窗口画面：拉伸铺满");
             else if (mode == 1) ShowToastHint("窗口画面：等比居中缩放");
             else ShowToastHint("窗口画面：视频像素 1:1 显示");
@@ -1815,6 +1865,7 @@ namespace DualRemote
             }
 
             RefreshTopBarVisuals();
+            RefreshOpenControlCenter();
             if (MouseModeChanged != null)
             {
                 try { MouseModeChanged(freeMouseMode); } catch { }
@@ -1997,6 +2048,7 @@ namespace DualRemote
         {
             hudVisible = visible;
             RefreshTopBarVisuals();
+            RefreshOpenControlCenter();
             if (hudOverlay != null && !hudOverlay.IsDisposed)
             {
                 if (visible && remoteSessionConnected)
@@ -2489,6 +2541,7 @@ namespace DualRemote
                 {
                     if (gen != sessionGeneration || IsDisposed) return;
                     if (scalePct > 0) displayScalePercent = scalePct;
+                    RefreshOpenControlCenter();
                     if (ok)
                         ShowToastHint("远端屏幕缩放已生效：" + scalePct + "%（断开远控后自动恢复）");
                     else
@@ -2513,6 +2566,8 @@ namespace DualRemote
                         MaybeUpgradeBitrateForActualResolution(state.StreamWidth, state.StreamHeight, currentFps);
                     }
                     displayState = state;
+                    RefreshTopBarVisuals();
+                    RefreshOpenControlCenter();
                     if (showDisplayResult && superDisplayMode && state.Active)
                     {
                         showDisplayResult = false;
@@ -2869,6 +2924,8 @@ namespace DualRemote
                 lastMeasuredSendKbps = stats.MeasuredSendKbps;
                 lastMeasuredRecvKbps = stats.MeasuredRecvKbps;
                 lastRttMs = stats.RttMs;
+                lastPacketLossPct = stats.PacketLossPct;
+                lastJitterMs = stats.JitterMs;
                 lastPresentedFps = stats.Fps;
                 lastDisplayedFps = stats.DisplayedFps;
                 lastHasDxgiDisplayStats = stats.HasDxgiDisplayStats;
@@ -3027,6 +3084,11 @@ namespace DualRemote
                     }
                 }
                 RefreshTopBarVisuals();
+                if (IsAnyControlCenterOpen && (lastControlCenterStatsRefreshTicks == 0 || (nowTicks - lastControlCenterStatsRefreshTicks) >= Stopwatch.Frequency))
+                {
+                    lastControlCenterStatsRefreshTicks = nowTicks;
+                    RefreshOpenControlCenter();
+                }
             };
             statsTimer.Start();
         }
@@ -3960,7 +4022,7 @@ namespace DualRemote
             }
 
             if (!isLocalHotkey && remoteSessionConnected && !closingIntentionally &&
-                mouseMode != ControlMouseMode.ViewOnly && (topBarMenuSession == null || !topBarMenuSession.IsOpen))
+                mouseMode != ControlMouseMode.ViewOnly && !IsAnyControlCenterOpen)
             {
                 BoBoStreamClient sc = streamClient;
                 if (sc != null && sc.IsConnected)
@@ -4180,7 +4242,7 @@ namespace DualRemote
             const int WmMouseHWheel = 0x020E;
             if ((m.Msg == WmMouseWheel || m.Msg == WmMouseHWheel) &&
                 remoteSessionConnected && !closingIntentionally && mouseMode != ControlMouseMode.ViewOnly &&
-                (topBarMenuSession == null || !topBarMenuSession.IsOpen))
+                !IsAnyControlCenterOpen)
             {
                 BoBoStreamClient sc = streamClient;
                 if (sc != null && sc.IsConnected && videoHost != null && videoHost.IsHandleCreated &&
@@ -4535,9 +4597,7 @@ namespace DualRemote
             bool fileOn = fileTransferCard != null && !fileTransferCard.IsDisposed && fileTransferCard.Visible;
             bool toastOn = hintToast != null && !hintToast.IsDisposed && hintToast.Visible;
 
-            Rectangle ccBounds = (topBarMenuSession != null && topBarMenuSession.IsOpen)
-                ? topBarMenuSession.ActiveScreenBounds
-                : Rectangle.Empty;
+            Rectangle ccBounds = GetActiveControlCenterBounds();
             Rectangle ballBounds = Rectangle.Empty;
             if (FloatBallBoundsProvider != null)
             {
@@ -4593,10 +4653,17 @@ namespace DualRemote
                 compactWeakNetReason = "";
                 RefreshTopBarVisuals();
             }
-            weakNetBanner.UpdateAdvisory(reason);
+            WeakNetworkSmartMatch match = WeakNetworkAdvisoryEvaluator.ComputeSmartMatchProfile(
+                lastMeasuredRecvKbps, lastEncoderBitrateKbps, lastRttMs, lastPacketLossPct, lastJitterMs,
+                hostNativeWidth, hostNativeHeight,
+                actualStreamSize.Width > 0 ? actualStreamSize.Width : currentWidth,
+                actualStreamSize.Height > 0 ? actualStreamSize.Height : currentHeight,
+                currentFps, qualityTier);
+            Size prevSize = weakNetBanner.Size;
+            weakNetBanner.UpdateAdvisory(reason, match != null ? match.ShortTag : null);
             bool wasVisible = weakNetBanner.Visible;
             weakNetBanner.ShowAnimated(this);
-            if (!wasVisible) UpdateHudPosition();
+            if (!wasVisible || weakNetBanner.Size != prevSize) UpdateHudPosition();
         }
 
         private async Task TriggerWeakNetDowngradeAsync()
@@ -4607,29 +4674,32 @@ namespace DualRemote
             {
                 SaveConfirmedReconfigureSnapshot();
             }
-            bool to1080p60;
-            WeakNetworkAdvisoryEvaluator.ComputeDowngradeTarget(qualityTier, currentHeight, lastMeasuredRecvKbps, out to1080p60);
-            autoBitrate = true;
-            if (to1080p60)
+            WeakNetworkSmartMatch match = WeakNetworkAdvisoryEvaluator.ComputeSmartMatchProfile(
+                lastMeasuredRecvKbps, lastEncoderBitrateKbps, lastRttMs, lastPacketLossPct, lastJitterMs,
+                hostNativeWidth, hostNativeHeight,
+                actualStreamSize.Width > 0 ? actualStreamSize.Width : currentWidth,
+                actualStreamSize.Height > 0 ? actualStreamSize.Height : currentHeight,
+                currentFps, qualityTier);
+
+            qualityScenario = 0;
+            chroma444Enabled = false;
+            pacingMode = 0;
+            if (nativeClient != null) nativeClient.SetPacingMode(0);
+            qualityTier = match.Tier;
+            autoBitrate = match.AutoBitrate;
+            preserveNativeResolution = false;
+            preserveTierResolution = !match.AutoBitrate;
+            lastRequestedPreserveNative = false;
+            lastRequestedPreserveTier = preserveTierResolution;
+            if (BoBoCoreInterop.IsHevcDecodeSupported())
             {
-                qualityTier = ControlQualityTier.StandardHd;
-                preserveNativeResolution = false;
-                preserveTierResolution = true;
-                lastRequestedPreserveNative = false;
-                lastRequestedPreserveTier = true;
-                ShowToastHint("正在智能降质至 1080p · 60 帧（自动防膨胀）…");
-                await SwitchQualityAsync(1920, 1080, 60, 12000, "1080p60 · 智能降质");
+                preferHevc = true;
+                trueColor = true;
             }
-            else
-            {
-                qualityTier = ControlQualityTier.Auto;
-                preserveNativeResolution = false;
-                preserveTierResolution = false;
-                lastRequestedPreserveNative = false;
-                lastRequestedPreserveTier = false;
-                ShowToastHint("正在切换弱网流畅模式 · 720p · 30 帧…");
-                await SwitchQualityAsync(1280, 720, 30, 3500, "弱网流畅 · 720p30");
-            }
+            SyncRendererSharpness(match.BitrateKbps);
+            RefreshOpenControlCenter();
+            ShowToastHint("正在智能匹配当前网络 · " + match.ToastDetail + "…");
+            await SwitchQualityAsync(match.Width, match.Height, match.Fps, match.BitrateKbps, match.ShortTag + " · 智能适配");
         }
 
         internal void SyncThemeMode()
@@ -4907,7 +4977,7 @@ namespace DualRemote
                 DateTime nowUtc = DateTime.UtcNow;
                 string csvPath = Path.Combine(dir, "bobo-v8-pacing-benchmark.csv");
                 bool needHeader = !File.Exists(csvPath);
-                bool ccOpen = topBarMenuSession != null && topBarMenuSession.IsOpen;
+                bool ccOpen = IsAnyControlCenterOpen;
                 bool fileOpen = fileTransferCard != null && !fileTransferCard.IsDisposed && fileTransferCard.Visible;
                 bool weakOpen = (weakNetBanner != null && !weakNetBanner.IsDisposed && weakNetBanner.Visible) || compactWeakNetActive;
                 int w = actualStreamSize.Width > 0 ? actualStreamSize.Width : currentWidth;
@@ -6896,49 +6966,7 @@ namespace DualRemote
 
             internal static void PaintFrostedPanel(Graphics g, RectangleF rect, float radius, float s)
             {
-                for (int layer = 3; layer >= 1; layer--)
-                {
-                    float spread = layer * 2.2f * s;
-                    float yOff = layer * 1.4f * s;
-                    int alpha = layer == 1 ? 30 : (layer == 2 ? 16 : 8);
-                    RectangleF sr = new RectangleF(rect.X - spread * 0.5f, rect.Y + yOff, rect.Width + spread, rect.Height + spread * 0.4f);
-                    using (var sp = Theme.Round(sr, Math.Min(sr.Height * 0.5f, radius + spread * 0.35f)))
-                    using (var sb = new SolidBrush(Color.FromArgb(alpha, 26, 24, 21)))
-                        g.FillPath(sb, sp);
-                }
-
-                bool codex = Theme.CurrentMode == Theme.UiDesignMode.CodexInset;
-                Color topC = codex ? Color.FromArgb(246, 250, 247, 240) : Color.FromArgb(244, 243, 239, 230);
-                Color botC = codex ? Color.FromArgb(240, 236, 230, 217) : Color.FromArgb(238, 232, 226, 212);
-                using (var path = Theme.Round(rect, radius))
-                {
-                    using (var lg = new LinearGradientBrush(rect, topC, botC, LinearGradientMode.Vertical))
-                        g.FillPath(lg, path);
-
-                    Region prevClip = g.Clip;
-                    g.SetClip(path, CombineMode.Intersect);
-                    Bitmap noise = Theme.GetFrostedNoiseBitmap();
-                    if (noise != null)
-                    {
-                        using (var tb = new TextureBrush(noise, WrapMode.Tile))
-                            g.FillRectangle(tb, rect);
-                    }
-                    using (var sheen = new LinearGradientBrush(
-                        rect, Color.FromArgb(58, 252, 250, 245), Color.FromArgb(0, 252, 250, 245), 32f))
-                    {
-                        g.FillRectangle(sheen, rect);
-                    }
-                    g.Clip = prevClip;
-                    if (prevClip != null) prevClip.Dispose();
-
-                    RectangleF innerRim = new RectangleF(rect.X + 0.8f, rect.Y + 0.8f, rect.Width - 1.6f, rect.Height - 1.6f);
-                    using (var ip = Theme.Round(innerRim, Math.Max(2f, radius - 0.8f)))
-                    using (var innerPen = new Pen(Color.FromArgb(150, 252, 250, 245), 1f))
-                        g.DrawPath(innerPen, ip);
-
-                    using (var borderPen = new Pen(Color.FromArgb(206, Theme.StrokeStrong), 1f))
-                        g.DrawPath(borderPen, path);
-                }
+                Theme.DrawLiquidGlassCapsule(g, rect, radius, s, false, 0f);
             }
         }
 
@@ -7438,6 +7466,18 @@ namespace DualRemote
             }
         }
 
+        internal sealed class WeakNetworkSmartMatch
+        {
+            internal int Width;
+            internal int Height;
+            internal int Fps;
+            internal int BitrateKbps;
+            internal ControlQualityTier Tier;
+            internal bool AutoBitrate;
+            internal string ShortTag;
+            internal string ToastDetail;
+        }
+
         internal sealed class WeakNetworkAdvisoryEvaluator
         {
             internal const int TriggerBadTicks = 30;        // ~15.0s sustained severe network degradation (at 500ms tick)
@@ -7510,6 +7550,94 @@ namespace DualRemote
                 to1080p60 = highTier && measuredRecvKbps >= 4500;
             }
 
+            /// <summary>
+            /// 根据当前实测可用带宽、RTT、丢包率与抖动，一次计算最匹配的画质/分辨率/刷新率/码率（保持主机宽高比，点击即生效无需二次挑选）。
+            /// </summary>
+            internal static WeakNetworkSmartMatch ComputeSmartMatchProfile(
+                int measuredRecvKbps, int encoderBitrateKbps, double rttMs, double lossPct, double jitterMs,
+                int hostNativeW, int hostNativeH, int curW, int curH, int curFps, ControlQualityTier curTier)
+            {
+                int srcW = hostNativeW > 0 ? hostNativeW : (curW > 0 ? curW : 1920);
+                int srcH = hostNativeH > 0 ? hostNativeH : (curH > 0 ? curH : 1080);
+                int effCurH = curH > 0 ? curH : srcH;
+                int effCurFps = curFps > 0 ? curFps : 60;
+
+                int rawBw = measuredRecvKbps >= 300
+                    ? measuredRecvKbps
+                    : (encoderBitrateKbps >= 300 ? encoderBitrateKbps : 5000);
+                double penalty = 1.0;
+                if (lossPct >= 10.0) penalty *= 0.62;
+                else if (lossPct >= 5.0) penalty *= 0.78;
+                if (rttMs >= 340.0) penalty *= 0.72;
+                else if (rttMs >= 240.0 || jitterMs >= 85.0) penalty *= 0.85;
+                int effBw = (int)Math.Round(rawBw * penalty);
+
+                int maxH;
+                int targetFps;
+                int targetBps;
+                ControlQualityTier targetTier;
+                bool targetAuto;
+
+                bool canStepTo1080 = effCurH > 1080 || effCurFps > 60 || curTier == ControlQualityTier.Original || curTier == ControlQualityTier.UltraHd;
+                if (canStepTo1080 && effBw >= 8500 && rttMs < 260.0 && lossPct < 7.0)
+                {
+                    maxH = 1080;
+                    targetFps = Math.Min(60, effCurFps);
+                    targetBps = Math.Max(7500, Math.Min(11000, (int)(effBw * 0.85)));
+                    targetTier = ControlQualityTier.StandardHd;
+                    targetAuto = true;
+                }
+                else if (effBw >= 4800 && rttMs < 240.0 && lossPct < 6.0 && (effCurH > 900 || effCurFps > 60 || curTier != ControlQualityTier.Auto))
+                {
+                    maxH = 900;
+                    targetFps = Math.Min(60, effCurFps);
+                    targetBps = Math.Max(5000, Math.Min(7000, (int)(effBw * 0.85)));
+                    targetTier = ControlQualityTier.Auto;
+                    targetAuto = true;
+                }
+                else if (effBw >= 4000 && (rttMs >= 240.0 || lossPct >= 6.0) && effCurH > 720)
+                {
+                    maxH = 900;
+                    targetFps = 30;
+                    targetBps = Math.Max(4000, Math.Min(5500, (int)(effBw * 0.82)));
+                    targetTier = ControlQualityTier.Auto;
+                    targetAuto = true;
+                }
+                else if (effBw >= 3000 && rttMs < 210.0 && lossPct < 5.0 && (effCurH > 720 || effCurFps > 60))
+                {
+                    maxH = 720;
+                    targetFps = Math.Min(60, effCurFps);
+                    targetBps = Math.Max(3400, Math.Min(4500, (int)(effBw * 0.85)));
+                    targetTier = ControlQualityTier.Auto;
+                    targetAuto = true;
+                }
+                else
+                {
+                    maxH = 720;
+                    targetFps = 30;
+                    targetBps = effBw < 2400 || rttMs >= 360.0 || lossPct >= 10.0 ? 2400 : 3200;
+                    targetTier = ControlQualityTier.Auto;
+                    targetAuto = true;
+                }
+
+                int maxW = (int)Math.Round(maxH * ((double)srcW / Math.Max(1, srcH)));
+                Size fit = FitResolutionBox(srcW, srcH, Math.Max(640, maxW), maxH);
+                if (fit.Height > maxH) fit = FitResolutionBox(srcW, srcH, (int)Math.Round(maxH * 2.4), maxH);
+                int roundedMbps = Math.Max(2, (int)Math.Round(targetBps / 1000.0));
+                string tag = fit.Height + "p " + targetFps + "Hz";
+                return new WeakNetworkSmartMatch
+                {
+                    Width = fit.Width,
+                    Height = fit.Height,
+                    Fps = targetFps,
+                    BitrateKbps = targetBps,
+                    Tier = targetTier,
+                    AutoBitrate = targetAuto,
+                    ShortTag = tag,
+                    ToastDetail = fit.Width + "×" + fit.Height + " · " + targetFps + "Hz · " + roundedMbps + "M（自动防膨胀）"
+                };
+            }
+
             internal bool EvaluateSample(NativeStreamStats s, long nowTicks, out string reason)
             {
                 reason = "";
@@ -7567,25 +7695,37 @@ namespace DualRemote
                 bool frameDropActive = s.VideoStalled || deltaIncomplete >= 3 || deltaDecReset >= 1 || deltaDecDrop >= 6;
                 bool hostThrottled = s.BandwidthLimited ||
                     (s.EncoderBitrateKbps > 0 && s.TargetBitrateKbps > 0 && s.EncoderBitrateKbps < s.TargetBitrateKbps * 0.50);
-                bool appQuiet = s.MeasuredSendKbps > 0 && s.TargetBitrateKbps > 0 &&
-                    s.MeasuredSendKbps < (s.TargetBitrateKbps * 0.65) &&
+                int activeCeilingKbps = (s.EncoderBitrateKbps > 0 && s.TargetBitrateKbps > 0 && s.EncoderBitrateKbps < s.TargetBitrateKbps)
+                    ? s.EncoderBitrateKbps
+                    : s.TargetBitrateKbps;
+                bool appQuiet = s.MeasuredSendKbps > 0 && activeCeilingKbps > 0 &&
+                    s.MeasuredSendKbps < (activeCeilingKbps * 0.65) &&
                     s.MeasuredRecvKbps >= (s.MeasuredSendKbps * 0.78);
 
                 // Only warn when link degradation is genuinely severe AND sustained for >= 14-15s (never on brief Wi-Fi/ISP spikes).
-                int starveCeilingKbps = s.TargetBitrateKbps > 0 ? Math.Min(5000, (int)(s.TargetBitrateKbps * 0.25)) : 0;
+                int starveCeilingKbps = s.TargetBitrateKbps > 0 ? Math.Min(5500, (int)(s.TargetBitrateKbps * 0.28)) : 0;
                 bool starved = s.TargetBitrateKbps >= 14000 &&
                     s.MeasuredRecvKbps >= 300 &&
                     s.MeasuredRecvKbps < starveCeilingKbps &&
                     !appQuiet &&
-                    (s.RttMs >= 280.0 || s.PacketLossPct >= 8.0 || (hostThrottled && frameDropActive));
+                    (s.RttMs >= 240.0 || s.PacketLossPct >= 6.0 || (hostThrottled && frameDropActive));
+
+                // BoBo-BWE v9 keeps RTT low even on congested links by throttling encoder bitrate & FPS; detect sustained severe crush too
+                bool fpsCollapsed = s.Fps >= 1.5 && s.TargetFps >= 60 && s.Fps < (s.TargetFps * 0.50);
+                bool bweCrushed = hostThrottled &&
+                    !appQuiet &&
+                    s.TargetBitrateKbps >= 12000 &&
+                    s.EncoderBitrateKbps > 0 &&
+                    s.EncoderBitrateKbps < (s.TargetBitrateKbps * 0.42) &&
+                    (s.RttMs >= 220.0 || s.PacketLossPct >= 5.0 || frameDropActive || fpsCollapsed);
 
                 bool severeRtt = (s.RttMs >= 320.0 && effectiveEmaRtt >= 280.0) ||
-                    (queueBloatMs >= 180.0 && s.RttMs >= 260.0 && effectiveEmaRtt >= 230.0);
-                bool severeLoss = s.PacketLossPct >= 12.0 ||
-                    (s.PacketLossPct >= 8.0 && (s.RttMs >= 240.0 || s.JitterMs >= 95.0 || frameDropActive));
-                bool severeJitter = s.JitterMs >= 130.0 && (s.RttMs >= 240.0 || s.PacketLossPct >= 6.0 || frameDropActive);
-                bool severeStall = s.VideoStalled && (s.RttMs >= 240.0 || s.PacketLossPct >= 6.0 || hostThrottled);
-                bool poor = severeRtt || severeLoss || severeJitter || starved || severeStall;
+                    (queueBloatMs >= 160.0 && s.RttMs >= 250.0 && effectiveEmaRtt >= 225.0);
+                bool severeLoss = s.PacketLossPct >= 10.0 ||
+                    (s.PacketLossPct >= 6.5 && (s.RttMs >= 220.0 || s.JitterMs >= 80.0 || frameDropActive));
+                bool severeJitter = s.JitterMs >= 120.0 && (s.RttMs >= 230.0 || s.PacketLossPct >= 5.0 || frameDropActive);
+                bool severeStall = s.VideoStalled && (s.RttMs >= 220.0 || s.PacketLossPct >= 5.0 || hostThrottled);
+                bool poor = severeRtt || severeLoss || severeJitter || starved || bweCrushed || severeStall;
 
                 double sustainedSec = 0.0;
                 if (poor)
@@ -7600,10 +7740,9 @@ namespace DualRemote
                 }
                 else
                 {
-                    // Fast anti-accumulation decay so intermittent 3-6s spikes never slowly creep up into a false banner.
-                    badTicks = Math.Max(0, badTicks - 4);
+                    bool healthy = s.RttMs < 220.0 && queueBloatMs < 100.0 && s.PacketLossPct < 4.5 && !starved && !bweCrushed && !frameDropActive;
+                    badTicks = Math.Max(0, badTicks - (healthy ? 4 : 1));
                     if (badTicks == 0) sustainedBadStartTicks = 0;
-                    bool healthy = s.RttMs < 220.0 && queueBloatMs < 100.0 && s.PacketLossPct < 4.5 && !starved && !frameDropActive;
                     if (healthy)
                     {
                         healthyTicks++;
@@ -7625,9 +7764,10 @@ namespace DualRemote
                     if (sustainedBadStartTicks > 0)
                         sustainedSec = Math.Max(sustainedSec, (nowTicks - sustainedBadStartTicks) / (double)Stopwatch.Frequency);
                     int durSec = Math.Max((int)Math.Ceiling(MinSustainedBadSec), (int)Math.Round(sustainedSec));
-                    if (starved)
+                    if (starved || bweCrushed)
                     {
-                        reason = "持续带宽受限 " + durSec + "s · 约 " + (s.MeasuredRecvKbps / 1000.0).ToString("F1", CultureInfo.InvariantCulture) + "M";
+                        int showKbps = s.MeasuredRecvKbps >= 300 ? s.MeasuredRecvKbps : s.EncoderBitrateKbps;
+                        reason = "持续带宽受限 " + durSec + "s · 约 " + (showKbps / 1000.0).ToString("F1", CultureInfo.InvariantCulture) + "M";
                     }
                     else if (severeLoss)
                     {
@@ -7693,10 +7833,18 @@ namespace DualRemote
             [DllImport("gdi32.dll", SetLastError = true)]
             private static extern bool DeleteObject(IntPtr hObject);
 
+            [DllImport("user32.dll", SetLastError = true)]
+            private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+            private static readonly IntPtr HwndTopMost = new IntPtr(-1);
+            private const uint SwpNoMove = 0x0002;
+            private const uint SwpNoSize = 0x0001;
+            private const uint SwpNoActivate = 0x0010;
+
             private readonly Action onDowngrade;
             private readonly Action onDismiss;
             private readonly System.Windows.Forms.Timer fadeTimer;
             private string curReason = "网络延迟偏高 · 建议降质";
+            private string curActionLabel = "一键适配";
             private float fadeAlpha;
             private bool fadingOut;
             private bool hoverAction;
@@ -7755,15 +7903,25 @@ namespace DualRemote
                 base.WndProc(ref m);
             }
 
-            internal void UpdateAdvisory(string reason)
+            internal void UpdateAdvisory(string reason, string recommendedTag = null)
             {
                 string next = string.IsNullOrEmpty(reason) ? "网络延迟偏高 · 建议降质" : reason;
-                if (!string.Equals(curReason, next, StringComparison.Ordinal))
+                string nextAction = string.IsNullOrEmpty(recommendedTag) ? "一键适配" : ("适配 " + recommendedTag);
+                if (!string.Equals(curReason, next, StringComparison.Ordinal) ||
+                    !string.Equals(curActionLabel, nextAction, StringComparison.Ordinal))
                 {
                     curReason = next;
+                    curActionLabel = nextAction;
                     RecalculateLayout();
                     if (Visible && IsHandleCreated) RenderLayeredFrame();
                 }
+            }
+
+            internal void EnsureTopMostNoActivate()
+            {
+                if (IsDisposed || !IsHandleCreated) return;
+                try { SetWindowPos(Handle, HwndTopMost, 0, 0, 0, 0, SwpNoMove | SwpNoSize | SwpNoActivate); }
+                catch { }
             }
 
             internal void SyncTheme()
@@ -7794,6 +7952,7 @@ namespace DualRemote
                         if (owner != null && !owner.IsDisposed && owner.IsHandleCreated) Show(owner);
                         else Show();
                     }
+                    EnsureTopMostNoActivate();
                     RenderLayeredFrame();
                     return;
                 }
@@ -7803,6 +7962,7 @@ namespace DualRemote
                     if (owner != null && !owner.IsDisposed && owner.IsHandleCreated) Show(owner);
                     else Show();
                 }
+                EnsureTopMostNoActivate();
                 RenderLayeredFrame();
                 if (fadeAlpha < 1f)
                 {
@@ -7860,25 +8020,28 @@ namespace DualRemote
             {
                 float s = Theme.GetDpiScale(this);
                 shadowPadPx = (int)Math.Round(8 * s);
-                int pillH = (int)Math.Round(38 * s);
-                int padL = (int)Math.Round(13 * s);
+                int pillH = (int)Math.Round(40 * s);
+                int padL = (int)Math.Round(14 * s);
                 int dotSpace = (int)Math.Round(17 * s);
                 int gapAfterText = (int)Math.Round(12 * s);
-                int btnW = (int)Math.Round(72 * s);
-                int btnH = (int)Math.Round(24 * s);
+                int btnH = (int)Math.Round(26 * s);
                 int gapBtnClose = (int)Math.Round(6 * s);
                 int closeSz = (int)Math.Round(22 * s);
-                int padR = (int)Math.Round(8 * s);
+                int padR = (int)Math.Round(9 * s);
 
                 int textW;
+                int btnW;
                 using (var bmp = new Bitmap(1, 1))
                 {
                     bmp.SetResolution(96f * s, 96f * s);
                     using (var g = Graphics.FromImage(bmp))
+                    using (var btnFont = new Font("Microsoft YaHei UI", 8.25f, FontStyle.Bold))
                     {
                         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
                         SizeF sz = g.MeasureString(curReason, Theme.GetFont(Theme.TextSize.Small), (int)Math.Round(420 * s), StringFormat.GenericTypographic);
-                        textW = Math.Max((int)Math.Round(112 * s), Math.Min((int)Math.Round(260 * s), (int)Math.Ceiling(sz.Width + 8 * s)));
+                        textW = Math.Max((int)Math.Round(112 * s), Math.Min((int)Math.Round(250 * s), (int)Math.Ceiling(sz.Width + 8 * s)));
+                        SizeF bsz = g.MeasureString(curActionLabel, btnFont, (int)Math.Round(200 * s), StringFormat.GenericTypographic);
+                        btnW = Math.Max((int)Math.Round(74 * s), Math.Min((int)Math.Round(128 * s), (int)Math.Ceiling(bsz.Width + 20 * s)));
                     }
                 }
 
@@ -7919,8 +8082,8 @@ namespace DualRemote
             {
                 base.OnMouseMove(e);
                 PointF pt = new PointF(e.X, e.Y);
-                bool nextAct = actionRect.Contains(pt);
                 bool nextCls = closeRect.Contains(pt);
+                bool nextAct = !nextCls && pillRect.Contains(pt);
                 Cursor = (nextAct || nextCls) ? Cursors.Hand : Cursors.Default;
                 if (nextAct != hoverAction || nextCls != hoverClose)
                 {
@@ -7949,8 +8112,8 @@ namespace DualRemote
                 base.OnMouseDown(e);
                 if (e.Button != MouseButtons.Left) return;
                 PointF pt = new PointF(e.X, e.Y);
-                pressAction = actionRect.Contains(pt);
                 pressClose = closeRect.Contains(pt);
+                pressAction = !pressClose && pillRect.Contains(pt);
                 if (pressAction || pressClose)
                 {
                     if (Visible && IsHandleCreated) RenderLayeredFrame();
@@ -7962,8 +8125,8 @@ namespace DualRemote
                 base.OnMouseUp(e);
                 if (e.Button != MouseButtons.Left) return;
                 PointF pt = new PointF(e.X, e.Y);
-                bool fireAction = pressAction && actionRect.Contains(pt);
                 bool fireClose = pressClose && closeRect.Contains(pt);
+                bool fireAction = pressAction && !fireClose && pillRect.Contains(pt);
                 pressAction = false;
                 pressClose = false;
                 if (Visible && IsHandleCreated) RenderLayeredFrame();
@@ -7987,70 +8150,20 @@ namespace DualRemote
 
                         float radius = pillRect.Height * 0.5f;
 
-                        // 1. Soft multi-layer warm ink shadow (matches Dot Screen warm archival paper overlays)
-                        var shOuter = new RectangleF(pillRect.X, pillRect.Y + 3.2f * s, pillRect.Width, pillRect.Height);
-                        using (var sp1 = Theme.Round(RectangleF.Inflate(shOuter, 1.5f * s, 1.5f * s), radius + 1.5f * s))
-                        using (var sb1 = new SolidBrush(Color.FromArgb(20, 26, 24, 21)))
-                            g.FillPath(sb1, sp1);
-                        var shInner = new RectangleF(pillRect.X, pillRect.Y + 1.6f * s, pillRect.Width, pillRect.Height);
-                        using (var sp2 = Theme.Round(shInner, radius))
-                        using (var sb2 = new SolidBrush(Color.FromArgb(30, 26, 24, 21)))
-                            g.FillPath(sb2, sp2);
+                        // 1. Translucent Liquid Glass floating capsule harmonized with Warm Paper (#F3EFE6 / #E8E2D4 / #1A1A1A)
+                        float hoverGlow = (hoverAction || hoverClose) ? 1f : 0f;
+                        Theme.DrawLiquidGlassCapsule(g, pillRect, radius, s, true, hoverGlow);
 
-                        // 2. Frosted warm archival paper pill body (#FAF7F0 -> #E8E2D4)
-                        using (var pillPath = Theme.Round(pillRect, radius))
-                        {
-                            Color topGlass = Color.FromArgb(246, Theme.Paper);
-                            Color botGlass = Theme.CurrentMode == Theme.UiDesignMode.CodexInset
-                                ? Color.FromArgb(240, 236, 230, 217)
-                                : Color.FromArgb(238, 228, 222, 208);
-                            using (var bodyGrad = new LinearGradientBrush(pillRect, topGlass, botGlass, LinearGradientMode.Vertical))
-                                g.FillPath(bodyGrad, pillPath);
-
-                            GraphicsState clipSt = g.Save();
-                            g.SetClip(pillPath);
-
-                            var sheenRect = new RectangleF(pillRect.X, pillRect.Y, pillRect.Width * 0.68f, pillRect.Height * 0.56f);
-                            using (var sheen = new LinearGradientBrush(
-                                new PointF(sheenRect.Left, sheenRect.Top),
-                                new PointF(sheenRect.Right, sheenRect.Bottom),
-                                Color.FromArgb(110, 252, 250, 245),
-                                Color.FromArgb(0, 252, 250, 245)))
-                                g.FillRectangle(sheen, sheenRect);
-
-                            Bitmap noise = Theme.GetFrostedNoiseBitmap();
-                            if (noise != null)
-                            {
-                                using (var tex = new TextureBrush(noise, WrapMode.Tile))
-                                    g.FillPath(tex, pillPath);
-                            }
-
-                            var innerRim = RectangleF.Inflate(pillRect, -1.0f * s, -1.0f * s);
-                            using (var innerPath = Theme.Round(innerRim, Math.Max(3f, radius - 1.0f * s)))
-                            using (var innerPen = new Pen(Color.FromArgb(165, 252, 250, 245), 1.0f))
-                                g.DrawPath(innerPen, innerPath);
-
-                            g.Restore(clipSt);
-
-                            using (var rimBrush = new LinearGradientBrush(
-                                pillRect,
-                                Color.FromArgb(224, 250, 247, 240),
-                                Color.FromArgb(186, Theme.StrokeStrong),
-                                LinearGradientMode.Vertical))
-                            using (var rimPen = new Pen(rimBrush, 1.05f))
-                                g.DrawPath(rimPen, pillPath);
-                        }
-
-                        // 3. Restrained warm amber indicator orb with soft optical halo
+                        // 2. Restrained warm amber indicator orb with soft optical halo
                         float dotSz = 7f * s;
-                        float dotX = pillRect.X + 13f * s;
+                        float dotX = pillRect.X + 14f * s;
                         float dotY = pillRect.Y + (pillRect.Height - dotSz) * 0.5f;
-                        using (var aura = new SolidBrush(Color.FromArgb(46, Theme.WarningDot)))
-                            g.FillEllipse(aura, dotX - 2.6f * s, dotY - 2.6f * s, dotSz + 5.2f * s, dotSz + 5.2f * s);
+                        using (var aura = new SolidBrush(Color.FromArgb(52, Theme.WarningDot)))
+                            g.FillEllipse(aura, dotX - 2.8f * s, dotY - 2.8f * s, dotSz + 5.6f * s, dotSz + 5.6f * s);
                         using (var dotBr = new SolidBrush(Theme.WarningDot))
                             g.FillEllipse(dotBr, dotX, dotY, dotSz, dotSz);
 
-                        // 4. Crisp RemoteTheme typography (Microsoft YaHei UI, warm ink)
+                        // 3. Crisp RemoteTheme typography (Microsoft YaHei UI, warm ink)
                         using (var sf = new StringFormat
                         {
                             Alignment = StringAlignment.Near,
@@ -8063,14 +8176,17 @@ namespace DualRemote
                             g.DrawString(curReason, Theme.GetFont(Theme.TextSize.Small), textBr, textRect, sf);
                         }
 
-                        // 5. Monochrome primary rounded pill CTA button ("一键降质")
-                        RectangleF btnR = pressAction ? RectangleF.Inflate(actionRect, -0.5f * s, -0.5f * s) : actionRect;
+                        // 4. Liquid Glass monochrome obsidian pill CTA button (auto-matched precision target, 1-click apply)
+                        RectangleF btnR = pressAction
+                            ? RectangleF.Inflate(actionRect, -0.6f * s, -0.6f * s)
+                            : (hoverAction ? RectangleF.Inflate(actionRect, 0.5f * s, 0.4f * s) : actionRect);
                         Color btnFill = pressAction ? Theme.AccentPressed : (hoverAction ? Theme.AccentHover : Theme.Accent);
                         using (var btnPath = Theme.Round(btnR, btnR.Height * 0.5f))
-                        using (var btnBr = new SolidBrush(btnFill))
+                        using (var btnBr = new SolidBrush(Color.FromArgb(238, btnFill)))
                         {
                             g.FillPath(btnBr, btnPath);
                         }
+                        Theme.DrawLiquidGlassOptics(g, btnR, btnR.Height * 0.5f, true, hoverAction ? 0.95f : 0.68f, false);
                         using (var sfBtn = new StringFormat
                         {
                             Alignment = StringAlignment.Center,
@@ -8080,15 +8196,16 @@ namespace DualRemote
                         using (var btnFont = new Font("Microsoft YaHei UI", 8.25f, FontStyle.Bold))
                         using (var btnTextBr = new SolidBrush(Theme.Paper))
                         {
-                            g.DrawString("一键降质", btnFont, btnTextBr, btnR, sfBtn);
+                            g.DrawString(curActionLabel, btnFont, btnTextBr, btnR, sfBtn);
                         }
 
-                        // 6. Circular subtle close button with vector glyph
+                        // 5. Translucent circular dismiss orb with vector glyph
                         if (hoverClose || pressClose)
                         {
-                            Color clsBg = pressClose ? Theme.NavActive : Theme.NavHover;
+                            Color clsBg = Color.FromArgb(196, pressClose ? Theme.NavActive : Theme.NavHover);
                             using (var clsBr = new SolidBrush(clsBg))
                                 g.FillEllipse(clsBr, closeRect);
+                            Theme.DrawLiquidGlassOptics(g, closeRect, closeRect.Height * 0.5f, false, 0.65f, false);
                         }
                         float iconDim = 9.5f * s;
                         var iconRect = new RectangleF(
