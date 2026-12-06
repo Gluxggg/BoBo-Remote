@@ -3195,26 +3195,44 @@ namespace DualRemote
                             continue;
                         }
 
-                        if (msgType == "SET_DISPLAY_SCALE" && hostStarted && allowIncomingControl)
+                        if (msgType == "SET_DISPLAY_SCALE")
                         {
                             int reqMon = BoBoProtocol.GetInt(msg, "monitorIndex", activeMonitorIndex);
                             int reqScale = BoBoProtocol.GetInt(msg, "scalePercent", 100);
+                            int reqId = BoBoProtocol.GetInt(msg, "requestId", 0);
                             int appliedScale = 0;
-                            if (reqScale >= 100 && reqScale <= 500)
+                            string scaleErr = "";
+                            int currentScale = 0;
+                            if (authorized && allowIncomingControl && hostStarted && object.ReferenceEquals(activeStreamConn, conn))
                             {
                                 List<BoBoMonitorDescriptor> curMons = nativeHost.EnumerateMonitors();
                                 reqMon = FindMonitorIndex(curMons, reqMon);
-                                appliedScale = nativeHost.SetDisplayScale(reqMon, reqScale);
+                                if (reqScale >= 100 && reqScale <= 500)
+                                {
+                                    appliedScale = nativeHost.SetDisplayScale(reqMon, reqScale);
+                                }
+                                currentScale = appliedScale > 0 ? appliedScale : nativeHost.GetDisplayScale(reqMon);
+                                if (appliedScale <= 0)
+                                {
+                                    scaleErr = "被控端显示器不支持该缩放比例或系统设置未接受更改。";
+                                }
                             }
-                            int currentScale = appliedScale > 0 ? appliedScale : nativeHost.GetDisplayScale(reqMon);
+                            else
+                            {
+                                scaleErr = !allowIncomingControl
+                                    ? "被控端当前未允许远控操作。"
+                                    : "当前远控会话尚未就绪，暂无法修改远端屏幕缩放。";
+                            }
                             var ackDs = new Dictionary<string, object>();
                             ackDs["type"] = "DISPLAY_SCALE_STATE";
                             ackDs["ok"] = appliedScale > 0;
                             ackDs["monitorIndex"] = reqMon;
-                            ackDs["scalePercent"] = currentScale > 0 ? currentScale : reqScale;
-                            if (appliedScale <= 0)
+                            // Never echo back the rejected target scalePercent when apply failed and actual scale is unknown
+                            ackDs["scalePercent"] = currentScale > 0 ? currentScale : 0;
+                            ackDs["requestId"] = reqId;
+                            if (!string.IsNullOrEmpty(scaleErr))
                             {
-                                ackDs["error"] = "被控端显示器不支持该缩放比例或系统设置未接受更改。";
+                                ackDs["error"] = scaleErr;
                             }
                             await conn.SendJsonSafeAsync(ackDs, ct).ConfigureAwait(false);
                             continue;
@@ -3360,6 +3378,7 @@ namespace DualRemote
 
                         if (msgType == "SET_DISCONNECT_POLICY")
                         {
+                            int reqId = BoBoProtocol.GetInt(msg, "requestId", 0);
                             bool polAllowed = authorized && allowIncomingControl && hostStarted && object.ReferenceEquals(activeStreamConn, conn);
                             if (polAllowed)
                             {
@@ -3375,6 +3394,13 @@ namespace DualRemote
                             ackPol["lockOnDisconnect"] = clientRequestedDisconnectLock;
                             ackPol["restoreHostAudio"] = restoreHostAudioOnDisconnect;
                             ackPol["ok"] = polAllowed;
+                            ackPol["requestId"] = reqId;
+                            if (!polAllowed)
+                            {
+                                ackPol["reason"] = !allowIncomingControl
+                                    ? "被控端当前未允许远控操作。"
+                                    : "当前远控会话尚未就绪，暂无法保存断开策略。";
+                            }
                             await conn.SendJsonSafeAsync(ackPol, ct).ConfigureAwait(false);
                             continue;
                         }

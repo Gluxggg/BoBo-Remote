@@ -155,6 +155,8 @@ namespace DualRemote
         private readonly System.Windows.Forms.Timer privacyAckTimer;
         private readonly System.Windows.Forms.Timer muteHostAckTimer;
         private readonly System.Windows.Forms.Timer clipboardSyncAckTimer;
+        private readonly System.Windows.Forms.Timer disconnectPolicyAckTimer;
+        private readonly System.Windows.Forms.Timer displayScaleAckTimer;
         private bool privacyPending;
         private bool privacyPendingTarget;
         private int privacyPendingReqId;
@@ -164,6 +166,18 @@ namespace DualRemote
         private bool clipboardSyncPending;
         private bool clipboardSyncPendingTarget;
         private int clipboardSyncPendingReqId;
+        private bool disconnectPolicyPending;
+        private bool disconnectPolicyPendingLock;
+        private bool disconnectPolicyPendingRestore;
+        private int disconnectPolicyPendingReqId;
+        private bool lastConfirmedLockHostOnDisconnect;
+        private bool lastConfirmedRestoreHostAudioOnDisconnect = true;
+        private bool displayScalePending;
+        private int displayScalePendingTarget;
+        private int displayScalePendingReqId;
+        private int lastConfirmedDisplayScalePercent = 100;
+        private bool chroma444Pending;
+        private bool chroma444PendingTarget;
         private bool reconfigurePending;
         private int latestReconfigureRequestId;
         private bool inFocusViewport;
@@ -179,6 +193,13 @@ namespace DualRemote
         private bool lastConfirmedPreferHevc;
         private bool lastConfirmedPreserveNative;
         private bool lastConfirmedPreserveTier;
+        private bool lastConfirmedChroma444;
+        private bool lastConfirmedHdrEnabled;
+        private ControlResolutionMode lastConfirmedResolutionMode;
+        private bool lastConfirmedSuperDisplay;
+        private int lastConfirmedQualityScenario;
+        private int lastConfirmedPacingMode;
+        private int lastConfirmedSharpnessOverride = -1;
         private bool showReconfigureResultToast;
         private string lastConfirmedModeTag = "";
         private bool pendingPolicyAckToast;
@@ -410,6 +431,31 @@ namespace DualRemote
                 clipboardSyncPending = false;
                 RefreshOpenControlCenter();
                 ShowToastHint("未收到被控端剪贴板同步确认回执，当前保持" + (autoClipboardSync ? "双向开启" : "已暂停"));
+            };
+            lastConfirmedLockHostOnDisconnect = this.lockHostOnDisconnect;
+            lastConfirmedRestoreHostAudioOnDisconnect = this.restoreHostAudioOnDisconnect;
+            lastConfirmedDisplayScalePercent = this.displayScalePercent;
+            disconnectPolicyAckTimer = new System.Windows.Forms.Timer { Interval = 4000 };
+            disconnectPolicyAckTimer.Tick += delegate
+            {
+                disconnectPolicyAckTimer.Stop();
+                if (!disconnectPolicyPending || IsDisposed || closingIntentionally) return;
+                disconnectPolicyPending = false;
+                pendingPolicyAckToast = false;
+                lockHostOnDisconnect = lastConfirmedLockHostOnDisconnect;
+                restoreHostAudioOnDisconnect = lastConfirmedRestoreHostAudioOnDisconnect;
+                RefreshOpenControlCenter();
+                ShowToastHint("未收到被控端断开策略确认回执，已恢复原设置");
+            };
+            displayScaleAckTimer = new System.Windows.Forms.Timer { Interval = 4000 };
+            displayScaleAckTimer.Tick += delegate
+            {
+                displayScaleAckTimer.Stop();
+                if (!displayScalePending || IsDisposed || closingIntentionally) return;
+                displayScalePending = false;
+                displayScalePercent = lastConfirmedDisplayScalePercent;
+                RefreshOpenControlCenter();
+                ShowToastHint("未收到被控端屏幕缩放确认回执，当前保持 " + displayScalePercent + "%");
             };
             SaveConfirmedReconfigureSnapshot();
             superDisplayMode = superDisplay && (initialResolutionMode == ControlResolutionMode.FollowLocal);
@@ -817,6 +863,8 @@ namespace DualRemote
                 privacyAckTimer.Dispose();
                 muteHostAckTimer.Dispose();
                 clipboardSyncAckTimer.Dispose();
+                disconnectPolicyAckTimer.Dispose();
+                displayScaleAckTimer.Dispose();
                 superDisplayResizeTimer.Dispose();
                 Engines.ReleaseCursorClip();
                 if (SessionEnded != null)
@@ -885,11 +933,15 @@ namespace DualRemote
                 ChromaFormat = lastChroma444Active ? "RGB 4:4:4 无损" : "NV12 4:2:0",
                 Chroma444Enabled = chroma444Enabled,
                 Chroma444Active = lastChroma444Active,
+                Chroma444Pending = chroma444Pending,
+                Chroma444PendingTarget = chroma444PendingTarget,
                 PacingMode = pacingMode,
                 QualityScenario = qualityScenario,
                 CurrentWidth = actualStreamSize.Width > 0 ? actualStreamSize.Width : currentWidth,
                 CurrentHeight = actualStreamSize.Height > 0 ? actualStreamSize.Height : currentHeight,
                 DisplayScalePercent = displayScalePercent,
+                DisplayScalePending = displayScalePending,
+                DisplayScalePendingTarget = displayScalePendingTarget,
                 ResolutionMode = resolutionMode,
                 BitrateKbps = shownBitrateKbps,
                 TargetBitrateKbps = lastTargetBitrateKbps > 0 ? lastTargetBitrateKbps : shownBitrateKbps,
@@ -925,6 +977,9 @@ namespace DualRemote
                 VolumePercent = volumePercent,
                 AudioMuted = audioMuted,
                 LockHostOnDisconnect = lockHostOnDisconnect,
+                DisconnectPolicyPending = disconnectPolicyPending,
+                DisconnectPolicyPendingLock = disconnectPolicyPendingLock,
+                DisconnectPolicyPendingRestore = disconnectPolicyPendingRestore,
                 MuteHostAudio = !hostAudio,
                 MuteHostPending = muteHostPending,
                 MuteHostPendingTarget = muteHostPendingTarget,
@@ -1004,11 +1059,19 @@ namespace DualRemote
                     BoBoStreamClient scScale = streamClient;
                     if (scScale == null || !scScale.IsConnected || !remoteSessionConnected)
                     {
+                        displayScalePending = false;
+                        RefreshOpenControlCenter();
                         ShowToastHint("远控连接尚未建立，暂无法切换远端屏幕缩放");
                         return;
                     }
-                    ShowToastHint("正在将远端屏幕缩放切换为 " + pct + "%…");
-                    scScale.SendSetDisplayScale(activeMonitorIndex, pct);
+                    lastConfirmedDisplayScalePercent = displayScalePercent;
+                    displayScalePending = true;
+                    displayScalePendingTarget = pct;
+                    displayScalePendingReqId = scScale.SendSetDisplayScale(activeMonitorIndex, pct);
+                    displayScaleAckTimer.Stop();
+                    displayScaleAckTimer.Start();
+                    RefreshOpenControlCenter();
+                    ShowToastHint("正在将远端屏幕缩放切换为 " + pct + "%（等待被控端确认）…");
                 },
                 OnToggleSuperDisplay = delegate
                 {
@@ -1170,8 +1233,13 @@ namespace DualRemote
                 },
                 OnToggleHdr = async delegate(bool on)
                 {
+                    if (remoteSessionConnected && streamClient != null && streamClient.IsConnected && !reconfigurePending)
+                    {
+                        SaveConfirmedReconfigureSnapshot();
+                    }
                     hdrEnabled = on;
                     preferHevc = on || trueColor;
+                    RefreshOpenControlCenter();
                     ShowToastHint(on
                         ? "当前硬件管线为 8-bit HEVC NV12，已优先切换 HEVC 编码（真 10-bit HDR 暂未开放）"
                         : "已恢复标准编码选择（8-bit NV12）");
@@ -1265,17 +1333,28 @@ namespace DualRemote
                 },
                 OnToggleChroma444 = delegate(bool on)
                 {
-                    chroma444Enabled = on;
                     BoBoStreamClient sc444 = streamClient;
                     if (remoteSessionConnected && sc444 != null && sc444.IsConnected)
                     {
+                        if (!reconfigurePending) SaveConfirmedReconfigureSnapshot();
+                        chroma444Enabled = on;
+                        chroma444Pending = true;
+                        chroma444PendingTarget = on;
                         int reqId = ++latestReconfigureRequestId;
+                        showReconfigureResultToast = false;
+                        BeginReconfigureAckWait();
                         sc444.SendReconfigure(activeMonitorIndex, currentWidth, currentHeight, currentFps, currentBitrateKbps,
                             autoBitrate, preferHevc, preserveNativeResolution, reqId, preserveTierResolution, null, chroma444Enabled);
+                        ShowToastHint(on
+                            ? "正在请求开启「真 RGB 4:4:4 无损精修」（等待被控端确认）…"
+                            : "正在请求关闭真 RGB 4:4:4 无损精修（等待被控端确认）…");
+                        return;
                     }
+                    chroma444Enabled = on;
+                    chroma444Pending = false;
                     RefreshOpenControlCenter();
                     ShowToastHint(on
-                        ? "已开启「真 RGB 4:4:4 无损精修」：静止 140ms 自动以字节级无损 RGB 消除红蓝细字串色"
+                        ? "已开启「真 RGB 4:4:4 无损精修」：静止 85ms 自动以字节级无损 RGB 消除红蓝细字串色"
                         : "已关闭真 RGB 4:4:4 无损精修（全程 NV12 4:2:0 硬件视频流）");
                 },
                 OnExportPacingBenchmark = delegate
@@ -1287,6 +1366,8 @@ namespace DualRemote
                     BoBoStreamClient sc = streamClient;
                     if (sc == null || !sc.IsConnected)
                     {
+                        clipboardSyncPending = false;
+                        RefreshOpenControlCenter();
                         ShowToastHint("远控连接尚未建立，暂无法切换双向剪贴板同步");
                         return;
                     }
@@ -1321,6 +1402,7 @@ namespace DualRemote
                     if (miniWindowMode) Opacity = miniWindowOpacity / 100.0;
                     if (MiniOpacityPreferenceChanged != null)
                         try { MiniOpacityPreferenceChanged(miniWindowOpacity); } catch { }
+                    RefreshOpenControlCenter();
                     ShowToastHint("小窗不透明度已设为 " + miniWindowOpacity + "%");
                 },
 
@@ -1338,23 +1420,42 @@ namespace DualRemote
 
                 OnToggleLockHostOnDisconnect = delegate(bool on)
                 {
-                    lockHostOnDisconnect = on;
-                    if (LockHostOnDisconnectPreferenceChanged != null)
-                        try { LockHostOnDisconnectPreferenceChanged(on); } catch { }
                     BoBoStreamClient sc = streamClient;
                     if (sc != null && sc.IsConnected)
                     {
+                        if (!disconnectPolicyPending)
+                        {
+                            lastConfirmedLockHostOnDisconnect = lockHostOnDisconnect;
+                            lastConfirmedRestoreHostAudioOnDisconnect = restoreHostAudioOnDisconnect;
+                        }
+                        disconnectPolicyPending = true;
+                        disconnectPolicyPendingLock = on;
+                        disconnectPolicyPendingRestore = restoreHostAudioOnDisconnect;
                         pendingPolicyAckToast = true;
-                        sc.SendDisconnectPolicy(lockHostOnDisconnect, restoreHostAudioOnDisconnect);
+                        disconnectPolicyPendingReqId = sc.SendDisconnectPolicy(on, restoreHostAudioOnDisconnect);
+                        disconnectPolicyAckTimer.Stop();
+                        disconnectPolicyAckTimer.Start();
+                        RefreshOpenControlCenter();
+                        ShowToastHint(on ? "正在请求：断开远控后被控端自动锁屏（等待被控端确认）…" : "正在请求：断开远控后不自动锁屏（等待被控端确认）…");
                     }
-                    RefreshOpenControlCenter();
-                    ShowToastHint(on ? "已请求：断开远控后被控端将自动锁屏（等待被控端确认）" : "已关闭：断开远控后不自动锁屏（等待被控端确认）");
+                    else
+                    {
+                        lockHostOnDisconnect = on;
+                        lastConfirmedLockHostOnDisconnect = on;
+                        disconnectPolicyPending = false;
+                        if (LockHostOnDisconnectPreferenceChanged != null)
+                            try { LockHostOnDisconnectPreferenceChanged(on); } catch { }
+                        RefreshOpenControlCenter();
+                        ShowToastHint(on ? "已保存本机偏好：断开远控后自动锁屏（建立连接后生效）" : "已关闭断开自动锁屏偏好");
+                    }
                 },
                 OnToggleMuteHostAudio = delegate(bool muteHost)
                 {
                     BoBoStreamClient sc = streamClient;
                     if (sc == null || !sc.IsConnected)
                     {
+                        muteHostPending = false;
+                        RefreshOpenControlCenter();
                         ShowToastHint("远控连接尚未建立，暂无法切换被控端静音状态");
                         return;
                     }
@@ -1368,20 +1469,40 @@ namespace DualRemote
                 },
                 OnToggleRestoreHostAudio = delegate(bool on)
                 {
-                    restoreHostAudioOnDisconnect = on;
                     BoBoStreamClient sc = streamClient;
                     if (sc != null && sc.IsConnected)
                     {
+                        if (!disconnectPolicyPending)
+                        {
+                            lastConfirmedLockHostOnDisconnect = lockHostOnDisconnect;
+                            lastConfirmedRestoreHostAudioOnDisconnect = restoreHostAudioOnDisconnect;
+                        }
+                        disconnectPolicyPending = true;
+                        disconnectPolicyPendingLock = lockHostOnDisconnect;
+                        disconnectPolicyPendingRestore = on;
                         pendingPolicyAckToast = true;
-                        sc.SendDisconnectPolicy(lockHostOnDisconnect, restoreHostAudioOnDisconnect);
+                        disconnectPolicyPendingReqId = sc.SendDisconnectPolicy(lockHostOnDisconnect, on);
+                        disconnectPolicyAckTimer.Stop();
+                        disconnectPolicyAckTimer.Start();
+                        RefreshOpenControlCenter();
+                        ShowToastHint(on ? "正在请求：远程结束后恢复被控端音频状态（等待被控端确认）…" : "正在请求：远程结束时不自动恢复被控端静音状态（等待被控端确认）…");
                     }
-                    ShowToastHint(on ? "已请求：远程结束后恢复被控端音频状态（等待被控端确认）" : "已关闭：远程结束时不自动恢复被控端静音状态（等待被控端确认）");
+                    else
+                    {
+                        restoreHostAudioOnDisconnect = on;
+                        lastConfirmedRestoreHostAudioOnDisconnect = on;
+                        disconnectPolicyPending = false;
+                        RefreshOpenControlCenter();
+                        ShowToastHint(on ? "已保存偏好：远程结束后恢复被控端音频状态" : "已关闭：远程结束时不自动恢复被控端静音状态");
+                    }
                 },
                 OnSetRemotePrivacyNow = delegate(bool enable)
                 {
                     BoBoStreamClient sc = streamClient;
                     if (sc == null || !sc.IsConnected)
                     {
+                        privacyPending = false;
+                        RefreshOpenControlCenter();
                         ShowToastHint("远控连接尚未建立，暂无法切换被控端防窥屏");
                         return;
                     }
@@ -1413,11 +1534,13 @@ namespace DualRemote
                             return;
                         }
                     }
+                    RefreshOpenControlCenter();
                     ShowToastHint(on ? "已开启：连接瞬间由 BoBo 协议直连同步拉起被控端防窥" : "已关闭连接自动防窥");
                 },
                 OnToggleLocalPrivacy = delegate
                 {
                     if (ToggleLocalPrivacyRequested != null) ToggleLocalPrivacyRequested();
+                    RefreshOpenControlCenter();
                 },
 
                 OnToggleSendSystemShortcuts = delegate(bool on)
@@ -1427,12 +1550,14 @@ namespace DualRemote
                     if (nc != null) nc.SetSysKeys(on);
                     if (SendSysKeysPreferenceChanged != null)
                         try { SendSysKeysPreferenceChanged(on); } catch { }
+                    RefreshOpenControlCenter();
                     ShowToastHint(on ? "已开启：Alt+Tab / Win 键将直接发送到被控端" : "已关闭：系统快捷键保留在本机生效");
                 },
                 OnSelectMouseMode = delegate(ControlMouseMode m) { ApplyMouseModeSelection(m, true); },
                 OnToggleMic = delegate
                 {
                     micEnabled = !micEnabled;
+                    RefreshOpenControlCenter();
                     ShowToastHint(micEnabled ? "提示：当前版本默认传输被控端系统音频（48kHz 立体声）" : "已关闭麦克风提示状态");
                 },
 
@@ -1472,6 +1597,7 @@ namespace DualRemote
                     hideFloatBallInFullscreen = hide;
                     if (HideFloatBallPreferenceChanged != null)
                         try { HideFloatBallPreferenceChanged(hide); } catch { }
+                    RefreshOpenControlCenter();
                     ShowToastHint(hide ? "全屏状态已隐藏悬浮球 · 按 Ctrl+Alt+G 随时恢复" : "全屏状态已恢复显示悬浮球");
                 },
                 OnToggleShowFloatBallInWindowed = delegate(bool show)
@@ -1479,6 +1605,7 @@ namespace DualRemote
                     showFloatBallInWindowed = show;
                     if (ShowFloatBallWindowedPreferenceChanged != null)
                         try { ShowFloatBallWindowedPreferenceChanged(show); } catch { }
+                    RefreshOpenControlCenter();
                 },
 
                 OnToggleFullscreen = delegate { HandleToggleFullscreenRequest(); },
@@ -1759,6 +1886,13 @@ namespace DualRemote
             lastConfirmedPreferHevc = preferHevc;
             lastConfirmedPreserveNative = preserveNativeResolution;
             lastConfirmedPreserveTier = preserveTierResolution;
+            lastConfirmedChroma444 = chroma444Enabled;
+            lastConfirmedHdrEnabled = hdrEnabled;
+            lastConfirmedResolutionMode = resolutionMode;
+            lastConfirmedSuperDisplay = superDisplayMode;
+            lastConfirmedQualityScenario = qualityScenario;
+            lastConfirmedPacingMode = pacingMode;
+            lastConfirmedSharpnessOverride = sharpnessOverridePct;
             lastConfirmedModeTag = currentModeTag ?? "";
         }
 
@@ -1784,6 +1918,16 @@ namespace DualRemote
             preferHevc = lastConfirmedPreferHevc;
             preserveNativeResolution = lastConfirmedPreserveNative;
             preserveTierResolution = lastConfirmedPreserveTier;
+            chroma444Enabled = lastConfirmedChroma444;
+            chroma444Pending = false;
+            hdrEnabled = lastConfirmedHdrEnabled;
+            resolutionMode = lastConfirmedResolutionMode;
+            superDisplayMode = lastConfirmedSuperDisplay;
+            qualityScenario = lastConfirmedQualityScenario;
+            pacingMode = lastConfirmedPacingMode;
+            if (nativeClient != null) nativeClient.SetPacingMode(pacingMode);
+            sharpnessOverridePct = lastConfirmedSharpnessOverride;
+            SyncRendererSharpness(lastEncoderBitrateKbps > 0 ? lastEncoderBitrateKbps : currentBitrateKbps);
             currentModeTag = string.IsNullOrEmpty(lastConfirmedModeTag)
                 ? (currentWidth + "x" + currentHeight + "@" + currentFps)
                 : lastConfirmedModeTag;
@@ -1807,6 +1951,7 @@ namespace DualRemote
         private void StopReconfigureAckWait()
         {
             reconfigurePending = false;
+            chroma444Pending = false;
             reconfigureAckTimer.Stop();
         }
 
@@ -2422,21 +2567,38 @@ namespace DualRemote
                 });
             };
 
-            client.DisconnectPolicyConfirmed += delegate(bool lockConfirmed, bool restoreConfirmed)
+            client.DisconnectPolicyStateChanged += delegate(bool ok, bool lockConfirmed, bool restoreConfirmed, int reqId, string reason)
             {
                 if (gen != sessionGeneration || IsDisposed) return;
                 SafeUiInvoke(delegate
                 {
                     if (gen != sessionGeneration || IsDisposed) return;
+                    if (disconnectPolicyPending && reqId > 0 && reqId < disconnectPolicyPendingReqId) return;
+                    bool hadPending = disconnectPolicyPending;
+                    disconnectPolicyPending = false;
+                    disconnectPolicyAckTimer.Stop();
                     lockHostOnDisconnect = lockConfirmed;
                     restoreHostAudioOnDisconnect = restoreConfirmed;
-                    if (pendingPolicyAckToast)
+                    lastConfirmedLockHostOnDisconnect = lockConfirmed;
+                    lastConfirmedRestoreHostAudioOnDisconnect = restoreConfirmed;
+                    if (ok && LockHostOnDisconnectPreferenceChanged != null)
+                        try { LockHostOnDisconnectPreferenceChanged(lockConfirmed); } catch { }
+                    RefreshOpenControlCenter();
+                    if (pendingPolicyAckToast || hadPending)
                     {
                         pendingPolicyAckToast = false;
-                        ShowToastHint("被控端已确认保存："
-                            + (lockConfirmed ? "断开后自动锁屏" : "断开后不锁屏")
-                            + " · "
-                            + (restoreConfirmed ? "断开后恢复声音" : "断开后不恢复声音"));
+                        if (ok)
+                        {
+                            ShowToastHint("被控端已确认保存："
+                                + (lockConfirmed ? "断开后自动锁屏" : "断开后不锁屏")
+                                + " · "
+                                + (restoreConfirmed ? "断开后恢复声音" : "断开后不恢复声音"));
+                        }
+                        else
+                        {
+                            string detail = string.IsNullOrEmpty(reason) ? "被控端未接受断开策略更改" : reason;
+                            ShowToastHint("断开策略保存失败：" + detail + "（已恢复确认态）");
+                        }
                     }
                 });
             };
@@ -2448,7 +2610,13 @@ namespace DualRemote
 
             client.RemotePrivacyStateChanged += delegate(bool active)
             {
-                remotePrivacyActive = active;
+                if (gen != sessionGeneration || IsDisposed) return;
+                SafeUiInvoke(delegate
+                {
+                    if (gen != sessionGeneration || IsDisposed) return;
+                    remotePrivacyActive = active;
+                    RefreshOpenControlCenter();
+                });
             };
 
             client.PrivacyAckReceived += delegate(bool ok, bool active, bool requested, int reqId, string reason)
@@ -2534,18 +2702,30 @@ namespace DualRemote
                 });
             };
 
-            client.DisplayScaleStateChanged += delegate(bool ok, int scalePct, string scaleErr)
+            client.DisplayScaleAckReceived += delegate(bool ok, int scalePct, int reqId, string scaleErr)
             {
                 if (gen != sessionGeneration || IsDisposed) return;
                 SafeUiInvoke(delegate
                 {
                     if (gen != sessionGeneration || IsDisposed) return;
-                    if (scalePct > 0) displayScalePercent = scalePct;
+                    if (displayScalePending && reqId > 0 && reqId < displayScalePendingReqId) return;
+                    displayScalePending = false;
+                    displayScaleAckTimer.Stop();
+                    if (ok && scalePct > 0)
+                    {
+                        displayScalePercent = scalePct;
+                        lastConfirmedDisplayScalePercent = scalePct;
+                    }
+                    else if (!ok)
+                    {
+                        displayScalePercent = scalePct > 0 ? scalePct : lastConfirmedDisplayScalePercent;
+                        lastConfirmedDisplayScalePercent = displayScalePercent;
+                    }
                     RefreshOpenControlCenter();
                     if (ok)
-                        ShowToastHint("远端屏幕缩放已生效：" + scalePct + "%（断开远控后自动恢复）");
+                        ShowToastHint("远端屏幕缩放已生效：" + displayScalePercent + "%（断开远控后自动恢复）");
                     else
-                        ShowToastHint(string.IsNullOrEmpty(scaleErr) ? "远端屏幕缩放切换未成功" : scaleErr);
+                        ShowToastHint((string.IsNullOrEmpty(scaleErr) ? "远端屏幕缩放切换未成功" : scaleErr) + "（当前保持 " + displayScalePercent + "%）");
                 });
             };
 
@@ -2583,6 +2763,7 @@ namespace DualRemote
                 {
                     if (gen != sessionGeneration || IsDisposed) return;
                     if (res.RequestId > 0 && res.RequestId < latestReconfigureRequestId) return;
+                    bool wasChromaPending = chroma444Pending;
                     StopReconfigureAckWait();
                     if (!res.Ok)
                     {
@@ -2613,7 +2794,11 @@ namespace DualRemote
                     }
                     if (res.Fps > 0) currentFps = res.Fps;
                     if (res.HostDisplayHz > 0) hostDisplayHz = res.HostDisplayHz;
-                    if (res.DisplayScalePercent > 0) displayScalePercent = res.DisplayScalePercent;
+                    if (res.DisplayScalePercent > 0)
+                    {
+                        displayScalePercent = res.DisplayScalePercent;
+                        lastConfirmedDisplayScalePercent = res.DisplayScalePercent;
+                    }
                     int effectiveRate = res.BitrateKbps > 0 ? res.BitrateKbps : currentBitrateKbps;
                     if (autoBitrate || res.TargetBitrateKbps <= 0)
                     {
@@ -2654,6 +2839,12 @@ namespace DualRemote
                             : "";
                         confirmMsg = "已生效" + clampNote + "：" + effShowW + "×" + effShowH + " · " + currentFps + " 帧 · " +
                             (preferHevc ? "H.265" : "H.264") + " · " + (currentBitrateKbps / 1000) + " Mbps";
+                    }
+                    else if (wasChromaPending)
+                    {
+                        confirmMsg = chroma444Enabled
+                            ? "被控端已确认开启「真 RGB 4:4:4 无损精修」（静止 85ms 无损精修）"
+                            : "被控端已确认关闭真 RGB 4:4:4 无损精修";
                     }
                     if (!string.IsNullOrEmpty(confirmMsg))
                     {
@@ -3524,6 +3715,17 @@ namespace DualRemote
         private void StopCurrentPlayerAndCancelCts(bool cancelRemoteHost, bool lockOnDisconnect = false, bool restoreHostAudio = true)
         {
             StopReconfigureAckWait();
+            privacyPending = false;
+            muteHostPending = false;
+            clipboardSyncPending = false;
+            disconnectPolicyPending = false;
+            displayScalePending = false;
+            pendingPolicyAckToast = false;
+            privacyAckTimer.Stop();
+            muteHostAckTimer.Stop();
+            clipboardSyncAckTimer.Stop();
+            disconnectPolicyAckTimer.Stop();
+            displayScaleAckTimer.Stop();
             superDisplayResizeTimer.Stop();
             if (statsTimer != null)
             {

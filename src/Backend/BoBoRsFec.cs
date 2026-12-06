@@ -16,8 +16,8 @@ namespace DualRemote
         private static readonly byte[] GfExp = new byte[512];
         private static readonly byte[] GfLog = new byte[256];
         private static readonly byte[] GfInv = new byte[256];
-        // Precomputed flat 256x256 multiplication table (64 KiB, L1/L2 friendly)
-        private static readonly byte[] GfMulTable = new byte[65536];
+        // Per-coefficient 256-byte row slices (each active row fits in 4 L1d cache lines for fast inner loops)
+        private static readonly byte[][] GfMulRows = new byte[256][];
 
         static BoBoRsFec()
         {
@@ -38,20 +38,45 @@ namespace DualRemote
             {
                 GfInv[a] = GfExp[255 - GfLog[a]];
             }
+            GfMulRows[0] = new byte[256];
             for (int a = 1; a < 256; a++)
             {
-                int row = a << 8;
+                byte[] row = new byte[256];
                 int logA = GfLog[a];
                 for (int b = 1; b < 256; b++)
                 {
-                    GfMulTable[row | b] = GfExp[logA + GfLog[b]];
+                    row[b] = GfExp[logA + GfLog[b]];
                 }
+                GfMulRows[a] = row;
             }
         }
 
-        private static byte GfMul(byte a, byte b)
+        private static void XorMulSlice(byte[] dst, int dstOff, byte[] src, int srcOff, int count, byte coeff)
         {
-            return GfMulTable[(a << 8) | b];
+            if (coeff == 0 || count <= 0) return;
+            int i = 0;
+            int unrollEnd = count & ~3;
+            if (coeff == 1)
+            {
+                for (; i < unrollEnd; i += 4)
+                {
+                    dst[dstOff + i] ^= src[srcOff + i];
+                    dst[dstOff + i + 1] ^= src[srcOff + i + 1];
+                    dst[dstOff + i + 2] ^= src[srcOff + i + 2];
+                    dst[dstOff + i + 3] ^= src[srcOff + i + 3];
+                }
+                for (; i < count; i++) dst[dstOff + i] ^= src[srcOff + i];
+                return;
+            }
+            byte[] mulRow = GfMulRows[coeff];
+            for (; i < unrollEnd; i += 4)
+            {
+                dst[dstOff + i] ^= mulRow[src[srcOff + i]];
+                dst[dstOff + i + 1] ^= mulRow[src[srcOff + i + 1]];
+                dst[dstOff + i + 2] ^= mulRow[src[srcOff + i + 2]];
+                dst[dstOff + i + 3] ^= mulRow[src[srcOff + i + 3]];
+            }
+            for (; i < count; i++) dst[dstOff + i] ^= mulRow[src[srcOff + i]];
         }
 
         /// <summary>Cauchy 编码矩阵系数 C[p, j] = 1 / (p ^ (parityCount + j))，任意方阵子矩阵在 GF(2^8) 上恒满秩可逆。</summary>
@@ -64,14 +89,15 @@ namespace DualRemote
         /// <summary>为一段连续数据分片 [startIdx .. startIdx+k-1] 生成 m 个 RS 校验分片（每片前 2 字节为 RS 编码后的长度前缀）。</summary>
         internal static byte[][] EncodeStripe(byte[] frameData, int shardPayloadBytes, int startIdx, int k, int m)
         {
-            if (frameData == null || k <= 0 || m <= 0 || k + m > 255) return new byte[0][];
+            if (frameData == null || shardPayloadBytes <= 0 || startIdx < 0 || k <= 0 || m <= 0 || k + m > 255) return new byte[0][];
             int totalLen = frameData.Length;
             int maxLen = 0;
             int[] lens = new int[k];
             int[] offs = new int[k];
             for (int j = 0; j < k; j++)
             {
-                int off = (startIdx + j) * shardPayloadBytes;
+                long offLong = (long)(startIdx + j) * shardPayloadBytes;
+                int off = offLong < totalLen ? (int)offLong : totalLen;
                 int len = off < totalLen ? Math.Min(shardPayloadBytes, totalLen - off) : 0;
                 offs[j] = off;
                 lens[j] = len;
@@ -86,15 +112,11 @@ namespace DualRemote
                 {
                     byte coeff = CauchyCoeff(p, j, m);
                     if (coeff == 0) continue;
-                    int mulRow = coeff << 8;
+                    byte[] mulRow = GfMulRows[coeff];
                     int len = lens[j];
-                    par[0] ^= GfMulTable[mulRow | (len & 0xFF)];
-                    par[1] ^= GfMulTable[mulRow | ((len >> 8) & 0xFF)];
-                    int off = offs[j];
-                    for (int b = 0; b < len; b++)
-                    {
-                        par[2 + b] ^= GfMulTable[mulRow | frameData[off + b]];
-                    }
+                    par[0] ^= mulRow[len & 0xFF];
+                    par[1] ^= mulRow[(len >> 8) & 0xFF];
+                    XorMulSlice(par, 2, frameData, offs[j], len, coeff);
                 }
                 parities[p] = par;
             }
@@ -103,11 +125,13 @@ namespace DualRemote
 
         /// <summary>
         /// 尝试用当前收到的 RS 校验分片瞬间恢复某条带内全部缺失数据分片（1 <= missing <= availableParities）。
-        /// 返回本次成功恢复的数据分片数量。
+        /// 返回本次成功恢复的数据分片数量（全校验通过后原子写回，避免损坏包造成半恢复污染）。
         /// </summary>
         internal static int TryRecoverStripe(byte[][] dataShards, int startIdx, int k, byte[][] parityShards, int parityBaseIdx, int m)
         {
-            if (dataShards == null || parityShards == null || k <= 0 || m <= 0) return 0;
+            if (dataShards == null || parityShards == null || k <= 0 || m <= 0 || k + m > 255) return 0;
+            if (startIdx < 0 || startIdx + k > dataShards.Length) return 0;
+            if (parityBaseIdx < 0 || parityBaseIdx + m > parityShards.Length) return 0;
 
             int[] missingLocal = new int[m];
             int missingCount = 0;
@@ -134,7 +158,7 @@ namespace DualRemote
                     if (bl > maxBodyLen) maxBodyLen = bl;
                 }
             }
-            if (availParCount < missingCount) return 0;
+            if (availParCount < missingCount || maxBodyLen <= 0) return 0;
 
             int e = missingCount;
             // 1. Build tiny E x E submatrix A[r, u] = Cauchy(availParLocal[r], missingLocal[u]) and invert via Gauss-Jordan
@@ -167,21 +191,17 @@ namespace DualRemote
                     if (dj == null) continue;
                     byte coeff = CauchyCoeff(pIdx, j, m);
                     if (coeff == 0) continue;
-                    int mulRow = coeff << 8;
+                    byte[] mulRow = GfMulRows[coeff];
                     int dlen = dj.Length;
-                    sr[0] ^= GfMulTable[mulRow | (dlen & 0xFF)];
-                    sr[1] ^= GfMulTable[mulRow | ((dlen >> 8) & 0xFF)];
-                    int copyLen = Math.Min(dlen, maxBodyLen);
-                    for (int b = 0; b < copyLen; b++)
-                    {
-                        sr[2 + b] ^= GfMulTable[mulRow | dj[b]];
-                    }
+                    sr[0] ^= mulRow[dlen & 0xFF];
+                    sr[1] ^= mulRow[(dlen >> 8) & 0xFF];
+                    XorMulSlice(sr, 2, dj, 0, Math.Min(dlen, maxBodyLen), coeff);
                 }
                 syn[r] = sr;
             }
 
-            // 3. Reconstruct each missing data shard u: Data[missing[u]] = sum_{r=0..e-1} inv[u, r] * syn[r]
-            int recovered = 0;
+            // 3. Reconstruct each missing data shard u into staged outputs; commit atomically only if all shards validate
+            byte[][] staged = new byte[e][];
             for (int u = 0; u < e; u++)
             {
                 byte lenLo = 0;
@@ -190,29 +210,27 @@ namespace DualRemote
                 {
                     byte c = inv[u * e + r];
                     if (c == 0) continue;
-                    int mulRow = c << 8;
-                    lenLo ^= GfMulTable[mulRow | syn[r][0]];
-                    lenHi ^= GfMulTable[mulRow | syn[r][1]];
+                    byte[] mulRow = GfMulRows[c];
+                    lenLo ^= mulRow[syn[r][0]];
+                    lenHi ^= mulRow[syn[r][1]];
                 }
                 int recLen = lenLo | (lenHi << 8);
-                if (recLen <= 0 || recLen > maxBodyLen) return recovered;
+                if (recLen <= 0 || recLen > maxBodyLen) return 0;
 
                 byte[] outShard = new byte[recLen];
                 for (int r = 0; r < e; r++)
                 {
                     byte c = inv[u * e + r];
                     if (c == 0) continue;
-                    int mulRow = c << 8;
-                    byte[] sr = syn[r];
-                    for (int b = 0; b < recLen; b++)
-                    {
-                        outShard[b] ^= GfMulTable[mulRow | sr[2 + b]];
-                    }
+                    XorMulSlice(outShard, 0, syn[r], 2, recLen, c);
                 }
-                dataShards[startIdx + missingLocal[u]] = outShard;
-                recovered++;
+                staged[u] = outShard;
             }
-            return recovered;
+            for (int u = 0; u < e; u++)
+            {
+                dataShards[startIdx + missingLocal[u]] = staged[u];
+            }
+            return e;
         }
 
         private static bool InvertSquareMatrix(byte[] a, byte[] inv, int n)
@@ -234,11 +252,11 @@ namespace DualRemote
                 if (scale == 0) return false;
                 if (scale != 1)
                 {
-                    int mulRow = scale << 8;
+                    byte[] mulRow = GfMulRows[scale];
                     for (int j = 0; j < n; j++)
                     {
-                        a[col * n + j] = GfMulTable[mulRow | a[col * n + j]];
-                        inv[col * n + j] = GfMulTable[mulRow | inv[col * n + j]];
+                        a[col * n + j] = mulRow[a[col * n + j]];
+                        inv[col * n + j] = mulRow[inv[col * n + j]];
                     }
                 }
                 for (int row = 0; row < n; row++)
@@ -246,11 +264,11 @@ namespace DualRemote
                     if (row == col) continue;
                     byte factor = a[row * n + col];
                     if (factor == 0) continue;
-                    int mulRow = factor << 8;
+                    byte[] mulRow = GfMulRows[factor];
                     for (int j = 0; j < n; j++)
                     {
-                        a[row * n + j] ^= GfMulTable[mulRow | a[col * n + j]];
-                        inv[row * n + j] ^= GfMulTable[mulRow | inv[col * n + j]];
+                        a[row * n + j] ^= mulRow[a[col * n + j]];
+                        inv[row * n + j] ^= mulRow[inv[col * n + j]];
                     }
                 }
             }

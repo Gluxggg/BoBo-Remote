@@ -61,6 +61,8 @@ namespace DualRemote
         internal int CurrentWidth = 1920;
         internal int CurrentHeight = 1080;
         internal int DisplayScalePercent = 100;
+        internal bool DisplayScalePending = false;
+        internal int DisplayScalePendingTarget = 0;
         internal ControlResolutionMode ResolutionMode = ControlResolutionMode.FollowHost;
 
         internal int BitrateKbps = 14000;
@@ -100,6 +102,9 @@ namespace DualRemote
         internal bool AudioMuted = false;
 
         internal bool LockHostOnDisconnect = false;
+        internal bool DisconnectPolicyPending = false;
+        internal bool DisconnectPolicyPendingLock = false;
+        internal bool DisconnectPolicyPendingRestore = true;
         internal bool MuteHostAudio = true;
         internal bool MuteHostPending = false;
         internal bool MuteHostPendingTarget = false;
@@ -109,6 +114,8 @@ namespace DualRemote
         internal bool PrivacyPendingTarget = false;
         internal bool AutoRemotePrivacyOnConnect = false;
         internal bool LocalPrivacyActive = false;
+        internal bool Chroma444Pending = false;
+        internal bool Chroma444PendingTarget = false;
 
         internal bool SendSystemShortcuts = true;
         internal ControlMouseMode MouseMode = ControlMouseMode.Free;
@@ -252,6 +259,98 @@ namespace DualRemote
             if (bitrateKbps == ComputeTierBitrateKbps(ControlQualityTier.StandardHd, width, height, fps) || bitrateKbps == 8000)
                 return ControlQualityTier.StandardHd;
             return ControlQualityTier.Custom;
+        }
+
+        /// <summary>Single source of truth for synchronizing ALL mutable live state into an open Control Center session.</summary>
+        internal void CopyLiveStateFrom(StreamControlCenterModel updated)
+        {
+            if (updated == null) return;
+            if (!string.IsNullOrEmpty(updated.HostDisplayName)) HostDisplayName = updated.HostDisplayName;
+            if (!string.IsNullOrEmpty(updated.DisplayDeviceName)) DisplayDeviceName = updated.DisplayDeviceName;
+            if (updated.RemoteMonitors != null) RemoteMonitors = updated.RemoteMonitors;
+            SelectedMonitorIndex = updated.SelectedMonitorIndex;
+            if (updated.LocalDisplayWidth > 0) LocalDisplayWidth = updated.LocalDisplayWidth;
+            if (updated.LocalDisplayHeight > 0) LocalDisplayHeight = updated.LocalDisplayHeight;
+            if (updated.HostNativeWidth > 0) HostNativeWidth = updated.HostNativeWidth;
+            if (updated.HostNativeHeight > 0) HostNativeHeight = updated.HostNativeHeight;
+            HostDisplayHz = updated.HostDisplayHz;
+            LocalDisplayHz = updated.LocalDisplayHz;
+            MeasuredFps = updated.MeasuredFps;
+            DisplayedFps = updated.DisplayedFps;
+            HasDxgiDisplayStats = updated.HasDxgiDisplayStats;
+            FrameIntervalP99Ms = updated.FrameIntervalP99Ms;
+            LiveRttMs = updated.LiveRttMs;
+            if (!string.IsNullOrEmpty(updated.ChromaFormat)) ChromaFormat = updated.ChromaFormat;
+            Chroma444Enabled = updated.Chroma444Enabled;
+            Chroma444Active = updated.Chroma444Active;
+            Chroma444Pending = updated.Chroma444Pending;
+            Chroma444PendingTarget = updated.Chroma444PendingTarget;
+            PacingMode = updated.PacingMode;
+            QualityScenario = updated.QualityScenario;
+            CurrentWidth = updated.CurrentWidth;
+            CurrentHeight = updated.CurrentHeight;
+            DisplayScalePercent = updated.DisplayScalePercent;
+            DisplayScalePending = updated.DisplayScalePending;
+            DisplayScalePendingTarget = updated.DisplayScalePendingTarget;
+            ResolutionMode = updated.ResolutionMode;
+
+            BitrateKbps = updated.BitrateKbps;
+            TargetBitrateKbps = updated.TargetBitrateKbps;
+            EncoderBitrateKbps = updated.EncoderBitrateKbps;
+            MeasuredSendKbps = updated.MeasuredSendKbps;
+            MeasuredRecvKbps = updated.MeasuredRecvKbps;
+            CustomBitrateKbps = updated.CustomBitrateKbps;
+            AutoBitrate = updated.AutoBitrate;
+            QualityTier = updated.QualityTier;
+            Fps = updated.Fps;
+            ConfirmedFps = updated.ConfirmedFps > 0 ? updated.ConfirmedFps : updated.Fps;
+            TrueColor = updated.TrueColor;
+            HdrEnabled = updated.HdrEnabled;
+            SharpnessPreset = updated.SharpnessPreset;
+            ReconfigurePending = updated.ReconfigurePending;
+            PendingQualityTier = updated.PendingQualityTier;
+            PendingFps = updated.PendingFps;
+            PendingTrueColor = updated.PendingTrueColor;
+            PendingBitrateKbps = updated.PendingBitrateKbps;
+            PendingAutoBitrate = updated.PendingAutoBitrate;
+            AutoClipboardSync = updated.AutoClipboardSync;
+            ClipboardSyncPending = updated.ClipboardSyncPending;
+            ClipboardSyncPendingTarget = updated.ClipboardSyncPendingTarget;
+            IsSessionOnly = updated.IsSessionOnly;
+
+            AspectFit = updated.AspectFit;
+            ScaleMode = updated.ScaleMode;
+            SuperDisplayActive = updated.SuperDisplayActive;
+            if (!string.IsNullOrEmpty(updated.SuperDisplayStatus)) SuperDisplayStatus = updated.SuperDisplayStatus;
+            if (!string.IsNullOrEmpty(updated.ConnectionRoute)) ConnectionRoute = updated.ConnectionRoute;
+            MiniWindowMode = updated.MiniWindowMode;
+            MiniWindowOpacity = updated.MiniWindowOpacity;
+            IsFullscreen = updated.IsFullscreen;
+
+            VolumePercent = updated.VolumePercent;
+            AudioMuted = updated.AudioMuted;
+
+            LockHostOnDisconnect = updated.LockHostOnDisconnect;
+            DisconnectPolicyPending = updated.DisconnectPolicyPending;
+            DisconnectPolicyPendingLock = updated.DisconnectPolicyPendingLock;
+            DisconnectPolicyPendingRestore = updated.DisconnectPolicyPendingRestore;
+            MuteHostAudio = updated.MuteHostAudio;
+            MuteHostPending = updated.MuteHostPending;
+            MuteHostPendingTarget = updated.MuteHostPendingTarget;
+            RestoreHostAudioOnDisconnect = updated.RestoreHostAudioOnDisconnect;
+            RemotePrivacyActive = updated.RemotePrivacyActive;
+            PrivacyPending = updated.PrivacyPending;
+            PrivacyPendingTarget = updated.PrivacyPendingTarget;
+            AutoRemotePrivacyOnConnect = updated.AutoRemotePrivacyOnConnect;
+            LocalPrivacyActive = updated.LocalPrivacyActive;
+
+            SendSystemShortcuts = updated.SendSystemShortcuts;
+            MouseMode = updated.MouseMode;
+            MicEnabled = updated.MicEnabled;
+
+            ShowNetworkStats = updated.ShowNetworkStats;
+            HideFloatBallInFullscreen = updated.HideFloatBallInFullscreen;
+            ShowFloatBallInWindowed = updated.ShowFloatBallInWindowed;
         }
     }
 
@@ -416,8 +515,9 @@ namespace DualRemote
                 return;
             }
 
-            List<CcMenuItem> rootItems = BuildRootMenuItems(model, this);
-            var root = new StreamMenuPopupForm(this, 0, rootItems, false, false, model, sessionDpiScale);
+            Func<List<CcMenuItem>> rootBuilder = delegate { return BuildRootMenuItems(model, this); };
+            List<CcMenuItem> rootItems = rootBuilder();
+            var root = new StreamMenuPopupForm(this, 0, rootItems, false, false, model, sessionDpiScale, rootBuilder);
             activePopups.Add(root);
 
             int x = anchorScreenPoint.X;
@@ -459,9 +559,10 @@ namespace DualRemote
             }
             else
             {
-                List<CcMenuItem> items = item.SubmenuBuilder();
+                Func<List<CcMenuItem>> subBuilder = item.SubmenuBuilder;
+                List<CcMenuItem> items = subBuilder();
                 if (items == null || items.Count == 0) return;
-                sub = new StreamMenuPopupForm(this, parentLevel + 1, items, false, false, model, subDpi);
+                sub = new StreamMenuPopupForm(this, parentLevel + 1, items, false, false, model, subDpi, subBuilder);
             }
 
             Screen scr = Screen.FromRectangle(itemScreenRect);
@@ -587,63 +688,7 @@ namespace DualRemote
         internal void RefreshLiveModel(StreamControlCenterModel updated)
         {
             if (closed || updated == null) return;
-            model.RemotePrivacyActive = updated.RemotePrivacyActive;
-            model.PrivacyPending = updated.PrivacyPending;
-            model.PrivacyPendingTarget = updated.PrivacyPendingTarget;
-            model.MuteHostAudio = updated.MuteHostAudio;
-            model.MuteHostPending = updated.MuteHostPending;
-            model.MuteHostPendingTarget = updated.MuteHostPendingTarget;
-            model.AutoClipboardSync = updated.AutoClipboardSync;
-            model.ClipboardSyncPending = updated.ClipboardSyncPending;
-            model.ClipboardSyncPendingTarget = updated.ClipboardSyncPendingTarget;
-            model.IsSessionOnly = updated.IsSessionOnly;
-            model.QualityTier = updated.QualityTier;
-            model.AutoBitrate = updated.AutoBitrate;
-            model.BitrateKbps = updated.BitrateKbps;
-            model.CustomBitrateKbps = updated.CustomBitrateKbps;
-            model.Fps = updated.Fps;
-            model.ConfirmedFps = updated.ConfirmedFps > 0 ? updated.ConfirmedFps : updated.Fps;
-            model.TrueColor = updated.TrueColor;
-            model.SharpnessPreset = updated.SharpnessPreset;
-            model.PacingMode = updated.PacingMode;
-            model.QualityScenario = updated.QualityScenario;
-            model.Chroma444Enabled = updated.Chroma444Enabled;
-            model.Chroma444Active = updated.Chroma444Active;
-            model.ReconfigurePending = updated.ReconfigurePending;
-            model.PendingQualityTier = updated.PendingQualityTier;
-            model.PendingFps = updated.PendingFps;
-            model.PendingTrueColor = updated.PendingTrueColor;
-            model.PendingBitrateKbps = updated.PendingBitrateKbps;
-            model.PendingAutoBitrate = updated.PendingAutoBitrate;
-            model.MeasuredFps = updated.MeasuredFps;
-            model.DisplayedFps = updated.DisplayedFps;
-            model.HasDxgiDisplayStats = updated.HasDxgiDisplayStats;
-            model.FrameIntervalP99Ms = updated.FrameIntervalP99Ms;
-            model.LiveRttMs = updated.LiveRttMs;
-            model.HostDisplayHz = updated.HostDisplayHz;
-            model.LocalDisplayHz = updated.LocalDisplayHz;
-            model.CurrentWidth = updated.CurrentWidth;
-            model.CurrentHeight = updated.CurrentHeight;
-            model.MeasuredRecvKbps = updated.MeasuredRecvKbps;
-            model.MeasuredSendKbps = updated.MeasuredSendKbps;
-            if (!string.IsNullOrEmpty(updated.ChromaFormat)) model.ChromaFormat = updated.ChromaFormat;
-            model.ScaleMode = updated.ScaleMode;
-            model.MouseMode = updated.MouseMode;
-            model.ShowNetworkStats = updated.ShowNetworkStats;
-            model.LockHostOnDisconnect = updated.LockHostOnDisconnect;
-            model.SuperDisplayActive = updated.SuperDisplayActive;
-            model.ResolutionMode = updated.ResolutionMode;
-            model.DisplayScalePercent = updated.DisplayScalePercent;
-            model.HostNativeWidth = updated.HostNativeWidth;
-            model.HostNativeHeight = updated.HostNativeHeight;
-            model.VolumePercent = updated.VolumePercent;
-            model.AudioMuted = updated.AudioMuted;
-            model.IsFullscreen = updated.IsFullscreen;
-            model.MiniWindowMode = updated.MiniWindowMode;
-            model.SelectedMonitorIndex = updated.SelectedMonitorIndex;
-            if (updated.RemoteMonitors != null) model.RemoteMonitors = updated.RemoteMonitors;
-            if (!string.IsNullOrEmpty(updated.DisplayDeviceName)) model.DisplayDeviceName = updated.DisplayDeviceName;
-            if (!string.IsNullOrEmpty(updated.SuperDisplayStatus)) model.SuperDisplayStatus = updated.SuperDisplayStatus;
+            model.CopyLiveStateFrom(updated);
             if (activeCodexForm != null && !activeCodexForm.IsDisposed)
             {
                 activeCodexForm.RefreshFromModel();
@@ -651,7 +696,7 @@ namespace DualRemote
             for (int i = 0; i < activePopups.Count; i++)
             {
                 StreamMenuPopupForm f = activePopups[i];
-                if (f != null && !f.IsDisposed) f.Invalidate();
+                if (f != null && !f.IsDisposed) f.RefreshFromModel();
             }
         }
 
@@ -945,9 +990,11 @@ namespace DualRemote
                 string suffix = (captured == 100 && lw <= 1920) || (captured == 150 && lw >= 2560 && lw < 2800) || (captured == 200 && lw >= 2800)
                     ? " (推荐)"
                     : "";
+                bool scalePend = m.DisplayScalePending && m.DisplayScalePendingTarget == captured;
                 items.Add(new CcMenuItem
                 {
-                    Text = "缩放 " + captured + "%" + suffix,
+                    Text = scalePend ? ("缩放 " + captured + "% · 确认中…") : ("缩放 " + captured + "%" + suffix),
+                    Enabled = !m.DisplayScalePending,
                     RadioSelected = m.DisplayScalePercent == captured,
                     OnClick = delegate
                     {
@@ -1283,7 +1330,10 @@ namespace DualRemote
             var items = new List<CcMenuItem>();
             items.Add(new CcMenuItem
             {
-                Text = "远程结束后，被控端自动锁屏",
+                Text = m.DisconnectPolicyPending && m.DisconnectPolicyPendingLock != m.LockHostOnDisconnect
+                    ? "远程结束后，被控端自动锁屏（等待确认…）"
+                    : "远程结束后，被控端自动锁屏",
+                Enabled = !m.DisconnectPolicyPending,
                 CheckSelected = m.LockHostOnDisconnect,
                 OnClick = delegate { if (m.OnToggleLockHostOnDisconnect != null) m.OnToggleLockHostOnDisconnect(!m.LockHostOnDisconnect); }
             });
@@ -1299,8 +1349,10 @@ namespace DualRemote
             });
             items.Add(new CcMenuItem
             {
-                Text = "远程结束后，恢复被控端声音设置",
-                Enabled = m.MuteHostAudio,
+                Text = m.DisconnectPolicyPending && m.DisconnectPolicyPendingRestore != m.RestoreHostAudioOnDisconnect
+                    ? "远程结束后，恢复被控端声音设置（等待确认…）"
+                    : "远程结束后，恢复被控端声音设置",
+                Enabled = m.MuteHostAudio && !m.DisconnectPolicyPending,
                 CheckSelected = m.MuteHostAudio && m.RestoreHostAudioOnDisconnect,
                 OnClick = delegate { if (m.OnToggleRestoreHostAudio != null) m.OnToggleRestoreHostAudio(!m.RestoreHostAudioOnDisconnect); }
             });
@@ -1788,7 +1840,8 @@ namespace DualRemote
 
         private readonly StreamControlCenterSession session;
         internal readonly int Level;
-        private readonly List<CcMenuItem> items;
+        private List<CcMenuItem> items;
+        private readonly Func<List<CcMenuItem>> itemsBuilder;
         private readonly bool volumeSliderMode;
         private readonly bool bitrateSliderMode;
         private readonly StreamControlCenterModel model;
@@ -1833,11 +1886,12 @@ namespace DualRemote
         {
         }
 
-        internal StreamMenuPopupForm(StreamControlCenterSession session, int level, List<CcMenuItem> items, bool volumeSliderMode, bool bitrateSliderMode, StreamControlCenterModel model, float explicitDpiScale)
+        internal StreamMenuPopupForm(StreamControlCenterSession session, int level, List<CcMenuItem> items, bool volumeSliderMode, bool bitrateSliderMode, StreamControlCenterModel model, float explicitDpiScale, Func<List<CcMenuItem>> itemsBuilder = null)
         {
             this.session = session;
             this.Level = level;
             this.items = items ?? new List<CcMenuItem>();
+            this.itemsBuilder = itemsBuilder;
             this.volumeSliderMode = volumeSliderMode;
             this.bitrateSliderMode = bitrateSliderMode;
             this.model = model ?? new StreamControlCenterModel();
@@ -1903,12 +1957,66 @@ namespace DualRemote
             }
         }
 
+        internal void RefreshFromModel()
+        {
+            if (IsDisposed) return;
+            if (volumeSliderMode)
+            {
+                if (!draggingSlider)
+                {
+                    if (model.VolumePercent > 0) lastNonZeroVolume = model.VolumePercent;
+                    if (volumePosition != null) volumePosition.MoveTo(EffectiveVolume / 100f, 80);
+                    Invalidate();
+                }
+                return;
+            }
+            if (bitrateSliderMode)
+            {
+                if (!draggingSlider)
+                {
+                    int srcKbps = !model.AutoBitrate && model.QualityTier == ControlQualityTier.Custom && model.BitrateKbps > 0
+                        ? model.BitrateKbps
+                        : (model.CustomBitrateKbps > 0 ? model.CustomBitrateKbps : Math.Max(20000, model.BitrateKbps));
+                    pendingCustomMbps = Math.Max(1, Math.Min(200, (int)Math.Round(srcKbps / 1000.0)));
+                    if (bitratePosition != null) bitratePosition.MoveTo((pendingCustomMbps - 1) / 199f, 90);
+                    Invalidate();
+                }
+                return;
+            }
+            if (itemsBuilder != null)
+            {
+                List<CcMenuItem> rebuilt = null;
+                try { rebuilt = itemsBuilder(); } catch { }
+                if (rebuilt != null && rebuilt.Count > 0)
+                {
+                    items = rebuilt;
+                    if (focusedIndex >= items.Count) focusedIndex = items.Count - 1;
+                    if (hoveredIndex >= items.Count) hoveredIndex = -1;
+                    if (openSubmenuIndex >= items.Count) openSubmenuIndex = -1;
+                    MeasureAndLayout();
+                }
+            }
+            Invalidate();
+        }
+
+        private void NotifyAccessibilityFocusChanged()
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            try
+            {
+                AccessibilityNotifyClients(AccessibleEvents.Focus, 0);
+                AccessibilityNotifyClients(AccessibleEvents.NameChange, 0);
+            }
+            catch { }
+        }
+
         internal void FocusFirstItemForKeyboard()
         {
             keyboardFocusActive = true;
             focusedIndex = FindNextSelectableIndex(-1, 1);
             hoveredIndex = focusedIndex;
             UpdateMenuHoverHighlight();
+            NotifyAccessibilityFocusChanged();
         }
 
         internal void OnChildSubmenuClosed()
@@ -1958,6 +2066,7 @@ namespace DualRemote
                 focusedIndex = FindNextSelectableIndex(focusedIndex < 0 ? hoveredIndex : focusedIndex, 1);
                 hoveredIndex = focusedIndex;
                 UpdateMenuHoverHighlight();
+                NotifyAccessibilityFocusChanged();
                 return true;
             }
             if (code == Keys.Up || (code == Keys.Tab && shift))
@@ -1967,6 +2076,7 @@ namespace DualRemote
                 focusedIndex = FindNextSelectableIndex(seed, -1);
                 hoveredIndex = focusedIndex;
                 UpdateMenuHoverHighlight();
+                NotifyAccessibilityFocusChanged();
                 return true;
             }
             if (code == Keys.Home)
@@ -1975,6 +2085,7 @@ namespace DualRemote
                 focusedIndex = FindNextSelectableIndex(-1, 1);
                 hoveredIndex = focusedIndex;
                 UpdateMenuHoverHighlight();
+                NotifyAccessibilityFocusChanged();
                 return true;
             }
             if (code == Keys.End)
@@ -1983,6 +2094,7 @@ namespace DualRemote
                 focusedIndex = FindNextSelectableIndex(0, -1);
                 hoveredIndex = focusedIndex;
                 UpdateMenuHoverHighlight();
+                NotifyAccessibilityFocusChanged();
                 return true;
             }
             if (code == Keys.Left)
@@ -2946,6 +3058,8 @@ namespace DualRemote
         private int draggingWhich; // 0=none, 1=bitrate, 2=volume
         private int pendingMbps;
         private int lastNonZeroVol = 80;
+        private string lastVisualSignature = "";
+        internal int RefreshRepaintCountForTest { get; private set; }
 
         internal CodexStreamCommandForm(StreamControlCenterSession session, StreamControlCenterModel model)
             : this(session, model, ResolveScale(), Rectangle.Empty)
@@ -3017,6 +3131,7 @@ namespace DualRemote
             SetStyle(ControlStyles.StandardDoubleClick, false);
 
             BuildLayout();
+            lastVisualSignature = ComputeVisualSignature();
         }
 
         private static float ResolveScale()
@@ -3108,6 +3223,7 @@ namespace DualRemote
 
         private void BuildLayout()
         {
+            string prevFocusedId = (focusedNavIndex >= 0 && focusedNavIndex < hotspots.Count) ? hotspots[focusedNavIndex].Id : null;
             hotspots.Clear();
             int w = S(444);
             int padX = S(16);
@@ -3135,7 +3251,7 @@ namespace DualRemote
                 Rect = new Rectangle(headerCloseX - S(6) - hevcW, y + S(3), hevcW, closeSize),
                 Label = model.TrueColor ? "H.265" : "H.264",
                 Active = model.TrueColor,
-                Pending = false,
+                Pending = codecPending,
                 OnClick = delegate
                 {
                     bool next = !model.TrueColor;
@@ -3240,12 +3356,16 @@ namespace DualRemote
             {
                 Id = "scen_444",
                 Rect = new Rectangle(segLeft + 2 * (scW + segGap), y, scW, S(24)),
-                Label = model.Chroma444Active ? "4:4:4✓" : "真4:4:4",
+                Label = model.Chroma444Pending ? "4:4:4…" : (model.Chroma444Active ? "4:4:4✓" : "真4:4:4"),
                 Active = model.Chroma444Enabled,
+                Pending = model.Chroma444Pending,
                 OnClick = delegate
                 {
+                    if (model.Chroma444Pending) return;
                     bool next444 = !model.Chroma444Enabled;
                     model.Chroma444Enabled = next444;
+                    model.Chroma444Pending = true;
+                    model.Chroma444PendingTarget = next444;
                     if (!next444) model.Chroma444Active = false;
                     if (model.OnToggleChroma444 != null) model.OnToggleChroma444(next444);
                     BuildLayout();
@@ -3374,15 +3494,19 @@ namespace DualRemote
             for (int i = 0; i < ScaleBaseValues.Length; i++)
             {
                 int pct = ScaleBaseValues[i];
+                bool scalePend = model.DisplayScalePending && model.DisplayScalePendingTarget == pct;
                 hotspots.Add(new CommandHotspot
                 {
                     Id = "scale_" + pct,
                     Rect = new Rectangle(segLeft + i * (scaleW + segGap), y, scaleW, S(24)),
-                    Label = pct + "%",
+                    Label = scalePend ? (pct + "%…") : (pct + "%"),
                     Active = model.DisplayScalePercent == pct,
+                    Pending = scalePend,
                     OnClick = delegate
                     {
-                        model.DisplayScalePercent = pct;
+                        if (model.DisplayScalePending) return;
+                        model.DisplayScalePending = true;
+                        model.DisplayScalePendingTarget = pct;
                         if (model.OnSelectDisplayScale != null) model.OnSelectDisplayScale(pct);
                         BuildLayout();
                         Invalidate();
@@ -3391,17 +3515,21 @@ namespace DualRemote
                 });
             }
             bool highScaleActive = model.DisplayScalePercent > 200;
+            bool highScalePend = model.DisplayScalePending && model.DisplayScalePendingTarget > 200;
             hotspots.Add(new CommandHotspot
             {
                 Id = "scale_225plus",
                 Rect = new Rectangle(segLeft + 5 * (scaleW + segGap), y, Math.Max(scaleW, segW - 5 * (scaleW + segGap)), S(24)),
-                Label = highScaleActive ? (model.DisplayScalePercent + "%") : "225%+",
+                Label = highScalePend ? (model.DisplayScalePendingTarget + "%…") : (highScaleActive ? (model.DisplayScalePercent + "%") : "225%+"),
                 Active = highScaleActive,
+                Pending = highScalePend,
                 OnClick = delegate
                 {
+                    if (model.DisplayScalePending) return;
                     int idx = Array.IndexOf(HighScaleCycle, model.DisplayScalePercent);
                     int nextPct = HighScaleCycle[(idx + 1) % HighScaleCycle.Length];
-                    model.DisplayScalePercent = nextPct;
+                    model.DisplayScalePending = true;
+                    model.DisplayScalePendingTarget = nextPct;
                     if (model.OnSelectDisplayScale != null) model.OnSelectDisplayScale(nextPct);
                     BuildLayout();
                     Invalidate();
@@ -3511,7 +3639,7 @@ namespace DualRemote
                     BuildLayout();
                     Invalidate();
                     Update();
-                });
+                }, model.PrivacyPending);
 
             string scaleModeText = model.ScaleMode == 2 ? "铺满画面" : (model.ScaleMode == 0 ? "1:1 像素" : "等比居中");
             AddActionSpot(padX + 1 * (actW + actGap), y, actW, actH, "act_scale_mode",
@@ -3567,7 +3695,7 @@ namespace DualRemote
                     BuildLayout();
                     Invalidate();
                     Update();
-                });
+                }, !multiMon && model.ClipboardSyncPending);
             y += actH + actGap;
 
             // Row 6b
@@ -3609,17 +3737,21 @@ namespace DualRemote
                 model.MiniWindowMode ? "还原窗口" : "置顶小窗", Theme.Glyph.Window, model.MiniWindowMode, false, true,
                 delegate { if (model.OnToggleMiniWindow != null) model.OnToggleMiniWindow(); });
 
+            string discLockLabel = model.DisconnectPolicyPending ? "确认中…" : "断开锁屏";
             AddActionSpot(padX + 3 * (actW + actGap), y, actW, actH, "act_disclock",
-                "断开锁屏", Theme.Glyph.ScreenLock, model.LockHostOnDisconnect, false, false,
+                discLockLabel, Theme.Glyph.ScreenLock, model.LockHostOnDisconnect, false, false,
                 delegate
                 {
+                    if (model.DisconnectPolicyPending) return;
                     bool next = !model.LockHostOnDisconnect;
-                    model.LockHostOnDisconnect = next;
+                    model.DisconnectPolicyPending = true;
+                    model.DisconnectPolicyPendingLock = next;
+                    model.DisconnectPolicyPendingRestore = model.RestoreHostAudioOnDisconnect;
                     if (model.OnToggleLockHostOnDisconnect != null) model.OnToggleLockHostOnDisconnect(next);
                     BuildLayout();
                     Invalidate();
                     Update();
-                });
+                }, model.DisconnectPolicyPending);
             y += actH + S(10);
             divList.Add(new Rectangle(padX, y, innerW, 1));
             y += S(10);
@@ -3635,12 +3767,26 @@ namespace DualRemote
 
             y += btnH + S(12);
             yDividers = divList.ToArray();
-            Size = new Size(w, y);
-            if (IsHandleCreated) ApplyRoundedRegion();
+            if (!string.IsNullOrEmpty(prevFocusedId))
+            {
+                for (int i = 0; i < hotspots.Count; i++)
+                {
+                    if (string.Equals(hotspots[i].Id, prevFocusedId, StringComparison.Ordinal))
+                    {
+                        focusedNavIndex = i;
+                        break;
+                    }
+                }
+            }
+            if (Width != w || Height != y)
+            {
+                Size = new Size(w, y);
+                if (IsHandleCreated) ApplyRoundedRegion();
+            }
         }
 
         private void AddActionSpot(int x, int y, int w, int h, string id, string label, Theme.Glyph glyph,
-            bool active, bool danger, bool closeOnClick, Action onClick)
+            bool active, bool danger, bool closeOnClick, Action onClick, bool pending = false)
         {
             hotspots.Add(new CommandHotspot
             {
@@ -3649,6 +3795,7 @@ namespace DualRemote
                 Label = label,
                 Glyph = glyph,
                 Active = active,
+                Pending = pending,
                 Danger = danger,
                 CloseOnClick = closeOnClick,
                 OnClick = onClick
@@ -3826,19 +3973,69 @@ namespace DualRemote
             }
         }
 
+        private string ComputeVisualSignature()
+        {
+            int monCount = model.RemoteMonitors != null ? model.RemoteMonitors.Count : 0;
+            int dispFpsInt = (int)Math.Round(model.HasDxgiDisplayStats && model.DisplayedFps >= 1.5 ? model.DisplayedFps : model.MeasuredFps);
+            int p99Int = (int)Math.Round(model.FrameIntervalP99Ms);
+            int rttInt = (int)Math.Round(model.LiveRttMs);
+            return string.Concat(
+                model.HostDisplayName ?? "", "|",
+                model.CurrentWidth, "x", model.CurrentHeight, "|",
+                dispFpsInt, "|", model.ConfirmedFps, "|", model.HostDisplayHz, "|", model.LocalDisplayHz, "|",
+                p99Int, "|", rttInt, "|",
+                model.TrueColor ? 1 : 0, model.HdrEnabled ? 1 : 0, model.QualityScenario, "|",
+                model.Chroma444Enabled ? 1 : 0, model.Chroma444Active ? 1 : 0, model.Chroma444Pending ? 1 : 0, "|",
+                model.PacingMode, "|", (int)model.QualityTier, "|", model.AutoBitrate ? 1 : 0, "|",
+                model.BitrateKbps, "|", model.CustomBitrateKbps, "|", model.Fps, "|",
+                model.DisplayScalePercent, "|", model.DisplayScalePending ? model.DisplayScalePendingTarget : 0, "|",
+                (int)model.ResolutionMode, "|", model.SuperDisplayActive ? 1 : 0, "|", model.SharpnessPreset, "|",
+                model.VolumePercent, "|", model.AudioMuted ? 1 : 0, "|",
+                model.RemotePrivacyActive ? 1 : 0, model.PrivacyPending ? 1 : 0, model.PrivacyPendingTarget ? 1 : 0, "|",
+                model.ScaleMode, "|", (int)model.MouseMode, "|", monCount, "|", model.SelectedMonitorIndex, "|",
+                model.AutoClipboardSync ? 1 : 0, model.ClipboardSyncPending ? 1 : 0, model.ClipboardSyncPendingTarget ? 1 : 0, "|",
+                model.IsFullscreen ? 1 : 0, model.ShowNetworkStats ? 1 : 0, model.MiniWindowMode ? 1 : 0, "|",
+                model.LockHostOnDisconnect ? 1 : 0, model.DisconnectPolicyPending ? 1 : 0, model.RestoreHostAudioOnDisconnect ? 1 : 0, "|",
+                model.ReconfigurePending ? 1 : 0, (int)model.PendingQualityTier, model.PendingFps, model.PendingTrueColor ? 1 : 0, model.PendingBitrateKbps, model.PendingAutoBitrate ? 1 : 0);
+        }
+
         internal void RefreshFromModel()
         {
             if (IsDisposed) return;
-            int initKbps = !model.AutoBitrate && model.BitrateKbps > 0
-                ? model.BitrateKbps
-                : (model.CustomBitrateKbps > 0 ? model.CustomBitrateKbps : 14000);
-            pendingMbps = Math.Max(1, Math.Min(200, (int)Math.Round(initKbps / 1000.0)));
-            bitratePos.MoveTo((pendingMbps - 1) / 199f, 90);
-            if (model.VolumePercent > 0) lastNonZeroVol = model.VolumePercent;
-            volumePos.MoveTo(EffectiveVolume / 100f, 80);
+            string sig = ComputeVisualSignature();
+            if (string.Equals(sig, lastVisualSignature, StringComparison.Ordinal))
+            {
+                return; // Zero redundant layout & repaint when idle or telemetry unchanged
+            }
+            lastVisualSignature = sig;
+            if (draggingWhich != 1)
+            {
+                int initKbps = !model.AutoBitrate && model.BitrateKbps > 0
+                    ? model.BitrateKbps
+                    : (model.CustomBitrateKbps > 0 ? model.CustomBitrateKbps : 14000);
+                pendingMbps = Math.Max(1, Math.Min(200, (int)Math.Round(initKbps / 1000.0)));
+                bitratePos.MoveTo((pendingMbps - 1) / 199f, 90);
+            }
+            if (draggingWhich != 2)
+            {
+                if (model.VolumePercent > 0) lastNonZeroVol = model.VolumePercent;
+                volumePos.MoveTo(EffectiveVolume / 100f, 80);
+            }
             BuildLayout();
+            RefreshRepaintCountForTest++;
             Invalidate();
             Update();
+        }
+
+        private void NotifyAccessibilityFocusChanged()
+        {
+            if (!IsHandleCreated || IsDisposed) return;
+            try
+            {
+                AccessibilityNotifyClients(AccessibleEvents.Focus, 0);
+                AccessibilityNotifyClients(AccessibleEvents.NameChange, 0);
+            }
+            catch { }
         }
 
         protected override AccessibleObject CreateAccessibilityInstance()
@@ -3859,6 +4056,7 @@ namespace DualRemote
                     {
                         CommandHotspot hs = owner.hotspots[owner.focusedNavIndex];
                         string lbl = string.IsNullOrEmpty(hs.Label) ? (hs.Id == "hdr_close" ? "关闭控制中心" : hs.Id) : hs.Label;
+                        if (hs.Pending) return lbl + "（确认中…）";
                         return lbl + (hs.Active ? "（当前已选）" : "");
                     }
                     if (owner.focusedNavIndex == -2) return "码率滑块 " + owner.pendingMbps + " Mbps";
@@ -3931,12 +4129,14 @@ namespace DualRemote
             {
                 focusedNavIndex = nav[0];
                 Invalidate();
+                NotifyAccessibilityFocusChanged();
                 return true;
             }
             if (code == Keys.End)
             {
                 focusedNavIndex = nav[nav.Count - 1];
                 Invalidate();
+                NotifyAccessibilityFocusChanged();
                 return true;
             }
             if (code == Keys.Tab || code == Keys.Right || code == Keys.Left)
@@ -3944,6 +4144,7 @@ namespace DualRemote
                 int dir = (code == Keys.Left || (code == Keys.Tab && shift)) ? -1 : 1;
                 focusedNavIndex = pos < 0 ? (dir > 0 ? nav[0] : nav[nav.Count - 1]) : nav[(pos + dir + nav.Count) % nav.Count];
                 Invalidate();
+                NotifyAccessibilityFocusChanged();
                 return true;
             }
             if (code == Keys.Down || code == Keys.Up)
@@ -3952,6 +4153,7 @@ namespace DualRemote
                 {
                     focusedNavIndex = code == Keys.Down ? nav[0] : nav[nav.Count - 1];
                     Invalidate();
+                    NotifyAccessibilityFocusChanged();
                     return true;
                 }
                 Rectangle curR = GetNavRect(focusedNavIndex);
@@ -3977,6 +4179,7 @@ namespace DualRemote
                 if (bestId != -1) focusedNavIndex = bestId;
                 else focusedNavIndex = code == Keys.Down ? nav[0] : nav[nav.Count - 1];
                 Invalidate();
+                NotifyAccessibilityFocusChanged();
                 return true;
             }
             if (code == Keys.Enter || code == Keys.Space)
@@ -4212,7 +4415,7 @@ namespace DualRemote
                     ? (hs.Danger ? Theme.Alert : Theme.Ink)
                     : (hs.Danger
                         ? Theme.AlertBorder
-                        : hs.Active ? Theme.Accent : (hs.Pending ? Theme.Warning : Theme.Stroke));
+                        : hs.Pending ? Theme.Warning : (hs.Active ? Theme.Accent : Theme.Stroke));
                 Color fg = hs.Danger
                     ? (pressed || hot ? Theme.Paper : Theme.Alert)
                     : hs.Active ? Theme.Paper : (hs.Pending ? Theme.Warning : (hot ? Theme.Ink : Theme.BodyInk));

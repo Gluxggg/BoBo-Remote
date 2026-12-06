@@ -19,7 +19,7 @@ Windows、Android、macOS 与 iOS / iPadOS 使用相同的 BoBo6.2 协议。`UDP
 2. **生成配对码。** 在被控端允许传入连接并生成 4 位临时配对码。配对码有效 120 秒，成功后即失效，累计失败 5 次也会失效。
 3. **输入配对码。** 使用已升级的主控和被控 App。主控从 TLS 握手证书提取并保存被控端 RSA-2048 证书的 SHA-256 指纹，被控端验证主控端的 RSA 签名。重连时主控核对已保存的指纹，证书变更会拒绝连接。
 
-四端协议对单文件设有 2 GiB 上限，接收方校验 SHA-256 后确认文件。 [协议规范](../protocol/BOBO6-SPEC.md)
+四端协议采用 64 位偏移流式分块传输，单文件上限已提升至 1 TiB（兼容旧版协议解析），接收方校验 SHA-256 后确认落盘。 [协议规范](../protocol/BOBO6-SPEC.md)
 
 ## 安装与系统权限
 
@@ -58,4 +58,4 @@ bash apple/scripts/package-macos-dmg.sh
 bash apple/scripts/package-ios-ipa.sh
 ```
 
-本次 Windows 在本地直接调用编译器验证了原生自检 10/10、托管自检 118 项通过，安装器自检退出码为 0。该环境的 RemoteSigned 阻止了正常脚本执行。macOS Universal 2 打包、Apple SDK 测试与 iOS 真机联调待验证。 [CI 工作流](../.github/workflows/ci.yml) · [共享测试向量](../protocol/golden-vectors.json)
+Windows 本地可通过 `.\ci\build.ps1` 编译并运行全套原生自检、托管自检与安装器自检，通过 `.\tools\bobo-netem\run-real-e2e.ps1` 运行真实 OS 套接字弱网端到端验证；Android、macOS 与 iOS 产物由 GitHub Actions CI 流水线自动构建校验，其中 macOS / iOS 真机联调与跨运营商双物理机公网长时压测仍建议结合实际网络环境补充验收。 [CI 工作流](../.github/workflows/ci.yml) · [真实弱网验收](../docs/REAL-NETEM-VERIFICATION.md) · [共享测试向量](../protocol/golden-vectors.json)

@@ -24,6 +24,11 @@ namespace DualRemote
         private const uint GetClientAreaAnimation = 0x1042;
         private static readonly object HighResLock = new object();
         private static int highResRefCount;
+        private static long animEnabledCacheTicks;
+        private static bool animEnabledCacheValue = true;
+        private static long refreshHzCacheTicks;
+        private static string refreshHzCacheDevice = "";
+        private static int refreshHzCacheValue = 60;
         private static readonly float SpringSettleNorm = ComputeRawSpring(1f);
         private static readonly float UiMomentsSpringNorm = ComputeRawUiMomentsSpring(1f);
 
@@ -85,6 +90,59 @@ namespace DualRemote
         internal static bool AreAnimationsEnabled()
         {
             return AnimationsEnabled();
+        }
+
+        /// <summary>
+        /// Exact analytical critically-damped spring step (zeta = 1): C1 velocity-continuous across
+        /// rapid inputs, unconditionally stable at any dt, and guaranteed zero overshoot when |v0| <= omega * |d0|.
+        /// </summary>
+        internal static void StepCriticallyDampedSpring(ref float position, ref float velocity, float target, float dtSec, float omega)
+        {
+            float dt = Math.Max(0.0005f, Math.Min(0.05f, dtSec));
+            float w = Math.Max(1f, omega);
+            float d = position - target;
+            float exp = (float)Math.Exp(-w * dt);
+            float vPlusWd = velocity + w * d;
+            position = target + (d + vPlusWd * dt) * exp;
+            velocity = (velocity - w * vPlusWd * dt) * exp;
+        }
+
+        /// <summary>Returns a monitor-synced timer interval (4ms on >=100Hz displays, 7ms on 75Hz, 8ms on 60Hz).</summary>
+        internal static int ResolveRefreshIntervalMs(Control control)
+        {
+            int hz = GetCachedDisplayRefreshHz(control);
+            if (hz >= 100) return 4;
+            if (hz >= 75) return 7;
+            return 8;
+        }
+
+        internal static int GetCachedDisplayRefreshHz(Control control)
+        {
+            long now = Stopwatch.GetTimestamp();
+            Form f = null;
+            string dev = "";
+            try
+            {
+                if (control != null && !control.IsDisposed)
+                {
+                    f = control as Form ?? control.FindForm();
+                    if (f != null && !f.IsDisposed && f.IsHandleCreated)
+                        dev = Screen.FromHandle(f.Handle).DeviceName ?? "";
+                }
+            }
+            catch { }
+
+            if (refreshHzCacheTicks != 0 &&
+                string.Equals(dev, refreshHzCacheDevice, StringComparison.Ordinal) &&
+                (now - refreshHzCacheTicks) < Stopwatch.Frequency * 5L)
+            {
+                return refreshHzCacheValue;
+            }
+            int hz = SmoothWindowDragger.QueryDisplayRefreshHz(f);
+            refreshHzCacheDevice = dev;
+            refreshHzCacheValue = hz;
+            refreshHzCacheTicks = now;
+            return hz;
         }
 
         internal static float EvaluateCurve(float t, UiEase ease)
@@ -225,7 +283,7 @@ namespace DualRemote
         {
             if (timer == null)
             {
-                timer = new Timer { Interval = 8 };
+                timer = new Timer { Interval = ResolveRefreshIntervalMs(owner) };
                 timer.Tick += Advance;
             }
         }
@@ -273,9 +331,17 @@ namespace DualRemote
 
         private static bool AnimationsEnabled()
         {
+            long now = Stopwatch.GetTimestamp();
+            if (animEnabledCacheTicks != 0 && (now - animEnabledCacheTicks) < Stopwatch.Frequency * 2L)
+            {
+                return animEnabledCacheValue;
+            }
             bool enabled;
-            return SystemParametersInfo(GetClientAreaAnimation, 0, out enabled, 0)
+            bool result = SystemParametersInfo(GetClientAreaAnimation, 0, out enabled, 0)
                 ? enabled : SystemInformation.UIEffectsEnabled;
+            animEnabledCacheValue = result;
+            animEnabledCacheTicks = now;
+            return result;
         }
 
         private void Advance(object sender, EventArgs e)

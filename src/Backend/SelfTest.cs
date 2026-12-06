@@ -8263,6 +8263,354 @@ namespace DualRemote
                 try { if (goodLn != null) goodLn.Stop(); } catch { }
             }
             Check("V8.5.0 多节点 V8 信令自动故障转移与 503/429 熔断冷却校验", failoverOk, failoverDetail);
+
+            // 11. V8.5.1: 100x smooth scroll engine, POP full credibility loop & zero idle repaint, complex multi-DPI desktop & RS-FEC atomic safety
+            Log("—— v8.5.1 前端零全树重绘弹簧平滑滚动 + POP 全字段同步/零空闲重绘/复杂桌面多DPI + RS-FEC 原子边界校验 ——");
+            bool scrollPhysicsOk = false;
+            string scrollDetail = "";
+            try
+            {
+                using (var hostForm = new System.Windows.Forms.Form
+                {
+                    ShowInTaskbar = false,
+                    FormBorderStyle = System.Windows.Forms.FormBorderStyle.None,
+                    StartPosition = System.Windows.Forms.FormStartPosition.Manual,
+                    Location = new System.Drawing.Point(-3200, -3200),
+                    Size = new System.Drawing.Size(420, 260)
+                })
+                using (var vp = new RemoteTheme.SlimScrollViewport { Size = new System.Drawing.Size(420, 260) })
+                using (var content = new System.Windows.Forms.Panel { Size = new System.Drawing.Size(400, 2000) })
+                using (var topChild = new System.Windows.Forms.Panel { Bounds = new System.Drawing.Rectangle(8, 8, 200, 40) })
+                using (var farChild = new System.Windows.Forms.Panel { Bounds = new System.Drawing.Rectangle(8, 1400, 200, 40) })
+                {
+                    content.Controls.Add(topChild);
+                    content.Controls.Add(farChild);
+                    vp.Controls.Add(content);
+                    hostForm.Controls.Add(vp);
+                    hostForm.Show();
+
+                    bool farHiddenBefore = RemoteTheme.IsControlHiddenByScroll(farChild);
+                    bool topVisibleBefore = !RemoteTheme.IsControlHiddenByScroll(topChild);
+
+                    vp.ScrollByWheel(-120);
+                    bool noFullTreeInv = !vp.LastScrollUsedFullTreeInvalidateForTest;
+                    float target1 = vp.TargetOffsetForTest;
+                    float offset1 = vp.CurrentOffsetForTest;
+                    float vel1 = vp.VelocityForTest;
+
+                    // Second rapid notch in same direction must accumulate target & preserve positive velocity without reset
+                    vp.ScrollByWheel(-120);
+                    float target2 = vp.TargetOffsetForTest;
+                    float vel2 = vp.VelocityForTest;
+
+                    bool monotonicNoOvershoot = true;
+                    float prevOff = vp.CurrentOffsetForTest;
+                    int steps = 0;
+                    while (vp.IsScrolling && steps < 200)
+                    {
+                        vp.StepSmoothScrollForTest(0.008f);
+                        float curOff = vp.CurrentOffsetForTest;
+                        if (curOff + 0.01f < prevOff || curOff > target2 + 0.5f)
+                        {
+                            monotonicNoOvershoot = false;
+                            break;
+                        }
+                        prevOff = curOff;
+                        steps++;
+                    }
+                    bool settledCleanly = !vp.IsScrolling && Math.Abs(vp.CurrentOffsetForTest - target2) <= 1.0f;
+
+                    // Opposite flick must immediately reverse target below current position
+                    float beforeRev = vp.CurrentOffsetForTest;
+                    vp.ScrollByWheel(120);
+                    bool reversedOk = vp.TargetOffsetForTest < beforeRev;
+                    int revSteps = 0;
+                    while (vp.IsScrolling && revSteps < 200)
+                    {
+                        vp.StepSmoothScrollForTest(0.008f);
+                        revSteps++;
+                    }
+                    hostForm.Close();
+
+                    bool noHighResLeak = UiTransition.ActiveHighResCount == 0;
+                    scrollPhysicsOk = farHiddenBefore && topVisibleBefore && noFullTreeInv
+                        && target1 > 0f && offset1 > 0f && target2 > target1
+                        && (!UiTransition.AreAnimationsEnabled() || (vel1 > 0f && vel2 > 0f))
+                        && monotonicNoOvershoot && settledCleanly && reversedOk && noHighResLeak;
+                    scrollDetail = "t1=" + target1.ToString("F0") + " t2=" + target2.ToString("F0")
+                        + " v1=" + vel1.ToString("F0") + " v2=" + vel2.ToString("F0")
+                        + " steps=" + steps + " rev=" + reversedOk + " hiRes=" + UiTransition.ActiveHighResCount
+                        + " farHidden=" + farHiddenBefore;
+                }
+            }
+            catch (Exception ex) { scrollDetail = ex.Message; }
+            Check("V8.5.1 前端弹簧平滑滚动引擎（零全树重绘+连续速度无顿挫+零超调收敛+反方向瞬切+离屏动画暂停）", scrollPhysicsOk, scrollDetail);
+
+            bool popLoopOk = false;
+            string popLoopDetail = "";
+            try
+            {
+                // 1. Complete RefreshLiveModel sync (all previously omitted fields) + zero idle repaint + Pending/ACK/UIA + Classic live rebuild
+                var baseModel = new StreamControlCenterModel
+                {
+                    HostDisplayName = "PopV851Host",
+                    RestoreHostAudioOnDisconnect = true,
+                    AutoRemotePrivacyOnConnect = false,
+                    HdrEnabled = false,
+                    TargetBitrateKbps = 16000,
+                    EncoderBitrateKbps = 15000,
+                    LocalPrivacyActive = false,
+                    AspectFit = true,
+                    MiniWindowOpacity = 100,
+                    SendSystemShortcuts = true,
+                    MicEnabled = false,
+                    HideFloatBallInFullscreen = false,
+                    ShowFloatBallInWindowed = false,
+                    ConnectionRoute = "P2P",
+                    LockHostOnDisconnect = false,
+                    DisplayScalePercent = 100
+                };
+                var sess = new StreamControlCenterSession(baseModel, null);
+                using (var cf = new CodexStreamCommandForm(sess, baseModel, 1.25f, new System.Drawing.Rectangle(0, 0, 1920, 1080)))
+                {
+                    sess.AttachCodexFormForTest(cf);
+                    cf.CreateControl();
+
+                    // 10 identical telemetry refreshes must produce 0 redundant repaints
+                    int beforeIdle = cf.RefreshRepaintCountForTest;
+                    for (int i = 0; i < 10; i++)
+                    {
+                        var same = new StreamControlCenterModel
+                        {
+                            HostDisplayName = "PopV851Host",
+                            RestoreHostAudioOnDisconnect = true,
+                            AutoRemotePrivacyOnConnect = false,
+                            HdrEnabled = false,
+                            TargetBitrateKbps = 16000,
+                            EncoderBitrateKbps = 15000,
+                            LocalPrivacyActive = false,
+                            AspectFit = true,
+                            MiniWindowOpacity = 100,
+                            SendSystemShortcuts = true,
+                            MicEnabled = false,
+                            HideFloatBallInFullscreen = false,
+                            ShowFloatBallInWindowed = false,
+                            ConnectionRoute = "P2P",
+                            LockHostOnDisconnect = false,
+                            DisplayScalePercent = 100
+                        };
+                        sess.RefreshLiveModel(same);
+                    }
+                    bool zeroIdleRepaint = cf.RefreshRepaintCountForTest == beforeIdle;
+
+                    // Trigger disconnect lock -> enters Pending with truthful label & UIA name
+                    cf.TriggerHotspotForTest("act_disclock");
+                    bool dAct, dPend; string dLbl;
+                    cf.GetHotspotStateForTest("act_disclock", out dAct, out dPend, out dLbl);
+                    for (int k = 0; k < 64 && cf.FocusedControlId != "act_disclock"; k++)
+                        cf.HandleKeyDown(System.Windows.Forms.Keys.Tab, false);
+                    string uiaPendName = cf.AccessibilityObject != null ? (cf.AccessibilityObject.Name ?? "") : "";
+                    bool pendUiaOk = dPend && dLbl == "确认中…" && uiaPendName.Contains("确认中");
+
+                    // Apply live ACK changing ALL previously omitted fields
+                    var updated = new StreamControlCenterModel
+                    {
+                        HostDisplayName = "PopV851Host",
+                        RestoreHostAudioOnDisconnect = false,
+                        AutoRemotePrivacyOnConnect = true,
+                        HdrEnabled = true,
+                        TargetBitrateKbps = 45000,
+                        EncoderBitrateKbps = 42000,
+                        LocalPrivacyActive = true,
+                        AspectFit = false,
+                        ScaleMode = 0,
+                        MiniWindowOpacity = 70,
+                        SendSystemShortcuts = false,
+                        MicEnabled = true,
+                        HideFloatBallInFullscreen = true,
+                        ShowFloatBallInWindowed = true,
+                        ConnectionRoute = "Relay-TLS",
+                        LockHostOnDisconnect = true,
+                        DisconnectPolicyPending = false,
+                        DisplayScalePercent = 150,
+                        DisplayScalePending = false
+                    };
+                    sess.RefreshLiveModel(updated);
+                    bool allFieldsSynced = !baseModel.RestoreHostAudioOnDisconnect
+                        && baseModel.AutoRemotePrivacyOnConnect
+                        && baseModel.HdrEnabled
+                        && baseModel.TargetBitrateKbps == 45000
+                        && baseModel.EncoderBitrateKbps == 42000
+                        && baseModel.LocalPrivacyActive
+                        && !baseModel.AspectFit
+                        && baseModel.MiniWindowOpacity == 70
+                        && !baseModel.SendSystemShortcuts
+                        && baseModel.MicEnabled
+                        && baseModel.HideFloatBallInFullscreen
+                        && baseModel.ShowFloatBallInWindowed
+                        && baseModel.ConnectionRoute == "Relay-TLS";
+                    cf.GetHotspotStateForTest("act_disclock", out dAct, out dPend, out dLbl);
+                    bool ackSettled = dAct && !dPend && dLbl == "断开锁屏" && cf.RefreshRepaintCountForTest == beforeIdle + 1;
+
+                    // Complex desktop DPI & multi-monitor matrix (100%..200% DPI, negative secondary monitor, 800x600)
+                    bool matrixOk = true;
+                    float[] dpis = new[] { 1.0f, 1.25f, 1.5f, 2.0f };
+                    var rects = new[]
+                    {
+                        new System.Drawing.Rectangle(0, 0, 1920, 1080),
+                        new System.Drawing.Rectangle(-1920, 0, 1920, 1080),
+                        new System.Drawing.Rectangle(1920, 0, 1280, 720),
+                        new System.Drawing.Rectangle(0, 0, 800, 600)
+                    };
+                    for (int di = 0; di < dpis.Length && matrixOk; di++)
+                    {
+                        for (int ri = 0; ri < rects.Length && matrixOk; ri++)
+                        {
+                            using (var mc = new CodexStreamCommandForm(null, baseModel, dpis[di], rects[ri]))
+                            {
+                                string mMsg;
+                                if (!mc.ValidateLayoutAndHitTest(out mMsg) || mc.Width > rects[ri].Width || mc.Height > rects[ri].Height)
+                                    matrixOk = false;
+                            }
+                            foreach (FloatDockEdge edge in Enum.GetValues(typeof(FloatDockEdge)))
+                            {
+                                var openB = StreamToolbarOverlay.ComputeDockedSquareBounds(rects[ri], edge, 0.35f, false, dpis[di]);
+                                var slimB = StreamToolbarOverlay.ComputeDockedSquareBounds(rects[ri], edge, 0.35f, true, dpis[di]);
+                                if (!rects[ri].Contains(openB) || !rects[ri].Contains(slimB)) matrixOk = false;
+                            }
+                        }
+                    }
+
+                    // Classic popup live rebuild via itemsBuilder
+                    int classicBuildCount = 0;
+                    using (var classicPop = new StreamMenuPopupForm(null, 0,
+                        new List<CcMenuItem> { new CcMenuItem { Text = "旧项" } }, false, false, baseModel, 1.25f,
+                        delegate
+                        {
+                            classicBuildCount++;
+                            return new List<CcMenuItem> { new CcMenuItem { Text = baseModel.RestoreHostAudioOnDisconnect ? "恢复声音开" : "恢复声音关" } };
+                        }))
+                    {
+                        classicPop.RefreshFromModel();
+                    }
+                    bool classicLiveOk = classicBuildCount == 1;
+
+                    popLoopOk = zeroIdleRepaint && pendUiaOk && allFieldsSynced && ackSettled && matrixOk && classicLiveOk;
+                    popLoopDetail = "zeroIdle=" + zeroIdleRepaint + " pendUia=" + pendUiaOk + " fields=" + allFieldsSynced
+                        + " ack=" + ackSettled + " matrix=" + matrixOk + " classicLive=" + classicLiveOk;
+                }
+            }
+            catch (Exception ex) { popLoopDetail = ex.Message; }
+            Check("V8.5.1 POP 全字段同步+双模式热刷新+空闲零重绘+UIA确认态+100%~200%多屏复杂桌面矩阵", popLoopOk, popLoopDetail);
+
+            // 2. Live TLS loopback SET_DISCONNECT_POLICY & SET_DISPLAY_SCALE requestId echo + failed scale never corrupts target
+            bool protoAckOk = false;
+            string protoAckDetail = "";
+            string tmpPop = Path.Combine(Path.GetTempPath(), "BoBoV851-Ack-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                Directory.CreateDirectory(tmpPop);
+                var hId = new BoBoIdentityStore(Path.Combine(tmpPop, "h"));
+                var cId = new BoBoIdentityStore(Path.Combine(tmpPop, "c"));
+                hId.EnsureLoaded();
+                cId.EnsureLoaded();
+                using (var srv = new BoBoHostServer(hId, 0, false))
+                {
+                    srv.AllowIncomingControl = true;
+                    string sErr;
+                    int port = srv.Start(out sErr) ? srv.ListeningPort : 0;
+                    BoBoLocalPairSession pair = port > 0 ? srv.BeginPairing(120, false, false) : null;
+                    var paired = pair != null
+                        ? BoBoStreamClient.PairWithPinAsync("127.0.0.1", port, pair.Pin, cId, System.Threading.CancellationToken.None).GetAwaiter().GetResult()
+                        : Tuple.Create(false, "", "");
+                    if (paired.Item1)
+                    {
+                        using (var cli = new BoBoStreamClient(cId))
+                        using (var started = new System.Threading.ManualResetEventSlim(false))
+                        using (var polEvt = new System.Threading.ManualResetEventSlim(false))
+                        using (var scaleEvt = new System.Threading.ManualResetEventSlim(false))
+                        {
+                            bool polOk = false, polLock = false, polRestore = true;
+                            int polReqId = 0;
+                            bool dsOk = true;
+                            int dsPct = -1, dsReqId = 0;
+                            cli.StreamStarted += delegate { started.Set(); };
+                            cli.DisconnectPolicyStateChanged += delegate(bool ok, bool lk, bool rst, int rid, string rsn)
+                            {
+                                polOk = ok; polLock = lk; polRestore = rst; polReqId = rid; polEvt.Set();
+                            };
+                            cli.DisplayScaleAckReceived += delegate(bool ok, int pct, int rid, string err)
+                            {
+                                dsOk = ok; dsPct = pct; dsReqId = rid; scaleEvt.Set();
+                            };
+                            var conn = cli.ConnectAndStartStreamAsync(new BoBoStreamStartOptions
+                            {
+                                Host = "127.0.0.1", Port = port, Width = 640, Height = 360, Fps = 30, BitrateKbps = 2000
+                            }, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                            if (conn.Item1 && started.Wait(4000))
+                            {
+                                int sentPolId = cli.SendDisconnectPolicy(true, false);
+                                bool gotPol = polEvt.Wait(3000) && polOk && polLock && !polRestore && polReqId == sentPolId;
+                                int sentScaleId = cli.SendSetDisplayScale(0, 999); // Out-of-range invalid scale MUST fail without echoing 999
+                                bool gotScaleFail = scaleEvt.Wait(3000) && !dsOk && dsReqId == sentScaleId && dsPct != 999;
+                                protoAckOk = gotPol && gotScaleFail;
+                                protoAckDetail = "pol=" + gotPol + "(rid=" + polReqId + ") scaleFail=" + gotScaleFail + "(pct=" + dsPct + ")";
+                            }
+                            cli.Disconnect();
+                        }
+                    }
+                }
+            }
+            catch (Exception ex) { protoAckDetail = ex.Message; }
+            finally { try { if (Directory.Exists(tmpPop)) Directory.Delete(tmpPop, true); } catch { } }
+            Check("V8.5.1 双端断开策略/屏幕缩放 requestId 权威回执与失败不污染目标态校验", protoAckOk, protoAckDetail);
+
+            // 3. BoBoRsFec bounds safety, 4-shard variable-tail recovery, and atomic corruption rejection
+            bool rsSafeOk = false;
+            string rsSafeDetail = "";
+            try
+            {
+                byte[] sample = new byte[24 * 1200 - 373];
+                for (int i = 0; i < sample.Length; i++) sample[i] = (byte)((i * 73 + 19) & 0xFF);
+                byte[][] parities = BoBoRsFec.EncodeStripe(sample, 1200, 0, 24, 4);
+                byte[][] shards = new byte[24][];
+                for (int j = 0; j < 24; j++)
+                {
+                    int off = j * 1200;
+                    int len = Math.Min(1200, sample.Length - off);
+                    shards[j] = new byte[len];
+                    Buffer.BlockCopy(sample, off, shards[j], 0, len);
+                }
+                // Drop 4 shards including variable-length tail shard 23
+                byte[] orig0 = shards[0], orig7 = shards[7], orig15 = shards[15], orig23 = shards[23];
+                shards[0] = null; shards[7] = null; shards[15] = null; shards[23] = null;
+                int rec = BoBoRsFec.TryRecoverStripe(shards, 0, 24, parities, 0, 4);
+                bool match = rec == 4
+                    && shards[0] != null && shards[0].Length == orig0.Length
+                    && shards[23] != null && shards[23].Length == orig23.Length;
+                for (int b = 0; match && b < orig23.Length; b++)
+                    if (shards[23][b] != orig23[b]) match = false;
+
+                // Out-of-bounds must safely return 0/empty without throwing
+                bool oobSafe = BoBoRsFec.EncodeStripe(sample, 0, 0, 4, 2).Length == 0
+                    && BoBoRsFec.TryRecoverStripe(shards, -1, 4, parities, 0, 2) == 0
+                    && BoBoRsFec.TryRecoverStripe(shards, 22, 4, parities, 0, 2) == 0;
+
+                // Corrupt parity header claiming invalid length must abort atomically without polluting missing slots
+                byte[][] badPar = new byte[2][];
+                badPar[0] = new byte[] { 0xFF, 0xFF, 0x01, 0x02 };
+                badPar[1] = new byte[] { 0xFF, 0xFF, 0x03, 0x04 };
+                byte[][] partial = new byte[4][];
+                partial[0] = new byte[] { 1, 2 };
+                partial[1] = new byte[] { 3, 4 };
+                int badRec = BoBoRsFec.TryRecoverStripe(partial, 0, 4, badPar, 0, 2);
+                bool atomicOk = badRec == 0 && partial[2] == null && partial[3] == null;
+
+                rsSafeOk = match && oobSafe && atomicOk;
+                rsSafeDetail = "rec=" + rec + " match=" + match + " oobSafe=" + oobSafe + " atomic=" + atomicOk;
+            }
+            catch (Exception ex) { rsSafeDetail = ex.Message; }
+            Check("V8.5.1 RS-FEC 缓存行分片加速、越界防崩溃与损坏校验包原子拒收自检", rsSafeOk, rsSafeDetail);
         }
 
         private static void Check(string name, bool passed, string detail)

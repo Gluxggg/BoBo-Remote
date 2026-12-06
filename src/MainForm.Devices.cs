@@ -356,6 +356,7 @@ namespace DualRemote
                         StopSleepTimer();
                         return;
                     }
+                    if (Theme.IsControlHiddenByScroll(this)) return;
                     double nowSec = sleepClock.Elapsed.TotalSeconds;
                     float dt = (float)Math.Max(0.001, Math.Min(0.05, nowSec - lastWakeTickSec));
                     lastWakeTickSec = nowSec;
@@ -708,6 +709,7 @@ namespace DualRemote
                         StopAnimTimer();
                         return;
                     }
+                    if (Theme.IsControlHiddenByScroll(this)) return;
                     elapsedSec = (float)animClock.Elapsed.TotalSeconds;
                     Invalidate();
                 };

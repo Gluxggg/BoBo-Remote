@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -787,5 +788,109 @@ func TestV8NativeTLSSignalingAndMetrics(t *testing.T) {
 	}
 	if !snap.OK || !snap.TLS || !snap.V8SignalingEnabled || snap.Region != "tls-test" {
 		t.Fatalf("unexpected TLS metrics snapshot: %+v", snap)
+	}
+}
+
+func TestV8TcpRoomPreservesFirstPeerPipelinedBytesAndUtf8Name(t *testing.T) {
+	srv := NewRelayServer(RelayConfig{
+		ListenAddr:       "127.0.0.1:0",
+		HealthListenAddr: "127.0.0.1:0",
+		MaxSessions:      16,
+	})
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	base := "http://" + srv.HealthAddr()
+	// 70 Chinese runes (> 64 runes / > 200 UTF-8 bytes) must truncate cleanly at rune boundary without invalid UTF-8
+	longUtf8 := strings.Repeat("工作站", 25)
+	regBody := `{"deviceCode":"777888999","nodeId":"utf8-node","certThumbprint":"` + strings.Repeat("c", 64) + `","deviceName":"` + longUtf8 + `","platform":"windows","hostPort":49810}`
+	resp, err := http.Post(base+"/v8/register", "application/json", strings.NewReader(regBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("register failed: %d", resp.StatusCode)
+	}
+
+	resResp, err := http.Get(base + "/v8/resolve?code=777888999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var resolved struct {
+		DeviceName string `json:"deviceName"`
+	}
+	_ = json.NewDecoder(resResp.Body).Decode(&resolved)
+	resResp.Body.Close()
+	if len([]rune(resolved.DeviceName)) != 64 || !strings.HasPrefix(longUtf8, resolved.DeviceName) {
+		t.Fatalf("expected valid 64-rune UTF-8 truncation, got len=%d name=%q", len([]rune(resolved.DeviceName)), resolved.DeviceName)
+	}
+
+	pairResp, err := http.Post(base+"/v8/pair-session", "application/json", strings.NewReader(`{"deviceCode":"777888999","controllerNodeId":"c1"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paired struct {
+		SessionToken string `json:"sessionToken"`
+	}
+	_ = json.NewDecoder(pairResp.Body).Decode(&paired)
+	pairResp.Body.Close()
+
+	// Peer 1 connects first and pipelines "FIRST-PIPELINE" right after the handshake newline in a single TCP write
+	c1, err := net.DialTimeout("tcp", srv.RelayAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c1.Close()
+	hs1 := v8TcpMagic + `{"token":"` + paired.SessionToken + `","role":"host"}` + "\n" + "FIRST-PIPELINE"
+	if _, err := c1.Write([]byte(hs1)); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(40 * time.Millisecond)
+
+	c2, err := net.DialTimeout("tcp", srv.RelayAddr(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	hs2 := v8TcpMagic + `{"token":"` + paired.SessionToken + `","role":"client"}` + "\n" + "SECOND-PIPE"
+	if _, err := c2.Write([]byte(hs2)); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	wantC2 := "OK\nFIRST-PIPELINE"
+	gotC2 := make([]byte, len(wantC2))
+	if _, err := io.ReadFull(c2, gotC2); err != nil {
+		t.Fatalf("c2 read failed: %v", err)
+	}
+	if string(gotC2) != wantC2 {
+		t.Fatalf("peer1 pipelined bytes lost: got %q want %q", string(gotC2), wantC2)
+	}
+	wantC1 := "OK\nSECOND-PIPE"
+	gotC1 := make([]byte, len(wantC1))
+	if _, err := io.ReadFull(c1, gotC1); err != nil {
+		t.Fatalf("c1 read failed: %v", err)
+	}
+	if string(gotC1) != wantC1 {
+		t.Fatalf("peer2 pipelined bytes lost: got %q want %q", string(gotC1), wantC1)
+	}
+}
+
+func TestV8AbuseGuardBoundedIpTracking(t *testing.T) {
+	guard := newV8AbuseGuard(RelayConfig{})
+	now := time.Now()
+	for i := 0; i < v8MaxTrackedIPs+256; i++ {
+		ip := "10." + strconv.Itoa((i>>16)&0xFF) + "." + strconv.Itoa((i>>8)&0xFF) + "." + strconv.Itoa(i&0xFF)
+		guard.allowResolve(ip, now.Add(time.Duration(i)*time.Millisecond))
+	}
+	guard.mu.Lock()
+	tracked := len(guard.ips)
+	guard.mu.Unlock()
+	if tracked > v8MaxTrackedIPs {
+		t.Fatalf("abuse guard map exceeded hard bound: got %d > %d", tracked, v8MaxTrackedIPs)
 	}
 }

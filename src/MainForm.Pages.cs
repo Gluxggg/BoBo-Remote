@@ -2628,6 +2628,7 @@ namespace DualRemote
                         breathTimer.Stop();
                         return;
                     }
+                    if (Theme.AnyViewportScrolling) return;
                     breathPhaseSec += 0.05f;
                     if (breathPhaseSec >= 4.2f) breathPhaseSec -= 4.2f;
                     Invalidate();

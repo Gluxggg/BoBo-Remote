@@ -84,6 +84,10 @@ func newV8AbuseGuard(cfg RelayConfig) *v8AbuseGuard {
 }
 
 func (g *v8AbuseGuard) getOrCreateLocked(ip string, now time.Time) *v8IPState {
+	if st, ok := g.ips[ip]; ok {
+		st.lastSeen = now
+		return st
+	}
 	if len(g.ips) >= v8MaxTrackedIPs {
 		cutoff := now.Add(-5 * time.Minute)
 		for k, st := range g.ips {
@@ -91,20 +95,39 @@ func (g *v8AbuseGuard) getOrCreateLocked(ip string, now time.Time) *v8IPState {
 				delete(g.ips, k)
 			}
 		}
-	}
-	st, ok := g.ips[ip]
-	if !ok {
-		st = &v8IPState{
-			resolveTokens: g.resolveRPM,
-			resolveLast:   now,
-			pairTokens:    g.pairRPM,
-			pairLast:      now,
-			regTokens:     60,
-			regLast:       now,
+		// Hard cap against unique-IP flood within 5 minutes: evict oldest unbanned entry (or oldest overall)
+		if len(g.ips) >= v8MaxTrackedIPs {
+			var oldestKey string
+			var oldestTime time.Time
+			var fallbackKey string
+			var fallbackTime time.Time
+			for k, st := range g.ips {
+				if fallbackKey == "" || st.lastSeen.Before(fallbackTime) {
+					fallbackKey = k
+					fallbackTime = st.lastSeen
+				}
+				if now.After(st.bannedUntil) && (oldestKey == "" || st.lastSeen.Before(oldestTime)) {
+					oldestKey = k
+					oldestTime = st.lastSeen
+				}
+			}
+			if oldestKey != "" {
+				delete(g.ips, oldestKey)
+			} else if fallbackKey != "" {
+				delete(g.ips, fallbackKey)
+			}
 		}
-		g.ips[ip] = st
 	}
-	st.lastSeen = now
+	st := &v8IPState{
+		resolveTokens: g.resolveRPM,
+		resolveLast:   now,
+		pairTokens:    g.pairRPM,
+		pairLast:      now,
+		regTokens:     60,
+		regLast:       now,
+		lastSeen:      now,
+	}
+	g.ips[ip] = st
 	return st
 }
 
@@ -219,14 +242,15 @@ type v8RelayRoom struct {
 	CreatedAt  time.Time
 	LastUnix   atomic.Int64
 
-	mu         sync.Mutex
-	hostConn   net.Conn
-	clientConn net.Conn
-	paired     bool
-	pairedCh   chan struct{}
-	doneCh     chan struct{}
-	doneOnce   sync.Once
-	closed     bool
+	mu            sync.Mutex
+	hostConn      net.Conn
+	clientConn    net.Conn
+	firstBuffered []byte
+	paired        bool
+	pairedCh      chan struct{}
+	doneCh        chan struct{}
+	doneOnce      sync.Once
+	closed        bool
 
 	udpMu     sync.Mutex
 	hostUdp   *net.UDPAddr
@@ -304,6 +328,18 @@ func (reg *v8Registry) pruneLocked(now time.Time) {
 		if rm.LastUnix.Load() < cutoffUnix {
 			delete(reg.roomsByHex, tok)
 			delete(reg.roomsByBin, rm.TokenBytes)
+			rm.mu.Lock()
+			rm.closed = true
+			hc := rm.hostConn
+			cc := rm.clientConn
+			rm.mu.Unlock()
+			rm.doneOnce.Do(func() { close(rm.doneCh) })
+			if hc != nil {
+				_ = hc.Close()
+			}
+			if cc != nil {
+				_ = cc.Close()
+			}
 		}
 	}
 }
@@ -459,8 +495,8 @@ func (s *RelayServer) handleV8Register(w http.ResponseWriter, r *http.Request) {
 		s.v8.hosts[code] = existing
 	}
 	existing.DeviceName = strings.TrimSpace(req.DeviceName)
-	if len(existing.DeviceName) > 64 {
-		existing.DeviceName = existing.DeviceName[:64]
+	if runes := []rune(existing.DeviceName); len(runes) > 64 {
+		existing.DeviceName = string(runes[:64])
 	}
 	existing.Platform = strings.TrimSpace(req.Platform)
 	if existing.Platform == "" {
@@ -768,7 +804,19 @@ func (s *RelayServer) serveV8TcpRoom(conn net.Conn) {
 	}
 	room.LastUnix.Store(time.Now().Unix())
 
+	// Drain any pipelined bytes already buffered by br before splicing so neither peer loses early TLS ClientHello bytes
+	var ownExtra []byte
+	if br.Buffered() > 0 {
+		ownExtra = make([]byte, br.Buffered())
+		if n, _ := br.Read(ownExtra); n > 0 {
+			ownExtra = ownExtra[:n]
+		} else {
+			ownExtra = nil
+		}
+	}
+
 	var peer net.Conn
+	var peerExtra []byte
 	var isSecond bool
 	room.mu.Lock()
 	if room.closed || room.paired {
@@ -785,9 +833,13 @@ func (s *RelayServer) serveV8TcpRoom(conn net.Conn) {
 		room.hostConn = conn
 		if room.clientConn != nil {
 			peer = room.clientConn
+			peerExtra = room.firstBuffered
+			room.firstBuffered = nil
 			room.paired = true
 			isSecond = true
 			close(room.pairedCh)
+		} else {
+			room.firstBuffered = ownExtra
 		}
 	} else {
 		if room.clientConn != nil {
@@ -798,9 +850,13 @@ func (s *RelayServer) serveV8TcpRoom(conn net.Conn) {
 		room.clientConn = conn
 		if room.hostConn != nil {
 			peer = room.hostConn
+			peerExtra = room.firstBuffered
+			room.firstBuffered = nil
 			room.paired = true
 			isSecond = true
 			close(room.pairedCh)
+		} else {
+			room.firstBuffered = ownExtra
 		}
 	}
 	pairedCh := room.pairedCh
@@ -820,10 +876,18 @@ func (s *RelayServer) serveV8TcpRoom(conn net.Conn) {
 			return
 		case <-timer.C:
 			room.mu.Lock()
-			if !room.paired {
+			stillUnpaired := !room.paired
+			if stillUnpaired {
 				room.closed = true
 			}
 			room.mu.Unlock()
+			if stillUnpaired {
+				s.v8.mu.Lock()
+				delete(s.v8.roomsByHex, tok)
+				delete(s.v8.roomsByBin, room.TokenBytes)
+				s.v8.mu.Unlock()
+				room.doneOnce.Do(func() { close(room.doneCh) })
+			}
 			_, _ = conn.Write([]byte("ERR\n"))
 			return
 		case <-s.stopCh:
@@ -852,15 +916,18 @@ func (s *RelayServer) serveV8TcpRoom(conn net.Conn) {
 		return
 	}
 
-	// Drain any buffered bytes already read into br from the second connection
-	if br.Buffered() > 0 {
-		extra := make([]byte, br.Buffered())
-		if n, _ := br.Read(extra); n > 0 {
-			if _, wErr := peer.Write(extra[:n]); wErr != nil {
-				return
-			}
-			s.bytesThisWindow.Add(int64(n))
+	// Forward any pipelined bytes buffered from BOTH first and second peers
+	if len(ownExtra) > 0 {
+		if _, wErr := peer.Write(ownExtra); wErr != nil {
+			return
 		}
+		s.bytesThisWindow.Add(int64(len(ownExtra)))
+	}
+	if len(peerExtra) > 0 {
+		if _, wErr := conn.Write(peerExtra); wErr != nil {
+			return
+		}
+		s.bytesThisWindow.Add(int64(len(peerExtra)))
 	}
 
 	var pipeWg sync.WaitGroup

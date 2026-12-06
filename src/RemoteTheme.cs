@@ -3379,6 +3379,13 @@ namespace DualRemote
             return fallback;
         }
 
+        private static int activeScrollingViewportCount;
+
+        internal static bool AnyViewportScrolling
+        {
+            get { return activeScrollingViewportCount > 0; }
+        }
+
         private static bool IsInsideScrollingViewport(Control control)
         {
             for (Control cur = control != null ? control.Parent : null; cur != null; cur = cur.Parent)
@@ -3389,11 +3396,41 @@ namespace DualRemote
             return false;
         }
 
+        /// <summary>
+        /// Returns true if an animated widget inside a SlimScrollViewport should skip background paint ticks
+        /// (either while the viewport is actively scrolling or while the widget is scrolled off-screen).
+        /// </summary>
+        internal static bool IsControlHiddenByScroll(Control control)
+        {
+            if (control == null || control.IsDisposed) return true;
+            for (Control cur = control.Parent; cur != null; cur = cur.Parent)
+            {
+                var vp = cur as SlimScrollViewport;
+                if (vp != null)
+                {
+                    if (vp.IsScrolling) return true;
+                    if (!vp.Visible || !vp.IsHandleCreated || !control.IsHandleCreated) return false;
+                    try
+                    {
+                        Rectangle vpRect = vp.ClientRectangle;
+                        Rectangle ctrlInVp = vp.RectangleToClient(control.RectangleToScreen(control.ClientRectangle));
+                        vpRect.Inflate(16, 16);
+                        return !vpRect.IntersectsWith(ctrlInVp);
+                    }
+                    catch { return false; }
+                }
+            }
+            return false;
+        }
+
         [DllImport("user32.dll")]
         private static extern bool RedrawWindow(IntPtr hWnd, IntPtr lprcUpdate, IntPtr hrgnUpdate, uint flags);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
         private const uint RdwInvalidate = 0x0001;
         private const uint RdwAllChildren = 0x0080;
         private const uint RdwUpdateNow = 0x0100;
+        private const uint ScrollSwpFlags = 0x0001u | 0x0004u | 0x0010u | 0x0200u; // SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER
 
         /// <summary>纯白圆角工作区容器（支持 Codex 极简四面圆角内嵌画布 与 经典模式左上切角工作区）。</summary>
         internal sealed class WorkspaceFrame : Panel
@@ -4258,6 +4295,9 @@ namespace DualRemote
         internal sealed class SlimScrollViewport : Panel
         {
             private const int ScrollbarReserve = 14;
+            private const float SmoothScrollOmega = 21.0f;
+            private const float SettleEpsilonPx = 0.35f;
+            private const float SettleVelocityPxPerSec = 8.0f;
 
             protected override CreateParams CreateParams
             {
@@ -4271,18 +4311,34 @@ namespace DualRemote
 
             internal bool IsScrolling
             {
-                get { return scrollTransition.IsRunning || dragging; }
+                get { return scrollAnimating || dragging; }
             }
+
+            internal float CurrentOffsetForTest { get { return scrollOffsetF; } }
+            internal float TargetOffsetForTest { get { return wheelTargetOffsetF; } }
+            internal float VelocityForTest { get { return scrollVelocity; } }
+            internal int ScrollFrameCountForTest { get; private set; }
+            internal bool LastScrollUsedFullTreeInvalidateForTest { get; private set; }
+
             private readonly UiTransition thumbEmphasis;
             private readonly UiTransition entranceTransition;
-            private readonly UiTransition scrollTransition;
+            private Timer scrollTimer;
             private Control content;
             private int offset;
-            private int wheelTargetOffset;
+            private float scrollOffsetF;
+            private float wheelTargetOffsetF;
+            private float scrollVelocity;
+            private bool scrollAnimating;
+            private bool highResScrollAcquired;
+            private bool countedAsScrolling;
+            private long lastScrollStepTicks;
+            private long lastWheelEventTicks;
+            private int lastWheelDir;
+            private int rapidWheelStreak;
+            private float cachedDpiScale = 1f;
             private bool dragging;
             private bool thumbHot;
             private float thumbGrab;
-            private long lastSmoothPaintTicks;
 
             internal int MaxContentWidth = 1680;
             internal bool SuspendResponsiveLayout;
@@ -4292,13 +4348,55 @@ namespace DualRemote
             {
                 thumbEmphasis = new UiTransition(this, invalidate: InvalidateScrollbar);
                 entranceTransition = new UiTransition(this, 1f, ApplyEntranceOffset);
-                scrollTransition = new UiTransition(this, 0f, ApplySmoothScrollStep);
                 Dock = DockStyle.Fill;
                 Margin = Padding.Empty;
                 Padding = Padding.Empty;
                 BackColor = Workspace;
                 DoubleBuffered = true;
                 ResizeRedraw = true;
+            }
+
+            private void SyncGlobalScrollingCounter()
+            {
+                bool active = scrollAnimating || dragging;
+                if (active == countedAsScrolling) return;
+                countedAsScrolling = active;
+                if (active) activeScrollingViewportCount++;
+                else if (activeScrollingViewportCount > 0) activeScrollingViewportCount--;
+            }
+
+            private float GetCachedDpiScale()
+            {
+                if (cachedDpiScale < 1f) cachedDpiScale = GetDpiScale(this);
+                return cachedDpiScale;
+            }
+
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                cachedDpiScale = GetDpiScale(this);
+            }
+
+            protected override void OnHandleDestroyed(EventArgs e)
+            {
+                StopSmoothScroll(false);
+                base.OnHandleDestroyed(e);
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    StopSmoothScroll(false);
+                    dragging = false;
+                    SyncGlobalScrollingCounter();
+                    if (scrollTimer != null)
+                    {
+                        try { scrollTimer.Stop(); scrollTimer.Dispose(); } catch { }
+                        scrollTimer = null;
+                    }
+                }
+                base.Dispose(disposing);
             }
 
             internal void AnimateEntrance()
@@ -4315,40 +4413,199 @@ namespace DualRemote
             private void ApplyEntranceOffset()
             {
                 if (content == null || content.IsDisposed) return;
-                int shift = (int)Math.Round((1f - entranceTransition.Value) * 10f * GetDpiScale(this));
+                int shift = (int)Math.Round((1f - entranceTransition.Value) * 10f * GetCachedDpiScale());
                 int targetTop = -offset + shift;
                 if (content.Top != targetTop)
                 {
-                    content.Top = targetTop;
+                    MoveContentFast(content.Left, targetTop);
                 }
             }
 
-            private void ApplySmoothScrollStep()
+            private void EnsureScrollTimer()
             {
-                long now = System.Diagnostics.Stopwatch.GetTimestamp();
-                if (scrollTransition.IsRunning && lastSmoothPaintTicks != 0 &&
-                    ((now - lastSmoothPaintTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency) < 8.0)
+                int interval = UiTransition.ResolveRefreshIntervalMs(this);
+                if (scrollTimer == null)
                 {
+                    scrollTimer = new Timer { Interval = interval };
+                    scrollTimer.Tick += OnSmoothScrollTick;
+                }
+                else if (scrollTimer.Interval != interval)
+                {
+                    scrollTimer.Interval = interval;
+                }
+            }
+
+            private void StartSmoothScroll()
+            {
+                if (!scrollAnimating)
+                {
+                    scrollAnimating = true;
+                    lastScrollStepTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+                    SyncGlobalScrollingCounter();
+                }
+                if (!highResScrollAcquired)
+                {
+                    UiTransition.AcquireGlobalHighRes();
+                    highResScrollAcquired = true;
+                }
+                EnsureScrollTimer();
+                if (!scrollTimer.Enabled) scrollTimer.Start();
+            }
+
+            private void StopSmoothScroll(bool snapToTarget)
+            {
+                if (scrollTimer != null && scrollTimer.Enabled) scrollTimer.Stop();
+                if (highResScrollAcquired)
+                {
+                    highResScrollAcquired = false;
+                    UiTransition.ReleaseGlobalHighRes();
+                }
+                scrollAnimating = false;
+                scrollVelocity = 0f;
+                lastScrollStepTicks = 0;
+                if (snapToTarget)
+                {
+                    int clamped = Math.Max(0, Math.Min(MaxOffset(), (int)Math.Round(wheelTargetOffsetF)));
+                    scrollOffsetF = clamped;
+                    wheelTargetOffsetF = clamped;
+                    ApplyOffsetImmediate(clamped);
+                }
+                SyncGlobalScrollingCounter();
+            }
+
+            private void OnSmoothScrollTick(object sender, EventArgs e)
+            {
+                if (IsDisposed || Disposing || !Visible || !IsHandleCreated)
+                {
+                    StopSmoothScroll(true);
                     return;
                 }
-                lastSmoothPaintTicks = now;
-                ApplyOffsetImmediate((int)Math.Round(scrollTransition.Value));
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                float dt = lastScrollStepTicks != 0
+                    ? (float)((now - lastScrollStepTicks) / (double)System.Diagnostics.Stopwatch.Frequency)
+                    : 0.008f;
+                lastScrollStepTicks = now;
+                StepSmoothScroll(dt);
+            }
+
+            internal bool StepSmoothScrollForTest(float dtSec)
+            {
+                return StepSmoothScroll(dtSec);
+            }
+
+            private bool StepSmoothScroll(float dtSec)
+            {
+                int maxOff = MaxOffset();
+                if (wheelTargetOffsetF < 0f) wheelTargetOffsetF = 0f;
+                else if (wheelTargetOffsetF > maxOff) wheelTargetOffsetF = maxOff;
+
+                UiTransition.StepCriticallyDampedSpring(ref scrollOffsetF, ref scrollVelocity, wheelTargetOffsetF, dtSec, SmoothScrollOmega);
+
+                if (scrollOffsetF <= 0f)
+                {
+                    scrollOffsetF = 0f;
+                    if (wheelTargetOffsetF <= 0f) scrollVelocity = 0f;
+                }
+                else if (scrollOffsetF >= maxOff)
+                {
+                    scrollOffsetF = maxOff;
+                    if (wheelTargetOffsetF >= maxOff) scrollVelocity = 0f;
+                }
+
+                float err = Math.Abs(scrollOffsetF - wheelTargetOffsetF);
+                if (err <= SettleEpsilonPx && Math.Abs(scrollVelocity) <= SettleVelocityPxPerSec)
+                {
+                    StopSmoothScroll(true);
+                    return false;
+                }
+
+                int nextPx = Math.Max(0, Math.Min(maxOff, (int)Math.Round(scrollOffsetF)));
+                if (nextPx != offset)
+                {
+                    ApplyOffsetImmediate(nextPx);
+                }
+                return true;
             }
 
             internal void ScrollByWheel(int delta)
             {
-                if (!HasOverflow()) return;
+                if (delta == 0 || !HasOverflow()) return;
                 StyledChoiceBox.CloseAnyDroppedDown();
-                int step = (int)Math.Round(delta * 0.55);
-                if (step == 0 && delta != 0) step = delta > 0 ? 1 : -1;
-                if (!Visible || !IsHandleCreated || !UiTransition.AreAnimationsEnabled() || Math.Abs(delta) < 120)
+                float scale = GetCachedDpiScale();
+                int maxOff = MaxOffset();
+
+                // Precision hi-res touchpad / free-spin wheel (|delta| < 120): 1:1 direct zero-latency tracking
+                if (Math.Abs(delta) < 120)
                 {
-                    SetOffset(offset - step);
+                    int fineStep = (int)Math.Round(delta * 0.55f * scale);
+                    if (fineStep == 0) fineStep = delta > 0 ? 1 : -1;
+                    SetOffset(offset - fineStep);
                     return;
                 }
-                int baseTarget = scrollTransition.IsRunning ? wheelTargetOffset : offset;
-                wheelTargetOffset = Math.Max(0, Math.Min(MaxOffset(), baseTarget - step));
-                scrollTransition.AnimateTo(wheelTargetOffset, 95, UiEase.EaseOutCubic);
+
+                // Discrete mouse wheel: DPI-aware stride + gentle rapid-spin momentum boost
+                long now = System.Diagnostics.Stopwatch.GetTimestamp();
+                int dir = delta > 0 ? -1 : 1; // -1=up, +1=down
+                double msSincePrev = lastWheelEventTicks != 0
+                    ? (now - lastWheelEventTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency
+                    : 999.0;
+                if (dir == lastWheelDir && msSincePrev < 95.0)
+                    rapidWheelStreak = Math.Min(4, rapidWheelStreak + 1);
+                else
+                    rapidWheelStreak = 0;
+                lastWheelDir = dir;
+                lastWheelEventTicks = now;
+
+                float accel = 1.0f + rapidWheelStreak * 0.16f; // 1.00x -> 1.64x on rapid spin
+                float stride = delta * 0.64f * scale * accel;
+                if (Math.Abs(stride) < 1f) stride = delta > 0 ? 1f : -1f;
+
+                if (!Visible || !IsHandleCreated || !UiTransition.AreAnimationsEnabled())
+                {
+                    SetOffset((int)Math.Round(offset - stride));
+                    return;
+                }
+
+                bool reversing = scrollAnimating && ((dir > 0 && wheelTargetOffsetF < scrollOffsetF) || (dir < 0 && wheelTargetOffsetF > scrollOffsetF));
+                if (!scrollAnimating || reversing)
+                {
+                    scrollOffsetF = offset;
+                    wheelTargetOffsetF = scrollOffsetF;
+                    if (reversing) scrollVelocity = 0f;
+                }
+
+                float nextTarget = Math.Max(0f, Math.Min(maxOff, wheelTargetOffsetF - stride));
+                float deltaTarget = nextTarget - scrollOffsetF;
+                if (Math.Abs(deltaTarget) < 0.5f)
+                {
+                    if (scrollAnimating) StopSmoothScroll(true);
+                    return;
+                }
+                wheelTargetOffsetF = nextTarget;
+
+                // Seed bounded initial velocity when launching from rest/reversal for crisp frame-1 snap with zero overshoot (|v0| <= omega*|d0|)
+                float maxSafeVel = SmoothScrollOmega * Math.Abs(deltaTarget);
+                if (!scrollAnimating || reversing)
+                {
+                    scrollVelocity = Math.Sign(deltaTarget) * Math.Min(maxSafeVel, 0.58f * maxSafeVel);
+                }
+                else
+                {
+                    // Preserve continuous velocity while clamping strictly below overshoot boundary
+                    if (Math.Sign(scrollVelocity) == Math.Sign(deltaTarget))
+                    {
+                        float boost = Math.Abs(scrollVelocity) + 0.18f * SmoothScrollOmega * Math.Abs(stride);
+                        scrollVelocity = Math.Sign(deltaTarget) * Math.Min(maxSafeVel, boost);
+                    }
+                    else
+                    {
+                        scrollVelocity = Math.Sign(deltaTarget) * (0.45f * maxSafeVel);
+                    }
+                }
+
+                StartSmoothScroll();
+                // Immediate micro-step so the very first wheel notch moves pixels on the same frame without waiting a timer period
+                StepSmoothScroll(0.008f);
             }
 
             internal void ResetScroll()
@@ -4384,8 +4641,16 @@ namespace DualRemote
             protected override void OnVisibleChanged(EventArgs e)
             {
                 base.OnVisibleChanged(e);
-                if (Visible) LayoutContent();
-                else if (dragging || thumbHot) FinishDrag(false);
+                if (Visible)
+                {
+                    cachedDpiScale = GetDpiScale(this);
+                    LayoutContent();
+                }
+                else
+                {
+                    StopSmoothScroll(false);
+                    if (dragging || thumbHot) FinishDrag(false);
+                }
             }
 
             protected override void OnMouseWheel(MouseEventArgs e)
@@ -4405,7 +4670,9 @@ namespace DualRemote
                 if (!overThumb && !track.Contains(e.Location)) return;
 
                 thumbGrab = overThumb ? (e.Y - thumb.Top) / thumb.Height : 0.5f;
+                StopSmoothScroll(false);
                 dragging = true;
+                SyncGlobalScrollingCounter();
                 Capture = true;
                 UpdateThumbState(true);
                 if (!overThumb) MoveThumb(e.Y, track, thumb);
@@ -4473,6 +4740,12 @@ namespace DualRemote
                 {
                     var combo = sender as ComboBox;
                     if (combo != null && combo.DroppedDown) return;
+                    var handled = e as HandledMouseEventArgs;
+                    if (handled != null)
+                    {
+                        if (handled.Handled) return;
+                        handled.Handled = true;
+                    }
                     ScrollByWheel(e.Delta);
                 };
                 control.ControlAdded += delegate(object sender, ControlEventArgs e) { HookMouseWheel(e.Control); };
@@ -4482,13 +4755,14 @@ namespace DualRemote
 
             private int ScrollbarWidth
             {
-                get { return Math.Max(8, (int)Math.Round(ScrollbarReserve * GetDpiScale(this))); }
+                get { return Math.Max(8, (int)Math.Round(ScrollbarReserve * GetCachedDpiScale())); }
             }
 
             private void LayoutContent()
             {
                 if (content == null || SuspendResponsiveLayout) return;
                 float scale = GetDpiScale(this);
+                cachedDpiScale = scale;
                 int avail = Math.Max(280, ClientSize.Width - ScrollbarWidth);
                 int targetWidth = MaxContentWidth > 0
                     ? Math.Min(avail, (int)Math.Round(MaxContentWidth * scale))
@@ -4502,7 +4776,11 @@ namespace DualRemote
                     var handler = ContentWidthChanged;
                     if (handler != null) handler(targetWidth);
                 }
-                offset = Math.Min(MaxOffset(), offset);
+                int maxOff = MaxOffset();
+                offset = Math.Min(maxOff, offset);
+                scrollOffsetF = Math.Min(maxOff, Math.Max(0f, scrollOffsetF));
+                wheelTargetOffsetF = Math.Min(maxOff, Math.Max(0f, wheelTargetOffsetF));
+                if (!scrollAnimating) scrollOffsetF = wheelTargetOffsetF = offset;
                 int shift = (int)Math.Round((1f - entranceTransition.Value) * 10f * scale);
                 content.Location = new Point(leftX, -offset + shift);
                 if (!HasOverflow() && (dragging || thumbHot)) FinishDrag(false);
@@ -4529,9 +4807,32 @@ namespace DualRemote
             private void SetOffset(int value)
             {
                 int next = Math.Max(0, Math.Min(MaxOffset(), value));
-                wheelTargetOffset = next;
-                scrollTransition.SnapTo(next);
+                StopSmoothScroll(false);
+                scrollOffsetF = next;
+                wheelTargetOffsetF = next;
                 ApplyOffsetImmediate(next);
+            }
+
+            private void MoveContentFast(int leftX, int targetTop)
+            {
+                if (content == null || content.IsDisposed) return;
+                if (content.IsHandleCreated)
+                {
+                    SuspendLayout();
+                    try
+                    {
+                        // DWM surface bit-copy move: shifts unchanged child pixels on GPU and marks ONLY the newly uncovered strip dirty
+                        SetWindowPos(content.Handle, IntPtr.Zero, leftX, targetTop, 0, 0, ScrollSwpFlags);
+                    }
+                    finally
+                    {
+                        ResumeLayout(false);
+                    }
+                }
+                else
+                {
+                    content.Location = new Point(leftX, targetTop);
+                }
             }
 
             private void ApplyOffsetImmediate(int value)
@@ -4539,17 +4840,20 @@ namespace DualRemote
                 int next = Math.Max(0, Math.Min(MaxOffset(), value));
                 if (offset == next) return;
                 offset = next;
-                int shift = (int)Math.Round((1f - entranceTransition.Value) * 10f * GetDpiScale(this));
-                if (content != null) content.Location = new Point(content.Left, -offset + shift);
+                int shift = (int)Math.Round((1f - entranceTransition.Value) * 10f * GetCachedDpiScale());
+                if (content != null) MoveContentFast(content.Left, -offset + shift);
                 if (thumbHot && !dragging && !IsOverThumb(PointToClient(Cursor.Position))) UpdateThumbState(false);
                 InvalidateScrollbar();
+                ScrollFrameCountForTest++;
+                LastScrollUsedFullTreeInvalidateForTest = false;
+                // Flush ONLY the tiny newly-uncovered edge strip + 14px scrollbar (NEVER RDW_INVALIDATE across all children!)
                 if (IsHandleCreated && Visible)
-                    RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero, RdwInvalidate | RdwAllChildren | RdwUpdateNow);
+                    RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero, RdwAllChildren | RdwUpdateNow);
             }
 
             private void GetScrollbarGeometry(out RectangleF track, out RectangleF thumb)
             {
-                float scale = GetDpiScale(this);
+                float scale = GetCachedDpiScale();
                 float top = (float)Math.Round(8f * scale);
                 float trackHeight = Math.Max(1f, ClientSize.Height - top * 2f);
                 int reserve = ScrollbarWidth;
@@ -4575,7 +4879,7 @@ namespace DualRemote
             private bool HitsThumb(Point point, RectangleF track, RectangleF thumb)
             {
                 var hit = new RectangleF(track.Left, thumb.Top, track.Width, thumb.Height);
-                hit.Inflate(0, 4f * GetDpiScale(this));
+                hit.Inflate(0, 4f * GetCachedDpiScale());
                 return hit.Contains(point);
             }
 
@@ -4591,6 +4895,7 @@ namespace DualRemote
             private void FinishDrag(bool hot)
             {
                 dragging = false;
+                SyncGlobalScrollingCounter();
                 if (Capture) Capture = false;
                 UpdateThumbState(hot);
             }

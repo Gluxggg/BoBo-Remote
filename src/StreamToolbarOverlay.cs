@@ -107,7 +107,6 @@ namespace DualRemote
         private bool hotkeyRegistered;
         private bool sessionConnected;
         private bool hiddenAtEdge;
-        private bool wasEdgeHiddenOnMouseDown;
         private bool hovered;
         private bool pressed;
         private bool userHiddenBySetting;
@@ -121,6 +120,8 @@ namespace DualRemote
         private Point dragStartCursor;
         private Point dragGrabOffset;
         private float dragDpiScale = 1f;
+        private float cachedDpiScale = 1f;
+        private Point lastProximityCursor = new Point(int.MinValue, int.MinValue);
         private long lastDragMoveTicks;
         private int lastRgnW;
         private int lastRgnH;
@@ -242,8 +243,11 @@ namespace DualRemote
             proximityTimer.Tick += delegate
             {
                 if (IsDisposed || !Visible || userHiddenBySetting || dragging || menuOpen) return;
+                if (ownerStreamForm != null && !ownerStreamForm.IsDisposed && ownerStreamForm.WindowState == FormWindowState.Minimized) return;
                 Point cur = Cursor.Position;
-                float s = Theme.GetDpiScale(this);
+                if (hiddenAtEdge && cur == lastProximityCursor) return;
+                lastProximityCursor = cur;
+                float s = cachedDpiScale >= 1f ? cachedDpiScale : Theme.GetDpiScale(this);
                 if (hiddenAtEdge)
                 {
                     Rectangle wakeRect = Rectangle.Inflate(Bounds, (int)Math.Round(16 * s), (int)Math.Round(10 * s));
@@ -708,6 +712,7 @@ namespace DualRemote
             Screen scr = ResolveTargetScreen();
             if (scr == null) scr = Screen.PrimaryScreen;
             float scale = Theme.GetDpiScale(this);
+            cachedDpiScale = scale;
             Rectangle r = ComputeDockedSquareBounds(scr.Bounds, dockEdge, dockRatio, hiddenAtEdge && !menuOpen && !dragging, scale);
             double nextOpacity = (hiddenAtEdge && !hovered && !menuOpen && !dragging) ? 0.76 : 1.0;
             if (animate && IsHandleCreated && Visible && UiTransition.AreAnimationsEnabled() && Bounds != r)
@@ -832,21 +837,22 @@ namespace DualRemote
                 }
             });
 
+            float s = cachedDpiScale >= 1f ? cachedDpiScale : Theme.GetDpiScale(this);
             Point anchor;
             switch (dockEdge)
             {
                 case FloatDockEdge.Left:
-                    anchor = new Point(Right + 8, Top);
+                    anchor = new Point(Right + (int)Math.Round(8 * s), Top);
                     break;
                 case FloatDockEdge.Right:
-                    anchor = new Point(Left - 294, Top);
+                    anchor = new Point(Left - (int)Math.Round(452 * s), Top);
                     break;
                 case FloatDockEdge.Bottom:
-                    anchor = new Point(Left, Top - 420);
+                    anchor = new Point(Left, Top - (int)Math.Round(480 * s));
                     break;
                 case FloatDockEdge.Top:
                 default:
-                    anchor = new Point(Left, Bottom + 8);
+                    anchor = new Point(Left, Bottom + (int)Math.Round(8 * s));
                     break;
             }
             activeMenuSession.ShowAt(anchor, Bounds, ownerStreamForm ?? this);
@@ -941,8 +947,10 @@ namespace DualRemote
             dockAnim.SnapTo(1f);
             dragging = true;
             dragMoved = false;
-            wasEdgeHiddenOnMouseDown = hiddenAtEdge;
+            pressed = true;
+            pressTransition.AnimateTo(1f, 80, UiEase.EaseOutCubic);
             dragDpiScale = Theme.GetDpiScale(this);
+            cachedDpiScale = dragDpiScale;
             dragStartCursor = Cursor.Position;
             lastDragMoveTicks = 0;
             if (Math.Abs(Opacity - 1.0) > 0.01) Opacity = 1.0;
@@ -1000,7 +1008,6 @@ namespace DualRemote
             bool moved = dragMoved;
             dragging = false;
             dragMoved = false;
-            wasEdgeHiddenOnMouseDown = false;
             Capture = false;
 
             if (moved)
@@ -1032,7 +1039,6 @@ namespace DualRemote
             {
                 dragging = false;
                 dragMoved = false;
-                wasEdgeHiddenOnMouseDown = false;
                 ScheduleEdgeHide(IdleAutoDockDelayMs);
             }
         }

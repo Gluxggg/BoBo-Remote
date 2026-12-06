@@ -280,10 +280,12 @@ namespace DualRemote
         internal event Action<bool, bool, bool, int, string> HostMuteStateChanged;
         internal event Action<bool, bool, bool, int, string> ClipboardSyncStateChanged;
         internal event Action<bool, bool> DisconnectPolicyConfirmed;
+        internal event Action<bool, bool, bool, int, string> DisconnectPolicyStateChanged;
         internal event Action<double> RttUpdated;
         internal event Action<int, int> LiveBitrateUpdated;
         internal event Action<BoBoReconfigureResult> ReconfigureCompleted;
         internal event Action<bool, int, string> DisplayScaleStateChanged;
+        internal event Action<bool, int, int, string> DisplayScaleAckReceived;
         internal event Action<byte[], bool, int, int> RawVideoFrameReceived;
         internal event Action<byte[], bool, int, int> Lossless444FrameReceived;
         internal event Action<string> RemoteClipboardTextReceived;
@@ -2731,11 +2733,16 @@ namespace DualRemote
                         }
                         else if (t == "DISCONNECT_POLICY_STATE")
                         {
+                            bool ok = msg.ContainsKey("ok") ? BoBoProtocol.GetBool(msg, "ok", true) : true;
                             bool lockPol = BoBoProtocol.GetBool(msg, "lockOnDisconnect", false);
                             bool audPol = BoBoProtocol.GetBool(msg, "restoreHostAudio", true);
+                            int reqId = BoBoProtocol.GetInt(msg, "requestId", 0);
+                            string reason = BoBoProtocol.GetStr(msg, "reason", "");
                             lastRestoreHostAudio = audPol;
                             Action<bool, bool> polEv = DisconnectPolicyConfirmed;
                             if (polEv != null) { try { polEv(lockPol, audPol); } catch { } }
+                            Action<bool, bool, bool, int, string> polAckEv = DisconnectPolicyStateChanged;
+                            if (polAckEv != null) { try { polAckEv(ok, lockPol, audPol, reqId, reason); } catch { } }
                         }
                         else if (t == "SUPER_DISPLAY_STATE")
                         {
@@ -2771,9 +2778,12 @@ namespace DualRemote
                         {
                             bool ok = BoBoProtocol.GetBool(msg, "ok", false);
                             int scalePct = BoBoProtocol.GetInt(msg, "scalePercent", 0);
+                            int reqId = BoBoProtocol.GetInt(msg, "requestId", 0);
                             string err = BoBoProtocol.GetStr(msg, "error", "");
                             Action<bool, int, string> dsEv = DisplayScaleStateChanged;
                             if (dsEv != null) { try { dsEv(ok, scalePct, err); } catch { } }
+                            Action<bool, int, int, string> dsAckEv = DisplayScaleAckReceived;
+                            if (dsAckEv != null) { try { dsAckEv(ok, scalePct, reqId, err); } catch { } }
                         }
                         else if (t == "PONG")
                         {
@@ -4397,13 +4407,16 @@ namespace DualRemote
             SendJsonFireAndForget(cmd);
         }
 
-        internal void SendSetDisplayScale(int monitorIndex, int scalePercent)
+        internal int SendSetDisplayScale(int monitorIndex, int scalePercent)
         {
+            int reqId = Interlocked.Increment(ref nextControlRequestId);
             var cmd = new Dictionary<string, object>();
             cmd["type"] = "SET_DISPLAY_SCALE";
             cmd["monitorIndex"] = monitorIndex;
             cmd["scalePercent"] = scalePercent;
+            cmd["requestId"] = reqId;
             SendJsonFireAndForget(cmd);
+            return reqId;
         }
 
         internal void SendLockWorkstation()
@@ -4418,14 +4431,17 @@ namespace DualRemote
             SendDisconnectPolicy(lockOnDisconnect, lastRestoreHostAudio);
         }
 
-        internal void SendDisconnectPolicy(bool lockOnDisconnect, bool restoreHostAudio)
+        internal int SendDisconnectPolicy(bool lockOnDisconnect, bool restoreHostAudio)
         {
+            int reqId = Interlocked.Increment(ref nextControlRequestId);
             lastRestoreHostAudio = restoreHostAudio;
             var cmd = new Dictionary<string, object>();
             cmd["type"] = "SET_DISCONNECT_POLICY";
             cmd["lockOnDisconnect"] = lockOnDisconnect;
             cmd["restoreHostAudio"] = restoreHostAudio;
+            cmd["requestId"] = reqId;
             SendJsonFireAndForget(cmd);
+            return reqId;
         }
 
         internal void SendSyncLockKeys(int lockMask)
