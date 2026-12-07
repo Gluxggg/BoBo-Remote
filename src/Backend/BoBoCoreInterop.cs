@@ -333,6 +333,9 @@ namespace DualRemote
         private delegate int FnSyncInputDesktop();
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
+        private delegate int FnSyncInputDesktopStatus();
+
+        [UnmanagedFunctionPointer(CallingConvention.StdCall)]
         private delegate int FnIsForegroundUipiBlocked();
 
         [UnmanagedFunctionPointer(CallingConvention.StdCall)]
@@ -544,6 +547,7 @@ namespace DualRemote
         private static FnIsInputDesktopAccessible fnIsInputDesktopAccessible;
         private static FnQuerySessionLockState fnQuerySessionLockState;
         private static FnSyncInputDesktop fnSyncInputDesktop;
+        private static FnSyncInputDesktopStatus fnSyncInputDesktopStatus;
         private static FnIsForegroundUipiBlocked fnIsForegroundUipiBlocked;
         private static FnHostSendSas fnHostSendSas;
         private static FnHostApplySuperDisplay fnHostApplySuperDisplay;
@@ -671,6 +675,7 @@ namespace DualRemote
                     fnIsInputDesktopAccessible = TryBind<FnIsInputDesktopAccessible>(mod, "BoBoCore_IsInputDesktopAccessible");
                     fnQuerySessionLockState = TryBind<FnQuerySessionLockState>(mod, "BoBoCore_QuerySessionLockState");
                     fnSyncInputDesktop = TryBind<FnSyncInputDesktop>(mod, "BoBoCore_SyncInputDesktop");
+                    fnSyncInputDesktopStatus = TryBind<FnSyncInputDesktopStatus>(mod, "BoBoCore_SyncInputDesktopStatus");
                     fnIsForegroundUipiBlocked = TryBind<FnIsForegroundUipiBlocked>(mod, "BoBoCore_IsForegroundUipiBlocked");
                     fnHostSendSas = TryBind<FnHostSendSas>(mod, "BoBoHost_SendSAS");
                     fnHostApplySuperDisplay = Bind<FnHostApplySuperDisplay>(mod, "BoBoHost_ApplySuperDisplay");
@@ -931,7 +936,7 @@ namespace DualRemote
                 return false;
             }
 
-            byte[] buf = new byte[8192];
+            byte[] buf = new byte[16384];
             int rc = fnSelfTest(buf, buf.Length);
             int len = 0;
             while (len < buf.Length && buf[len] != 0) len++;
@@ -1036,6 +1041,18 @@ namespace DualRemote
             string err;
             if (!EnsureLoaded(out err) || fnSyncInputDesktop == null) return false;
             return fnSyncInputDesktop() != 0;
+        }
+
+        internal static int SyncInputDesktopStatus()
+        {
+            string err;
+            if (!EnsureLoaded(out err)) return 0;
+            if (fnSyncInputDesktopStatus != null)
+            {
+                try { return fnSyncInputDesktopStatus(); } catch { return 0; }
+            }
+            if (fnSyncInputDesktop == null) return 0;
+            return fnSyncInputDesktop() != 0 ? 1 : -1;
         }
 
         internal static bool IsForegroundUipiBlocked()

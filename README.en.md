@@ -26,7 +26,12 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v9.0.2`)
+### At a Glance (`v9.0.3`)
+
+- **Fix 2nd-Reconnect Timeout Loops & Stuck Windows Unlock-Password Screen (`v9.0.3` Hotfix)**:
+  - **Pre-Switchover TCP IDR Preservation Guard ([BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs) · [BoBoClient.kt](android/app/src/main/java/com/bobo/remote/network/BoBoClient.kt) · [BoBoClient.swift](apple/BoBoAppleCore/Sources/BoBoAppleCore/BoBoClient.swift))**: Suppresses TCP video packets only after the first genuine UDP video frame arrives (`lastUdpVideoRxTicks != 0` / `hasReceivedVideo == true`), eliminating reconnect loops caused by dropping the initial keyframe right after `HelloAck`.
+  - **Lossless `DesktopHelper` `ERROR_BUSY` FIFO Migration & Clean Disconnect Lock ([BoBoSystemService.cs](src/Backend/BoBoSystemService.cs) · [MainForm.cs](src/MainForm.cs))**: Calls process-wide `ImmDisableIME(0xFFFFFFFF)` plus best-effort `TokenUIAccess` in the UI-free helper, uses a lossless `LinkedList` FIFO input queue that preserves order via `AddFirst` respawn on `SetThreadDesktop` `ERROR_BUSY (-1)` (shedding only continuous mouse moves above 512 items), and disarms `WH_MOUSE_LL`/`WH_KEYBOARD_LL` & cursor masking before `LockWorkStation()`.
+  - **Static `Winlogon` Cross-VBlank Wakeup & Transient Black-Frame Filter ([bobo_core.cpp](native/bobo-core/src/bobo_core.cpp) · [screen_capture.cpp](native/bobo-core/src/screen_capture.cpp))**: Nudges DWM on a clean detached IME-free thread across VBlank (`+2px -> 22ms -> -2px`), rejects transient all-black GDI `CAPTUREBLT` frames without locking in stale buffers, preserves zero-copy encoder eligibility across CPU warmups, and raises DXGI reinit tolerance to 45 frames.
 
 - **End-to-End Audio Capture, Transport & Playback Overhaul + Original Top-Nav Studio UI & Auto-Update Center (`v9.0.2`)**:
   - **Studio-Clear Low-Jitter Native Audio Engine ([wasapi_loopback.cpp](native/bobo-core/src/wasapi_loopback.cpp) · [mf_audio_aac.cpp](native/bobo-core/src/mf_audio_aac.cpp) · [ima_adpcm.h](native/bobo-core/src/ima_adpcm.h))**: Fixes 5.1/7.1 surround & spatial audio loopback dropping the Center dialogue channel (adds ITU-R BS.775 soft-limited downmix); supports 24/32-bit integer PCM capture and 24-bit render output; normalizes 96/192/32 kHz devices via anti-aliased resampling to 48 kHz so 192 kbps AAC-LC stays active; expands loopback buffer to 60 ms with a 240 ms silence hangover to stop clipped word endings; replaces synchronous 40 ms WASAPI writes with a dedicated `Pro Audio` playout thread, adaptive jitter buffer (50–160 ms), 100 ms hardware buffer, continuous-phase drift/rate resampling, and click-free 5 ms/6 ms fade-in/out PLC.
@@ -308,7 +313,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v9.0.2`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v9.0.3`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -350,7 +355,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v9.0.2` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v9.0.3` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -363,11 +368,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v9.0.2`)
+### Shipped Architecture (`BoBo6.2` · `v9.0.3`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v9.0.2)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v9.0.3)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]

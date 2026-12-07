@@ -211,6 +211,7 @@ BOBO_API void __stdcall BoBoHost_InjectUnicodeText(const wchar_t* text, int32_t 
 BOBO_API int32_t __stdcall BoBoCore_IsInputDesktopAccessible(void);
 BOBO_API int32_t __stdcall BoBoCore_QuerySessionLockState(void);
 BOBO_API int32_t __stdcall BoBoCore_SyncInputDesktop(void);
+BOBO_API int32_t __stdcall BoBoCore_SyncInputDesktopStatus(void);
 BOBO_API int32_t __stdcall BoBoCore_IsForegroundUipiBlocked(void);
 BOBO_API int32_t __stdcall BoBoHost_SendSAS(void);
 

@@ -783,6 +783,7 @@ public final class BoBoUdpChannel: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private var started = false
     private var _activated = false
+    private var _videoReceived = false
     private var _closed = false
     private var lastRxNs: UInt64 = 0
     private var startNs: UInt64 = 0
@@ -801,6 +802,10 @@ public final class BoBoUdpChannel: @unchecked Sendable {
 
     public var isActive: Bool {
         stateLock.withLock { !_closed && _activated }
+    }
+
+    public var hasReceivedVideo: Bool {
+        stateLock.withLock { !_closed && _activated && _videoReceived }
     }
 
     public init?(
@@ -932,6 +937,7 @@ public final class BoBoUdpChannel: @unchecked Sendable {
                 lastRxNs = nowNs
                 if !_activated {
                     _activated = true
+                    _videoReceived = false
                     rxMediaBytes = 0
                     rxWindowStartNs = nowNs
                     measuredRecvKbps = 0
@@ -951,6 +957,9 @@ public final class BoBoUdpChannel: @unchecked Sendable {
             assembler.recordReceivedUdpSeq(opened.seq, nowNs: nowNs)
             var ready = [BoBoReassembledVideoFrame]()
             let needPli = assembler.processShard(opened.plaintext, currentRttMs: curRtt, outReady: &ready, nowNs: nowNs)
+            if !ready.isEmpty {
+                stateLock.withLock { _videoReceived = true }
+            }
             for f in ready {
                 onVideo(BoBoVideoPayload(width: f.width, height: f.height, isKeyframe: f.isKeyframe, h264Data: f.h264Data), f.timestampMs)
             }

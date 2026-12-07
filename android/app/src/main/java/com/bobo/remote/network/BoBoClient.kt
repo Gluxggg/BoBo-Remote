@@ -252,7 +252,7 @@ class BoBoStreamClient(private val identity: BoBoIdentityStore) {
                     lastRxNs.set(System.nanoTime())
                     when (frame.type) {
                         BoBoPacketType.VIDEO_H264 -> {
-                            if (udpChannel?.isActive == true) continue
+                            if (udpChannel?.hasReceivedVideo == true) continue
                             BoBoProtocol.parseVideoPayload(frame.payload)?.let {
                                 listener.onVideoFrame(it, frame.flagsOrTimestamp)
                             }

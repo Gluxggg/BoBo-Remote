@@ -20,6 +20,8 @@ uint64_t GetLastRemoteMouseInjectMs();
 bool IsPrivacyCursorMasked();
 bool NeedsInputDesktopSwitch();
 bool SyncThreadToInputDesktop(bool* outSwitched = nullptr);
+int SyncThreadToInputDesktopStatus(bool* outSwitched = nullptr);
+void DisableCurrentProcessImeOnce();
 void ResetThreadDesktopHandle();
 
 constexpr int32_t kMaxCursorDimension = 128;
@@ -34,6 +36,7 @@ public:
     ~ScreenCapturer();
 
     static std::vector<BoBoMonitorInfo> EnumerateMonitors();
+    static bool IsAllBlackBgraBuffer(const uint8_t* bgra, uint32_t w, uint32_t h, uint32_t stride);
     // Returns standard Windows cursor shape ID:
     // 0=Hidden, 1=Arrow, 2=IBeam, 3=Hand, 4=Wait, 5=AppStarting, 6=Cross,
     // 7=SizeNS, 8=SizeWE, 9=SizeNWSE, 10=SizeNESW, 11=SizeAll, 12=No, 13=Help
@@ -79,7 +82,7 @@ private:
                                      int targetGpuSlot = -1, int* outUsedGpuSlot = nullptr,
                                      bool compositeCursor = false);
     bool ConvertBgraTextureToCpuNv12(ID3D11Texture2D* bgraTex, std::vector<uint8_t>& outNv12);
-    bool CaptureViaGdi(std::vector<uint8_t>& outNv12);
+    bool CaptureViaGdi(std::vector<uint8_t>& outNv12, bool rejectAllBlack = false);
     static void BgraBufferToNv12(const uint8_t* bgra, uint32_t srcW, uint32_t srcH, uint32_t srcStride,
                                  uint8_t* nv12Out, uint32_t dstW, uint32_t dstH);
     bool HasCursorMovedOrChanged(bool& outVisible, POINT& outPt, HCURSOR& outHandle) const;
@@ -92,6 +95,8 @@ private:
     bool dxgiReady_ = false;
     HRESULT lastInitDxgiHr_ = S_OK;
     bool hasFirstFrame_ = false;
+    bool hasFirstDxgiFrame_ = false;
+    int gdiBlackSkipCount_ = 0;
     uint64_t deviceGen_ = 0;
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;

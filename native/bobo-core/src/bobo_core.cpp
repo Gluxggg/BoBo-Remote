@@ -121,6 +121,34 @@ static LONG MapPixelToMouseAbsolute65536(int targetPx, int vOrigin, int vSpan) {
 static constexpr int32_t kMaxHostBitrateKbps = 200000;
 static constexpr ULONG_PTR kBoBoInjectedMagic = 0x424F5636UL;
 
+static void SpawnDetachedDwmWakeNudge() {
+    std::thread([]() {
+        DisableCurrentProcessImeOnce();
+        if (SyncThreadToInputDesktopStatus(nullptr) != 1) {
+            ResetThreadDesktopHandle();
+            return;
+        }
+        INPUT wake1 = {};
+        wake1.type = INPUT_MOUSE;
+        wake1.mi.dwFlags = MOUSEEVENTF_MOVE;
+        wake1.mi.dx = 2;
+        wake1.mi.dy = 0;
+        wake1.mi.dwExtraInfo = kBoBoInjectedMagic;
+        SendInput(1, &wake1, sizeof(INPUT));
+        Sleep(22);
+        if (SyncThreadToInputDesktopStatus(nullptr) == 1) {
+            INPUT wake2 = {};
+            wake2.type = INPUT_MOUSE;
+            wake2.mi.dwFlags = MOUSEEVENTF_MOVE;
+            wake2.mi.dx = -2;
+            wake2.mi.dy = 0;
+            wake2.mi.dwExtraInfo = kBoBoInjectedMagic;
+            SendInput(1, &wake2, sizeof(INPUT));
+        }
+        ResetThreadDesktopHandle();
+    }).detach();
+}
+
 // ==================== Host Session (In-Process Zero-Copy Capture + H.264 Encode + WASAPI Loopback) ====================
 struct BoBoHostSession {
     struct StagedCaptureFrame {
@@ -383,7 +411,9 @@ struct BoBoHostSession {
                     vfrWinFrames = 0;
                     activeVideoCodec.store(encoder.IsHevc() ? kVideoCodecHevc : kVideoCodecH264, std::memory_order_release);
                     actualEncoderBitrateKbps.store(static_cast<int32_t>(encoder.BitrateKbps()), std::memory_order_release);
-                    encoderAllowZeroCopy.store(encoder.IsD3D11ZeroCopy(), std::memory_order_release);
+                    if (zcDev != nullptr) {
+                        encoderAllowZeroCopy.store(encoder.IsD3D11ZeroCopy(), std::memory_order_release);
+                    }
                     keyframePending.store(true, std::memory_order_release);
                     work.forceKey = true;
                 } else {
@@ -999,22 +1029,11 @@ struct BoBoHostSession {
             if (!hasGpuFrame && !hasCpuFrame) {
                 ++consecutiveCaptureFailures;
                 keyframePending.store(true, std::memory_order_release);
-                // On a completely static Winlogon lock screen before first DXGI frame, nudge 0-net mouse motion to trigger DWM present.
-                if (!emittedFrameSinceInit && capturer.UsingDxgi() && wakeNudgesSent < 4 &&
-                    (consecutiveCaptureFailures == 2 || consecutiveCaptureFailures == 5 || consecutiveCaptureFailures == 9)) {
+                // On a completely static Winlogon lock screen before first DXGI frame, nudge cross-VBlank mouse motion on a detached desktop-synced thread so captureWorker stays free of Win32 GUI/IME state.
+                if (!emittedFrameSinceInit && capturer.UsingDxgi() && wakeNudgesSent < 3 &&
+                    (consecutiveCaptureFailures == 1 || consecutiveCaptureFailures == 4 || consecutiveCaptureFailures == 10)) {
                     ++wakeNudgesSent;
-                    INPUT wake[2] = {};
-                    wake[0].type = INPUT_MOUSE;
-                    wake[0].mi.dwFlags = MOUSEEVENTF_MOVE;
-                    wake[0].mi.dx = 1;
-                    wake[0].mi.dy = 0;
-                    wake[0].mi.dwExtraInfo = kBoBoInjectedMagic;
-                    wake[1].type = INPUT_MOUSE;
-                    wake[1].mi.dwFlags = MOUSEEVENTF_MOVE;
-                    wake[1].mi.dx = -1;
-                    wake[1].mi.dy = 0;
-                    wake[1].mi.dwExtraInfo = kBoBoInjectedMagic;
-                    SendInput(2, wake, sizeof(INPUT));
+                    SpawnDetachedDwmWakeNudge();
                 }
                 if (activeReconfigSeq != 0) {
                     if (std::chrono::steady_clock::now() < activeReconfigDeadline && running.load(std::memory_order_acquire)) {
@@ -1025,8 +1044,9 @@ struct BoBoHostSession {
                     CompleteReconfigSeq(activeReconfigSeq, false);
                     activeReconfigSeq = 0;
                 }
-                if (consecutiveCaptureFailures >= 6 && running.load(std::memory_order_acquire)) {
-                    // Repeated capture failures (e.g. GDI failing during Winlogon <-> Default handoff): re-init & re-sync desktop.
+                const int reinitThreshold = capturer.UsingDxgi() ? 45 : 6;
+                if ((NeedsInputDesktopSwitch() || consecutiveCaptureFailures >= reinitThreshold) && running.load(std::memory_order_acquire)) {
+                    // Desktop switched or repeated capture failures: re-init & re-sync desktop.
                     consecutiveCaptureFailures = 0;
                     pauseEncodeAndDrain();
                     capturer.Shutdown();
@@ -4804,6 +4824,48 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
                   " rate441to48=" + std::to_string(rateAdaptOk ? 1 : 0));
     }
 
+    // 29. v9.0.3 Winlogon all-black GDI detector & lossless input desktop sync status
+    {
+        const uint32_t w = 320;
+        const uint32_t h = 240;
+        const uint32_t stride = w * 4;
+        std::vector<uint8_t> blackBuf(static_cast<size_t>(stride) * h, 0u);
+        bool allBlackZeroOk = ScreenCapturer::IsAllBlackBgraBuffer(blackBuf.data(), w, h, stride);
+
+        std::vector<uint8_t> alphaOnlyBuf(static_cast<size_t>(stride) * h, 0u);
+        for (size_t idx = 3; idx < alphaOnlyBuf.size(); idx += 4) {
+            alphaOnlyBuf[idx] = 255u;
+        }
+        bool allBlackOpaqueOk = ScreenCapturer::IsAllBlackBgraBuffer(alphaOnlyBuf.data(), w, h, stride);
+
+        std::vector<uint8_t> uiBuf = alphaOnlyBuf;
+        const uint32_t sampleX = ((8u * 2u + 1u) * w) / 32u;
+        const uint32_t sampleY = ((8u * 2u + 1u) * h) / 32u;
+        const size_t sampleOffset = static_cast<size_t>(sampleY) * stride + static_cast<size_t>(sampleX) * 4u;
+        uiBuf[sampleOffset + 2] = 12u;
+        bool nonBlackDetectedOk = !ScreenCapturer::IsAllBlackBgraBuffer(uiBuf.data(), w, h, stride);
+
+        int accessible = BoBoCore_IsInputDesktopAccessible();
+        std::atomic<int> syncStatus{ -99 };
+        std::thread syncWorker([&]() {
+            int st = BoBoCore_SyncInputDesktopStatus();
+            ResetThreadDesktopHandle();
+            syncStatus.store(st, std::memory_order_release);
+        });
+        syncWorker.join();
+        int stVal = syncStatus.load(std::memory_order_acquire);
+        bool syncRangeOk = (stVal >= -1 && stVal <= 1);
+        bool accessibleConsistencyOk = (accessible != 1) || (stVal == 1);
+
+        check("v9.0.3 Winlogon all-black GDI detector & lossless input desktop sync status",
+              allBlackZeroOk && allBlackOpaqueOk && nonBlackDetectedOk && syncRangeOk && accessibleConsistencyOk,
+              "zero=" + std::to_string(allBlackZeroOk ? 1 : 0) +
+                  " opaque=" + std::to_string(allBlackOpaqueOk ? 1 : 0) +
+                  " nonBlack=" + std::to_string(nonBlackDetectedOk ? 1 : 0) +
+                  " acc=" + std::to_string(accessible) +
+                  " sync=" + std::to_string(stVal));
+    }
+
     log << "BoBoCore self-test: passed=" << passed << " failed=" << failed << "\n";
 
     std::string finalReport = log.str();
@@ -5737,6 +5799,16 @@ BOBO_API int32_t __stdcall BoBoCore_SyncInputDesktop(void) {
         InvalidateHostMonitorCache();
     }
     return ok ? 1 : 0;
+}
+
+BOBO_API int32_t __stdcall BoBoCore_SyncInputDesktopStatus(void) {
+    SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+    bool switched = false;
+    int st = SyncThreadToInputDesktopStatus(&switched);
+    if (st == 1 && switched) {
+        InvalidateHostMonitorCache();
+    }
+    return st;
 }
 
 BOBO_API int32_t __stdcall BoBoCore_IsForegroundUipiBlocked(void) {

@@ -367,8 +367,25 @@ bool NeedsInputDesktopSwitch() {
     return curName[0] == L'\0' || _wcsicmp(curName, inName) != 0;
 }
 
-bool SyncThreadToInputDesktop(bool* outSwitched) {
+void DisableCurrentProcessImeOnce() {
+    using FnImmDisableIME = BOOL(WINAPI*)(DWORD);
+    static FnImmDisableIME fnDisableIme = []() -> FnImmDisableIME {
+        HMODULE imm = GetModuleHandleW(L"imm32.dll");
+        if (!imm) {
+            imm = LoadLibraryExW(L"imm32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+        return imm ? reinterpret_cast<FnImmDisableIME>(GetProcAddress(imm, "ImmDisableIME")) : nullptr;
+    }();
+    thread_local bool t_threadImeDisabled = false;
+    if (fnDisableIme && !t_threadImeDisabled) {
+        t_threadImeDisabled = true;
+        fnDisableIme(0);
+    }
+}
+
+int SyncThreadToInputDesktopStatus(bool* outSwitched) {
     if (outSwitched) *outSwitched = false;
+    DisableCurrentProcessImeOnce();
     HDESK curDesk = GetThreadDesktop(GetCurrentThreadId());
     if (!t_initialDesktop && curDesk) {
         t_initialDesktop = curDesk;
@@ -384,7 +401,7 @@ bool SyncThreadToInputDesktop(bool* outSwitched) {
     if (!hInput) {
         hInput = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS);
     }
-    if (!hInput) return false;
+    if (!hInput) return 0;
 
     wchar_t curName[64] = {};
     wchar_t inName[64] = {};
@@ -397,12 +414,12 @@ bool SyncThreadToInputDesktop(bool* outSwitched) {
             t_lastDeskName[63] = L'\0';
         }
         CloseDesktop(hInput);
-        return true;
+        return 1;
     }
 
     if (!SetThreadDesktop(hInput)) {
         CloseDesktop(hInput);
-        return false;
+        return -1;
     }
 
     if (t_ownedDesktop && t_ownedDesktop != hInput && t_ownedDesktop != t_initialDesktop) {
@@ -421,7 +438,11 @@ bool SyncThreadToInputDesktop(bool* outSwitched) {
         t_lastDeskName[63] = L'\0';
     }
     if (outSwitched) *outSwitched = switched;
-    return true;
+    return 1;
+}
+
+bool SyncThreadToInputDesktop(bool* outSwitched) {
+    return SyncThreadToInputDesktopStatus(outSwitched) == 1;
 }
 
 void ResetThreadDesktopHandle() {
@@ -458,6 +479,8 @@ bool ScreenCapturer::Initialize(int monitorIndex, uint32_t outWidth, uint32_t ou
     if (outH_ < 240) outH_ = 240;
 
     dxgiReady_ = InitDxgiForMonitor(activeMonitor_);
+    hasFirstDxgiFrame_ = false;
+    gdiBlackSkipCount_ = 0;
     return true;
 }
 
@@ -1199,6 +1222,8 @@ bool ScreenCapturer::CaptureFrame(int timeoutMs, bool preferGpuNv12, bool compos
                             if (outGpuNv12) *outGpuNv12 = gpuTex;
                             if (outGpuSlot) *outGpuSlot = usedSlot;
                             hasFirstFrame_ = true;
+                            hasFirstDxgiFrame_ = true;
+                            gdiBlackSkipCount_ = 0;
                             outChanged = true;
                             ok = true;
                         }
@@ -1213,6 +1238,8 @@ bool ScreenCapturer::CaptureFrame(int timeoutMs, bool preferGpuNv12, bool compos
                                 CompositeHostCursorIntoNv12(outCpuNv12);
                             }
                             hasFirstFrame_ = true;
+                            hasFirstDxgiFrame_ = true;
+                            gdiBlackSkipCount_ = 0;
                             outChanged = true;
                         }
                     }
@@ -1282,10 +1309,15 @@ bool ScreenCapturer::CaptureFrame(int timeoutMs, bool preferGpuNv12, bool compos
                         return true;
                     }
                 }
+                if (!lastCleanNv12_.empty() && forceProduce) {
+                    outCpuNv12 = lastCleanNv12_;
+                    if (compositeCursor) CompositeHostCursorIntoNv12(outCpuNv12);
+                    return true;
+                }
                 if (hasFirstFrame_) return true;
             }
         } else if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
-            if (hasFirstFrame_) {
+            if (hasFirstDxgiFrame_) {
                 if (preferGpuNv12 && compositeCursor && hlslConvReady_ && !hlslConvDisabled_ && lastDesktopTex_) {
                     bool vis = false; POINT pt = {}; HCURSOR hc = nullptr;
                     bool curMoved = HasCursorMovedOrChanged(vis, pt, hc);
@@ -1353,18 +1385,45 @@ bool ScreenCapturer::CaptureFrame(int timeoutMs, bool preferGpuNv12, bool compos
                         return true;
                     }
                 }
+            } else if (hasFirstFrame_ && !lastCleanNv12_.empty()) {
+                if (!forceProduce) {
+                    if (compositeCursor) {
+                        bool vis = false;
+                        POINT pt = {};
+                        HCURSOR hc = nullptr;
+                        if (HasCursorMovedOrChanged(vis, pt, hc)) {
+                            outCpuNv12 = lastCleanNv12_;
+                            CompositeHostCursorIntoNv12(outCpuNv12);
+                            outChanged = true;
+                        } else {
+                            outChanged = false;
+                        }
+                    } else {
+                        outChanged = false;
+                    }
+                    return true;
+                }
+                (void)CaptureViaGdi(lastCleanNv12_, false);
+                outCpuNv12 = lastCleanNv12_;
+                if (compositeCursor) CompositeHostCursorIntoNv12(outCpuNv12);
+                outChanged = false;
+                return true;
             }
-            // No first DXGI frame yet -> grab via GDI for immediate first frame
-            if (CaptureViaGdi(lastCleanNv12_)) {
+            // No first DXGI frame yet -> grab via GDI for immediate first frame (skipping uncomposited all-black DirectComposition surfaces briefly)
+            const bool rejectBlack = dxgiReady_ && (gdiBlackSkipCount_ < 8);
+            if (CaptureViaGdi(lastCleanNv12_, rejectBlack)) {
                 outCpuNv12 = lastCleanNv12_;
                 if (compositeCursor) CompositeHostCursorIntoNv12(outCpuNv12);
                 hasFirstFrame_ = true;
                 outChanged = true;
                 return true;
             }
+            if (rejectBlack) {
+                ++gdiBlackSkipCount_;
+            }
             char diag[160];
-            std::snprintf(diag, sizeof(diag), "DXGI timeout (0x%08lX) and GDI BitBlt failed (gle=%lu)",
-                          static_cast<unsigned long>(hr), static_cast<unsigned long>(GetLastError()));
+            std::snprintf(diag, sizeof(diag), "DXGI timeout (0x%08lX) and GDI BitBlt failed/black (gle=%lu, blackSkips=%d)",
+                          static_cast<unsigned long>(hr), static_cast<unsigned long>(GetLastError()), gdiBlackSkipCount_);
             outError = diag;
             return false;
         } else if (hr == DXGI_ERROR_ACCESS_LOST || hr == DXGI_ERROR_INVALID_CALL) {
@@ -1393,6 +1452,9 @@ bool ScreenCapturer::CaptureFrame(int timeoutMs, bool preferGpuNv12, bool compos
             }
             lastProducedGpuTex_ = nullptr;
             lastProducedGpuSlot_ = -1;
+            hasFirstFrame_ = false;
+            hasFirstDxgiFrame_ = false;
+            gdiBlackSkipCount_ = 0;
             nv12StagingTex_.Reset();
             bgraStagingTex_.Reset();
             bgraStageW_ = 0;
@@ -1425,7 +1487,25 @@ bool ScreenCapturer::CaptureFrame(int timeoutMs, bool preferGpuNv12, bool compos
     return false;
 }
 
-bool ScreenCapturer::CaptureViaGdi(std::vector<uint8_t>& outNv12) {
+bool ScreenCapturer::IsAllBlackBgraBuffer(const uint8_t* bgra, uint32_t w, uint32_t h, uint32_t stride) {
+    if (!bgra || w < 16u || h < 16u || stride < w * 4u) return false;
+    for (uint32_t gy = 0; gy < 16u; ++gy) {
+        uint32_t y = ((gy * 2u + 1u) * h) / 32u;
+        if (y >= h) y = h - 1u;
+        const uint8_t* row = bgra + static_cast<size_t>(y) * stride;
+        for (uint32_t gx = 0; gx < 16u; ++gx) {
+            uint32_t x = ((gx * 2u + 1u) * w) / 32u;
+            if (x >= w) x = w - 1u;
+            const size_t off = static_cast<size_t>(x) * 4u;
+            if ((row[off] | row[off + 1u] | row[off + 2u]) != 0u) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool ScreenCapturer::CaptureViaGdi(std::vector<uint8_t>& outNv12, bool rejectAllBlack) {
     uint32_t w = static_cast<uint32_t>(activeMonitor_.width > 0 ? activeMonitor_.width : GetSystemMetrics(SM_CXSCREEN));
     uint32_t h = static_cast<uint32_t>(activeMonitor_.height > 0 ? activeMonitor_.height : GetSystemMetrics(SM_CYSCREEN));
     if (w < 16 || h < 16) return false;
@@ -1454,11 +1534,18 @@ bool ScreenCapturer::CaptureViaGdi(std::vector<uint8_t>& outNv12) {
     bool ok = false;
     if (memDc_ && dibBmp_ && dibBits_) {
         HGDIOBJ oldObj = SelectObject(memDc_, dibBmp_);
-        if (BitBlt(memDc_, 0, 0, static_cast<int>(w), static_cast<int>(h),
-                   screenDc, activeMonitor_.left, activeMonitor_.top, SRCCOPY)) {
-            outNv12.resize(static_cast<size_t>(outW_) * static_cast<size_t>(outH_) * 3 / 2);
-            BgraBufferToNv12(dibBits_, w, h, w * 4, outNv12.data(), outW_, outH_);
-            ok = true;
+        bool bltOk = BitBlt(memDc_, 0, 0, static_cast<int>(w), static_cast<int>(h),
+                            screenDc, activeMonitor_.left, activeMonitor_.top, SRCCOPY | CAPTUREBLT) != FALSE;
+        if (!bltOk) {
+            bltOk = BitBlt(memDc_, 0, 0, static_cast<int>(w), static_cast<int>(h),
+                           screenDc, activeMonitor_.left, activeMonitor_.top, SRCCOPY) != FALSE;
+        }
+        if (bltOk) {
+            if (!rejectAllBlack || !IsAllBlackBgraBuffer(dibBits_, w, h, w * 4u)) {
+                outNv12.resize(static_cast<size_t>(outW_) * static_cast<size_t>(outH_) * 3 / 2);
+                BgraBufferToNv12(dibBits_, w, h, w * 4, outNv12.data(), outW_, outH_);
+                ok = true;
+            }
         }
         SelectObject(memDc_, oldObj);
     }
@@ -1798,6 +1885,8 @@ void ScreenCapturer::Shutdown() {
     cursorH_ = 0;
     dxgiReady_ = false;
     hasFirstFrame_ = false;
+    hasFirstDxgiFrame_ = false;
+    gdiBlackSkipCount_ = 0;
     lastCleanNv12_.clear();
     nv12StagingTex_.Reset();
     bgraStagingTex_.Reset();

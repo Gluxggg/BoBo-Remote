@@ -811,6 +811,7 @@ class BoBoUdpChannel(
     private val assembler = BoBoUdpVideoAssembler(nackEnabled)
     private val running = AtomicBoolean(false)
     private val activated = AtomicBoolean(false)
+    private val videoReceived = AtomicBoolean(false)
     private val lastRxNs = AtomicLong(0L)
     private val sendLock = Any()
 
@@ -824,6 +825,7 @@ class BoBoUdpChannel(
     @Volatile private var measuredRecvKbps: Int = 0
 
     val isActive: Boolean get() = running.get() && activated.get()
+    val hasReceivedVideo: Boolean get() = isActive && videoReceived.get()
 
     init {
         val keyBytes = Base64.getDecoder().decode(keyBase64)
@@ -870,6 +872,7 @@ class BoBoUdpChannel(
                 when (opened.packetType) {
                     BoBoUdpPacketType.HELLO_ACK -> {
                         if (activated.compareAndSet(false, true)) {
+                            videoReceived.set(false)
                             assembler.reset(nowNs)
                             rxMediaBytes.set(0L)
                             rxWindowStartNs = nowNs
@@ -882,6 +885,7 @@ class BoBoUdpChannel(
                         assembler.recordReceivedUdpSeq(opened.seq, nowNs)
                         ready.clear()
                         val needPli = assembler.processShard(opened.plaintext, latestRttMs, ready, nowNs)
+                        if (ready.isNotEmpty()) videoReceived.set(true)
                         for (frame in ready) {
                             onVideo(BoBoVideoPayload(frame.width, frame.height, frame.isKeyframe, frame.h264Data), frame.timestampMs)
                         }

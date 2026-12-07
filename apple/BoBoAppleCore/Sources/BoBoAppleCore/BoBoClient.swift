@@ -393,7 +393,7 @@ public final class BoBoStreamClient: @unchecked Sendable {
                     guard let frame = try await conn.readFrame(timeoutSeconds: 12.0), self.isCurrent(conn) else { break }
                     switch frame.type {
                     case .videoH264:
-                        let udpOn = self.lock.withLock { self.udpChannel?.isActive == true }
+                        let udpOn = self.lock.withLock { self.udpChannel?.hasReceivedVideo == true }
                         if udpOn { continue }
                         if let vp = BoBoProtocol.parseVideoPayload(frame.payload) {
                             delegate?.streamClientDidReceiveVideo(vp, timestampMs: frame.flagsOrTimestamp)

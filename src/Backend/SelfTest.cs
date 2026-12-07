@@ -688,6 +688,7 @@ namespace DualRemote
             RunV901ReconnectAndLockScreenRootFixSelfTests();
             RunOriginalStudioUiAndAutoUpdateSelfTests();
             RunV902AudioPipelineAndRedSelfTests();
+            RunV903ReconnectAndWinlogonTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -9551,6 +9552,302 @@ namespace DualRemote
             }
             catch (Exception ex) { redDetail = ex.Message; }
             Check("V9.0.2 UDP RFC2198 单帧 RED 音频抗丢包恢复、乱序去重与 MTU 边界自检", redOk, redDetail);
+        }
+
+        private static void RunV903ReconnectAndWinlogonTests()
+        {
+            Log("");
+            Log("—— v9.0.3 二次重连零循环与 Winlogon 输入/画面卡死根因回归自检 ——");
+
+            // 1. Pre-switchover TCP IDR guard before first real UDP video frame arrives
+            bool tcpGuardOk = !BoBoStreamClient.ShouldIgnoreTcpVideoDuringUdp(false, 0L)
+                && !BoBoStreamClient.ShouldIgnoreTcpVideoDuringUdp(false, 12345L)
+                && !BoBoStreamClient.ShouldIgnoreTcpVideoDuringUdp(true, 0L)
+                && BoBoStreamClient.ShouldIgnoreTcpVideoDuringUdp(true, 12345L);
+            Check("V9.0.3 TCP->UDP 切换期首帧 IDR 保留守卫自检", tcpGuardOk,
+                "tcpOnly=" + !BoBoStreamClient.ShouldIgnoreTcpVideoDuringUdp(false, 0L)
+                + " keepPreUdpVideo=" + !BoBoStreamClient.ShouldIgnoreTcpVideoDuringUdp(true, 0L)
+                + " dropAfterUdpVideo=" + BoBoStreamClient.ShouldIgnoreTcpVideoDuringUdp(true, 12345L));
+
+            // 2. DesktopHelper ERROR_BUSY lossless FIFO thread migration & >512 move-shedding keeping discrete inputs
+            bool helperFifoOk = false;
+            string helperDetail = "";
+            try
+            {
+                string pipeName = "BoBoRemote.SelfTest.V903Helper." + Guid.NewGuid().ToString("N");
+                using (var srv = new BoBoSystemService.DesktopHelperServer(pipeName, -1))
+                using (BoBoSystemService.DesktopHelperClient cli = BoBoSystemService.DesktopHelperClient.TryConnect(pipeName, 2500))
+                {
+                    if (cli == null)
+                    {
+                        helperDetail = "TryConnect=null";
+                    }
+                    else
+                    {
+                        object recLock = new object();
+                        var discreteTags = new List<short>();
+                        int moveOverflowCount = 0;
+                        var baseDoneEvt = new System.Threading.ManualResetEventSlim(false);
+                        var phaseBDoneEvt = new System.Threading.ManualResetEventSlim(false);
+                        var blockedOn99Evt = new System.Threading.ManualResetEventSlim(false);
+                        var phaseCDoneEvt = new System.Threading.ManualResetEventSlim(false);
+                        var holdGate = new System.Threading.ManualResetEventSlim(true);
+
+                        srv.SyncInputDesktopStatusOverride = delegate { return 1; };
+                        srv.SendSasOverride = delegate { return true; };
+                        srv.InjectInputOverride = delegate(int monitorIdx, BoBoInputPacket pkt)
+                        {
+                            if (pkt.B == 1)
+                            {
+                                lock (recLock) { discreteTags.Add(pkt.B); }
+                                baseDoneEvt.Set();
+                                return;
+                            }
+                            if (pkt.B == 99)
+                            {
+                                blockedOn99Evt.Set();
+                                holdGate.Wait(3500);
+                                return;
+                            }
+                            if (pkt.B == 100)
+                            {
+                                lock (recLock) { moveOverflowCount++; }
+                                return;
+                            }
+                            if (pkt.Kind == 3 || pkt.Kind == 5)
+                            {
+                                int phaseBCount = 0;
+                                int phaseCCount = 0;
+                                lock (recLock)
+                                {
+                                    discreteTags.Add(pkt.B);
+                                    for (int i = 0; i < discreteTags.Count; i++)
+                                    {
+                                        if (discreteTags[i] >= 10 && discreteTags[i] <= 13) phaseBCount++;
+                                        if (discreteTags[i] >= 200 && discreteTags[i] <= 205) phaseCCount++;
+                                    }
+                                }
+                                if (phaseBCount >= 4) phaseBDoneEvt.Set();
+                                if (phaseCCount >= 6) phaseCDoneEvt.Set();
+                            }
+                        };
+
+                        // Phase A: establish Session 1 baseline thread tid1
+                        cli.InjectInput(0, new BoBoInputPacket { Kind = 5, Flags = 1, A = 0x41, B = 1 });
+                        bool aDone = baseDoneEvt.Wait(2000);
+                        int tid1 = srv.LastInputWorkerThreadId;
+
+                        // Phase B: force ERROR_BUSY (-1) on tid1 to verify lossless AddFirst respawn onto tid2
+                        srv.SyncInputDesktopStatusOverride = delegate
+                        {
+                            return (Thread.CurrentThread.ManagedThreadId == tid1) ? -1 : 1;
+                        };
+                        cli.InjectInput(0, new BoBoInputPacket { Kind = 3, Flags = 1, A = 1, B = 10 });
+                        cli.InjectInput(0, new BoBoInputPacket { Kind = 3, Flags = 0, A = 1, B = 11 });
+                        cli.InjectInput(0, new BoBoInputPacket { Kind = 5, Flags = 1, A = 0x31, B = 12 });
+                        cli.InjectInput(0, new BoBoInputPacket { Kind = 5, Flags = 0, A = 0x31, B = 13 });
+                        cli.SendSAS();
+
+                        bool bDone = phaseBDoneEvt.Wait(3000);
+                        bool sasDone = false;
+                        for (int w = 0; w < 60; w++)
+                        {
+                            if (srv.SasCallCount >= 1) { sasDone = true; break; }
+                            Thread.Sleep(25);
+                        }
+                        int tid2 = srv.LastInputWorkerThreadId;
+                        int respawnCount = srv.InputThreadRespawnCount;
+
+                        // Phase C: stall worker with B=99, flood >512 continuous moves + 6 discrete keys
+                        holdGate.Reset();
+                        cli.InjectInput(0, new BoBoInputPacket { Kind = 5, Flags = 1, A = 0x42, B = 99 });
+                        bool gateEntered = blockedOn99Evt.Wait(2000);
+                        int sentMoves = 0;
+                        for (int g = 0; g < 6; g++)
+                        {
+                            for (int m = 0; m < 90; m++)
+                            {
+                                cli.InjectInput(0, new BoBoInputPacket { Kind = 2, Flags = 0, A = 1, B = 100 });
+                                sentMoves++;
+                            }
+                            cli.InjectInput(0, new BoBoInputPacket { Kind = 5, Flags = 1, A = 0x32, B = (short)(200 + g) });
+                        }
+                        bool pipeSynced = cli.Ping();
+                        holdGate.Set();
+                        bool cDone = phaseCDoneEvt.Wait(3500);
+
+                        bool bOrderOk = false;
+                        bool cOrderOk = false;
+                        int movesSeen = 0;
+                        lock (recLock)
+                        {
+                            movesSeen = moveOverflowCount;
+                            int baseIdx = discreteTags.IndexOf(10);
+                            if (baseIdx >= 0 && baseIdx + 3 < discreteTags.Count)
+                            {
+                                bOrderOk = discreteTags[baseIdx] == 10
+                                    && discreteTags[baseIdx + 1] == 11
+                                    && discreteTags[baseIdx + 2] == 12
+                                    && discreteTags[baseIdx + 3] == 13;
+                            }
+                            int cIdx = discreteTags.IndexOf(200);
+                            if (cIdx >= 0 && cIdx + 5 < discreteTags.Count)
+                            {
+                                cOrderOk = discreteTags[cIdx] == 200
+                                    && discreteTags[cIdx + 1] == 201
+                                    && discreteTags[cIdx + 2] == 202
+                                    && discreteTags[cIdx + 3] == 203
+                                    && discreteTags[cIdx + 4] == 204
+                                    && discreteTags[cIdx + 5] == 205;
+                            }
+                        }
+                        bool moveShedOk = movesSeen < sentMoves;
+                        helperFifoOk = aDone && tid1 > 0 && bDone && sasDone && tid2 > 0 && tid2 != tid1
+                            && respawnCount >= 1 && bOrderOk && gateEntered && pipeSynced && cDone && cOrderOk && moveShedOk;
+                        helperDetail = "tid1=" + tid1 + " tid2=" + tid2 + " respawn=" + respawnCount
+                            + " sas=" + srv.SasCallCount + " bOrd=" + bOrderOk
+                            + " cOrd=" + cOrderOk + " moves=" + movesSeen + "/" + sentMoves;
+                    }
+                }
+            }
+            catch (Exception ex) { helperDetail = ex.Message; }
+            Check("V9.0.3 DesktopHelper 跨会话锁屏线程 ERROR_BUSY 无损保序迁移与溢出保键自检", helperFifoOk, helperDetail);
+
+            // 3. Session 1 -> Clean Disconnect -> Immediate Session 2 Reconnect E2E (zero retry loop, first frame & input)
+            bool reconnectE2EOk = false;
+            string reconnectDetail = "";
+            string tempDir = Path.Combine(Path.GetTempPath(), "BoBoRemote_V903Reconnect_" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempDir);
+            try
+            {
+                var hId = new BoBoIdentityStore(Path.Combine(tempDir, "host"));
+                var cId = new BoBoIdentityStore(Path.Combine(tempDir, "client"));
+                hId.EnsureLoaded();
+                cId.EnsureLoaded();
+
+                using (var srv = new BoBoHostServer(hId, 0, false))
+                {
+                    srv.AllowIncomingControl = true;
+                    string srvErr;
+                    bool srvStarted = srv.Start(out srvErr);
+                    int srvPort = srv.ListeningPort;
+                    BoBoLocalPairSession ps = srvStarted ? srv.BeginPairing(120) : null;
+                    Tuple<bool, string, string> pairRes = (ps != null)
+                        ? BoBoStreamClient.PairWithPinAsync("127.0.0.1", srvPort, ps.Pin, cId, System.Threading.CancellationToken.None).GetAwaiter().GetResult()
+                        : Tuple.Create(false, "FAIL", "no pair");
+
+                    var sessionStoppedEvt = new System.Threading.ManualResetEventSlim(false);
+                    srv.SessionStateChanged += delegate(bool active, string peerName, bool lockFlag)
+                    {
+                        if (!active) sessionStoppedEvt.Set();
+                    };
+
+                    var opts = new BoBoStreamStartOptions
+                    {
+                        Host = "127.0.0.1",
+                        Port = srvPort,
+                        Width = 640,
+                        Height = 360,
+                        Fps = 30,
+                        BitrateKbps = 4000,
+                        AutoBitrate = true,
+                        PreferHevc = false,
+                        SuperDisplay = false,
+                        ClipboardSync = false,
+                        MuteHostAudio = false,
+                        LockOnDisconnect = false,
+                        RestoreHostAudio = false,
+                        ExpectedHostNodeId = hId.NodeId,
+                        ExpectedHostThumbprint = hId.CertThumbprint
+                    };
+
+                    bool s1Ok = false;
+                    bool s2Ok = false;
+                    int frames1 = 0;
+                    int frames2 = 0;
+                    string s1Reason = "";
+                    string s2Reason = "";
+
+                    if (srvStarted && pairRes.Item1)
+                    {
+                        // Session 1
+                        using (var cli1 = new BoBoStreamClient(cId))
+                        using (var started1 = new System.Threading.ManualResetEventSlim(false))
+                        {
+                            cli1.StreamStarted += delegate { started1.Set(); };
+                            cli1.RawVideoFrameReceived += delegate(byte[] data, bool isKey, int w, int h)
+                            {
+                                if (data != null && data.Length > 0) Interlocked.Increment(ref frames1);
+                            };
+                            Tuple<bool, string, string> cr1 = cli1.ConnectAndStartStreamAsync(opts, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                            bool st1 = cr1.Item1 && started1.Wait(4500);
+                            var sw1 = Stopwatch.StartNew();
+                            while (st1 && Volatile.Read(ref frames1) < 1 && sw1.ElapsedMilliseconds < 4500 && cli1.IsConnected)
+                            {
+                                cli1.SendRequestKeyframe();
+                                Thread.Sleep(100);
+                            }
+                            if (st1 && Volatile.Read(ref frames1) >= 1)
+                            {
+                                cli1.SendInputPacket(new BoBoInputPacket { Kind = 2, Flags = 0, A = 0, B = 0 });
+                                s1Ok = cli1.IsConnected;
+                            }
+                            s1Reason = cr1.Item2;
+                            sessionStoppedEvt.Reset();
+                            cli1.Disconnect(false, false, false);
+                        }
+                        bool stop1 = sessionStoppedEvt.Wait(4000) && !srv.LastSessionEndedUnexpectedly;
+
+                        // Session 2 (immediate reconnect, zero re-pair, zero retry)
+                        if (s1Ok && stop1)
+                        {
+                            using (var cli2 = new BoBoStreamClient(cId))
+                            using (var started2 = new System.Threading.ManualResetEventSlim(false))
+                            {
+                                cli2.StreamStarted += delegate { started2.Set(); };
+                                cli2.RawVideoFrameReceived += delegate(byte[] data, bool isKey, int w, int h)
+                                {
+                                    if (data != null && data.Length > 0) Interlocked.Increment(ref frames2);
+                                };
+                                Tuple<bool, string, string> cr2 = cli2.ConnectAndStartStreamAsync(opts, null, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                                bool st2 = cr2.Item1 && started2.Wait(4500);
+                                var sw2 = Stopwatch.StartNew();
+                                while (st2 && Volatile.Read(ref frames2) < 1 && sw2.ElapsedMilliseconds < 4500 && cli2.IsConnected)
+                                {
+                                    cli2.SendRequestKeyframe();
+                                    Thread.Sleep(100);
+                                }
+                                if (st2 && Volatile.Read(ref frames2) >= 1 && cli2.IsConnected)
+                                {
+                                    cli2.SendInputPacket(new BoBoInputPacket { Kind = 2, Flags = 0, A = 0, B = 0 });
+                                    s2Ok = cli2.IsConnected;
+                                }
+                                s2Reason = cr2.Item2;
+                                sessionStoppedEvt.Reset();
+                                cli2.Disconnect(false, false, false);
+                            }
+                            bool stop2 = sessionStoppedEvt.Wait(4000) && !srv.LastSessionEndedUnexpectedly;
+                            reconnectE2EOk = s1Ok && stop1 && s2Ok && stop2;
+                            reconnectDetail = "pair=" + pairRes.Item1 + " s1=" + s1Ok + "(" + frames1 + "f," + s1Reason
+                                + ") stop1=" + stop1 + " s2=" + s2Ok + "(" + frames2 + "f," + s2Reason + ") stop2=" + stop2;
+                        }
+                        else
+                        {
+                            reconnectDetail = "pair=" + pairRes.Item1 + " s1=" + s1Ok + "(" + frames1 + "f," + s1Reason + ") stop1=" + stop1;
+                        }
+                    }
+                    else
+                    {
+                        reconnectDetail = "srv=" + srvStarted + " pair=" + pairRes.Item1 + ":" + pairRes.Item3;
+                    }
+                }
+            }
+            catch (Exception ex) { reconnectDetail = ex.Message; }
+            finally
+            {
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+            }
+            Check("V9.0.3 首次连接 -> 断开 -> 二次重连零循环首帧与输入端到端自检", reconnectE2EOk, reconnectDetail);
         }
 
         private static void Check(string name, bool passed, string detail)

@@ -26,7 +26,12 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v9.0.2`）
+### 核心速览（`v9.0.3`）
+
+- **彻底修复“断开后二次重连循环 + 解锁密码界面冻住不动”（`v9.0.3` 关键稳定性热修）**：
+  - **TCP→UDP 切换期首帧 IDR 保留守卫（[BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs) · [BoBoClient.kt](android/app/src/main/java/com/bobo/remote/network/BoBoClient.kt) · [BoBoClient.swift](apple/BoBoAppleCore/Sources/BoBoAppleCore/BoBoClient.swift)）**：四端仅在真实收到首个 UDP 视频帧（`lastUdpVideoRxTicks != 0` / `hasReceivedVideo == true`）后才屏蔽在途 TCP 视频，彻底防止 `HelloAck` 切换窗口丢弃首帧关键帧导致的反复断线重连死循环。
+  - **跨桌面 `ERROR_BUSY` 无损 FIFO 保序与断连锁屏先后顺序修复（[BoBoSystemService.cs](src/Backend/BoBoSystemService.cs) · [MainForm.cs](src/MainForm.cs)）**：对无 UI 的 `DesktopHelper` 启用进程级 `ImmDisableIME(0xFFFFFFFF)` 与最佳尝试 `TokenUIAccess`；将输入队列升级为 `LinkedList` 无损保序重入队列，遭遇 `SetThreadDesktop` `ERROR_BUSY (-1)` 时头插保留未执行指令并无缝迁移新线程（队列 `>512` 仅丢连续位移，100% 保留点击/按键/SAS），并在 `LockWorkStation()` 前先解除 `Default` 桌面低级键鼠钩子与光标掩码。
+  - **静止 `Winlogon` 跨 VBlank 唤醒与全黑瞬态帧免疫（[bobo_core.cpp](native/bobo-core/src/bobo_core.cpp) · [screen_capture.cpp](native/bobo-core/src/screen_capture.cpp)）**：在独立无污染线程执行跨 VBlank 双步鼠标微动（`+2px -> 22ms -> -2px`）唤醒静止锁屏 DWM；为 GDI `CAPTUREBLT` 增加瞬态全黑过滤并守住硬件零拷贝链路；将 DXGI 连续失败重建阈值提高至 45 帧，避免跨桌面切换期循环撕毁采集器。
 
 - **全链路音频采集/传输/播放深度重构 + 原创顶栏工作室布局与自动更新中心（`v9.0.2` 体验大更新）**：
   - **高保真低卡顿全链路音频引擎（[wasapi_loopback.cpp](native/bobo-core/src/wasapi_loopback.cpp) · [mf_audio_aac.cpp](native/bobo-core/src/mf_audio_aac.cpp) · [ima_adpcm.h](native/bobo-core/src/ima_adpcm.h)）**：修复 5.1/7.1 环绕及空间音频设备采集丢弃中置人声（Center）导致“听不清说话”的问题（按 ITU-R BS.775 软限幅混音）；补齐 24/32-bit 整型 PCM 采集与 24-bit 渲染输出；内置抗混叠重采样器将 96k/192k/32k 声卡统一规整至 48kHz 确保稳定启用 192kbps AAC-LC；扩大环回缓冲至 60ms 并新增 240ms 静音尾帧防吞字/MDCT 拼接爆音；客户端改用独立 `Pro Audio` 播放线程 + 自适应抖动缓冲（50–160ms）+ 100ms 硬件 DMA 缓冲 + 连续相位微调漂移控制与 6ms 欠载柔和淡出，彻底根除 40ms 缓冲反复丢包卡顿与采样率错配变调。
@@ -311,7 +316,7 @@
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v9.0.2`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v9.0.3`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转（含时间窗丢包监测）** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端、高速传文件常设会员付费墙 | 缺少防窥、双向文件浏览器或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2.8K/4K @ 240 Hz（最高 200 Mbps + GPU CAS 锐化）**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、**会内双向文件浏览/多选拖拽/跨重启断点续传 (2 GiB)** 全部开放 |
@@ -359,7 +364,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v9.0.2` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v9.0.3` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航、iOS 观看与双向文件浏览器 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（240 Hz / 200M + `GPU CAS` + `CABAC`/静止精修 + 原子防抖双击 + `Per-Monitor v2`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + 会内双向/批量断点续传 + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、统一 `RECONFIGURED` 回滚、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -372,11 +377,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v9.0.2`）
+### 当前已落地架构（`BoBo6.2` · `v9.0.3`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v9.0.2)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v9.0.3)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]

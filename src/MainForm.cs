@@ -2400,10 +2400,19 @@ namespace DualRemote
                 privacyGuard.OnSessionLock(hadCurtain);
                 return true;
             }
+            // Tear down desktop-scoped LL hooks and magnification cursor mask before Desktop -> Winlogon transition.
+            try { BoBoCoreInterop.SetPrivacyInputBlock(false, null); } catch { }
+            try { BoBoCoreInterop.SetPrivacyCursorMask(false); } catch { }
             bool invoked = WindowsSession.TryLockWorkstation();
             if (IsHostSessionConfirmedLocked())
             {
                 privacyGuard.OnSessionLock(hadCurtain);
+            }
+            else if (!invoked && hadCurtain && privacyCurtain != null && privacyCurtain.IsActive &&
+                     !privacyCurtain.IsPreview && privacyConfig != null && privacyConfig.BlockLocalInput &&
+                     BoBoCoreInterop.IsInputDesktopAccessible())
+            {
+                try { privacyCurtain.SetLocalInputBlock(true); } catch { }
             }
             return invoked;
         }

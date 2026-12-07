@@ -2592,7 +2592,7 @@ namespace DualRemote
 
                     if (frame.Type == BoBoPacketType.VideoH264 || frame.Type == BoBoPacketType.VideoHevc)
                     {
-                        if (udpActive) continue; // Ignore straggling pre-switchover TCP video once UDP+FEC is active
+                        if (ShouldIgnoreTcpVideoDuringUdp(udpActive, Interlocked.Read(ref lastUdpVideoFrameRxTicks))) continue; // Ignore straggling pre-switchover TCP video once UDP+FEC delivers real video frames
                         Interlocked.Add(ref clientMediaBytesAccum, (frame.Payload != null ? frame.Payload.Length : 0) + BoBoProtocol.HeaderBytes);
                         int w, h;
                         bool isKey;
@@ -4009,6 +4009,11 @@ namespace DualRemote
                 }
                 catch { break; }
             }
+        }
+
+        internal static bool ShouldIgnoreTcpVideoDuringUdp(bool isUdpActive, long lastUdpVideoRxTicks)
+        {
+            return isUdpActive && lastUdpVideoRxTicks != 0;
         }
 
         internal static bool IsPacketFromActiveUdpPath(string activePathKind, IPEndPoint activeEp, IPEndPoint pktSender)
