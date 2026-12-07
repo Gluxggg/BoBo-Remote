@@ -119,7 +119,7 @@ namespace DualRemote
                     else
                     {
                         connectionRouteHint.ForeColor = Theme.Warning;
-                        connectionRouteHint.Text = "请在下方添加自建 VPS 兜底中转地址与端口。";
+                        connectionRouteHint.Text = "请点右侧「+ 添加中转」填写自建 VPS 兜底地址与端口。";
                     }
                     break;
                 default:
@@ -343,8 +343,8 @@ namespace DualRemote
 
             if (clientPairCardLayout != null && assistModeHostRow >= 0 && activeAssistMode == 0)
             {
-                int panelH = SumRows(assistStreamModePanel);
-                if (panelH <= 0) panelH = DevicePixels(120);
+                int minBodyH = DevicePixels(246);
+                int panelH = Math.Max(minBodyH, SumRows(assistStreamModePanel));
                 clientPairCardLayout.RowStyles[assistModeHostRow].Height = panelH;
                 if (assistDesk != null && assistStreamCardRow >= 0)
                     assistDesk.RowStyles[assistStreamCardRow].Height = ClientStreamCardHeight();

@@ -26,7 +26,11 @@
 
 **BoBo Remote** is a ground-up, MIT-licensed, four-platform native remote desktop and encrypted file-transfer suite. Built on a single deterministic wire specification — [**BoBo6.2**](protocol/BOBO6-SPEC.md) — across **C++17 + pure Go + C# WinForms (Windows)**, **Kotlin + Jetpack Compose (Android)**, and **Swift / SwiftUI (macOS & iOS / iPadOS)**, it requires **no BoBo vendor accounts** and **bundles zero external third-party remote desktop engine binaries**.
 
-### At a Glance (`v9.0.3`)
+### At a Glance (`v9.0.4`)
+
+- **Frontend Symmetry, Optical Centering, Bold Typographic Hierarchy & Anti-Crowding Polish (`v9.0.4`)**:
+  - **True Optical Top-Bar Centering & Balanced Wide-Screen Margins ([RemoteTheme.cs](src/RemoteTheme.cs) · [MainForm.Pages.cs](src/MainForm.Pages.cs))**: Anchors `StudioTopNav` on the true window midpoint instead of remaining column width, balances brand/host-pill spacing and chevron/tab contrast on paper cards, constrains wide-screen reading widths (`1240 px` workspace/assist/detail, `900 px` settings), bolds setting titles, policy labels, host diagnostics, `9pt Bold` status badges and `20pt Bold` PIN tiles, fixes focused/created-handle `TextBox` placeholder cues, and aligns the Settings sidebar footer icon flush with nav items.
+  - **Strict 50 / 50 Column Symmetry & Airy Bento Spacing ([MainForm.Devices.cs](src/MainForm.Devices.cs) · [MainForm.cs](src/MainForm.cs) · [MainForm.Display.cs](src/MainForm.Display.cs))**: Streamlines the Workspace Quick-Connect dock with `16 dp` Bento card gutters, a centered hero empty-state card, and `Unverified` status dots; aligns both Assist Studio (`50% / 50%`) and Device Detail (`50% / 50%`) columns cleanly edge-to-edge, keeps route & quality selectors directly accessible above a matching `56 px` protocol footer, and eliminates fingerprint/footer ellipsis and card-bottom dead space.
 
 - **Fix 2nd-Reconnect Timeout Loops & Stuck Windows Unlock-Password Screen (`v9.0.3` Hotfix)**:
   - **Pre-Switchover TCP IDR Preservation Guard ([BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs) · [BoBoClient.kt](android/app/src/main/java/com/bobo/remote/network/BoBoClient.kt) · [BoBoClient.swift](apple/BoBoAppleCore/Sources/BoBoAppleCore/BoBoClient.swift))**: Suppresses TCP video packets only after the first genuine UDP video frame arrives (`lastUdpVideoRxTicks != 0` / `hasReceivedVideo == true`), eliminating reconnect loops caused by dropping the initial keyframe right after `HelloAck`.
@@ -313,7 +317,7 @@
 
 ## Why BoBo Remote?
 
-| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v9.0.3`) |
+| Dimension | Commercial Remote Desktop Suites | BoBo Remote (`v9.0.4`) |
 | --- | --- | --- |
 | **Accounts & Server Control** | Mandatory vendor accounts; device metadata & routing hosted on third-party clouds | **No BoBo vendor accounts, zero telemetry**: config & keys stay local; 1-click **in-app Tailscale (`:49813`)** + **IPv6/STUN/NAT-PMP/UPnP P2P punching** + **BYO-VPS TCP+UDP relay (windowed UDP drop scoring)** |
 | **Licensing & Feature Gates** | Proprietary; high FPS, 2K/4K, privacy shield, fast file transfer, and mobile features paywalled | **100% MIT open-source with all features unlocked**: **HW H.265 / H.264**, **2.8K/4K @ 240 Hz (up to 200 Mbps + GPU CAS)**, **Post-Logon Lock/UAC access**, Super Display, privacy shield, and **in-session bidirectional file browser / drag-drop / cross-restart resume transfer (2 GiB)** |
@@ -355,7 +359,7 @@
 
 ## Four-Platform Matrix & Release Sizes
 
-| Platform | OS Requirement | `v9.0.3` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
+| Platform | OS Requirement | `v9.0.4` Release Artifact | As Controller (Receiving) | As Controlled Host (Sending) | Highlights |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>Includes Android nav, iOS viewing & remote file browser | ✅ **Full · Encrypted UDP+FEC/NACK + TLS Fallback**<br>DXGI/GDI + MF HEVC/H.264/AAC + **`Program Files` `SYSTEM` Service** | Embedded `BoBoCore.dll` (240 Hz / 200M + `GPU CAS` + `CABAC`/Crisp-Settle + atomic tremor-proof double-click + `Per-Monitor v2`) + stateless `BOP7`/IPv6/UPnP punching + **bidirectional/batch resume file transfer** + `:49813` `BoBoTsNet` |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **Full · Encrypted UDP + TLS Fallback**<br>`MediaCodec` decode + 48kHz stereo | ✅ **Rootless Full · Currently TLS Streaming**<br>`MediaProjection` + Accessibility | Persistent `v2+v3` signing, **encrypted Identity/Peer Backup Export & Import**, unified `RECONFIGURED` rollback, trackpad/touch, floating ball, Bluetooth VK map |
@@ -368,11 +372,11 @@
 
 ## Architecture & Protocol Pipeline
 
-### Shipped Architecture (`BoBo6.2` · `v9.0.3`)
+### Shipped Architecture (`BoBo6.2` · `v9.0.4`)
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v9.0.3)"]
+  subgraph WINHOST["Windows Host Protected Dual-Layer Desktop Architecture (v9.0.4)"]
     direction TB
     SVC["BoBoRemoteService (ACL-Locked Program Files\BoBoRemote\Service)"]
     HLP["--desktop-helper (Session Console SYSTEM · Auto-Rebuild)"]

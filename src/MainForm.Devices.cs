@@ -117,8 +117,8 @@ namespace DualRemote
             LoadFavorites();
 
             // Row 0: Unified Quick-Connect Command Dock (no redundant page title — Top Bar already shows 工作台)
-            Theme.Row(desk, 54, BuildQuickConnectBar());
-            Theme.Row(desk, 10);
+            Theme.Row(desk, 58, BuildQuickConnectBar());
+            Theme.Row(desk, 16);
 
             // Row 1: Actionable status banner (0px until updated)
             deviceBanner.Visible = false;
@@ -137,22 +137,22 @@ namespace DualRemote
             devicesGuideRow = desk.RowCount;
             Theme.Row(desk, DevicesGuideCardHeight(), guideCard);
             devicesGuideSpacerRow = desk.RowCount;
-            Theme.Row(desk, 14);
+            Theme.Row(desk, 18);
 
             // Row 3: Unified Filter Pills (全部 / 在线 / 收藏 / 电脑 / 移动) + Instant Search Box
-            Theme.Row(desk, 36, BuildWorkspaceFilterToolbar());
-            Theme.Row(desk, 12);
+            Theme.Row(desk, 38, BuildWorkspaceFilterToolbar());
+            Theme.Row(desk, 14);
 
             // Row 4: Full-width responsive Bento Device Grid
             peerListHost = Theme.Grid(1);
             Theme.FillColumn(peerListHost);
             peerListRow = desk.RowCount;
-            Theme.Row(desk, 140, peerListHost);
+            Theme.Row(desk, 150, peerListHost);
 
-            Theme.Row(desk, 12);
+            Theme.Row(desk, 14);
             devicesHintLabel = Theme.Text("", Theme.TextSize.Small, Theme.Muted);
             devicesHintLabel.AutoEllipsis = true;
-            Theme.Row(desk, 22, devicesHintLabel);
+            Theme.Row(desk, 24, devicesHintLabel);
 
             viewport.ContentWidthChanged += delegate(int contentW) { SyncDevicesResponsiveMetrics(contentW); };
             DrawPeerRows(null);
@@ -197,21 +197,20 @@ namespace DualRemote
 
         private Control BuildQuickConnectBar()
         {
-            var card = new Theme.Card { Padding = new Padding(12, 8, 10, 8) };
-            var bar = Theme.Grid(11);
-            Theme.FixedColumn(bar, 32);
+            var card = new Theme.Card { Padding = new Padding(14, 10, 14, 10) };
+            var bar = Theme.Grid(9);
+            Theme.FixedColumn(bar, 34);
             Theme.FixedColumn(bar, 10);
             Theme.FillColumn(bar);
             Theme.FixedColumn(bar, 10);
-            Theme.FixedColumn(bar, 104);
+            Theme.FixedColumn(bar, 110);
             Theme.FixedColumn(bar, 8);
-            Theme.FixedColumn(bar, 92);
+            Theme.FixedColumn(bar, 100);
             Theme.FixedColumn(bar, 8);
-            Theme.FixedColumn(bar, 86);
-            Theme.FixedColumn(bar, 6);
-            Theme.FixedColumn(bar, 36);
+            Theme.FixedColumn(bar, 38);
 
             var boltTile = new Theme.IconTile(Theme.Glyph.Bolt, true, Theme.AccentLight, Theme.Accent, 8f);
+            boltTile.Margin = new Padding(0, 2, 0, 2);
             quickConnectInput = Theme.InputBox("快速连接设备码或 IP", "");
             quickConnectInput.MaxLength = 512;
             Theme.Cue(quickConnectInput, "输入 9 位设备码、局域网/跨网 IP 或邀请口令，回车极速直连…  (Ctrl+K)");
@@ -239,10 +238,7 @@ namespace DualRemote
                 }
             };
 
-            var pairAssistBtn = Theme.Action("配对协助", Theme.ButtonStyle.Secondary, Theme.Glyph.Key);
-            pairAssistBtn.Click += delegate { ShowPage(AssistPage); };
-
-            addDeviceBtn = Theme.Action("添加", Theme.ButtonStyle.Secondary, Theme.Glyph.Plus);
+            addDeviceBtn = Theme.Action("添加设备", Theme.ButtonStyle.Secondary, Theme.Glyph.Plus);
             addDeviceBtn.AccessibleName = "手动添加设备";
             addDeviceBtn.Click += delegate { ShowAddDeviceDialog(); };
 
@@ -251,8 +247,8 @@ namespace DualRemote
             deviceCardToolTip.SetToolTip(refreshDevices, "刷新局域网与跨网设备列表 (F5)");
             refreshDevices.Click += async delegate { await RefreshDashboardAsync(); };
 
-            Theme.Row(bar, 36, boltTile, null, Theme.WrapInput(quickConnectInput), null,
-                quickConnectBtn, null, pairAssistBtn, null, addDeviceBtn, null, refreshDevices);
+            Theme.Row(bar, 38, boltTile, null, Theme.WrapInput(quickConnectInput), null,
+                quickConnectBtn, null, addDeviceBtn, null, refreshDevices);
             card.Controls.Add(bar);
             return card;
         }
@@ -267,8 +263,8 @@ namespace DualRemote
             Theme.FixedColumn(bar, 0);
             restoreCrossNetGapCol = bar.ColumnStyles.Count;
             Theme.FixedColumn(bar, 0);
-            Theme.FixedColumn(bar, 10);
-            Theme.FixedColumn(bar, 204);
+            Theme.FixedColumn(bar, 12);
+            Theme.FixedColumn(bar, 232);
 
             workspaceFilterBar = new Theme.FilterPillBar("全部", "在线", "收藏", "电脑", "移动");
             workspaceFilterBar.SelectedIndexChanged += delegate
@@ -280,7 +276,7 @@ namespace DualRemote
 
             restoreCrossNetBtn = Theme.Action("跨网状态", Theme.ButtonStyle.Secondary, Theme.Glyph.Globe);
             restoreCrossNetBtn.Visible = false;
-            restoreCrossNetBtn.Margin = new Padding(0, 2, 0, 2);
+            restoreCrossNetBtn.Margin = new Padding(0, 3, 0, 3);
             restoreCrossNetBtn.Click += delegate { RestoreDevicesGuideCard(); };
 
             deviceSearchInput = Theme.InputBox("搜索筛选设备", "");
@@ -305,7 +301,9 @@ namespace DualRemote
                 }
             };
 
-            Theme.Row(bar, 36, workspaceFilterBar, restoreCrossNetBtn, null, null, Theme.WrapInput(deviceSearchInput, Theme.Glyph.Search));
+            Control searchWrap = Theme.WrapInput(deviceSearchInput, Theme.Glyph.Search);
+            searchWrap.Margin = new Padding(0, 1, 0, 1);
+            Theme.Row(bar, 38, workspaceFilterBar, restoreCrossNetBtn, null, null, searchWrap);
             return bar;
         }
 
@@ -2578,7 +2576,7 @@ namespace DualRemote
                     Theme.FillColumn(host);
                     for (int i = 0; i < cards.Count; i++)
                     {
-                        if (i > 0) Theme.Row(host, 10f * scale);
+                        if (i > 0) Theme.Row(host, 14f * scale);
                         if (scale != 1f) cards[i].Scale(new SizeF(scale, scale));
                         Theme.Row(host, cardHeightDp * scale, cards[i]);
                     }
@@ -2590,13 +2588,13 @@ namespace DualRemote
                 for (int c = 0; c < cCount; c++)
                 {
                     host.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, pct));
-                    if (c + 1 < cCount) host.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, (float)Math.Round(12f * scale)));
+                    if (c + 1 < cCount) host.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, (float)Math.Round(16f * scale)));
                 }
 
                 int rows = (cards.Count + cCount - 1) / cCount;
                 for (int r = 0; r < rows; r++)
                 {
-                    if (r > 0) Theme.Row(host, 12f * scale);
+                    if (r > 0) Theme.Row(host, 16f * scale);
                     int rowIdx = host.RowCount;
                     host.RowCount = rowIdx + 1;
                     host.RowStyles.Add(new RowStyle(SizeType.Absolute, cardHeightDp * scale));
@@ -2724,13 +2722,13 @@ namespace DualRemote
                     Theme.FillColumn(peerListHost);
                     Control emptyCard = BuildEmptyWorkspaceCard(allPeers.Count > 0);
                     if (scale != 1f) emptyCard.Scale(new SizeF(scale, scale));
-                    Theme.Row(peerListHost, 174f * scale, emptyCard);
+                    Theme.Row(peerListHost, 228f * scale, emptyCard);
                 }
                 finally { peerListHost.ResumeLayout(true); }
             }
             else
             {
-                PopulatePeerGrid(peerListHost, cards, cols, 128f, scale);
+                PopulatePeerGrid(peerListHost, cards, cols, 140f, scale);
             }
 
             SyncPeerListLayout();
@@ -2738,7 +2736,7 @@ namespace DualRemote
 
         private Control BuildBentoDeviceCard(TsPeer peer)
         {
-            var card = new Theme.Card { Padding = new Padding(16, 12, 14, 12), Interactive = true };
+            var card = new Theme.Card { Padding = new Padding(18, 16, 18, 14), Interactive = true };
             string displayName = deviceCatalog != null
                 ? deviceCatalog.ResolveDisplayName(peer.Ip, peer.HostName, PeerName(peer))
                 : PeerName(peer);
@@ -2762,6 +2760,7 @@ namespace DualRemote
             Color tileFg = directReady ? Theme.Paper : (needsVerify ? Theme.Warning : Theme.Muted);
 
             var icon = new Theme.IconTile(PeerOsGlyph(peer), !directReady, tileBg, tileFg, 9f) { Status = tileStatus };
+            icon.Margin = new Padding(0, 2, 0, 2);
 
             string routeSub = endpoint
                 + (!string.IsNullOrEmpty(peer.DeviceCode) ? (" · " + BoBoIdentityStore.FormatDeviceCode(peer.DeviceCode)) : "")
@@ -2774,29 +2773,32 @@ namespace DualRemote
 
             var favBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, isFav ? Theme.Glyph.StarFilled : Theme.Glyph.Star);
             favBtn.AccessibleName = isFav ? "取消收藏" : "加入收藏";
+            favBtn.Margin = new Padding(0, 6, 0, 6);
             Theme.SetGlyphTint(favBtn, isFav ? Theme.WarningDot : Theme.Muted);
             deviceCardToolTip.SetToolTip(favBtn, isFav ? "移出收藏" : "收藏此设备");
             favBtn.Click += delegate { TogglePeerFavorite(peer); };
 
             var moreBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.MoreDots);
             moreBtn.AccessibleName = "管理此设备";
+            moreBtn.Margin = new Padding(0, 6, 0, 6);
             moreBtn.Click += delegate { ShowPeerActionMenu(moreBtn, peer, displayName); };
 
             var top = Theme.Grid(7);
-            Theme.FixedColumn(top, 36);
-            Theme.FixedColumn(top, 10);
+            Theme.FixedColumn(top, 38);
+            Theme.FixedColumn(top, 12);
             Theme.FillColumn(top);
+            Theme.FixedColumn(top, 6);
+            Theme.FixedColumn(top, 30);
             Theme.FixedColumn(top, 4);
-            Theme.FixedColumn(top, 28);
-            Theme.FixedColumn(top, 2);
-            Theme.FixedColumn(top, 28);
-            Theme.Row(top, 40, icon, null, titleBlock, null, favBtn, null, moreBtn);
+            Theme.FixedColumn(top, 30);
+            Theme.Row(top, 42, icon, null, titleBlock, null, favBtn, null, moreBtn);
 
             var badge = new Theme.Badge(primaryPill, stateTone);
 
             var sendFileBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Send);
             sendFileBtn.AccessibleName = "发送文件到此设备";
             sendFileBtn.Enabled = canConnect;
+            sendFileBtn.Margin = new Padding(0, 1, 0, 1);
             deviceCardToolTip.SetToolTip(sendFileBtn, canConnect ? "加密发送文件" : "设备离线，暂无法传文件");
             sendFileBtn.Click += delegate
             {
@@ -2807,6 +2809,7 @@ namespace DualRemote
 
             var detailBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Sliders);
             detailBtn.AccessibleName = "打开设备控制台";
+            detailBtn.Margin = new Padding(0, 1, 0, 1);
             deviceCardToolTip.SetToolTip(detailBtn, "打开设备控制台与画质档位");
             detailBtn.Click += delegate { OpenDeviceDetail(displayName, endpoint, presence, peer.LinkText, true, peer); };
 
@@ -2827,20 +2830,20 @@ namespace DualRemote
 
             var bot = Theme.Grid(7);
             Theme.FillColumn(bot);
+            Theme.FixedColumn(bot, 8);
+            Theme.FixedColumn(bot, 32);
             Theme.FixedColumn(bot, 6);
-            Theme.FixedColumn(bot, 30);
-            Theme.FixedColumn(bot, 2);
-            Theme.FixedColumn(bot, 30);
-            Theme.FixedColumn(bot, 6);
-            Theme.FixedColumn(bot, 92);
+            Theme.FixedColumn(bot, 32);
+            Theme.FixedColumn(bot, 10);
+            Theme.FixedColumn(bot, 96);
             Theme.Row(bot, 34, badge, null, sendFileBtn, null, detailBtn, null, connectBtn);
 
             var stack = Theme.Grid(1);
             Theme.FillColumn(stack);
-            Theme.Row(stack, 40, top);
-            Theme.Row(stack, 10);
+            Theme.Row(stack, 42, top);
+            Theme.Row(stack, 12);
             Theme.Row(stack, 1, Theme.Rule());
-            Theme.Row(stack, 10);
+            Theme.Row(stack, 12);
             Theme.Row(stack, 34, bot);
             card.Controls.Add(stack);
             card.AttachInteractiveHover(stack);
@@ -2851,8 +2854,9 @@ namespace DualRemote
 
         private Control BuildSavedFavoriteBentoCard(SavedDevice fav)
         {
-            var card = new Theme.Card { Padding = new Padding(16, 12, 14, 12), Interactive = true };
+            var card = new Theme.Card { Padding = new Padding(18, 16, 18, 14), Interactive = true };
             var icon = new Theme.IconTile(fav.Stream ? Theme.Glyph.Desktop : Theme.Glyph.Send, true, Theme.AccentLight, Theme.Accent, 9f);
+            icon.Margin = new Padding(0, 2, 0, 2);
             var titleBlock = new Theme.TwoLineText(
                 fav.Address,
                 fav.Stream ? "已收藏串流地址" : "已收藏协助设备码",
@@ -2863,6 +2867,7 @@ namespace DualRemote
             var unfavBtn = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.StarFilled);
             Theme.SetGlyphTint(unfavBtn, Theme.WarningDot);
             unfavBtn.AccessibleName = "移出收藏";
+            unfavBtn.Margin = new Padding(0, 6, 0, 6);
             unfavBtn.Click += delegate
             {
                 favorites.RemoveAll(f => f.SameAs(fav));
@@ -2870,12 +2875,12 @@ namespace DualRemote
             };
 
             var top = Theme.Grid(5);
-            Theme.FixedColumn(top, 36);
-            Theme.FixedColumn(top, 10);
+            Theme.FixedColumn(top, 38);
+            Theme.FixedColumn(top, 12);
             Theme.FillColumn(top);
-            Theme.FixedColumn(top, 4);
-            Theme.FixedColumn(top, 28);
-            Theme.Row(top, 40, icon, null, titleBlock, null, unfavBtn);
+            Theme.FixedColumn(top, 6);
+            Theme.FixedColumn(top, 30);
+            Theme.Row(top, 42, icon, null, titleBlock, null, unfavBtn);
 
             var badge = new Theme.Badge("收藏设备", Theme.PillTone.Info);
             var connectBtn = Theme.Action("连接", Theme.ButtonStyle.Primary, Theme.Glyph.Arrow);
@@ -2883,16 +2888,16 @@ namespace DualRemote
 
             var bot = Theme.Grid(3);
             Theme.FillColumn(bot);
-            Theme.FixedColumn(bot, 8);
-            Theme.FixedColumn(bot, 92);
+            Theme.FixedColumn(bot, 10);
+            Theme.FixedColumn(bot, 96);
             Theme.Row(bot, 34, badge, null, connectBtn);
 
             var stack = Theme.Grid(1);
             Theme.FillColumn(stack);
-            Theme.Row(stack, 40, top);
-            Theme.Row(stack, 10);
+            Theme.Row(stack, 42, top);
+            Theme.Row(stack, 12);
             Theme.Row(stack, 1, Theme.Rule());
-            Theme.Row(stack, 10);
+            Theme.Row(stack, 12);
             Theme.Row(stack, 34, bot);
             card.Controls.Add(stack);
             card.AttachInteractiveHover(stack);
@@ -2901,7 +2906,7 @@ namespace DualRemote
 
         private Control BuildEmptyWorkspaceCard(bool hasAnyDevices)
         {
-            var card = new Theme.Card { Padding = new Padding(24, 22, 24, 22) };
+            var card = new Theme.Card { Padding = new Padding(28, 28, 28, 28) };
             var stack = Theme.Grid(1);
             Theme.FillColumn(stack);
 
@@ -2915,6 +2920,13 @@ namespace DualRemote
                     : "清空搜索关键词或切换回「全部」查看全部在线与历史设备。")
                 : "在另一台电脑或手机打开 BoBo远程（或上方输入对方 9 位设备码/邀请口令），即可一键高清连控。";
 
+            var heroTile = new Theme.IconTile(filtered ? Theme.Glyph.Search : Theme.Glyph.BentoGrid, true, Theme.AccentLight, Theme.Accent, 11f);
+            var iconRow = Theme.Grid(3);
+            Theme.FillColumn(iconRow);
+            Theme.FixedColumn(iconRow, 44);
+            Theme.FillColumn(iconRow);
+            Theme.Row(iconRow, 44, null, heroTile, null);
+
             var titleLbl = Theme.Text(title, Theme.TextSize.Section, Theme.Ink);
             titleLbl.TextAlign = ContentAlignment.MiddleCenter;
             var subLbl = Theme.Text(sub, Theme.TextSize.Small, Theme.Muted);
@@ -2922,9 +2934,9 @@ namespace DualRemote
 
             var btnRow = Theme.Grid(5);
             Theme.FillColumn(btnRow);
-            Theme.FixedColumn(btnRow, 126);
-            Theme.FixedColumn(btnRow, 10);
-            Theme.FixedColumn(btnRow, 126);
+            Theme.FixedColumn(btnRow, 136);
+            Theme.FixedColumn(btnRow, 12);
+            Theme.FixedColumn(btnRow, 136);
             Theme.FillColumn(btnRow);
 
             Button leftBtn;
@@ -2948,14 +2960,15 @@ namespace DualRemote
                 rightBtn.Click += delegate { ShowPage(AssistPage); };
             }
 
-            Theme.Row(btnRow, 36, null, leftBtn, null, rightBtn, null);
+            Theme.Row(btnRow, 38, null, leftBtn, null, rightBtn, null);
 
-            Theme.Row(stack, 14);
+            Theme.Row(stack, 44, iconRow);
+            Theme.Row(stack, 12);
             Theme.Row(stack, 28, titleLbl);
             Theme.Row(stack, 6);
             Theme.Row(stack, 24, subLbl);
-            Theme.Row(stack, 18);
-            Theme.Row(stack, 36, btnRow);
+            Theme.Row(stack, 20);
+            Theme.Row(stack, 38, btnRow);
             card.Controls.Add(stack);
             return card;
         }
@@ -3222,13 +3235,13 @@ namespace DualRemote
             Theme.FixedColumn(head, 126);
             Theme.FixedColumn(head, 12);
             Theme.FixedColumn(head, 86);
-            Theme.FixedColumn(head, 6);
+            Theme.FixedColumn(head, 8);
             Theme.FixedColumn(head, 78);
-            Theme.FixedColumn(head, 6);
+            Theme.FixedColumn(head, 8);
             Theme.FixedColumn(head, 74);
 
             var backBtn = Theme.Action("返回工作台", Theme.ButtonStyle.Secondary, Theme.Glyph.ChevronLeft);
-            backBtn.Margin = new Padding(0, 4, 0, 4);
+            backBtn.Margin = new Padding(0, 3, 0, 3);
             backBtn.Click += delegate { ShowPage(AllDevicesPage); };
 
             detailTitleLabel = Theme.Text("未选择设备", Theme.TextSize.Title, Theme.Ink);
@@ -3237,18 +3250,18 @@ namespace DualRemote
             detailStatusBadge.AlignRight = true;
 
             detailFavButton = Theme.Action("收藏", Theme.ButtonStyle.Secondary, Theme.Glyph.Star);
-            detailFavButton.Margin = new Padding(0, 4, 0, 4);
+            detailFavButton.Margin = new Padding(0, 3, 0, 3);
             detailFavButton.Click += delegate { ToggleDetailDeviceFavorite(); };
 
             detailRenameButton = Theme.Action("备注", Theme.ButtonStyle.Secondary, Theme.Glyph.Edit);
-            detailRenameButton.Margin = new Padding(0, 4, 0, 4);
+            detailRenameButton.Margin = new Padding(0, 3, 0, 3);
             detailRenameButton.Click += delegate
             {
                 if (detailDevicePeer != null) ShowRenameDeviceDialog(detailDevicePeer, detailDeviceName);
             };
 
             detailRemoveButton = Theme.Action("移除", Theme.ButtonStyle.DangerSoft);
-            detailRemoveButton.Margin = new Padding(0, 4, 0, 4);
+            detailRemoveButton.Margin = new Padding(0, 3, 0, 3);
             detailRemoveButton.Click += delegate
             {
                 if (string.IsNullOrEmpty(detailDeviceAddress) || deviceCatalog == null) return;
@@ -3264,9 +3277,9 @@ namespace DualRemote
 
             Theme.Row(head, 42, backBtn, null, detailTitleLabel, null, detailStatusBadge, null, detailFavButton, null, detailRenameButton, null, detailRemoveButton);
             Theme.Row(desk, 42, head);
-            Theme.Row(desk, 16);
+            Theme.Row(desk, 18);
 
-            var leftCard = new Theme.Card { Padding = new Padding(1, 1, 1, 8) };
+            var leftCard = new Theme.Card { Padding = new Padding(1, 1, 1, 10) };
             detailLeftCard = leftCard;
             var lc = Theme.Grid(1);
             Theme.FillColumn(lc);
@@ -3278,13 +3291,13 @@ namespace DualRemote
                     await ConnectToDeviceAsync(detailDeviceAddress, detailDeviceName, detailDevicePeer);
             };
             detailPreviewCanvas.DisconnectRequested += delegate { DisconnectActiveStreamSession(); };
-            Theme.Row(lc, 224, detailPreviewCanvas);
+            Theme.Row(lc, 236, detailPreviewCanvas);
             Theme.Row(lc, 1, Theme.Rule());
 
             var quickActions = Theme.Grid(3);
-            quickActions.Padding = new Padding(16, 14, 16, 6);
+            quickActions.Padding = new Padding(18, 16, 18, 10);
             Theme.FillColumn(quickActions);
-            Theme.FixedColumn(quickActions, 10);
+            Theme.FixedColumn(quickActions, 12);
             Theme.FillColumn(quickActions);
 
             var actSend = Theme.Action("加密发送文件", Theme.ButtonStyle.Secondary, Theme.Glyph.Send);
@@ -3316,25 +3329,25 @@ namespace DualRemote
                 }
             };
 
-            Theme.Row(quickActions, 38, actSend, null, detailWolBtn);
-            Theme.Row(quickActions, 10);
-            Theme.Row(quickActions, 38, actAuth, null, actCopy);
+            Theme.Row(quickActions, 40, actSend, null, detailWolBtn);
+            Theme.Row(quickActions, 12);
+            Theme.Row(quickActions, 40, actAuth, null, actCopy);
             Theme.FillRow(quickActions);
-            Theme.Row(lc, 114, quickActions);
+            Theme.Row(lc, 126, quickActions);
             Theme.FillRow(lc);
             leftCard.Controls.Add(lc);
 
-            var rightCard = new Theme.Card { Padding = new Padding(20, 16, 20, 16) };
+            var rightCard = new Theme.Card { Padding = new Padding(22, 18, 22, 18) };
             detailRightCard = rightCard;
             var rc = Theme.Grid(1);
             Theme.FillColumn(rc);
 
-            Theme.Row(rc, 22, Theme.Text("设备档案", Theme.TextSize.Caption, Theme.CaptionInk));
-            Theme.Row(rc, 8);
+            Theme.Row(rc, 24, Theme.Text("设备档案", Theme.TextSize.Caption, Theme.CaptionInk));
+            Theme.Row(rc, 10);
 
             detailSpecAddressVal = Theme.Text("—", Theme.TextSize.CodeBold, Theme.Ink);
-            detailSpecRouteVal = Theme.Text("—", Theme.TextSize.Small, Theme.BodyInk);
-            detailSpecAuthVal = Theme.Text("—", Theme.TextSize.Small, Theme.BodyInk);
+            detailSpecRouteVal = Theme.Text("—", Theme.TextSize.Label, Theme.Ink);
+            detailSpecAuthVal = Theme.Text("—", Theme.TextSize.Label, Theme.Ink);
             AddDetailSpecRow(rc, "连接地址", detailSpecAddressVal);
             AddDetailSpecRow(rc, "线路详情", detailSpecRouteVal);
             AddDetailSpecRow(rc, "信任状态", detailSpecAuthVal);
@@ -3349,29 +3362,29 @@ namespace DualRemote
             Theme.FixedColumn(qHead, 112);
             var moreQLink = Theme.Action("更多画质设置", Theme.ButtonStyle.Link, Theme.Glyph.Sliders);
             moreQLink.Click += delegate { ShowPage(SettingsPage); SelectSettingsTab(2); };
-            Theme.Row(qHead, 24, Theme.Text("一键画质直达", Theme.TextSize.Caption, Theme.CaptionInk), null, moreQLink);
-            Theme.Row(rc, 24, qHead);
+            Theme.Row(qHead, 26, Theme.Text("一键画质直达", Theme.TextSize.Caption, Theme.CaptionInk), null, moreQLink);
+            Theme.Row(rc, 26, qHead);
             Theme.Row(rc, 10);
 
             var qGrid = Theme.Grid(3);
             Theme.FillColumn(qGrid);
-            Theme.FixedColumn(qGrid, 10);
+            Theme.FixedColumn(qGrid, 12);
             Theme.FillColumn(qGrid);
 
-            Theme.Row(qGrid, 40, MakeQuickPresetButton("自动推荐 · 自适应", AutoQualityProfile), null, MakeQuickPresetButton("外网流畅 1080p60", WanWideProfile));
-            Theme.Row(qGrid, 8);
-            Theme.Row(qGrid, 40, MakeQuickPresetButton("外网高清 2K60", 2), null, MakeQuickPresetButton("局域网 2K120 高刷", 6));
-            Theme.Row(qGrid, 8);
-            Theme.Row(qGrid, 40, MakeQuickPresetButton("电竞高刷 2K144", 7), null, MakeQuickPresetButton("4K60 超清办公", 8));
+            Theme.Row(qGrid, 44, MakeQuickPresetButton("自动推荐 · 自适应", AutoQualityProfile), null, MakeQuickPresetButton("外网流畅 1080p60", WanWideProfile));
+            Theme.Row(qGrid, 12);
+            Theme.Row(qGrid, 44, MakeQuickPresetButton("外网高清 2K60", 2), null, MakeQuickPresetButton("局域网 2K120 高刷", 6));
+            Theme.Row(qGrid, 12);
+            Theme.Row(qGrid, 44, MakeQuickPresetButton("电竞高刷 2K144", 7), null, MakeQuickPresetButton("4K60 超清办公", 8));
             Theme.FillRow(qGrid);
-            Theme.Row(rc, 140, qGrid);
+            Theme.Row(rc, 156, qGrid);
             Theme.FillRow(rc);
             rightCard.Controls.Add(rc);
 
             detailSplitHost = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Theme.Workspace };
             RebuildDetailSplitLayout(false);
             detailSplitRow = desk.RowCount;
-            Theme.Row(desk, 354, detailSplitHost);
+            Theme.Row(desk, 378, detailSplitHost);
 
             detailViewport.ContentWidthChanged += delegate(int contentW) { AdjustDetailPreviewAspect(contentW); };
             RecalculateDetailDeskHeight();
@@ -3382,11 +3395,11 @@ namespace DualRemote
         {
             valLabel.AutoEllipsis = true;
             var r = Theme.Grid(3);
-            Theme.FixedColumn(r, 72);
+            Theme.FixedColumn(r, 76);
             Theme.FixedColumn(r, 8);
             Theme.FillColumn(r);
-            Theme.Row(r, 24, Theme.Text(label, Theme.TextSize.Small, Theme.Muted), null, valLabel);
-            Theme.Row(parent, 26, r);
+            Theme.Row(r, 26, Theme.Text(label, Theme.TextSize.Small, Theme.Muted), null, valLabel);
+            Theme.Row(parent, 28, r);
         }
 
         private void RebuildDetailSplitLayout(bool stacked)
@@ -3402,8 +3415,8 @@ namespace DualRemote
                     detailSplitHost.Controls[i].Dispose();
 
                 float scale = initialScaleApplied ? CurrentDpiScale() : 1f;
-                int gap = (int)Math.Round(16f * scale);
-                int cardH = (int)Math.Round(352f * scale);
+                int gap = (int)Math.Round(20f * scale);
+                int cardH = (int)Math.Round(378f * scale);
 
                 if (stacked)
                 {
@@ -3419,9 +3432,9 @@ namespace DualRemote
                 {
                     var g = Theme.Grid(3);
                     g.BackColor = Theme.Workspace;
-                    g.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 54f));
+                    g.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
                     Theme.FixedColumn(g, gap);
-                    g.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 46f));
+                    g.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
                     Theme.Row(g, cardH, detailLeftCard, null, detailRightCard);
                     detailSplitHost.Controls.Add(g);
                 }
@@ -3453,7 +3466,7 @@ namespace DualRemote
             if (wantStacked != detailStackedMode)
             {
                 RebuildDetailSplitLayout(wantStacked);
-                detailDesk.RowStyles[detailSplitRow].Height = wantStacked ? (int)Math.Round(720f * scale) : (int)Math.Round(354f * scale);
+                detailDesk.RowStyles[detailSplitRow].Height = wantStacked ? (int)Math.Round(776f * scale) : (int)Math.Round(378f * scale);
                 RecalculateDetailDeskHeight();
                 if (detailViewport != null) detailViewport.RefreshLayout();
             }

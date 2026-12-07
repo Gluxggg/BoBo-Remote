@@ -22,7 +22,7 @@ namespace DualRemote
         private readonly Control[] pages = new Control[6];
         private readonly Theme.StatusBanner settingsBanner = new Theme.StatusBanner("设置变更会自动保存到本机。");
         private readonly Theme.Badge diagStatusBadge = new Theme.Badge("检测本机宿主中…", Theme.PillTone.Neutral);
-        private readonly Label diagVersionLabel = Theme.Text("正在检查本机 BoBo V6 状态…", Theme.TextSize.Small, Theme.Muted);
+        private readonly Label diagVersionLabel = Theme.Text("正在检查本机 BoBo V6 状态…", Theme.TextSize.LabelBold, Theme.Ink);
         private readonly Label diagDetailsLabel = Theme.Text("", Theme.TextSize.Small, Theme.BodyInk);
 
         private TableLayoutPanel topBarGrid;
@@ -71,12 +71,15 @@ namespace DualRemote
         // Auto-Update Center UI & state
         private Theme.Card updateCenterCard;
         private TableLayoutPanel updateCenterLayout;
+        private TableLayoutPanel updateTopRowGrid;
         private Theme.IconTile updateCenterIcon;
         private Label updateCenterTitleLabel;
         private Theme.Badge updateCenterBadge;
         private Label updateCenterDetailLabel;
         private Theme.UpdateProgressBar updateProgressBar;
         private int updateProgressRowIndex = -1;
+        private int updateSecondaryCol = -1;
+        private int updateSecondaryGapCol = -1;
         private Button updateActionButton;
         private Button updateSecondaryButton;
         private ComboBox autoUpdateModeCombo;
@@ -238,7 +241,7 @@ namespace DualRemote
         {
             var bar = new CaptionPassThroughGrid { ColumnCount = 15, RowCount = 0, Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = Padding.Empty };
             topBarGrid = bar;
-            Theme.FixedColumn(bar, 204);           // 0: Brand + Version pill
+            Theme.FixedColumn(bar, 212);           // 0: Brand + Version pill
             Theme.FillColumn(bar);                 // 1: Centered StudioTopNav (passes drag on empty margins)
             topUpdateCol = bar.ColumnStyles.Count;
             Theme.FixedColumn(bar, 0);             // 2: Conditional Update Ready Pill
@@ -248,12 +251,12 @@ namespace DualRemote
             Theme.FixedColumn(bar, 0);             // 4: Conditional Exit Control Pill
             topDisconnectGapCol = bar.ColumnStyles.Count;
             Theme.FixedColumn(bar, 0);             // 5: Gap
-            Theme.FixedColumn(bar, 152);           // 6: Compact Live Host Identity Pill (copy code / popover)
-            Theme.FixedColumn(bar, 6);             // 7: Gap
+            Theme.FixedColumn(bar, 146);           // 6: Compact Live Host Identity Pill (copy code / popover)
+            Theme.FixedColumn(bar, 8);             // 7: Gap
             Theme.FixedColumn(bar, 34);            // 8: Privacy Shield Quick Toggle
-            Theme.FixedColumn(bar, 4);             // 9: Gap
+            Theme.FixedColumn(bar, 6);             // 9: Gap
             Theme.FixedColumn(bar, 34);            // 10: More Menu (...)
-            Theme.FixedColumn(bar, 15);            // 11: Hairline divider
+            Theme.FixedColumn(bar, 13);            // 11: Hairline divider
             Theme.FixedColumn(bar, 38);            // 12: Minimize
             Theme.FixedColumn(bar, 38);            // 13: Maximize/Restore
             Theme.FixedColumn(bar, 40);            // 14: Close
@@ -332,7 +335,7 @@ namespace DualRemote
 
         private sealed class BrandHeaderControl : Control
         {
-            private static readonly Font CachedTitleFont = new Font("Microsoft YaHei UI", 10.25f, FontStyle.Bold);
+            private static readonly Font CachedTitleFont = new Font("Microsoft YaHei UI", 10.75f, FontStyle.Bold);
 
             internal BrandHeaderControl()
             {
@@ -363,7 +366,7 @@ namespace DualRemote
                 float scale = g.DpiX / 96f;
                 float catW = (float)Math.Round(29f * scale);
                 float catH = (float)Math.Round(26f * scale);
-                float left = (float)Math.Round(14f * scale);
+                float left = (float)Math.Round(16f * scale);
                 float top = (float)Math.Round((Height - catH) / 2f);
                 var catRect = new RectangleF(left, top, catW, catH);
                 Theme.DrawBrandCatCutout(g, catRect, false, true);
@@ -379,8 +382,8 @@ namespace DualRemote
                 Font verFont = Theme.GetFont(Theme.TextSize.Code);
                 Size verSz = TextRenderer.MeasureText(g, ver, verFont, new Size(int.MaxValue, Height),
                     TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
-                int pillW = verSz.Width + (int)Math.Round(9 * scale);
-                int pillH = Math.Max((int)Math.Round(17 * scale), verSz.Height + (int)Math.Round(2 * scale));
+                int pillW = verSz.Width + (int)Math.Round(10 * scale);
+                int pillH = Math.Max((int)Math.Round(18 * scale), verSz.Height + (int)Math.Round(2 * scale));
                 int pillX = textLeft + titleSz.Width + (int)Math.Round(6 * scale);
                 if (pillX + pillW + 2 < Width)
                 {
@@ -572,7 +575,7 @@ namespace DualRemote
                 Color bd = copiedActive ? Theme.SuccessBorder : Theme.Mix(Theme.Stroke, Theme.StrokeStrong, hT);
                 Theme.Surface(g, rect, rad, bg, bd, 1f);
 
-                int chevW = (int)Math.Round(26f * scale);
+                int chevW = (int)Math.Round(24f * scale);
                 chevronRect = new Rectangle(Width - chevW, 0, chevW, Height);
                 if (overChevron && !copiedActive)
                 {
@@ -596,7 +599,7 @@ namespace DualRemote
                     float chkDim = 12f * scale;
                     Theme.DrawAnimatedCheck(g, new RectangleF(textLeft, (Height - chkDim) * 0.5f, chkDim, chkDim), Theme.Success, cT, scale);
                     var tr = new Rectangle(textLeft + (int)Math.Round(chkDim + 4f * scale), 0, Math.Max(10, textRight - textLeft - (int)Math.Round(chkDim + 4f * scale)), Height);
-                    TextRenderer.DrawText(g, "已复制", Theme.GetFont(Theme.TextSize.Small), tr, Theme.Success, Color.Transparent,
+                    TextRenderer.DrawText(g, "已复制", Theme.GetFont(Theme.TextSize.LabelBold), tr, Theme.Success, Color.Transparent,
                         TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                 }
                 else
@@ -608,8 +611,8 @@ namespace DualRemote
 
                 float icoSz = 11.5f * scale;
                 Theme.DrawGlyph(g, Theme.Glyph.ChevronDown,
-                    new RectangleF(chevronRect.X + (chevronRect.Width - icoSz) * 0.5f - 1f, (Height - icoSz) * 0.5f, icoSz, icoSz),
-                    overChevron ? Theme.Ink : Theme.Muted);
+                    new RectangleF(chevronRect.X + (chevronRect.Width - icoSz) * 0.5f, (Height - icoSz) * 0.5f, icoSz, icoSz),
+                    overChevron ? Theme.Ink : Theme.BodyInk);
             }
         }
 
@@ -683,24 +686,28 @@ namespace DualRemote
             }
         }
 
-        private Theme.SlimScrollViewport CreatePage(int initialHeight, out TableLayoutPanel desk)
+        private Theme.SlimScrollViewport CreatePage(int initialHeight, out TableLayoutPanel desk, int maxContentLogicalWidth = 1240)
         {
             var viewport = new Theme.SlimScrollViewport { SuspendResponsiveLayout = !initialScaleApplied };
             var pageDesk = Theme.Grid(1);
             Theme.FillColumn(pageDesk);
             pageDesk.Dock = DockStyle.None;
             pageDesk.Height = initialHeight;
-            pageDesk.Padding = new Padding(28, 20, 28, 24);
+            pageDesk.Padding = new Padding(28, 24, 28, 28);
             pageDesk.BackColor = Theme.Workspace;
             viewport.ContentWidthChanged += delegate(int contentW)
             {
                 if (!initialScaleApplied) return;
                 float scale = CurrentDpiScale();
                 float logicalW = contentW / Math.Max(1f, scale);
-                int hPadLogical = logicalW < 760f ? 18 : (logicalW < 1180f ? 26 : 36);
+                int basePad = logicalW < 760f ? 18 : (logicalW < 1180f ? 28 : 34);
+                int centeredPad = (maxContentLogicalWidth > 0 && logicalW > maxContentLogicalWidth + basePad * 2)
+                    ? (int)Math.Round((logicalW - maxContentLogicalWidth) * 0.5f)
+                    : basePad;
+                int hPadLogical = Math.Max(basePad, centeredPad);
                 int hPad = (int)Math.Round(hPadLogical * scale);
-                int topPad = (int)Math.Round(20 * scale);
-                int botPad = (int)Math.Round(24 * scale);
+                int topPad = (int)Math.Round(24 * scale);
+                int botPad = (int)Math.Round(28 * scale);
                 Padding next = new Padding(hPad, topPad, hPad, botPad);
                 if (pageDesk.Padding != next)
                     pageDesk.Padding = next;
@@ -759,7 +766,7 @@ namespace DualRemote
 
             var split = Theme.Grid(3);
             split.BackColor = Theme.Workspace;
-            Theme.FixedColumn(split, 192);
+            Theme.FixedColumn(split, 204);
             Theme.FixedColumn(split, 1);
             Theme.FillColumn(split);
             Theme.FillRow(split);
@@ -769,7 +776,7 @@ namespace DualRemote
             {
                 Dock = DockStyle.Fill,
                 Margin = Padding.Empty,
-                Padding = new Padding(14, 20, 12, 16),
+                Padding = new Padding(16, 24, 14, 18),
                 BackColor = Theme.Workspace
             };
             settingsNavPane = navHost;
@@ -777,8 +784,10 @@ namespace DualRemote
             navGrid.BackColor = Theme.Workspace;
             Theme.FillColumn(navGrid);
 
-            Theme.Row(navGrid, 30, Theme.Text("偏好设置", Theme.TextSize.Section, Theme.Ink));
-            Theme.Row(navGrid, 12);
+            var navHeader = Theme.Text("偏好设置", Theme.TextSize.Section, Theme.Ink);
+            navHeader.Padding = new Padding(14, 0, 0, 0);
+            Theme.Row(navGrid, 32, navHeader);
+            Theme.Row(navGrid, 14);
 
             Theme.Glyph[] catGlyphs =
             {
@@ -794,31 +803,32 @@ namespace DualRemote
                 Theme.SetNavIndent(btn, 0);
                 btn.Click += delegate { SelectSettingsTab(idx); };
                 settingsCategoryButtons[i] = btn;
-                Theme.Row(navGrid, 38, btn);
-                Theme.Row(navGrid, 4);
+                Theme.Row(navGrid, 40, btn);
+                Theme.Row(navGrid, 6);
             }
 
             Theme.FillRow(navGrid);
             Theme.Row(navGrid, 1, Theme.Rule());
-            Theme.Row(navGrid, 10);
-            var aboutBtn = Theme.Action("关于 BoBo远程", Theme.ButtonStyle.Quiet, Theme.Glyph.Info);
+            Theme.Row(navGrid, 12);
+            var aboutBtn = Theme.Action("关于 BoBo远程", Theme.ButtonStyle.Navigation, Theme.Glyph.Info);
+            Theme.SetNavIndent(aboutBtn, 0);
             aboutBtn.Click += delegate { ShowAboutDialog(); };
-            Theme.Row(navGrid, 32, aboutBtn);
+            Theme.Row(navGrid, 36, aboutBtn);
             navHost.Controls.Add(navGrid);
 
             var divider = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Theme.Divider };
 
             // Right fluid scrollable content viewport
             TableLayoutPanel desk;
-            var viewport = CreatePage(760, out desk);
+            var viewport = CreatePage(760, out desk, 900);
             settingsViewport = viewport;
             settingsDesk = desk;
 
             settingsCategoryHeading = Theme.Text(SettingsCategoryTitles[0], Theme.TextSize.Title, Theme.Ink);
             settingsCategorySubtitle = Theme.Text(SettingsCategorySubtitles[0], Theme.TextSize.Small, Theme.Muted);
-            Theme.Row(desk, 36, settingsCategoryHeading);
-            Theme.Row(desk, 22, settingsCategorySubtitle);
-            Theme.Row(desk, 16);
+            Theme.Row(desk, 38, settingsCategoryHeading);
+            Theme.Row(desk, 24, settingsCategorySubtitle);
+            Theme.Row(desk, 20);
 
             settingsTabHost = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Theme.Workspace };
             settingsTabPanels = new Control[]
@@ -896,7 +906,7 @@ namespace DualRemote
 
         private Control BuildAutoUpdateCenterCard()
         {
-            var card = new Theme.Card { Padding = new Padding(20, 16, 20, 14) };
+            var card = new Theme.Card { Padding = new Padding(22, 18, 22, 16) };
             updateCenterCard = card;
             var root = Theme.Grid(1);
             Theme.FillColumn(root);
@@ -904,21 +914,24 @@ namespace DualRemote
 
             // Row 0: Version hero + status badge + actions (Check / Update / Restart + Cancel / Notes)
             var top = Theme.Grid(7);
-            Theme.FixedColumn(top, 38);
-            Theme.FixedColumn(top, 12);
+            updateTopRowGrid = top;
+            Theme.FixedColumn(top, 40);
+            Theme.FixedColumn(top, 14);
             Theme.FillColumn(top);
-            Theme.FixedColumn(top, 10);
-            Theme.FixedColumn(top, 92);
-            Theme.FixedColumn(top, 8);
-            Theme.FixedColumn(top, 134);
+            Theme.FixedColumn(top, 12);
+            updateSecondaryCol = top.ColumnStyles.Count;
+            Theme.FixedColumn(top, 0);
+            updateSecondaryGapCol = top.ColumnStyles.Count;
+            Theme.FixedColumn(top, 0);
+            Theme.FixedColumn(top, 136);
 
             updateCenterIcon = new Theme.IconTile(Theme.Glyph.CloudDownload, true, Theme.SurfaceSubtle, Theme.Accent, 9f);
-            updateCenterIcon.Margin = new Padding(0, 2, 0, 2);
+            updateCenterIcon.Margin = new Padding(0, 4, 0, 4);
 
             var titleStack = Theme.Grid(1);
             Theme.FillColumn(titleStack);
             var titleLine = Theme.Grid(3);
-            Theme.FixedColumn(titleLine, 166);
+            Theme.FixedColumn(titleLine, 138);
             Theme.FixedColumn(titleLine, 8);
             Theme.FillColumn(titleLine);
             updateCenterTitleLabel = Theme.Text("BoBo远程 v" + AppUpdater.CurrentVersion, Theme.TextSize.Section, Theme.Ink);
@@ -928,39 +941,39 @@ namespace DualRemote
             Theme.Row(titleStack, 26, titleLine);
             updateCenterDetailLabel = Theme.Text("后台静默校验 GitHub Releases · 支持增量热更与自动回滚保护", Theme.TextSize.Small, Theme.Muted);
             updateCenterDetailLabel.AutoEllipsis = true;
-            Theme.Row(titleStack, 20, updateCenterDetailLabel);
+            Theme.Row(titleStack, 22, updateCenterDetailLabel);
 
             updateSecondaryButton = Theme.Action("更新日志", Theme.ButtonStyle.Secondary, Theme.Glyph.Info);
             updateSecondaryButton.Visible = false;
-            updateSecondaryButton.Margin = new Padding(0, 5, 0, 5);
+            updateSecondaryButton.Margin = new Padding(0, 6, 0, 6);
             updateSecondaryButton.Click += delegate { HandleUpdateSecondaryClick(); };
 
             updateActionButton = Theme.Action("检查更新", Theme.ButtonStyle.Primary, Theme.Glyph.CloudDownload);
-            updateActionButton.Margin = new Padding(0, 5, 0, 5);
+            updateActionButton.Margin = new Padding(0, 6, 0, 6);
             updateActionButton.Click += async delegate { await HandleUpdateButtonClickAsync(); };
 
-            Theme.Row(top, 46, updateCenterIcon, null, titleStack, null, updateSecondaryButton, null, updateActionButton);
-            Theme.Row(root, 46, top);
+            Theme.Row(top, 48, updateCenterIcon, null, titleStack, null, updateSecondaryButton, null, updateActionButton);
+            Theme.Row(root, 48, top);
 
             // Row 1: Smooth animated progress bar (collapses to 0px when idle)
-            updateProgressBar = new Theme.UpdateProgressBar { Visible = false, Margin = new Padding(0, 6, 0, 2) };
+            updateProgressBar = new Theme.UpdateProgressBar { Visible = false, Margin = new Padding(0, 8, 0, 2) };
             updateProgressRowIndex = root.RowCount;
             Theme.Row(root, 0, updateProgressBar);
 
-            Theme.Row(root, 12);
+            Theme.Row(root, 14);
             Theme.Row(root, 1, Theme.Rule());
-            Theme.Row(root, 12);
+            Theme.Row(root, 14);
 
             // Row 5: Unified Auto-Update Policy selector right inside the Version Card!
             var policyRow = Theme.Grid(3);
             Theme.FillColumn(policyRow);
             Theme.FixedColumn(policyRow, 14);
-            Theme.FixedColumn(policyRow, 234);
+            Theme.FixedColumn(policyRow, 238);
 
             autoUpdatePolicyText = new Theme.TwoLineText(
                 "自动更新模式",
                 DescribeAutoUpdateMode(autoUpdateMode),
-                Theme.TextSize.Label,
+                Theme.TextSize.LabelBold,
                 Theme.Ink,
                 Theme.Muted);
 
@@ -1048,15 +1061,15 @@ namespace DualRemote
             Theme.FillColumn(page);
 
             // Section 1: Dedicated Auto-Update Center (front & center)
-            Theme.Row(page, 22, Theme.Text("软件与自动更新", Theme.TextSize.Caption, Theme.CaptionInk));
-            Theme.Row(page, 8);
+            Theme.Row(page, 26, Theme.Text("软件与自动更新", Theme.TextSize.Caption, Theme.CaptionInk));
+            Theme.Row(page, 10);
             var updCard = BuildAutoUpdateCenterCard();
             Theme.Row(page, SumRows(updateCenterLayout) + updCard.Padding.Vertical, updCard);
-            Theme.Row(page, 18);
+            Theme.Row(page, 22);
 
             // Section 2: System & Preferences
-            Theme.Row(page, 22, Theme.Text("启动与行为", Theme.TextSize.Caption, Theme.CaptionInk));
-            Theme.Row(page, 8);
+            Theme.Row(page, 26, Theme.Text("启动与行为", Theme.TextSize.Caption, Theme.CaptionInk));
+            Theme.Row(page, 10);
 
             var basicCard = new Theme.Card { Padding = new Padding(1, 2, 1, 2) };
             var basicList = Theme.Grid(1);
@@ -1125,10 +1138,10 @@ namespace DualRemote
 
             basicCard.Controls.Add(basicList);
             Theme.Row(page, SumRows(basicList) + basicCard.Padding.Vertical, basicCard);
-            Theme.Row(page, 18);
+            Theme.Row(page, 22);
 
-            Theme.Row(page, 22, Theme.Text("引导与数据", Theme.TextSize.Caption, Theme.CaptionInk));
-            Theme.Row(page, 8);
+            Theme.Row(page, 26, Theme.Text("引导与数据", Theme.TextSize.Caption, Theme.CaptionInk));
+            Theme.Row(page, 10);
 
             var miscCard = new Theme.Card { Padding = new Padding(1, 2, 1, 2) };
             var miscList = Theme.Grid(1);
@@ -1156,8 +1169,8 @@ namespace DualRemote
             var page = Theme.Grid(1);
             Theme.FillColumn(page);
 
-            Theme.Row(page, 22, Theme.Text("画面与音频", Theme.TextSize.Caption, Theme.CaptionInk));
-            Theme.Row(page, 8);
+            Theme.Row(page, 26, Theme.Text("画面与音频", Theme.TextSize.Caption, Theme.CaptionInk));
+            Theme.Row(page, 10);
 
             var mediaCard = new Theme.Card { Padding = new Padding(1, 2, 1, 2) };
             var mediaList = Theme.Grid(1);
@@ -1200,10 +1213,10 @@ namespace DualRemote
 
             mediaCard.Controls.Add(mediaList);
             Theme.Row(page, SumRows(mediaList) + mediaCard.Padding.Vertical, mediaCard);
-            Theme.Row(page, 16);
+            Theme.Row(page, 22);
 
-            Theme.Row(page, 22, Theme.Text("操控与隐私", Theme.TextSize.Caption, Theme.CaptionInk));
-            Theme.Row(page, 8);
+            Theme.Row(page, 26, Theme.Text("操控与隐私", Theme.TextSize.Caption, Theme.CaptionInk));
+            Theme.Row(page, 10);
 
             var controlCard = new Theme.Card { Padding = new Padding(1, 2, 1, 2) };
             var controlList = Theme.Grid(1);
@@ -1239,7 +1252,7 @@ namespace DualRemote
             var page = Theme.Grid(1);
             Theme.FillColumn(page);
 
-            var hostCard = new Theme.Card { Padding = new Padding(20, 16, 20, 16) };
+            var hostCard = new Theme.Card { Padding = new Padding(22, 18, 22, 18) };
             perfDiagCard = hostCard;
             var h = Theme.Grid(1);
             Theme.FillColumn(h);
@@ -1251,13 +1264,13 @@ namespace DualRemote
             Theme.FixedColumn(head, 206);
             Theme.Row(head, 28, Theme.Text("本机被控诊断", Theme.TextSize.Section, Theme.Ink), null, diagStatusBadge);
             Theme.Row(h, 28, head);
-            Theme.Row(h, 4);
-            Theme.Row(h, 22, diagVersionLabel);
+            Theme.Row(h, 6);
+            Theme.Row(h, 24, diagVersionLabel);
             Theme.Row(h, 6);
             diagDetailsLabel.TextAlign = ContentAlignment.TopLeft;
             diagDetailsLabel.AutoEllipsis = false;
             Theme.Row(h, 52, diagDetailsLabel);
-            Theme.Row(h, 10);
+            Theme.Row(h, 12);
 
             var btnBar = Theme.Grid(4);
             Theme.FixedColumn(btnBar, 114);
@@ -1299,11 +1312,11 @@ namespace DualRemote
             Theme.Row(h, 36, btnBar);
             hostCard.Controls.Add(h);
 
-            Theme.Row(page, 192, hostCard);
-            Theme.Row(page, 16);
+            Theme.Row(page, 204, hostCard);
+            Theme.Row(page, 22);
 
-            Theme.Row(page, 22, Theme.Text("跨网与权限矩阵", Theme.TextSize.Caption, Theme.CaptionInk));
-            Theme.Row(page, 8);
+            Theme.Row(page, 26, Theme.Text("跨网与权限矩阵", Theme.TextSize.Caption, Theme.CaptionInk));
+            Theme.Row(page, 10);
 
             var card = new Theme.Card { Padding = new Padding(1, 2, 1, 2) };
             var list = Theme.Grid(1);
@@ -1386,23 +1399,23 @@ namespace DualRemote
             if (addTopRule) Theme.Row(list, 1, Theme.Rule());
 
             var row = Theme.Grid(5);
-            Theme.FixedColumn(row, 32);
-            Theme.FixedColumn(row, 12);
+            Theme.FixedColumn(row, 34);
+            Theme.FixedColumn(row, 14);
             Theme.FillColumn(row);
-            Theme.FixedColumn(row, 12);
+            Theme.FixedColumn(row, 16);
             Theme.FixedColumn(row, actionWidth);
 
             var icon = new Theme.IconTile(glyph, true, Theme.SurfaceSubtle, Theme.BodyInk, 8f);
-            icon.Margin = new Padding(0, 5, 0, 5);
-            var textBlock = new Theme.TwoLineText(title, description, Theme.TextSize.Label, Theme.Ink, Theme.Muted);
+            icon.Margin = new Padding(0, 4, 0, 4);
+            var textBlock = new Theme.TwoLineText(title, description, Theme.TextSize.LabelBold, Theme.Ink, Theme.Muted);
 
-            action.Margin = new Padding(0, 4, 0, 4);
+            action.Margin = new Padding(0, 3, 0, 3);
             Theme.Row(row, 42, icon, null, textBlock, null, action);
 
-            var rowWrap = new Theme.SettingRow(icon, textBlock) { Padding = new Padding(18, 10, 18, 10) };
+            var rowWrap = new Theme.SettingRow(icon, textBlock) { Padding = new Padding(20, 12, 20, 12) };
             rowWrap.Controls.Add(row);
             rowWrap.HookHoverChildren(rowWrap);
-            Theme.Row(list, 62, rowWrap);
+            Theme.Row(list, 66, rowWrap);
             return textBlock;
         }
 
@@ -2147,6 +2160,24 @@ namespace DualRemote
                     break;
             }
             SyncTopUpdatePillVisibility();
+            SyncUpdateSecondaryButtonColumn();
+        }
+
+        private void SyncUpdateSecondaryButtonColumn()
+        {
+            if (updateTopRowGrid == null || updateSecondaryButton == null || updateSecondaryCol < 0 || updateSecondaryGapCol < 0) return;
+            bool show = updateSecondaryButton.Visible;
+            float scale = CurrentDpiScale();
+            float colW = show ? (float)Math.Round(98f * scale) : 0f;
+            float gapW = show ? (float)Math.Round(8f * scale) : 0f;
+            if (Math.Abs(updateTopRowGrid.ColumnStyles[updateSecondaryCol].Width - colW) > 1f
+                || Math.Abs(updateTopRowGrid.ColumnStyles[updateSecondaryGapCol].Width - gapW) > 1f)
+            {
+                updateTopRowGrid.SuspendLayout();
+                updateTopRowGrid.ColumnStyles[updateSecondaryCol].Width = colW;
+                updateTopRowGrid.ColumnStyles[updateSecondaryGapCol].Width = gapW;
+                updateTopRowGrid.ResumeLayout(true);
+            }
         }
 
         private void HandleUpdateSecondaryClick()

@@ -96,7 +96,7 @@ namespace DualRemote
                 case DevicePresenceState.Unverified:
                     label = peer.TailscaleOnline ? "检测中…" : "待验证";
                     tone = RemoteTheme.PillTone.Neutral;
-                    tileStatus = RemoteTheme.TileStatus.None;
+                    tileStatus = RemoteTheme.TileStatus.Warning;
                     return;
                 default:
                     label = "离线";

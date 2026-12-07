@@ -30,6 +30,9 @@ namespace DualRemote
         private Label localPairStatusLabel;
         private Button localPairGenerateButton;
         private Button localPairCancelButton;
+        private TableLayoutPanel localPairActRowGrid;
+        private int localPairCancelCol = -1;
+        private int localPairCancelGapCol = -1;
         private Button localPairEyeButton;
         private bool localPairPinVisible = true;
         private string localPairPin;
@@ -59,8 +62,8 @@ namespace DualRemote
         private TableLayoutPanel assistAdvancedPanel;
         private int assistAdvancedSpacerRowIndex = -1;
         private int assistAdvancedRowIndex = -1;
-        private Button assistAdvancedToggleBtn;
-        private bool assistAdvancedExpanded;
+        private bool assistAdvancedExpanded = true;
+        private Label partnerFooterInfoLabel;
         private int assistBannerRowIndex = -1;
 
         private const int WanWideProfile = 0;
@@ -1091,10 +1094,10 @@ namespace DualRemote
 
         private Control BuildAssistRecentStrip()
         {
-            var card = new Theme.Card { Padding = new Padding(16, 10, 16, 10) };
+            var card = new Theme.Card { Padding = new Padding(20, 12, 20, 12) };
             var row = Theme.Grid(3);
             Theme.FixedColumn(row, 84);
-            Theme.FixedColumn(row, 8);
+            Theme.FixedColumn(row, 10);
             Theme.FillColumn(row);
 
             assistRecentFlow = new FlowLayoutPanel
@@ -1108,7 +1111,7 @@ namespace DualRemote
                 BackColor = Theme.Paper
             };
 
-            Theme.Row(row, 32, Theme.Text("最近协作", Theme.TextSize.Caption, Theme.CaptionInk), null, assistRecentFlow);
+            Theme.Row(row, 34, Theme.Text("最近协作", Theme.TextSize.Caption, Theme.CaptionInk), null, assistRecentFlow);
             card.Controls.Add(row);
             return card;
         }
@@ -1135,14 +1138,14 @@ namespace DualRemote
                 }
 
                 float scale = initialScaleApplied ? CurrentDpiScale() : 1f;
-                int chipH = (int)Math.Round(28f * scale);
+                int chipH = (int)Math.Round(30f * scale);
                 for (int i = 0; i < items.Count; i++)
                 {
                     string addr = items[i];
                     var chip = Theme.Action(addr, Theme.ButtonStyle.Secondary, Theme.Glyph.History);
                     chip.Dock = DockStyle.None;
                     chip.Height = chipH;
-                    chip.Width = Math.Max((int)Math.Round(108f * scale), (int)Math.Round((addr.Length * 7.5f + 42f) * scale));
+                    chip.Width = Math.Max((int)Math.Round(112f * scale), (int)Math.Round((addr.Length * 7.5f + 44f) * scale));
                     chip.Margin = new Padding(0, (int)Math.Round(2f * scale), (int)Math.Round(8f * scale), 0);
                     chip.Click += delegate
                     {
@@ -1161,8 +1164,8 @@ namespace DualRemote
                 bool show = items.Count > 0;
                 assistRecentCard.Visible = show;
                 if (assistRecentGapRow >= 0 && assistRecentGapRow < assistDesk.RowStyles.Count)
-                    assistDesk.RowStyles[assistRecentGapRow].Height = show ? (float)Math.Round(14f * scale) : 0f;
-                assistDesk.RowStyles[assistRecentRow].Height = show ? (float)Math.Round(54f * scale) : 0f;
+                    assistDesk.RowStyles[assistRecentGapRow].Height = show ? (float)Math.Round(16f * scale) : 0f;
+                assistDesk.RowStyles[assistRecentRow].Height = show ? (float)Math.Round(58f * scale) : 0f;
             }
             finally { assistRecentFlow.ResumeLayout(true); }
             LayoutAssistDesk();
@@ -1170,11 +1173,11 @@ namespace DualRemote
 
         private int ComputeAssistCardsHostHeight()
         {
-            int localH = initialScaleApplied ? DevicePixels(376) : 376;
+            int localH = initialScaleApplied ? DevicePixels(410) : 410;
             int partnerH = ClientStreamCardHeight();
-            if (partnerH <= 0) partnerH = initialScaleApplied ? DevicePixels(376) : 376;
+            if (partnerH <= 0) partnerH = initialScaleApplied ? DevicePixels(410) : 410;
             if (assistSideBySideMode) return Math.Max(localH, partnerH);
-            int gap = initialScaleApplied ? DevicePixels(16) : 16;
+            int gap = initialScaleApplied ? DevicePixels(20) : 20;
             return partnerH + gap + localH;
         }
 
@@ -1190,18 +1193,18 @@ namespace DualRemote
                 for (int i = assistCardsHost.Controls.Count - 1; i >= 0; i--)
                     assistCardsHost.Controls[i].Dispose();
 
-                int localH = initialScaleApplied ? DevicePixels(376) : 376;
+                int localH = initialScaleApplied ? DevicePixels(410) : 410;
                 int partnerH = ClientStreamCardHeight();
-                if (partnerH <= 0) partnerH = initialScaleApplied ? DevicePixels(376) : 376;
-                int gap = initialScaleApplied ? DevicePixels(16) : 16;
+                if (partnerH <= 0) partnerH = initialScaleApplied ? DevicePixels(410) : 410;
+                int gap = initialScaleApplied ? DevicePixels(20) : 20;
 
                 if (sideBySide)
                 {
                     var grid = Theme.Grid(3);
                     grid.BackColor = Theme.Workspace;
-                    grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 48f));
+                    grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
                     Theme.FixedColumn(grid, gap);
-                    grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 52f));
+                    grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50f));
                     Theme.Row(grid, Math.Max(localH, partnerH), assistLocalCard, null, assistPartnerCard);
                     assistCardsGrid = grid;
                     assistCardsHost.Controls.Add(grid);
@@ -1227,10 +1230,10 @@ namespace DualRemote
         private void SyncAssistCardsContainerHeight()
         {
             if (assistDesk == null || assistCardsRow < 0 || assistCardsRow >= assistDesk.RowStyles.Count) return;
-            int localH = initialScaleApplied ? DevicePixels(376) : 376;
+            int localH = initialScaleApplied ? DevicePixels(410) : 410;
             int partnerH = ClientStreamCardHeight();
-            if (partnerH <= 0) partnerH = initialScaleApplied ? DevicePixels(376) : 376;
-            int gap = initialScaleApplied ? DevicePixels(16) : 16;
+            if (partnerH <= 0) partnerH = initialScaleApplied ? DevicePixels(410) : 410;
+            int gap = initialScaleApplied ? DevicePixels(20) : 20;
             if (assistCardsGrid != null && !assistCardsGrid.IsDisposed)
             {
                 if (assistSideBySideMode && assistCardsGrid.RowStyles.Count >= 1)
@@ -1255,22 +1258,22 @@ namespace DualRemote
 
             // Header: 邀请对方连我 + Live Host Ready Badge
             var header = Theme.Grid(3);
-            header.Padding = new Padding(20, 14, 20, 12);
+            header.Padding = new Padding(24, 14, 24, 14);
             Theme.FillColumn(header);
             Theme.FixedColumn(header, 10);
-            Theme.FixedColumn(header, 134);
+            Theme.FixedColumn(header, 142);
             assistHostBadge = new Theme.Badge("被控就绪 · 49810", Theme.PillTone.Success) { AlignRight = true };
             Theme.Row(header, 28, Theme.Text("邀请对方连我", Theme.TextSize.Section, Theme.Ink), null, assistHostBadge);
-            Theme.Row(root, 54, header);
+            Theme.Row(root, 56, header);
             Theme.Row(root, 1, Theme.Rule());
 
             // Body: Compact Identity Box + Original 4-Digit PIN Tile Strip + Actions
             var body = Theme.Grid(1);
-            body.Padding = new Padding(20, 14, 20, 12);
+            body.Padding = new Padding(24, 18, 24, 16);
             Theme.FillColumn(body);
 
             // Row 1: Recessed Identity Strip (9-digit code + masked direct address)
-            var idPanel = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(12, 8, 8, 8), BackColor = Theme.Paper };
+            var idPanel = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(14, 8, 10, 8), BackColor = Theme.Paper };
             idPanel.Paint += delegate(object s, PaintEventArgs pe)
             {
                 pe.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
@@ -1280,10 +1283,10 @@ namespace DualRemote
             };
             var idGrid = Theme.Grid(5);
             idGrid.BackColor = Theme.SurfaceSubtle;
-            Theme.FixedColumn(idGrid, 114);
+            Theme.FixedColumn(idGrid, 118);
             Theme.FixedColumn(idGrid, 10);
             Theme.FillColumn(idGrid);
-            Theme.FixedColumn(idGrid, 4);
+            Theme.FixedColumn(idGrid, 6);
             Theme.FixedColumn(idGrid, 30);
 
             var codeLbl = Theme.Text(BoBoIdentityStore.Default.FormattedDeviceCode, Theme.TextSize.CodeBold, Theme.Ink);
@@ -1292,7 +1295,7 @@ namespace DualRemote
             codeLbl.AccessibleName = "点击复制本机 9 位设备码";
             codeLbl.Click += delegate { CopyHostAddress("本机 BoBo 设备码", BoBoIdentityStore.Default.FormattedDeviceCode); };
 
-            localAssistAddressLabel = Theme.Text("正在检测地址…", Theme.TextSize.Code, Theme.Muted);
+            localAssistAddressLabel = Theme.Text("IP 已隐藏 · 点击查看", Theme.TextSize.Code, Theme.Muted);
             localAssistAddressLabel.BackColor = Theme.SurfaceSubtle;
             localAssistAddressLabel.AutoEllipsis = true;
             localAssistAddressLabel.AccessibleName = "本机连接地址";
@@ -1305,20 +1308,25 @@ namespace DualRemote
                 Theme.ChangeGlyph(localAssistAddressEyeButton, localAssistAddressVisible ? Theme.Glyph.Eye : Theme.Glyph.EyeOff);
                 UpdateLocalAssistAddressLabel();
             };
-            Theme.Row(idGrid, 28, codeLbl, null, localAssistAddressLabel, null, localAssistAddressEyeButton);
+            Theme.Row(idGrid, 30, codeLbl, null, localAssistAddressLabel, null, localAssistAddressEyeButton);
             idPanel.Controls.Add(idGrid);
-            Theme.Row(body, 44, idPanel);
-            Theme.Row(body, 14);
+            Theme.Row(body, 46, idPanel);
+            Theme.Row(body, 16);
 
-            // Row 2: 4-Digit Segmented PIN Header + Eye Toggle
-            var pinHead = Theme.Grid(3);
+            // Row 2: 4-Digit Segmented PIN Header + Manage Auth Link + Eye Toggle
+            var pinHead = Theme.Grid(7);
+            Theme.FixedColumn(pinHead, 108);
+            Theme.FixedColumn(pinHead, 6);
             Theme.FillColumn(pinHead);
             Theme.FixedColumn(pinHead, 8);
+            Theme.FixedColumn(pinHead, 78);
+            Theme.FixedColumn(pinHead, 4);
             Theme.FixedColumn(pinHead, 30);
             BoBoIdentityStore.Default.EnsureLoaded();
             string localShortFp = BoBoProtocol.FormatShortFingerprint(BoBoIdentityStore.Default.CertThumbprint);
-            Theme.Row(pinHead, 24, Theme.Text("临时 4 位配对码（120 秒有效 · 指纹 " + localShortFp + "）", Theme.TextSize.Small, Theme.Muted), null,
-                localPairEyeButton = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Eye));
+            var manageAuthBtn = Theme.Action("管理授权", Theme.ButtonStyle.Link, Theme.Glyph.Shield);
+            manageAuthBtn.Click += delegate { ShowAuthorizedPeersDialog(); };
+            localPairEyeButton = Theme.Action("", Theme.ButtonStyle.IconGhost, Theme.Glyph.Eye);
             localPairEyeButton.AccessibleName = "显示或隐藏配对码";
             localPairEyeButton.Click += delegate
             {
@@ -1326,8 +1334,12 @@ namespace DualRemote
                 Theme.ChangeGlyph(localPairEyeButton, localPairPinVisible ? Theme.Glyph.Eye : Theme.Glyph.EyeOff);
                 RefreshLocalPairPinDisplay();
             };
-            Theme.Row(body, 24, pinHead);
-            Theme.Row(body, 8);
+            Theme.Row(pinHead, 26,
+                Theme.Text("临时 4 位配对码", Theme.TextSize.LabelBold, Theme.Ink), null,
+                Theme.Text("指纹 " + localShortFp, Theme.TextSize.Small, Theme.Muted), null,
+                manageAuthBtn, null, localPairEyeButton);
+            Theme.Row(body, 26, pinHead);
+            Theme.Row(body, 10);
 
             // Row 3: Tactile 4-Digit Tile Strip + Countdown Track
             localPairTileStrip = new Theme.PinCodeTileStrip { AccessibleName = "本机 4 位配对码方块，点击立即生成" };
@@ -1343,48 +1355,48 @@ namespace DualRemote
                     RefreshLocalPairPinDisplay();
                 }
             };
-            Theme.Row(body, 66, localPairTileStrip);
-            Theme.Row(body, 6);
+            Theme.Row(body, 74, localPairTileStrip);
+            Theme.Row(body, 8);
 
-            localPairStatusLabel = Theme.Text("点击下方按钮或数字方块即可生成 4 位临时配对码", Theme.TextSize.Small, Theme.Muted);
+            localPairStatusLabel = Theme.Text("点击生成 4 位临时配对码（120 秒有效，用完作废）", Theme.TextSize.Small, Theme.Muted);
             localPairStatusLabel.AutoEllipsis = true;
-            Theme.Row(body, 20, localPairStatusLabel);
-            Theme.Row(body, 12);
+            localPairStatusLabel.TextAlign = ContentAlignment.MiddleCenter;
+            Theme.Row(body, 22, localPairStatusLabel);
+            Theme.Row(body, 14);
 
-            // Row 4: Clean Horizontal Action Buttons
-            var actRow = Theme.Grid(7);
+            // Row 4: Clean Symmetric Horizontal Action Buttons (Cancel collapses cleanly when idle)
+            var actRow = Theme.Grid(5);
+            localPairActRowGrid = actRow;
             Theme.FillColumn(actRow);
-            Theme.FixedColumn(actRow, 8);
+            Theme.FixedColumn(actRow, 10);
             Theme.FillColumn(actRow);
-            Theme.FixedColumn(actRow, 8);
-            Theme.FixedColumn(actRow, 66);
-            Theme.FixedColumn(actRow, 8);
-            Theme.FixedColumn(actRow, 88);
+            localPairCancelGapCol = actRow.ColumnStyles.Count;
+            Theme.FixedColumn(actRow, 0);
+            localPairCancelCol = actRow.ColumnStyles.Count;
+            Theme.FixedColumn(actRow, 0);
 
             localPairGenerateButton = Theme.Action("生成配对码", Theme.ButtonStyle.Primary, Theme.Glyph.Key);
             localPairGenerateButton.Click += async delegate { await LocalPairPrimaryActionAsync(); };
 
-            localCopyShareBtn = Theme.Action("复制口令", Theme.ButtonStyle.Secondary, Theme.Glyph.Copy);
+            localCopyShareBtn = Theme.Action("复制并分享口令", Theme.ButtonStyle.Secondary, Theme.Glyph.Copy);
             localCopyShareBtn.Click += delegate { CopyLocalShareInfo(); };
 
             localPairCancelButton = Theme.Action("取消", Theme.ButtonStyle.Secondary);
             localPairCancelButton.Enabled = false;
+            localPairCancelButton.Visible = false;
             localPairCancelButton.Click += delegate { CancelLocalPairing(); };
 
-            var manageAuthBtn = Theme.Action("管理授权", Theme.ButtonStyle.Secondary, Theme.Glyph.Shield);
-            manageAuthBtn.Click += delegate { ShowAuthorizedPeersDialog(); };
-
-            Theme.Row(actRow, 36, localPairGenerateButton, null, localCopyShareBtn, null, localPairCancelButton, null, manageAuthBtn);
-            Theme.Row(body, 36, actRow);
-            Theme.Row(root, 268, body);
+            Theme.Row(actRow, 38, localPairGenerateButton, null, localCopyShareBtn, null, localPairCancelButton);
+            Theme.Row(body, 38, actRow);
+            Theme.Row(root, 296, body);
             Theme.Row(root, 1, Theme.Rule());
 
             // Footer: Authorization Scope + Temp File Access Checkbox
             var trustBar = Theme.Grid(3);
-            trustBar.Padding = new Padding(20, 8, 20, 8);
+            trustBar.Padding = new Padding(24, 10, 24, 10);
             Theme.FillColumn(trustBar);
-            Theme.FixedColumn(trustBar, 10);
-            Theme.FixedColumn(trustBar, 140);
+            Theme.FixedColumn(trustBar, 12);
+            Theme.FixedColumn(trustBar, 142);
 
             localPairModeChoice = Theme.Choice("配对授权范围", false);
             localPairModeChoice.Items.AddRange(new object[]
@@ -1417,8 +1429,8 @@ namespace DualRemote
                     if (!tempMode) localPairAllowFilesCheck.Checked = false;
                 }
             };
-            Theme.Row(trustBar, 34, Theme.WrapInput(localPairModeChoice), null, localPairAllowFilesCheck);
-            Theme.Row(root, 50, trustBar);
+            Theme.Row(trustBar, 36, Theme.WrapInput(localPairModeChoice), null, localPairAllowFilesCheck);
+            Theme.Row(root, 56, trustBar);
             Theme.FillRow(root);
 
             card.Controls.Add(root);
@@ -1558,16 +1570,16 @@ namespace DualRemote
             clientPairCardLayout = layout;
 
             var header = Theme.Grid(3);
-            header.Padding = new Padding(20, 14, 20, 12);
+            header.Padding = new Padding(24, 14, 24, 14);
             Theme.FillColumn(header);
             Theme.FixedColumn(header, 10);
-            Theme.FixedColumn(header, 188);
+            Theme.FixedColumn(header, 192);
             Theme.Row(header, 28, Theme.Text("连接伙伴设备", Theme.TextSize.Section, Theme.Ink), null, streamModeBadge);
-            Theme.Row(layout, 54, header);
+            Theme.Row(layout, 56, header);
             Theme.Row(layout, 1, Theme.Rule());
 
             var modeStrip = Theme.Grid(1);
-            modeStrip.Padding = new Padding(20, 10, 20, 0);
+            modeStrip.Padding = new Padding(24, 12, 24, 0);
             Theme.FillColumn(modeStrip);
 
             assistModeTabs = new Theme.SlidingTabStrip(
@@ -1580,7 +1592,7 @@ namespace DualRemote
             };
 
             Theme.Row(modeStrip, 38, assistModeTabs);
-            Theme.Row(layout, 48, modeStrip);
+            Theme.Row(layout, 50, modeStrip);
 
             assistModeHost = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Theme.Paper };
             assistStreamModePanel = BuildStreamModePanel();
@@ -1588,13 +1600,29 @@ namespace DualRemote
             assistModeHost.Controls.Add(assistStreamModePanel);
             assistModeHost.Controls.Add(assistRustDeskModePanel);
             assistModeHostRow = layout.RowCount;
-            Theme.Row(layout, 178, assistModeHost);
+            Theme.Row(layout, 246, assistModeHost);
 
             clientPairPanel = BuildClientPairPanel();
             clientPairPanel.Visible = false;
             clientPairPanelRow = layout.RowCount;
             Theme.Row(layout, 0, clientPairPanel);
-            Theme.Row(layout, 10);
+            Theme.Row(layout, 1, Theme.Rule());
+
+            var footerBar = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(24, 10, 24, 10), BackColor = Theme.Paper };
+            var protoPill = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(14, 7, 14, 7), BackColor = Theme.Paper };
+            protoPill.Paint += delegate(object s, PaintEventArgs pe)
+            {
+                pe.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                float sc = Math.Max(1f, pe.Graphics.DpiX / 96f);
+                Theme.Surface(pe.Graphics, new RectangleF(0.5f, 0.5f, protoPill.Width - 1f, protoPill.Height - 1f),
+                    8f * sc, Theme.SurfaceSubtle, Theme.Stroke, 1f);
+            };
+            partnerFooterInfoLabel = Theme.Text("TLS 1.2 指纹钉扎 · AES-128-GCM 加密 UDP + RS-FEC · 最高 4K / 240Hz", Theme.TextSize.Small, Theme.Muted);
+            partnerFooterInfoLabel.BackColor = Theme.SurfaceSubtle;
+            partnerFooterInfoLabel.AutoEllipsis = true;
+            protoPill.Controls.Add(partnerFooterInfoLabel);
+            footerBar.Controls.Add(protoPill);
+            Theme.Row(layout, 56, footerBar);
 
             card.Controls.Add(layout);
             return card;
@@ -1604,11 +1632,11 @@ namespace DualRemote
         {
             var panel = Theme.Grid(1);
             panel.Dock = DockStyle.Fill;
-            panel.Padding = new Padding(20, 14, 20, 10);
+            panel.Padding = new Padding(24, 14, 24, 8);
             Theme.FillColumn(panel);
             assistStreamPanelLayout = panel;
 
-            Theme.Row(panel, 22, Theme.Text("伙伴设备地址或 9 位设备码", Theme.TextSize.Small, Theme.Muted));
+            Theme.Row(panel, 24, Theme.Text("伙伴设备地址或 9 位设备码", Theme.TextSize.LabelBold, Theme.Ink));
             Theme.Row(panel, 8);
 
             var row = Theme.Grid(5);
@@ -1634,43 +1662,18 @@ namespace DualRemote
 
             Theme.Row(row, 40, Theme.WrapInput(streamHost), null, streamConnectBtn, null, discover);
             Theme.Row(panel, 40, row);
-            Theme.Row(panel, 10);
-
-            var advToggleBar = Theme.Grid(2);
-            Theme.FixedColumn(advToggleBar, 210);
-            Theme.FillColumn(advToggleBar);
-            assistAdvancedToggleBtn = Theme.Action("高级线路与画质选项", Theme.ButtonStyle.Link, Theme.Glyph.ChevronRight);
-            assistAdvancedToggleBtn.Click += delegate { ToggleAssistAdvancedPanel(); };
-            Theme.Row(advToggleBar, 26, assistAdvancedToggleBtn, null);
-            Theme.Row(panel, 26, advToggleBar);
-            Theme.Row(panel, 10);
-
-            // Subtle security & codec strip so right card feels intentionally complete even when advanced options are collapsed
-            var protoPill = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, Padding = new Padding(12, 8, 12, 8), BackColor = Theme.Paper };
-            protoPill.Paint += delegate(object s, PaintEventArgs pe)
-            {
-                pe.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
-                float sc = Math.Max(1f, pe.Graphics.DpiX / 96f);
-                Theme.Surface(pe.Graphics, new RectangleF(0.5f, 0.5f, protoPill.Width - 1f, protoPill.Height - 1f),
-                    8f * sc, Theme.SurfaceSubtle, Theme.Stroke, 1f);
-            };
-            var protoInfo = Theme.Text("TLS 1.2 证书钉扎 · AES-128-GCM 加密 UDP + RS-FEC 抗丢包 · 最高 4K / 240Hz", Theme.TextSize.Small, Theme.Muted);
-            protoInfo.BackColor = Theme.SurfaceSubtle;
-            protoInfo.AutoEllipsis = true;
-            protoPill.Controls.Add(protoInfo);
-            Theme.Row(panel, 36, protoPill);
 
             assistAdvancedSpacerRowIndex = panel.RowCount;
-            Theme.Row(panel, 0);
+            Theme.Row(panel, 12);
 
             var adv = Theme.Grid(1);
             adv.Margin = Padding.Empty;
-            adv.Visible = false;
+            adv.Visible = true;
             Theme.FillColumn(adv);
             assistAdvancedPanel = adv;
 
             var routeRow = Theme.Grid(5);
-            Theme.FixedColumn(routeRow, 72);
+            Theme.FixedColumn(routeRow, 80);
             Theme.FixedColumn(routeRow, 8);
             Theme.FillColumn(routeRow);
             Theme.FixedColumn(routeRow, 14);
@@ -1697,10 +1700,10 @@ namespace DualRemote
 
             connectionRouteChoice.SelectedIndexChanged += delegate { HandleConnectionRouteSelectionChanged(); };
             streamHost.TextChanged += delegate { ShowConnectionRouteHint(activeConnectionRoute); };
-            Theme.Row(routeRow, 38, Theme.Text("连接线路", Theme.TextSize.Small, Theme.Muted), null, Theme.WrapInput(connectionRouteChoice), null, customRelayToggleBtn);
+            Theme.Row(routeRow, 38, Theme.Text("连接线路", Theme.TextSize.LabelBold, Theme.BodyInk), null, Theme.WrapInput(connectionRouteChoice), null, customRelayToggleBtn);
             Theme.Row(adv, 38, routeRow);
             Theme.Row(adv, 4);
-            Theme.Row(adv, 22, connectionRouteHint);
+            Theme.Row(adv, 20, connectionRouteHint);
 
             customRelaySpacerRowIndex = adv.RowCount;
             customRelayPanelExpanded = false;
@@ -1714,7 +1717,7 @@ namespace DualRemote
             ShowConnectionRouteHint(null);
 
             var qRow = Theme.Grid(5);
-            Theme.FixedColumn(qRow, 72);
+            Theme.FixedColumn(qRow, 80);
             Theme.FixedColumn(qRow, 8);
             Theme.FillColumn(qRow);
             Theme.FixedColumn(qRow, 14);
@@ -1723,53 +1726,27 @@ namespace DualRemote
             var probeBtn = Theme.Action("链路测速", Theme.ButtonStyle.Link, Theme.Glyph.Activity);
             probeBtn.Click += async delegate { await ProbeLink(); };
 
-            Theme.Row(qRow, 38, Theme.Text("画质档位", Theme.TextSize.Small, Theme.Muted), null, Theme.WrapInput(quality), null, probeBtn);
+            Theme.Row(qRow, 38, Theme.Text("画质档位", Theme.TextSize.LabelBold, Theme.BodyInk), null, Theme.WrapInput(quality), null, probeBtn);
             Theme.Row(adv, 38, qRow);
             Theme.Row(adv, 6);
-            Theme.Row(adv, 24, streamHint);
+            Theme.Row(adv, 22, streamHint);
 
             assistAdvancedRowIndex = panel.RowCount;
-            Theme.Row(panel, 0, adv);
+            Theme.Row(panel, SumRows(adv), adv);
+            Theme.FillRow(panel);
 
             UpdateAssistConnectButtons();
             return panel;
-        }
-
-        private void ToggleAssistAdvancedPanel(bool? forceOpen = null)
-        {
-            bool next = forceOpen.HasValue ? forceOpen.Value : !assistAdvancedExpanded;
-            assistAdvancedExpanded = next;
-            if (assistAdvancedPanel != null && assistStreamPanelLayout != null)
-            {
-                assistAdvancedPanel.Visible = next;
-                if (assistAdvancedSpacerRowIndex >= 0 && assistAdvancedSpacerRowIndex < assistStreamPanelLayout.RowStyles.Count)
-                    assistStreamPanelLayout.RowStyles[assistAdvancedSpacerRowIndex].Height = next ? DevicePixels(8) : 0;
-                if (assistAdvancedRowIndex >= 0 && assistAdvancedRowIndex < assistStreamPanelLayout.RowStyles.Count)
-                    assistStreamPanelLayout.RowStyles[assistAdvancedRowIndex].Height = next ? SumRows(assistAdvancedPanel) : 0;
-                assistStreamPanelLayout.PerformLayout();
-            }
-            if (assistAdvancedToggleBtn != null)
-            {
-                assistAdvancedToggleBtn.Text = next ? "收起高级选项" : "高级线路与画质选项";
-                Theme.ChangeGlyph(assistAdvancedToggleBtn, next ? Theme.Glyph.ChevronDown : Theme.Glyph.ChevronRight);
-            }
-            if (clientPairCardLayout != null && assistModeHostRow >= 0 && activeAssistMode == 0)
-            {
-                int panelH = SumRows(assistStreamModePanel);
-                if (panelH <= 0) panelH = DevicePixels(120);
-                clientPairCardLayout.RowStyles[assistModeHostRow].Height = panelH;
-                LayoutAssistDesk();
-            }
         }
 
         private Control BuildRustDeskModePanel()
         {
             var panel = Theme.Grid(1);
             panel.Dock = DockStyle.Fill;
-            panel.Padding = new Padding(20, 14, 20, 8);
+            panel.Padding = new Padding(24, 14, 24, 8);
             Theme.FillColumn(panel);
 
-            Theme.Row(panel, 22, Theme.Text("目标电脑的 9 位 BoBo 设备码或 IP 地址", Theme.TextSize.Small, Theme.Muted));
+            Theme.Row(panel, 24, Theme.Text("目标电脑的 9 位 BoBo 设备码或 IP 地址", Theme.TextSize.LabelBold, Theme.Ink));
             Theme.Row(panel, 8);
 
             var row = Theme.Grid(3);
@@ -1784,8 +1761,9 @@ namespace DualRemote
 
             Theme.Row(row, 40, Theme.WrapInput(remoteId), null, rustDeskConnectBtn);
             Theme.Row(panel, 40, row);
-            Theme.Row(panel, 12);
-            Theme.Row(panel, 26, Theme.Text("TLS 1.2 点对点加密传输 · 自动校验 SHA-256（保存至对方「下载\\BoBoRemote」）", Theme.TextSize.Small, Theme.Muted));
+            Theme.Row(panel, 14);
+            Theme.Row(panel, 26, Theme.Text("支持多选发送与大文件断点续传，直接保存至对方「下载\\BoBoRemote」目录。", Theme.TextSize.Small, Theme.Muted));
+            Theme.FillRow(panel);
 
             UpdateAssistConnectButtons();
             return panel;
@@ -1800,13 +1778,19 @@ namespace DualRemote
             if (assistModeTabs != null && assistModeTabs.SelectedIndex != activeAssistMode)
                 assistModeTabs.SelectTab(activeAssistMode, true);
             if (streamModeBadge != null) streamModeBadge.Visible = isStream;
+            if (partnerFooterInfoLabel != null)
+            {
+                partnerFooterInfoLabel.Text = isStream
+                    ? "TLS 1.2 指纹钉扎 · AES-128-GCM 加密 UDP + RS-FEC · 最高 4K / 240Hz"
+                    : "TLS 1.2 点对点加密传输 · 全程 SHA-256 校验 · 自动保存至下载目录";
+            }
             if (!isStream) SetClientPairPanelVisible(false);
 
             if (clientPairCardLayout != null && assistModeHostRow >= 0)
             {
                 Control activePanel = isStream ? assistStreamModePanel : assistRustDeskModePanel;
-                int panelH = activePanel != null ? SumRows(activePanel) : 0;
-                if (panelH <= 0) panelH = DevicePixels(isStream ? 178 : 138);
+                int minBodyH = DevicePixels(246);
+                int panelH = activePanel != null ? Math.Max(minBodyH, SumRows(activePanel)) : minBodyH;
                 clientPairCardLayout.RowStyles[assistModeHostRow].Height = panelH;
                 LayoutAssistDesk();
             }
@@ -2448,7 +2432,7 @@ namespace DualRemote
                 Theme.ChangeGlyph(localPairEyeButton, Theme.Glyph.Eye);
             RefreshLocalPairPinDisplay(true);
 
-            localPairCancelButton.Enabled = true;
+            SyncLocalPairCancelButtonVisibility(true);
             localPairGenerateButton.Enabled = true;
             localPairGenerateButton.Text = "刷新配对码";
             localPairGenerateButton.AccessibleName = "刷新本机 4 位临时配对码";
@@ -2492,7 +2476,28 @@ namespace DualRemote
                 localPairGenerateButton.AccessibleName = "生成配对码";
                 localPairGenerateButton.Enabled = true;
             }
-            if (localPairCancelButton != null) localPairCancelButton.Enabled = false;
+            SyncLocalPairCancelButtonVisibility(false);
+        }
+
+        private void SyncLocalPairCancelButtonVisibility(bool visible)
+        {
+            if (localPairCancelButton != null)
+            {
+                localPairCancelButton.Visible = visible;
+                localPairCancelButton.Enabled = visible;
+            }
+            if (localPairActRowGrid == null || localPairCancelCol < 0 || localPairCancelGapCol < 0) return;
+            float scale = initialScaleApplied ? CurrentDpiScale() : 1f;
+            float gapW = visible ? (float)Math.Round(10f * scale) : 0f;
+            float colW = visible ? (float)Math.Round(76f * scale) : 0f;
+            if (Math.Abs(localPairActRowGrid.ColumnStyles[localPairCancelGapCol].Width - gapW) > 1f
+                || Math.Abs(localPairActRowGrid.ColumnStyles[localPairCancelCol].Width - colW) > 1f)
+            {
+                localPairActRowGrid.SuspendLayout();
+                localPairActRowGrid.ColumnStyles[localPairCancelGapCol].Width = gapW;
+                localPairActRowGrid.ColumnStyles[localPairCancelCol].Width = colW;
+                localPairActRowGrid.ResumeLayout(true);
+            }
         }
 
         private void PollLocalPairingTick()

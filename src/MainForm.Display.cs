@@ -48,13 +48,13 @@ namespace DualRemote
             Theme.Row(page, 28, statusRow);
             Theme.Row(page, 10);
 
-            var wallpaperCard = BuildPrivacyWallpaperCard();
+            var wallpaperCard = (Theme.Card)BuildPrivacyWallpaperCard();
             wallpaperCardRow = page.RowCount;
-            Theme.Row(page, 364, wallpaperCard);
-            Theme.Row(page, 16);
+            Theme.Row(page, Math.Max(370, SumRows(wallpaperRootLayout) + wallpaperCard.Padding.Vertical), wallpaperCard);
+            Theme.Row(page, 22);
 
-            Theme.Row(page, 24, Theme.Text("安全策略", Theme.TextSize.Caption, Theme.CaptionInk));
-            Theme.Row(page, 8);
+            Theme.Row(page, 26, Theme.Text("安全策略", Theme.TextSize.Caption, Theme.CaptionInk));
+            Theme.Row(page, 10);
 
             var policyCard = new Theme.Card { Padding = new Padding(1, 2, 1, 2) };
             var policyList = Theme.Grid(1);
@@ -184,7 +184,7 @@ namespace DualRemote
 
         private Control BuildPrivacyWallpaperCard()
         {
-            var card = new Theme.Card { Padding = new Padding(20, 18, 20, 18) };
+            var card = new Theme.Card { Padding = new Padding(22, 20, 22, 18) };
             wallpaperCardControl = card;
             var root = Theme.Grid(1);
             Theme.FillColumn(root);
@@ -196,38 +196,38 @@ namespace DualRemote
             Theme.FillColumn(controls);
             wallpaperControlsPanel = controls;
 
-            Theme.Row(controls, 24, Theme.Text("防窥壁纸主题", Theme.TextSize.LabelBold, Theme.Ink));
-            Theme.Row(controls, 8);
+            Theme.Row(controls, 26, Theme.Text("防窥壁纸主题", Theme.TextSize.Section, Theme.Ink));
+            Theme.Row(controls, 10);
 
             var presetRow1 = Theme.Grid(5);
             Theme.FillColumn(presetRow1);
-            Theme.FixedColumn(presetRow1, 6);
+            Theme.FixedColumn(presetRow1, 8);
             Theme.FillColumn(presetRow1);
-            Theme.FixedColumn(presetRow1, 6);
+            Theme.FixedColumn(presetRow1, 8);
             Theme.FillColumn(presetRow1);
             presetButtons[0] = MakePresetChip(PrivacyWallpaperConfig.PresetDeepSpace, "深空星盾");
             presetButtons[1] = MakePresetChip(PrivacyWallpaperConfig.PresetMinimalFrost, "极简磨砂");
             presetButtons[2] = MakePresetChip(PrivacyWallpaperConfig.PresetPureBlack, "纯黑零光");
-            Theme.Row(presetRow1, 32, presetButtons[0], null, presetButtons[1], null, presetButtons[2]);
-            Theme.Row(controls, 32, presetRow1);
-            Theme.Row(controls, 6);
+            Theme.Row(presetRow1, 36, presetButtons[0], null, presetButtons[1], null, presetButtons[2]);
+            Theme.Row(controls, 36, presetRow1);
+            Theme.Row(controls, 8);
 
             var presetRow2 = Theme.Grid(5);
             Theme.FillColumn(presetRow2);
-            Theme.FixedColumn(presetRow2, 6);
+            Theme.FixedColumn(presetRow2, 8);
             Theme.FillColumn(presetRow2);
-            Theme.FixedColumn(presetRow2, 6);
+            Theme.FixedColumn(presetRow2, 8);
             Theme.FillColumn(presetRow2);
             presetButtons[4] = MakePresetChip(PrivacyWallpaperConfig.PresetReededGlass, "长虹棱镜");
             presetButtons[5] = MakePresetChip(PrivacyWallpaperConfig.PresetMagneticField, "磁力点阵");
             presetButtons[3] = MakePresetChip(PrivacyWallpaperConfig.PresetCustomImage, "自定义图片");
-            Theme.Row(presetRow2, 32, presetButtons[4], null, presetButtons[5], null, presetButtons[3]);
-            Theme.Row(controls, 32, presetRow2);
+            Theme.Row(presetRow2, 36, presetButtons[4], null, presetButtons[5], null, presetButtons[3]);
+            Theme.Row(controls, 36, presetRow2);
             Theme.Row(controls, 12);
 
             // Custom file + Fit mode
             var imgRow = Theme.Grid(3);
-            Theme.FixedColumn(imgRow, 150);
+            Theme.FixedColumn(imgRow, 152);
             Theme.FixedColumn(imgRow, 10);
             Theme.FillColumn(imgRow);
             var chooseImg = Theme.Action("选择本地图片", Theme.ButtonStyle.Secondary, Theme.Glyph.Image);
@@ -248,7 +248,7 @@ namespace DualRemote
 
             // Caption input
             var capRow = Theme.Grid(3);
-            Theme.FixedColumn(capRow, 70);
+            Theme.FixedColumn(capRow, 74);
             Theme.FixedColumn(capRow, 8);
             Theme.FillColumn(capRow);
             wallpaperCaptionBox = Theme.InputBox("防窥提示文案", privacyConfig.Caption);
@@ -259,15 +259,15 @@ namespace DualRemote
                 if (wallpaperPreview != null) wallpaperPreview.Invalidate();
             };
             wallpaperCaptionBox.LostFocus += delegate { SavePrivacyConfigSilent(); };
-            Theme.Row(capRow, 38, Theme.Text("提示文案", Theme.TextSize.Small, Theme.Muted), null, Theme.WrapInput(wallpaperCaptionBox));
+            Theme.Row(capRow, 38, Theme.Text("提示文案", Theme.TextSize.LabelBold, Theme.BodyInk), null, Theme.WrapInput(wallpaperCaptionBox));
             Theme.Row(controls, 38, capRow);
-            Theme.Row(controls, 12);
+            Theme.Row(controls, 14);
 
             // Primary actions
             var actRow = Theme.Grid(5);
-            Theme.FixedColumn(actRow, 138);
-            Theme.FixedColumn(actRow, 10);
-            Theme.FixedColumn(actRow, 122);
+            Theme.FixedColumn(actRow, 140);
+            Theme.FixedColumn(actRow, 12);
+            Theme.FixedColumn(actRow, 132);
             Theme.FixedColumn(actRow, 10);
             Theme.FillColumn(actRow);
 
@@ -288,10 +288,10 @@ namespace DualRemote
             wallpaperSplitHost = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Theme.Paper };
             BuildWallpaperSplitContainer(false, 1f);
             wallpaperSplitRow = root.RowCount;
-            Theme.Row(root, 270, wallpaperSplitHost);
-            Theme.Row(root, 8);
+            Theme.Row(root, 286, wallpaperSplitHost);
+            Theme.Row(root, 10);
             Theme.Row(root, 1, Theme.Rule());
-            Theme.Row(root, 8);
+            Theme.Row(root, 10);
 
             customImageHint = Theme.Text(DescribeWallpaperSource(), Theme.TextSize.Small, Theme.Muted);
             Theme.Row(root, 24, customImageHint);
@@ -317,9 +317,9 @@ namespace DualRemote
                 {
                     var stack = Theme.Grid(1);
                     Theme.FillColumn(stack);
-                    Theme.Row(stack, 180f * scale, wallpaperPreview);
+                    Theme.Row(stack, 184f * scale, wallpaperPreview);
                     Theme.Row(stack, 14f * scale);
-                    Theme.Row(stack, 260f * scale, wallpaperControlsPanel);
+                    Theme.Row(stack, 276f * scale, wallpaperControlsPanel);
                     wallpaperSplitHost.Controls.Add(stack);
                 }
                 else
@@ -328,7 +328,7 @@ namespace DualRemote
                     Theme.FixedColumn(split, (int)Math.Round(272f * scale));
                     Theme.FixedColumn(split, (int)Math.Round(22f * scale));
                     Theme.FillColumn(split);
-                    Theme.Row(split, 270f * scale, wallpaperPreview, null, wallpaperControlsPanel);
+                    Theme.Row(split, 286f * scale, wallpaperPreview, null, wallpaperControlsPanel);
                     wallpaperSplitHost.Controls.Add(split);
                 }
             }
@@ -348,7 +348,7 @@ namespace DualRemote
             {
                 wallpaperCompactMode = compact;
                 BuildWallpaperSplitContainer(compact, scale);
-                wallpaperRootLayout.RowStyles[wallpaperSplitRow].Height = (compact ? 454f : 270f) * scale;
+                wallpaperRootLayout.RowStyles[wallpaperSplitRow].Height = (compact ? 474f : 286f) * scale;
                 privacyDesk.RowStyles[wallpaperCardRow].Height = SumRows(wallpaperRootLayout)
                     + (wallpaperCardControl == null ? 0 : wallpaperCardControl.Padding.Vertical);
                 privacyDesk.Height = SumRows(privacyDesk);

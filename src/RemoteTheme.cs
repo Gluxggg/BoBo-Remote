@@ -127,6 +127,7 @@ namespace DualRemote
         private static readonly Font CodeFont = new Font(MonoFamilyName, 9.5f, FontStyle.Regular);
         private static readonly Font CodeBoldFont = new Font(MonoFamilyName, 9.75f, FontStyle.Bold);
         private static readonly Font BigCodeFont = new Font(MonoFamilyName, 16.5f, FontStyle.Bold);
+        private static readonly Font PinDigitFont = new Font(MonoFamilyName, 20.0f, FontStyle.Bold);
 
         static RemoteTheme()
         {
@@ -722,7 +723,7 @@ namespace DualRemote
         internal static Button Action(string caption, ButtonStyle style, Glyph glyph = Glyph.None)
         {
             Font f = LabelFont;
-            if (style == ButtonStyle.Primary || style == ButtonStyle.DangerPill) f = LabelBoldFont;
+            if (style == ButtonStyle.Primary || style == ButtonStyle.DangerPill || style == ButtonStyle.AccentSoft) f = LabelBoldFont;
             else if (style == ButtonStyle.Chip || style == ButtonStyle.Link || style == ButtonStyle.NavSection) f = SmallFont;
             else if (style == ButtonStyle.ToolbarAction) f = BodyFont;
 
@@ -2562,18 +2563,18 @@ namespace DualRemote
 
         internal static void Cue(ComboBox field, string text)
         {
-            field.HandleCreated += delegate
-            {
-                NativeSendMessage(field.Handle, 0x1703, IntPtr.Zero, text);
-            };
+            if (field == null) return;
+            Action apply = delegate { NativeSendMessage(field.Handle, 0x1703, IntPtr.Zero, text ?? ""); };
+            field.HandleCreated += delegate { apply(); };
+            if (field.IsHandleCreated) apply();
         }
 
         internal static void Cue(TextBox field, string text)
         {
-            field.HandleCreated += delegate
-            {
-                NativeSendMessage(field.Handle, 0x1501, IntPtr.Zero, text);
-            };
+            if (field == null) return;
+            Action apply = delegate { NativeSendMessage(field.Handle, 0x1501, new IntPtr(1), text ?? ""); };
+            field.HandleCreated += delegate { apply(); };
+            if (field.IsHandleCreated) apply();
         }
 
         [DllImport("user32.dll", EntryPoint = "SendMessageW", CharSet = CharSet.Unicode)]
@@ -4049,7 +4050,8 @@ namespace DualRemote
                         text = Enabled ? Paper : DisabledText;
                     }
 
-                    if (!Enabled && style != ButtonStyle.Primary && style != ButtonStyle.DangerPill) text = Muted;
+                    if (!Enabled && style != ButtonStyle.Primary && style != ButtonStyle.DangerPill)
+                        text = style == ButtonStyle.IconGhost ? DisabledText : Muted;
                     if (copiedFlashActive && Enabled && style != ButtonStyle.DangerPill)
                     {
                         float cp = Math.Max(0f, Math.Min(1f, copiedTransition.Value));
@@ -5536,7 +5538,7 @@ namespace DualRemote
                 AccessibleName = caption;
                 Dock = DockStyle.Fill;
                 Margin = Padding.Empty;
-                Font = SmallFont;
+                Font = CaptionFont;
                 DoubleBuffered = true;
                 ResizeRedraw = true;
             }
@@ -5582,8 +5584,8 @@ namespace DualRemote
                 Size textSize = TextRenderer.MeasureText(g, Text, Font, new Size(Width, Height),
                     TextFormatFlags.SingleLine | TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix);
                 int dotZone = (int)Math.Round(10 * scale);
-                int pillW = Math.Max((int)Math.Round(34 * scale), Math.Min(Width - 2, textSize.Width + dotZone + (int)Math.Round(16 * scale)));
-                int pillH = Math.Max((int)Math.Round(18 * scale), Math.Min(Height - 2, (int)Math.Round(22 * scale)));
+                int pillW = Math.Max((int)Math.Round(34 * scale), Math.Min(Width - 2, textSize.Width + dotZone + (int)Math.Round(18 * scale)));
+                int pillH = Math.Max((int)Math.Round(20 * scale), Math.Min(Height - 2, (int)Math.Round(24 * scale)));
                 float boxX = AlignRight ? Math.Max(1f, Width - pillW - 1f) : 1f;
                 var box = new RectangleF(boxX, (Height - pillH) / 2f, pillW, pillH);
                 DrawStatusPill(g, box, box.Height * 0.5f, Text, Font, fill, border, dotCol, fg,
@@ -5827,7 +5829,9 @@ namespace DualRemote
                 float stretchT = travelStretch.Value;
                 float flightWave = (float)Math.Sin(Math.PI * Math.Max(0f, Math.Min(1f, stretchT)));
                 RectangleF lensRect = RectangleF.Empty;
-                Color lensFill = CurrentMode == UiDesignMode.CodexInset ? Paper : Mix(bg, AccentLight, 0.78f);
+                bool onPaperCard = bg.ToArgb() == Paper.ToArgb();
+                Color lensFill = (CurrentMode == UiDesignMode.CodexInset && !onPaperCard) ? Paper : Mix(bg, AccentLight, onPaperCard ? 0.92f : 0.78f);
+                Color lensBorder = (CurrentMode == UiDesignMode.CodexInset && !onPaperCard) ? StrokeStrong : AccentBorder;
                 if (barW > 1f)
                 {
                     float insetPad = 10f * scale;
@@ -5841,7 +5845,7 @@ namespace DualRemote
                         var shR = new RectangleF(lensRect.X + 0.5f, lensRect.Y + 1.2f * scale, lensRect.Width - 1f, lensRect.Height);
                         Surface(g, shR, 8f * scale, Color.FromArgb(18, Ink), Color.Transparent);
                     }
-                    Surface(g, lensRect, 8f * scale, lensFill, CurrentMode == UiDesignMode.CodexInset ? StrokeStrong : AccentBorder, 1f);
+                    Surface(g, lensRect, 8f * scale, lensFill, lensBorder, 1f);
                     DrawLiquidGlassOptics(g, lensRect, 8f * scale, false, 0.65f + 0.35f * flightWave, false);
                 }
 
@@ -5858,7 +5862,7 @@ namespace DualRemote
                         Surface(g, pillRect, 8f * scale, itemBg, Color.Transparent);
                     }
 
-                    Color fg = active ? Accent : (hot ? BodyInk : Muted);
+                    Color fg = active ? (onPaperCard ? AccentHover : Accent) : (hot ? BodyInk : Muted);
                     Font drawFont = active ? LabelBoldFont : LabelFont;
 
                     int contentX = itemRect.X + (int)Math.Round(12 * scale);
@@ -6691,6 +6695,8 @@ namespace DualRemote
             private int lastW = -1;
             private int lastH = -1;
             private int lastDpiQ = -1;
+            private int lastParentW = -1;
+            private int lastLeft = -1;
 
             internal event EventHandler SelectedIndexChanged;
 
@@ -6775,7 +6781,9 @@ namespace DualRemote
             private void EnsureLayout(Graphics g)
             {
                 int dpiQ = g != null ? (int)Math.Round(g.DpiX) : (IsHandleCreated ? (int)Math.Round(GetDpiScale(this) * 96f) : 96);
-                if (!layoutDirty && lastW == Width && lastH == Height && lastDpiQ == dpiQ) return;
+                int parentW = Parent != null ? Parent.Width : -1;
+                if (!layoutDirty && lastW == Width && lastH == Height && lastDpiQ == dpiQ
+                    && lastParentW == parentW && lastLeft == Left) return;
                 bool ownsG = g == null;
                 if (ownsG)
                 {
@@ -6787,8 +6795,8 @@ namespace DualRemote
                 {
                     float scale = Math.Max(1f, g.DpiX / 96f);
                     int padOuter = (int)Math.Round(3f * scale);
-                    int itemGap = (int)Math.Round(2f * scale);
-                    int trackH = Math.Max(28, Math.Min(Height - (int)Math.Round(10f * scale), (int)Math.Round(36f * scale)));
+                    int itemGap = (int)Math.Round(4f * scale);
+                    int trackH = Math.Max(30, Math.Min(Height - (int)Math.Round(8f * scale), (int)Math.Round(38f * scale)));
                     int trackY = Math.Max(2, (Height - trackH) / 2);
                     int itemH = Math.Max(22, trackH - padOuter * 2);
                     TextFormatFlags mf = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
@@ -6798,10 +6806,10 @@ namespace DualRemote
                     for (int i = 0; i < items.Length; i++)
                     {
                         Size sz = TextRenderer.MeasureText(g, items[i].Title, LabelBoldFont, new Size(int.MaxValue, itemH), mf);
-                        int iconW = items[i].Icon == Glyph.None ? 0 : (int)Math.Round(14.5f * scale) + (int)Math.Round(6f * scale);
-                        int padX = (int)Math.Round(15f * scale);
+                        int iconW = items[i].Icon == Glyph.None ? 0 : (int)Math.Round(14.5f * scale) + (int)Math.Round(6.5f * scale);
+                        int padX = (int)Math.Round(17f * scale);
                         int dotReserve = badgeDots[i] ? (int)Math.Round(10f * scale) : 0;
-                        widths[i] = Math.Max((int)Math.Round(78f * scale), padX * 2 + iconW + sz.Width + dotReserve);
+                        widths[i] = Math.Max((int)Math.Round(84f * scale), padX * 2 + iconW + sz.Width + dotReserve);
                         totalW += widths[i];
                         if (i > 0) totalW += itemGap;
                     }
@@ -6819,6 +6827,13 @@ namespace DualRemote
                     }
 
                     int trackX = Math.Max(2, (Width - totalW) / 2);
+                    int guard = (int)Math.Round(6f * scale);
+                    if (Parent != null && Parent.Width > Width + 40 && Width >= totalW + guard * 2)
+                    {
+                        int idealX = (Parent.Width - totalW) / 2 - Left;
+                        int maxX = Math.Max(guard, Width - totalW - guard);
+                        trackX = Math.Max(guard, Math.Min(maxX, idealX));
+                    }
                     trackRect = new Rectangle(trackX, trackY, totalW, trackH);
                     int cx = trackX + padOuter;
                     for (int i = 0; i < items.Length; i++)
@@ -6829,7 +6844,11 @@ namespace DualRemote
                     lastW = Width;
                     lastH = Height;
                     lastDpiQ = dpiQ;
+                    lastParentW = parentW;
+                    lastLeft = Left;
                     layoutDirty = false;
+                    if (!ownsG && !pillX.IsRunning && !pillW.IsRunning)
+                        SyncPill(false);
                 }
                 finally
                 {
@@ -6868,6 +6887,15 @@ namespace DualRemote
                 layoutDirty = true;
                 EnsureLayout(null);
                 SyncPill(false);
+            }
+
+            protected override void OnLocationChanged(EventArgs e)
+            {
+                base.OnLocationChanged(e);
+                layoutDirty = true;
+                EnsureLayout(null);
+                SyncPill(false);
+                Invalidate();
             }
 
             private int HitItem(Point pt)
@@ -6959,8 +6987,8 @@ namespace DualRemote
                     Font drawFont = active ? LabelBoldFont : LabelFont;
                     TextFormatFlags mf = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
                     Size tsz = TextRenderer.MeasureText(g, items[i].Title, drawFont, new Size(r.Width, r.Height), mf);
-                    float icoDim = items[i].Icon == Glyph.None ? 0f : (float)Math.Round(13.5f * scale);
-                    float gap = items[i].Icon == Glyph.None ? 0f : (float)Math.Round(6f * scale);
+                    float icoDim = items[i].Icon == Glyph.None ? 0f : (float)Math.Round(14f * scale);
+                    float gap = items[i].Icon == Glyph.None ? 0f : (float)Math.Round(6.5f * scale);
                     float contentW = icoDim + gap + tsz.Width;
                     float dotShift = badgeDots[i] ? (4f * scale) : 0f;
                     float sx = r.X + Math.Max(4f, (r.Width - contentW - dotShift) * 0.5f);
@@ -7073,8 +7101,8 @@ namespace DualRemote
             {
                 if (!layoutDirty && lastW == Width && lastH == Height) return;
                 float scale = Math.Max(1f, g.DpiX / 96f);
-                int gap = (int)Math.Round(6f * scale);
-                int pillH = Math.Max(24, Math.Min(Height - 2, (int)Math.Round(30f * scale)));
+                int gap = (int)Math.Round(8f * scale);
+                int pillH = Math.Max(26, Math.Min(Height - 2, (int)Math.Round(32f * scale)));
                 int py = Math.Max(0, (Height - pillH) / 2);
                 int cx = 0;
                 TextFormatFlags mf = TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
@@ -7086,7 +7114,7 @@ namespace DualRemote
                         continue;
                     }
                     Size sz = TextRenderer.MeasureText(g, FormatItem(i), LabelBoldFont, new Size(int.MaxValue, pillH), mf);
-                    int pw = sz.Width + (int)Math.Round(22f * scale);
+                    int pw = sz.Width + (int)Math.Round(24f * scale);
                     rects[i] = new Rectangle(cx, py, pw, pillH);
                     cx += pw + gap;
                 }
@@ -7157,7 +7185,7 @@ namespace DualRemote
                     Color bd = active ? Accent : (hot ? StrokeStrong : Stroke);
                     Color fg = active ? Paper : (hot ? Ink : BodyInk);
                     Surface(g, rf, rad, fill, bd, 1f);
-                    TextRenderer.DrawText(g, FormatItem(i), active ? LabelBoldFont : SmallFont, r, fg, Color.Transparent,
+                    TextRenderer.DrawText(g, FormatItem(i), active ? LabelBoldFont : LabelFont, r, fg, Color.Transparent,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                 }
             }
@@ -7231,10 +7259,10 @@ namespace DualRemote
                 bool hasPin = pinValue.Length >= 4;
                 float pulse = flashTransition.Value;
 
-                int barH = Math.Max(4, (int)Math.Round(4.5f * scale));
-                int barGap = (int)Math.Round(8f * scale);
+                int barH = Math.Max(5, (int)Math.Round(5f * scale));
+                int barGap = (int)Math.Round(9f * scale);
                 int tileH = Math.Max(30, Height - barH - barGap - 2);
-                int gap = (int)Math.Round(10f * scale);
+                int gap = (int)Math.Round(12f * scale);
                 int tileW = Math.Max(36, (Width - gap * 3 - 2) / 4);
                 int totalW = tileW * 4 + gap * 3;
                 int startX = Math.Max(1, (Width - totalW) / 2);
@@ -7252,7 +7280,7 @@ namespace DualRemote
                     var rc = new RectangleF(startX + i * (tileW + gap), 1f, tileW, tileH);
                     Surface(g, rc, 10f * scale, tileFill, tileBorder, hasPin ? 1.2f : 1f);
                     string ch = hasPin ? (revealed ? pinValue[i].ToString() : "•") : "·";
-                    TextRenderer.DrawText(g, ch, BigCodeFont, Rectangle.Round(rc), digitFg, Color.Transparent,
+                    TextRenderer.DrawText(g, ch, PinDigitFont, Rectangle.Round(rc), digitFg, Color.Transparent,
                         TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
                 }
 
