@@ -490,23 +490,24 @@ struct BoBoHostSession {
                     keyframePending.store(true, std::memory_order_release);
                     continue;
                 }
-                if (!h264Buf.empty() && onVideo) {
+                auto emitEncodedFrame = [&](const std::vector<uint8_t>& encodedBuf, bool keyFlag) -> bool {
+                    if (encodedBuf.empty() || !onVideo) return false;
                     encoderNeedsDrainFrame.store(false, std::memory_order_release);
                     auto nowClock = std::chrono::steady_clock::now();
                     int64_t msSinceStart = std::chrono::duration_cast<std::chrono::milliseconds>(nowClock - startClock).count();
                     lastEncodedMs.store(msSinceStart, std::memory_order_release);
                     sentFrameCount.fetch_add(1, std::memory_order_release);
                     uint32_t tsMs = static_cast<uint32_t>(msSinceStart);
-                    onVideo(h264Buf.data(),
-                            static_cast<int32_t>(h264Buf.size()),
-                            isKey ? 1 : 0,
+                    onVideo(encodedBuf.data(),
+                            static_cast<int32_t>(encodedBuf.size()),
+                            keyFlag ? 1 : 0,
                             static_cast<int32_t>(work.width),
                             static_cast<int32_t>(work.height),
                             tsMs,
                             userCtx);
-                    rateWinBytes += h264Buf.size();
+                    rateWinBytes += encodedBuf.size();
                     ++rateWinFrames;
-                    vfrWinBytes += h264Buf.size();
+                    vfrWinBytes += encodedBuf.size();
                     ++vfrWinFrames;
                     // VFR desktop per-frame budget compensation: hardware MF CBR MFTs divide bitrate by
                     // configured FPS (60-240), starving desktop frames when VFR emits 12-55fps.
@@ -563,7 +564,17 @@ struct BoBoHostSession {
                         }
                         pendingConfirmSeq = 0;
                     }
-                } else if (h264Buf.empty()) {
+                    return true;
+                };
+                bool emittedAny = emitEncodedFrame(h264Buf, isKey);
+                std::vector<uint8_t> extraAu;
+                bool extraKey = false;
+                while (encoder.PopPendingOutput(extraAu, extraKey)) {
+                    if (emitEncodedFrame(extraAu, extraKey)) {
+                        emittedAny = true;
+                    }
+                }
+                if (!emittedAny) {
                     // Async hardware MFT buffered the input (e.g. IDR on static lock screen); prompt one drain frame immediately.
                     encoderNeedsDrainFrame.store(true, std::memory_order_release);
                 }
@@ -3391,6 +3402,7 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
         bool decInit = decoder.Initialize(renderer.Device(), decErr);
         bool decOpen = decInit && decoder.OpenCodec(VideoCodec::H264, 640, 360, decErr);
         int decodedCount = 0;
+        int singleShotDecoded = 0;
         if (decOpen) {
             for (int f = 0; f < 6 && decodedCount == 0; ++f) {
                 if (decoder.SubmitAccessUnit(encodedIdr.data(), encodedIdr.size(), static_cast<int64_t>(f) * 333333LL, decErr)) {
@@ -3398,13 +3410,15 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
                     DecodedFrame df;
                     while (decoder.PullDecodedFrame(df, needMore)) {
                         ++decodedCount;
+                        if (f == 0) ++singleShotDecoded;
                         df = DecodedFrame{};
                     }
                 }
             }
         }
-        check("H.264 encode->decode loopback", decOpen && decodedCount > 0,
-              decOpen ? (decoder.ActiveDecoderName() + " decoded=" + std::to_string(decodedCount)) : decErr);
+        check("H.264 encode->decode loopback", decOpen && decodedCount > 0 && singleShotDecoded > 0,
+              decOpen ? (decoder.ActiveDecoderName() + " decoded=" + std::to_string(decodedCount) +
+                         " singleShot=" + std::to_string(singleShotDecoded)) : decErr);
     }
 
     encoder.Close();

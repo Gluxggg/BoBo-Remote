@@ -26,7 +26,12 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v9.0.4`）
+### 核心速览（`v9.0.5`）
+
+- **校园网半开 UDP 分裂与双 NVIDIA GPU（NVENC / D3D11VA）首帧停滞根因修复（`v9.0.5` 稳定性热修）**：
+  - **校园网半开 UDP 分裂与假活回收（[BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs) · [BoBoHostServer.cs](src/Backend/BoBoHostServer.cs)）**：抑制窗口内阻断误探测、`ProbeOnly` 先探后选路、服务端 `4.5s` 单向假活自动回退 TCP 与 `TRANSPORT_FALLBACK` `1.5s` 防重激活，并即时补发关键帧。
+  - **多隔离网卡重连预算防饿死（[NativeStreamForm.cs](src/NativeStreamForm.cs)）**：自动重连单候选分层超时（非 Tailnet/中继备选 `4s`、Tailnet/中继 `9s`、单候选 `12s`），避免耗尽 `45s` 总重连预算。
+  - **NVIDIA NVENC 异步 MFT 与 D3D11VA 首帧修复（[mf_encoder.cpp](native/bobo-core/src/mf_encoder.cpp) · [bobo_core.cpp](native/bobo-core/src/bobo_core.cpp) · [mf_decoder.cpp](native/bobo-stream-player/src/mf_decoder.cpp)）**：移除动态分辨率模式与热调码率改质操作，新增 IDR 前队列排空与多帧独立吐出队列，并在 D3D11VA 硬解收到 `MF_E_TRANSFORM_STREAM_CHANGE` 后重试拉取首帧。
 
 - **前端全页面居中、50 / 50 对称、加粗字阶与防拥挤视觉精修（`v9.0.4` 界面打磨）**：
   - **顶栏胶囊窗体真居中与宽屏居中收口（[RemoteTheme.cs](src/RemoteTheme.cs) · [MainForm.Pages.cs](src/MainForm.Pages.cs)）**：`StudioTopNav` 按窗体中线光学真居中（消除右侧控件组引起的偏左偏移），微调顶栏本机胶囊与品牌区比例并增强下拉箭头与选项卡在浅白卡片上的对比度；`CreatePage` 对工作台/互助/设备详情（`1240px`）与偏好设置（`900px`）设定宽屏居中最大宽度；统一强化设置项标题、更新策略、本机诊断版本、按钮与 `Badge`（`9pt Bold`）以及 `20pt Bold` 4 位配对码方块字阶；修复获焦/已创建句柄输入框的占位符显示并对齐设置左栏底部的「关于 BoBo远程」图标。
@@ -320,7 +325,7 @@
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v9.0.4`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v9.0.5`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转（含时间窗丢包监测）** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端、高速传文件常设会员付费墙 | 缺少防窥、双向文件浏览器或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2.8K/4K @ 240 Hz（最高 200 Mbps + GPU CAS 锐化）**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、**会内双向文件浏览/多选拖拽/跨重启断点续传 (2 GiB)** 全部开放 |
@@ -368,7 +373,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v9.0.4` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v9.0.5` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航、iOS 观看与双向文件浏览器 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（240 Hz / 200M + `GPU CAS` + `CABAC`/静止精修 + 原子防抖双击 + `Per-Monitor v2`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + 会内双向/批量断点续传 + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、统一 `RECONFIGURED` 回滚、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -381,11 +386,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v9.0.4`）
+### 当前已落地架构（`BoBo6.2` · `v9.0.5`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v9.0.4)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v9.0.5)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]

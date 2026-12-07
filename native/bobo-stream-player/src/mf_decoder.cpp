@@ -652,49 +652,87 @@ bool MfHardwareDecoder::PullDecodedFrame(DecodedFrame& outFrame, bool& outNeedMo
         }
     }
 
-    MFT_OUTPUT_DATA_BUFFER outBuf = {};
-    Microsoft::WRL::ComPtr<IMFSample> callerSample;
-    if (!mftProvidesSamples_) {
-        DWORD allocSize = minOutputSampleSize_;
-        uint32_t allocH = surfaceHeight_ > outHeight_ ? surfaceHeight_ : outHeight_;
-        if (allocSize == 0) {
-            allocSize = outStride_ * allocH * 3 / 2;
-        }
-        if (SUCCEEDED(MFCreateSample(callerSample.GetAddressOf()))) {
-            Microsoft::WRL::ComPtr<IMFMediaBuffer> memBuf;
-            if (SUCCEEDED(MFCreateMemoryBuffer(allocSize, memBuf.GetAddressOf()))) {
-                callerSample->AddBuffer(memBuf.Get());
-                outBuf.pSample = callerSample.Get();
+    Microsoft::WRL::ComPtr<IMFSample> sample;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        MFT_OUTPUT_DATA_BUFFER outBuf = {};
+        Microsoft::WRL::ComPtr<IMFSample> callerSample;
+        if (!mftProvidesSamples_) {
+            DWORD allocSize = minOutputSampleSize_;
+            uint32_t allocH = surfaceHeight_ > outHeight_ ? surfaceHeight_ : outHeight_;
+            if (allocSize == 0) {
+                allocSize = outStride_ * allocH * 3 / 2;
+            }
+            if (SUCCEEDED(MFCreateSample(callerSample.GetAddressOf()))) {
+                Microsoft::WRL::ComPtr<IMFMediaBuffer> memBuf;
+                if (SUCCEEDED(MFCreateMemoryBuffer(allocSize, memBuf.GetAddressOf()))) {
+                    callerSample->AddBuffer(memBuf.Get());
+                    outBuf.pSample = callerSample.Get();
+                }
             }
         }
-    }
 
-    DWORD status = 0;
-    HRESULT hr = decoder_->ProcessOutput(0, 1, &outBuf, &status);
-    if (outBuf.pEvents) {
-        outBuf.pEvents->Release();
-        outBuf.pEvents = nullptr;
-    }
+        DWORD status = 0;
+        HRESULT hr = decoder_->ProcessOutput(0, 1, &outBuf, &status);
+        if (outBuf.pEvents) {
+            outBuf.pEvents->Release();
+            outBuf.pEvents = nullptr;
+        }
 
-    if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
-        outNeedMoreInput = true;
-        return false;
-    }
-    if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
-        if (mftProvidesSamples_ && outBuf.pSample) outBuf.pSample->Release();
-        NegotiateNv12Output();
-        return false;
-    }
-    if (FAILED(hr) || !outBuf.pSample) {
-        if (mftProvidesSamples_ && outBuf.pSample) outBuf.pSample->Release();
-        return false;
-    }
+        if (hr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
+            outNeedMoreInput = true;
+            return false;
+        }
+        if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+            if (mftProvidesSamples_ && outBuf.pSample) outBuf.pSample->Release();
+            if (!NegotiateNv12Output()) {
+                return false;
+            }
+            if (isAsync_) {
+                bool gotNextOutput = false;
+                if (asyncState_) {
+                    auto maxWait = std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+                    std::unique_lock<std::mutex> lk(asyncState_->mtx);
+                    if (asyncState_->haveOutput == 0 && !asyncState_->fatalError && !asyncState_->closed) {
+                        asyncState_->cv.wait_until(lk, maxWait, [&]() {
+                            return asyncState_->closed || asyncState_->fatalError || asyncState_->haveOutput > 0;
+                        });
+                    }
+                    if (asyncState_->haveOutput > 0) {
+                        --asyncState_->haveOutput;
+                        gotNextOutput = true;
+                    }
+                } else {
+                    PumpAsyncEvents();
+                    for (int w = 0; w < 20 && pendingOutputs_ == 0; ++w) {
+                        Sleep(1);
+                        PumpAsyncEvents();
+                    }
+                    if (pendingOutputs_ > 0) {
+                        --pendingOutputs_;
+                        gotNextOutput = true;
+                    }
+                }
+                if (!gotNextOutput) {
+                    outNeedMoreInput = true;
+                    return false;
+                }
+            }
+            continue;
+        }
+        if (FAILED(hr) || !outBuf.pSample) {
+            if (mftProvidesSamples_ && outBuf.pSample) outBuf.pSample->Release();
+            return false;
+        }
 
-    Microsoft::WRL::ComPtr<IMFSample> sample;
-    if (mftProvidesSamples_) {
-        sample.Attach(outBuf.pSample);
-    } else {
-        sample = callerSample;
+        if (mftProvidesSamples_) {
+            sample.Attach(outBuf.pSample);
+        } else {
+            sample = callerSample;
+        }
+        break;
+    }
+    if (!sample) {
+        return false;
     }
 
     Microsoft::WRL::ComPtr<IMFMediaBuffer> mediaBuf;

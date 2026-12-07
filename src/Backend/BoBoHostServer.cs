@@ -1930,6 +1930,11 @@ namespace DualRemote
                             {
                                 nativeHost.EnsureHelperIfSecureDesktopLocked();
                                 HostUdpSession uSnap = activeUdpSession;
+                                if (uSnap != null && uSnap.TryDeactivateIfStale(nowTicks))
+                                {
+                                    if (abrController != null) nativeHost.SetBitrate(abrController.CurrentBitrateKbps);
+                                    nativeHost.RequestKeyframe();
+                                }
                                 long curBytes = Interlocked.Read(ref tcpSentMediaBytesTotal)
                                     + (uSnap != null ? uSnap.TotalSentWireBytes : 0L);
                                 long deltaBytes = curBytes - prevTotalBytes;
@@ -3342,7 +3347,7 @@ namespace DualRemote
 
                         if (msgType == "TRANSPORT_FALLBACK")
                         {
-                            if (activeUdpSession != null) activeUdpSession.Deactivate();
+                            if (activeUdpSession != null) activeUdpSession.Deactivate(1500.0);
                             if (nativeHost != null)
                             {
                                 if (abrController != null) nativeHost.SetBitrate(abrController.CurrentBitrateKbps);
@@ -4350,6 +4355,23 @@ namespace DualRemote
             if (sinceExplicitSelectMs >= 0.0 && sinceExplicitSelectMs < 2500.0 && !forceSelect)
                 return false;
             return incomingRank > activeRank || (incomingRank == activeRank && forceSelect);
+        }
+
+        internal static bool ShouldDeactivateStaleHostUdp(
+            bool isActivated,
+            long lastConfirmedRxTicks,
+            long nowTicks,
+            long tickFrequency,
+            double staleTimeoutMs = 4500.0)
+        {
+            if (!isActivated || tickFrequency <= 0 || lastConfirmedRxTicks <= 0) return false;
+            double silentMs = (nowTicks - lastConfirmedRxTicks) * 1000.0 / tickFrequency;
+            return silentMs >= staleTimeoutMs;
+        }
+
+        internal static bool ShouldAllowUdpActivationAfterFallback(long nowTicks, long suppressUntilTicks)
+        {
+            return suppressUntilTicks <= 0 || nowTicks >= suppressUntilTicks;
         }
 
         internal static bool ShouldAcceptNonMatchingUdpSender(
@@ -5374,6 +5396,8 @@ namespace DualRemote
             private long lastPliTicks;
             private long lastOverflowPliTicks;
             private long lastExplicitSelectTicks;
+            private long lastConfirmedClientRxTicks;
+            private long suppressActivationUntilTicks;
             private double recentLossPct;
             private double recentRttMs;
             private double recentJitterMs;
@@ -5593,12 +5617,17 @@ namespace DualRemote
                 Volatile.Write(ref pacingHeadroom, clamped);
             }
 
-            internal void Deactivate()
+            internal void Deactivate(double suppressActivationMs = 0.0)
             {
                 activated = false;
                 activePathRank = 0;
                 Interlocked.Exchange(ref lastActiveEpRxTicks, 0);
                 Interlocked.Exchange(ref lastExplicitSelectTicks, 0);
+                Interlocked.Exchange(ref lastConfirmedClientRxTicks, 0);
+                long suppressUntil = suppressActivationMs > 0.0
+                    ? (Stopwatch.GetTimestamp() + (long)(Stopwatch.Frequency * (suppressActivationMs / 1000.0)))
+                    : 0L;
+                Interlocked.Exchange(ref suppressActivationUntilTicks, suppressUntil);
                 Volatile.Write(ref recentLossPct, 0.0);
                 Volatile.Write(ref recentRttMs, 0.0);
                 Volatile.Write(ref recentJitterMs, 0.0);
@@ -5615,6 +5644,14 @@ namespace DualRemote
                 pacingKeyframeActive = false;
                 ReportTransportBacklog(Stopwatch.GetTimestamp(), true);
                 if (retransmitCache != null) retransmitCache.Clear();
+            }
+
+            internal bool TryDeactivateIfStale(long nowTicks, double staleTimeoutMs = 4500.0)
+            {
+                if (!ShouldDeactivateStaleHostUdp(IsActivated, Interlocked.Read(ref lastConfirmedClientRxTicks), nowTicks, Stopwatch.Frequency, staleTimeoutMs))
+                    return false;
+                Deactivate(0.0);
+                return true;
             }
 
             private void ReportTransportBacklog(long nowTicks, bool force = false)
@@ -5817,6 +5854,10 @@ namespace DualRemote
                         SendSealed(BoBoUdpPacketType.HelloAck, plain, 0, plain.Length, sender);
                         return;
                     }
+                    if (!activated && !ShouldAllowUdpActivationAfterFallback(nowTicks, Interlocked.Read(ref suppressActivationUntilTicks)))
+                    {
+                        return;
+                    }
 
                     IPEndPoint curEp = remoteEp;
                     long prevRx = Interlocked.Read(ref lastActiveEpRxTicks);
@@ -5845,6 +5886,10 @@ namespace DualRemote
                         }
                         bool first = !activated;
                         activated = true;
+                        if (first || forceSel || explicitSwitch)
+                        {
+                            Interlocked.Exchange(ref lastConfirmedClientRxTicks, nowTicks);
+                        }
                         if ((first || (explicitSwitch && epChanged)) && onRequestKeyframe != null)
                         {
                             long prevPli = Interlocked.Read(ref lastPliTicks);
@@ -5910,6 +5955,7 @@ namespace DualRemote
                 if (fromActiveEp)
                 {
                     Interlocked.Exchange(ref lastActiveEpRxTicks, nowTicks);
+                    Interlocked.Exchange(ref lastConfirmedClientRxTicks, nowTicks);
                 }
 
                 if (ptype == BoBoUdpPacketType.Input)

@@ -3619,6 +3619,15 @@ namespace DualRemote
             return Math.Min(10000, Math.Max(1500, remainingTotalMs));
         }
 
+        internal static int ComputeReconnectCandidateConnectTimeoutMs(
+            int remainingTotalMs,
+            int candidateCount,
+            bool isTailnetOrRelay)
+        {
+            int capMs = candidateCount <= 1 ? 12000 : (isTailnetOrRelay ? 9000 : 4000);
+            return Math.Min(capMs, Math.Max(1500, remainingTotalMs));
+        }
+
         private async Task<bool> WaitForFirstFramePresentedAsync(int expectedGen, int timeoutMs, CancellationToken ct)
         {
             long startTicks = Stopwatch.GetTimestamp();
@@ -3753,8 +3762,12 @@ namespace DualRemote
                             "尝试通道 " + epKey + (!string.IsNullOrEmpty(v8RelayBaseUrl) ? " [V8 备用中转]" : "") + "（第 " + (round + 1) + "/" + backoffsMs.Length + " 轮 · 已锁定原设备身份）…",
                             false);
 
-                        int remTimeoutMs = Math.Max(1500, (int)Math.Ceiling(TotalReconnectTimeoutMs - candElapsedMs));
-                        Tuple<bool, string, string> res = await StartOrRestartStreamInternalAsync(true, remTimeoutMs);
+                        int remTotalMs = Math.Max(1500, (int)Math.Ceiling(TotalReconnectTimeoutMs - candElapsedMs));
+                        bool candIsTailnetOrRelay = cand.IsCustomRelay
+                            || !string.IsNullOrEmpty(cand.V8RelayBaseUrl)
+                            || Tailscale.IsTailnetAddress(cand.Host);
+                        int candConnectTimeoutMs = ComputeReconnectCandidateConnectTimeoutMs(remTotalMs, candidates.Count, candIsTailnetOrRelay);
+                        Tuple<bool, string, string> res = await StartOrRestartStreamInternalAsync(true, candConnectTimeoutMs);
                         if (IsDisposed || closingIntentionally || cts.IsCancellationRequested) return;
                         if (res.Item1)
                         {

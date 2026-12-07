@@ -689,6 +689,7 @@ namespace DualRemote
             RunOriginalStudioUiAndAutoUpdateSelfTests();
             RunV902AudioPipelineAndRedSelfTests();
             RunV903ReconnectAndWinlogonTests();
+            RunCampusNvidiaFixSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -9848,6 +9849,50 @@ namespace DualRemote
                 try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
             }
             Check("V9.0.3 首次连接 -> 断开 -> 二次重连零循环首帧与输入端到端自检", reconnectE2EOk, reconnectDetail);
+        }
+
+        private static void RunCampusNvidiaFixSelfTests()
+        {
+            Log("—— 校园网半开 UDP 分裂与重连饥饿防护回归自检 ——");
+
+            // 1. Client UDP Hello suppression window & two-step ProbeOnly gating
+            long freq = Stopwatch.Frequency;
+            long t0 = Stopwatch.GetTimestamp();
+            long suppressUntil = t0 + freq * 8L;
+            byte flagsSuppressed, flagsAfterQuality, flagsAfterLegacy, flagsActive;
+            bool allowSuppressed = BoBoStreamClient.ShouldSendUdpHelloProbe(false, t0 + freq, suppressUntil, true, out flagsSuppressed);
+            bool allowAfterQuality = BoBoStreamClient.ShouldSendUdpHelloProbe(false, t0 + freq * 9L, suppressUntil, true, out flagsAfterQuality);
+            bool allowAfterLegacy = BoBoStreamClient.ShouldSendUdpHelloProbe(false, t0 + freq * 9L, suppressUntil, false, out flagsAfterLegacy);
+            bool allowActive = BoBoStreamClient.ShouldSendUdpHelloProbe(true, t0 + freq, suppressUntil, true, out flagsActive);
+            bool clientGateOk = !allowSuppressed
+                && allowAfterQuality && flagsAfterQuality == 0x02
+                && allowAfterLegacy && flagsAfterLegacy == 0x00
+                && allowActive && flagsActive == 0x02;
+            Check("校园网：客户端 TCP 回退抑制窗口内禁止误发 UDP Hello，过期后先发 ProbeOnly(0x02)", clientGateOk,
+                "sup=" + allowSuppressed + " qual=" + allowAfterQuality + "/0x" + flagsAfterQuality.ToString("X2")
+                + " leg=" + allowAfterLegacy + "/0x" + flagsAfterLegacy.ToString("X2"));
+
+            // 2. Host UDP liveness watchdog & post-fallback anti-reactivation cooldown
+            bool inactiveIgnored = !BoBoHostServer.ShouldDeactivateStaleHostUdp(false, t0, t0 + freq * 10L, freq, 4500.0);
+            bool freshKept = !BoBoHostServer.ShouldDeactivateStaleHostUdp(true, t0, t0 + freq * 2L, freq, 4500.0);
+            bool staleDeactivated = BoBoHostServer.ShouldDeactivateStaleHostUdp(true, t0, t0 + freq * 5L, freq, 4500.0);
+            long hostSuppressUntil = t0 + (freq * 1500L / 1000L);
+            bool postFbBlocked = !BoBoHostServer.ShouldAllowUdpActivationAfterFallback(t0 + (freq * 400L / 1000L), hostSuppressUntil);
+            bool postFbAllowed = BoBoHostServer.ShouldAllowUdpActivationAfterFallback(t0 + (freq * 1600L / 1000L), hostSuppressUntil);
+            bool hostWatchdogOk = inactiveIgnored && freshKept && staleDeactivated && postFbBlocked && postFbAllowed;
+            Check("校园网：服务端单向假活 UDP 4.5s 自动回退 TCP 与 TRANSPORT_FALLBACK 1.5s 防重激活自检", hostWatchdogOk,
+                "stale=" + staleDeactivated + " fresh=" + freshKept + " blk=" + postFbBlocked + " allow=" + postFbAllowed);
+
+            // 3. Bounded per-candidate reconnect timeout preventing campus VLAN alternates from starving Tailscale
+            int directAltCap = NativeStreamForm.ComputeReconnectCandidateConnectTimeoutMs(30000, 3, false);
+            int tailnetCap = NativeStreamForm.ComputeReconnectCandidateConnectTimeoutMs(30000, 3, true);
+            int singleCap = NativeStreamForm.ComputeReconnectCandidateConnectTimeoutMs(30000, 1, false);
+            int lowBudget = NativeStreamForm.ComputeReconnectCandidateConnectTimeoutMs(2200, 3, false);
+            int floorBudget = NativeStreamForm.ComputeReconnectCandidateConnectTimeoutMs(400, 3, false);
+            bool timeoutCapOk = directAltCap == 4000 && tailnetCap == 9000 && singleCap == 12000
+                && lowBudget == 2200 && floorBudget == 1500;
+            Check("校园网：自动重连单候选超时分层上限（直连隔离IP 4s / Tailnet中继 9s）防饿死自检", timeoutCapOk,
+                "alt=" + directAltCap + " ts=" + tailnetCap + " single=" + singleCap + " low=" + lowBudget + " floor=" + floorBudget);
         }
 
         private static void Check(string name, bool passed, string detail)

@@ -285,6 +285,7 @@ void MfH264Encoder::ResetMediaObjects() {
     cachedVps_.clear();
     cachedSps_.clear();
     cachedPps_.clear();
+    pendingOutputs_.clear();
     isAsync_ = false;
     isHardware_ = false;
     isD3D11ZeroCopy_ = false;
@@ -531,8 +532,8 @@ static uint32_t TryReadBackMeanBitrateKbps(ICodecAPI* api, uint32_t fallbackKbps
     return outKbps;
 }
 
-void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrateKbps, uint32_t tierBitrateKbps) {
-    if (!api) return;
+bool MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrateKbps, uint32_t tierBitrateKbps, bool liveUpdate) {
+    if (!api) return false;
     if (bitrateKbps < 500u) bitrateKbps = 500u;
     if (bitrateKbps > 200000u) bitrateKbps = 200000u;
     uint32_t qpTierKbps = (tierBitrateKbps >= 500u && tierBitrateKbps <= 200000u) ? tierBitrateKbps : bitrateKbps;
@@ -613,16 +614,21 @@ void MfH264Encoder::ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrate
         minQp = (maxQp > 10u) ? (maxQp - 6u) : 2u;
     }
     v.vt = VT_UI4;
-    v.ulVal = quality;
-    api->SetValue(&CODECAPI_AVEncCommonQuality, &v);
+    if (!liveUpdate) {
+        v.ulVal = quality;
+        api->SetValue(&CODECAPI_AVEncCommonQuality, &v);
+    }
     v.ulVal = minQp;
     api->SetValue(&CODECAPI_AVEncVideoMinQP, &v);
     v.ulVal = maxQp;
     api->SetValue(&CODECAPI_AVEncVideoMaxQP, &v);
-    v.ulVal = qvs;
-    api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
+    if (!liveUpdate) {
+        v.ulVal = qvs;
+        api->SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &v);
+    }
 
     bitrateKbps_ = TryReadBackMeanBitrateKbps(api, bitrateKbps);
+    return SUCCEEDED(hrMean);
 }
 
 void MfH264Encoder::ApplyCodecApiLowLatency(ICodecAPI* api, uint32_t fps, uint32_t bitrateKbps, uint32_t tierBitrateKbps) {
@@ -663,11 +669,6 @@ void MfH264Encoder::ApplyCodecApiLowLatency(ICodecAPI* api, uint32_t fps, uint32
         }
     }
 
-    // Hint spatial/frame adaptive quantization where hardware MFT supports it (sharpens desktop text edges)
-    v.vt = VT_UI4;
-    v.ulVal = eAVEncAdaptiveMode_Resolution;
-    api->SetValue(&CODECAPI_AVEncAdaptiveMode, &v);
-
     // Explicitly signal ITU-R BT.709 Studio colorimetry in encoded bitstream VUI (prevents color shifts across GPUs)
     v.vt = VT_UI4;
     v.ulVal = eAVEncVideoColorPrimaries_BT709;
@@ -704,30 +705,14 @@ bool MfH264Encoder::UpdateBitrateLive(uint32_t bitrateKbps, bool updateTierHint)
     bitrateKbps_ = bitrateKbps;
     if (!codecApi_) return false;
 
-    uint64_t meanBps = static_cast<uint64_t>(mftKbps) * 1000ULL;
-    VARIANT v = {};
-    v.vt = VT_UI4;
-    v.ulVal = static_cast<ULONG>(meanBps);
-    HRESULT hr = codecApi_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-    if (FAILED(hr) && mftKbps > 80000u) {
-        const uint32_t fallbacks[] = { 150000u, 100000u, 80000u };
-        for (uint32_t fb : fallbacks) {
-            if (mftKbps <= fb) continue;
-            mftKbps = fb;
-            v.ulVal = static_cast<ULONG>(static_cast<uint64_t>(fb) * 1000ULL);
-            hr = codecApi_->SetValue(&CODECAPI_AVEncCommonMeanBitRate, &v);
-            if (SUCCEEDED(hr)) break;
-        }
-    }
-
-    ApplyRateControlBufferAndQp(codecApi_.Get(), mftKbps, tierBitrateKbps_);
+    bool ok = ApplyRateControlBufferAndQp(codecApi_.Get(), mftKbps, tierBitrateKbps_, true);
     if (targetFps_ != fps_ && fps_ > 0u && targetFps_ > 0u) {
         uint64_t effBps = (static_cast<uint64_t>(bitrateKbps_) * targetFps_) / fps_;
         if (effBps > 200000ULL) effBps = 200000ULL;
         if (effBps < 500ULL) effBps = 500ULL;
         bitrateKbps_ = static_cast<uint32_t>(effBps);
     }
-    return SUCCEEDED(hr);
+    return ok;
 }
 
 bool MfH264Encoder::TryOpenCandidate(IMFActivate* activate, bool hardware, bool hevc, bool allowZeroCopy,
@@ -1154,9 +1139,6 @@ bool MfH264Encoder::HandleOutputStreamChange() {
                            SUCCEEDED(encoder_->SetOutputType(outStreamId_, freshMt.Get(), 0));
             }
             if (customOk) {
-                if (codecApi_) {
-                    ApplyCodecApiLowLatency(codecApi_.Get(), fps_, bitrateKbps_);
-                }
                 MFT_OUTPUT_STREAM_INFO osi = {};
                 if (SUCCEEDED(encoder_->GetOutputStreamInfo(outStreamId_, &osi))) {
                     outBufMinSize_ = osi.cbSize > 0 ? osi.cbSize : (width_ * height_);
@@ -1470,18 +1452,76 @@ bool MfH264Encoder::EncodeNv12(const uint8_t* nv12Data, size_t nv12Bytes, int64_
     return EncodeSampleInternal(inSample.Get(), forceKeyframe, outAnnexB, outIsKeyframe, outError);
 }
 
+bool MfH264Encoder::ContainsIdrNal(const uint8_t* data, size_t len) const {
+    if (!data || len < 5) return false;
+    size_t i = 0;
+    while (i + 3 < len) {
+        size_t scLen = 0;
+        if (data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1) scLen = 3;
+        else if (i + 3 < len && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1) scLen = 4;
+        if (scLen == 0) { ++i; continue; }
+        size_t nalStart = i + scLen;
+        if (nalStart >= len) break;
+        uint8_t nalType = isHevc_
+            ? static_cast<uint8_t>((data[nalStart] >> 1) & 0x3F)
+            : static_cast<uint8_t>(data[nalStart] & 0x1F);
+        if (isHevc_ ? (nalType >= 19 && nalType <= 21) : (nalType == 5)) {
+            return true;
+        }
+        i = nalStart + 1;
+    }
+    return false;
+}
+
+void MfH264Encoder::FinalizeAnnexB(std::vector<uint8_t>& annexB, bool& outIsKeyframe) {
+    outIsKeyframe = false;
+    if (annexB.empty()) return;
+    bool hasIdr = false, seenVps = false, seenSps = false, seenPps = false;
+    FilterAndInspectAnnexB(annexB, hasIdr, seenVps, seenSps, seenPps);
+    outIsKeyframe = hasIdr;
+    // Guarantee complete parameter sets (VPS/SPS/PPS) precede every IDR frame for cross-GPU/cross-OS decoding
+    if (hasIdr) {
+        CaptureSequenceHeaderFromOutputType();
+        std::vector<uint8_t> prefix;
+        if (isHevc_ && !seenVps && !cachedVps_.empty()) {
+            prefix.insert(prefix.end(), cachedVps_.begin(), cachedVps_.end());
+        }
+        if (!seenSps && !cachedSps_.empty()) {
+            prefix.insert(prefix.end(), cachedSps_.begin(), cachedSps_.end());
+        }
+        if (!seenPps && !cachedPps_.empty()) {
+            prefix.insert(prefix.end(), cachedPps_.begin(), cachedPps_.end());
+        }
+        if (!prefix.empty()) {
+            prefix.insert(prefix.end(), annexB.begin(), annexB.end());
+            annexB.swap(prefix);
+        }
+    }
+}
+
+bool MfH264Encoder::PopPendingOutput(std::vector<uint8_t>& outAnnexB, bool& outIsKeyframe) {
+    outAnnexB.clear();
+    outIsKeyframe = false;
+    while (!pendingOutputs_.empty()) {
+        outAnnexB = std::move(pendingOutputs_.front());
+        pendingOutputs_.pop_front();
+        if (!outAnnexB.empty()) {
+            FinalizeAnnexB(outAnnexB, outIsKeyframe);
+            if (!outAnnexB.empty()) return true;
+        }
+    }
+    return false;
+}
+
 bool MfH264Encoder::EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe,
                                          std::vector<uint8_t>& outAnnexB, bool& outIsKeyframe,
                                          std::string& outError) {
+    outAnnexB.clear();
+    outIsKeyframe = false;
     bool wantKey = forceKeyframe || keyframeRequested_.exchange(false);
-    if (wantKey && codecApi_) {
-        VARIANT v = {};
-        v.vt = VT_UI4;
-        v.ulVal = 1;
-        codecApi_->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
-    }
 
-    auto pullOutputSample = [&](std::vector<uint8_t>& accum) -> HRESULT {
+    auto pullOutputSample = [&](std::vector<uint8_t>& singleSample) -> HRESULT {
+        singleSample.clear();
         for (int attempt = 0; attempt < 3; ++attempt) {
             MFT_OUTPUT_DATA_BUFFER odb = {};
             odb.dwStreamID = outStreamId_;
@@ -1508,7 +1548,7 @@ bool MfH264Encoder::EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe
                     BYTE* p = nullptr;
                     DWORD curLen = 0;
                     if (SUCCEEDED(contig->Lock(&p, nullptr, &curLen)) && p && curLen > 0) {
-                        accum.insert(accum.end(), p, p + curLen);
+                        singleSample.assign(p, p + curLen);
                         contig->Unlock();
                     }
                 }
@@ -1523,8 +1563,25 @@ bool MfH264Encoder::EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe
         return MF_E_TRANSFORM_STREAM_CHANGE;
     };
 
+    auto enqueueOutput = [&](std::vector<uint8_t>&& buf) {
+        if (buf.empty()) return;
+        while (pendingOutputs_.size() >= 8u) {
+            pendingOutputs_.pop_front();
+        }
+        pendingOutputs_.push_back(std::move(buf));
+    };
+
+    auto applyForceKeyBeforeInput = [&]() {
+        if (wantKey && codecApi_) {
+            VARIANT v = {};
+            v.vt = VT_UI4;
+            v.ulVal = 1;
+            codecApi_->SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &v);
+        }
+    };
+
     if (isAsync_ && asyncState_) {
-        // 1. Drain any pending outputs & wait event-driven (<0.05ms wakeup) for an input slot
+        // 1. Drain stale pending outputs & wait event-driven for an input slot BEFORE applying ForceKeyFrame
         auto deadlineIn = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
         while (true) {
             int drainOut = 0;
@@ -1550,7 +1607,11 @@ bool MfH264Encoder::EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe
                 }
             }
             for (int d = 0; d < drainOut; ++d) {
-                pullOutputSample(outAnnexB);
+                std::vector<uint8_t> tmp;
+                pullOutputSample(tmp);
+                if (!wantKey) {
+                    enqueueOutput(std::move(tmp));
+                }
             }
             if (hasIn) break;
             if (errFlag) {
@@ -1563,15 +1624,22 @@ bool MfH264Encoder::EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe
             }
         }
 
+        if (wantKey) {
+            pendingOutputs_.clear();
+            applyForceKeyBeforeInput();
+        }
+
         HRESULT hr = encoder_->ProcessInput(inStreamId_, inSample, 0);
         if (FAILED(hr)) {
             outError = FormatEncHr("Async ProcessInput failed", hr);
             return false;
         }
 
-        // 2. Wait event-driven for the GPU to emit encoded output (wakes immediately on METransformHaveOutput)
-        auto deadlineOut = std::chrono::steady_clock::now() + std::chrono::milliseconds(60);
-        while (outAnnexB.empty()) {
+        // 2. Wait event-driven for the GPU to emit encoded output (generous wait for IDR & GPU P8->P0 wakeups)
+        const auto nowOut = std::chrono::steady_clock::now();
+        auto deadlineOut = nowOut + std::chrono::milliseconds(wantKey ? 120 : 60);
+        auto needInputBailDeadline = nowOut + std::chrono::milliseconds(wantKey ? 35 : 6);
+        while (wantKey ? outAnnexB.empty() : pendingOutputs_.empty()) {
             int drainOut = 0;
             bool anotherInputNeeded = false;
             bool errFlag = false;
@@ -1579,7 +1647,7 @@ bool MfH264Encoder::EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe
                 std::unique_lock<std::mutex> lk(asyncState_->mtx);
                 if (asyncState_->haveOutput == 0 && !asyncState_->fatalError && !asyncState_->closed) {
                     auto shortWait = (asyncState_->needInput > 0)
-                        ? std::chrono::steady_clock::now() + std::chrono::milliseconds(2)
+                        ? needInputBailDeadline
                         : deadlineOut;
                     if (shortWait > deadlineOut) shortWait = deadlineOut;
                     asyncState_->cv.wait_until(lk, shortWait, [&]() {
@@ -1594,16 +1662,45 @@ bool MfH264Encoder::EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe
                 anotherInputNeeded = (asyncState_->needInput > 0);
             }
             for (int d = 0; d < drainOut; ++d) {
-                pullOutputSample(outAnnexB);
+                std::vector<uint8_t> tmp;
+                pullOutputSample(tmp);
+                if (tmp.empty()) continue;
+                if (wantKey) {
+                    if (outAnnexB.empty()) {
+                        if (ContainsIdrNal(tmp.data(), tmp.size())) {
+                            outAnnexB = std::move(tmp);
+                        }
+                    } else {
+                        enqueueOutput(std::move(tmp));
+                    }
+                } else {
+                    enqueueOutput(std::move(tmp));
+                }
             }
-            if (!outAnnexB.empty() || errFlag) break;
-            if (anotherInputNeeded) break; // MFT explicitly asked for next input before flushing first output
-            if (std::chrono::steady_clock::now() >= deadlineOut) break;
+            if ((wantKey ? !outAnnexB.empty() : !pendingOutputs_.empty()) || errFlag) break;
+            const auto curClock = std::chrono::steady_clock::now();
+            if (anotherInputNeeded && curClock >= needInputBailDeadline) break;
+            if (curClock >= deadlineOut) break;
+        }
+        if (!wantKey && !pendingOutputs_.empty()) {
+            outAnnexB = std::move(pendingOutputs_.front());
+            pendingOutputs_.pop_front();
         }
     } else {
+        if (wantKey) {
+            pendingOutputs_.clear();
+            applyForceKeyBeforeInput();
+        }
         HRESULT hr = encoder_->ProcessInput(inStreamId_, inSample, 0);
         if (hr == MF_E_NOTACCEPTING) {
-            pullOutputSample(outAnnexB);
+            std::vector<uint8_t> tmp;
+            pullOutputSample(tmp);
+            if (!wantKey) {
+                enqueueOutput(std::move(tmp));
+            }
+            if (wantKey) {
+                applyForceKeyBeforeInput();
+            }
             hr = encoder_->ProcessInput(inStreamId_, inSample, 0);
         }
         if (FAILED(hr)) {
@@ -1611,33 +1708,31 @@ bool MfH264Encoder::EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe
             return false;
         }
         for (int i = 0; i < 4; ++i) {
-            HRESULT ohr = pullOutputSample(outAnnexB);
+            std::vector<uint8_t> tmp;
+            HRESULT ohr = pullOutputSample(tmp);
+            if (!tmp.empty()) {
+                if (wantKey) {
+                    if (outAnnexB.empty()) {
+                        if (ContainsIdrNal(tmp.data(), tmp.size())) {
+                            outAnnexB = std::move(tmp);
+                        }
+                    } else {
+                        enqueueOutput(std::move(tmp));
+                    }
+                } else {
+                    enqueueOutput(std::move(tmp));
+                }
+            }
             if (ohr == MF_E_TRANSFORM_NEED_MORE_INPUT || FAILED(ohr)) break;
+        }
+        if (!wantKey && !pendingOutputs_.empty()) {
+            outAnnexB = std::move(pendingOutputs_.front());
+            pendingOutputs_.pop_front();
         }
     }
 
     if (!outAnnexB.empty()) {
-        bool hasIdr = false, seenVps = false, seenSps = false, seenPps = false;
-        FilterAndInspectAnnexB(outAnnexB, hasIdr, seenVps, seenSps, seenPps);
-        outIsKeyframe = hasIdr;
-        // Guarantee complete parameter sets (VPS/SPS/PPS) precede every IDR frame for cross-GPU/cross-OS decoding
-        if (hasIdr) {
-            CaptureSequenceHeaderFromOutputType();
-            std::vector<uint8_t> prefix;
-            if (isHevc_ && !seenVps && !cachedVps_.empty()) {
-                prefix.insert(prefix.end(), cachedVps_.begin(), cachedVps_.end());
-            }
-            if (!seenSps && !cachedSps_.empty()) {
-                prefix.insert(prefix.end(), cachedSps_.begin(), cachedSps_.end());
-            }
-            if (!seenPps && !cachedPps_.empty()) {
-                prefix.insert(prefix.end(), cachedPps_.begin(), cachedPps_.end());
-            }
-            if (!prefix.empty()) {
-                prefix.insert(prefix.end(), outAnnexB.begin(), outAnnexB.end());
-                outAnnexB.swap(prefix);
-            }
-        }
+        FinalizeAnnexB(outAnnexB, outIsKeyframe);
     }
     return true;
 }

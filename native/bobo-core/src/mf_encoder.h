@@ -15,6 +15,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -57,6 +58,7 @@ public:
     bool EncodeNv12(const uint8_t* nv12Data, size_t nv12Bytes, int64_t sampleTimeHns,
                     bool forceKeyframe, std::vector<uint8_t>& outAnnexB,
                     bool& outIsKeyframe, std::string& outError);
+    bool PopPendingOutput(std::vector<uint8_t>& outAnnexB, bool& outIsKeyframe);
 
     std::string EncoderName() const { return encoderName_; }
     bool IsHardware() const { return isHardware_; }
@@ -84,11 +86,13 @@ private:
                                 bool& outIsKeyframe, std::string& outError);
     bool isHevc_ = false;
     void ApplyCodecApiLowLatency(ICodecAPI* api, uint32_t fps, uint32_t bitrateKbps, uint32_t tierBitrateKbps = 0);
-    void ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrateKbps, uint32_t tierBitrateKbps = 0);
+    bool ApplyRateControlBufferAndQp(ICodecAPI* api, uint32_t bitrateKbps, uint32_t tierBitrateKbps = 0, bool liveUpdate = false);
     bool EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe,
                               std::vector<uint8_t>& outAnnexB, bool& outIsKeyframe, std::string& outError);
     void StartAsyncEventPump();
     void StopAsyncEventPump();
+    bool ContainsIdrNal(const uint8_t* data, size_t len) const;
+    void FinalizeAnnexB(std::vector<uint8_t>& annexB, bool& outIsKeyframe);
     void FilterAndInspectAnnexB(std::vector<uint8_t>& annexB, bool& hasIdr,
                                 bool& seenVps, bool& seenSps, bool& seenPps);
 
@@ -133,6 +137,7 @@ private:
     std::vector<uint8_t> cachedVps_;
     std::vector<uint8_t> cachedSps_;
     std::vector<uint8_t> cachedPps_;
+    std::deque<std::vector<uint8_t>> pendingOutputs_;
     std::atomic<bool> keyframeRequested_{ true };
 };
 
