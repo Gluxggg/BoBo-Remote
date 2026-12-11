@@ -584,6 +584,33 @@ func (m *tsManager) ensureHostUdpListener(srv *tsnet.Server) {
 	go m.serveHostUdp(pc)
 }
 
+func enableTcpKeepAlive(c net.Conn) {
+	if c == nil {
+		return
+	}
+	if ka, ok := c.(interface{ SetKeepAlive(bool) error }); ok {
+		_ = ka.SetKeepAlive(true)
+	}
+	if kap, ok := c.(interface{ SetKeepAlivePeriod(time.Duration) error }); ok {
+		_ = kap.SetKeepAlivePeriod(15 * time.Second)
+	}
+}
+
+func isTransientLocalUdpError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	if errors.Is(err, syscall.Errno(10054)) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "forcibly closed") || strings.Contains(lower, "connection reset")
+}
+
 func tuneLocalUdpConn(c *net.UDPConn) {
 	if c == nil {
 		return
@@ -706,6 +733,14 @@ func (m *tsManager) serveHostUdp(pc net.PacketConn) {
 				for {
 					rn, rErr := ent.dstConn.Read(rbuf)
 					if rErr != nil {
+						if isTransientLocalUdpError(rErr) {
+							select {
+							case <-ent.doneCh:
+								return
+							default:
+								continue
+							}
+						}
 						return
 					}
 					if rn > 0 {
@@ -799,6 +834,8 @@ func (m *tsManager) openUdpBridge(ctx context.Context, peerIp string, remotePort
 	clientAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: localPort}
 	doneCh := make(chan struct{})
 	txCh := make(chan []byte, 128)
+	var lastActiveUnix atomic.Int64
+	lastActiveUnix.Store(time.Now().Unix())
 	sess := &udpBridgeSession{
 		localConn:  localConn,
 		remoteConn: remoteConn,
@@ -827,14 +864,30 @@ func (m *tsManager) openUdpBridge(ctx context.Context, peerIp string, remotePort
 		defer cleanup()
 		buf := make([]byte, 4096)
 		for {
-			_ = localConn.SetReadDeadline(time.Now().Add(180 * time.Second))
+			_ = localConn.SetReadDeadline(time.Now().Add(15 * time.Second))
 			n, src, rErr := localConn.ReadFromUDP(buf)
 			if rErr != nil {
+				select {
+				case <-doneCh:
+					return
+				default:
+				}
+				var ne net.Error
+				if errors.As(rErr, &ne) && ne.Timeout() {
+					if time.Now().Unix()-lastActiveUnix.Load() >= 180 {
+						return
+					}
+					continue
+				}
+				if isTransientLocalUdpError(rErr) {
+					continue
+				}
 				return
 			}
 			if n <= 0 || src == nil || !src.IP.IsLoopback() || src.Port != localPort {
 				continue
 			}
+			lastActiveUnix.Store(time.Now().Unix())
 			pkt := make([]byte, n)
 			copy(pkt, buf[:n])
 			select {
@@ -876,13 +929,29 @@ func (m *tsManager) openUdpBridge(ctx context.Context, peerIp string, remotePort
 		defer cleanup()
 		buf := make([]byte, 4096)
 		for {
-			_ = remoteConn.SetReadDeadline(time.Now().Add(180 * time.Second))
+			_ = remoteConn.SetReadDeadline(time.Now().Add(15 * time.Second))
 			n, rErr := remoteConn.Read(buf)
 			if rErr != nil {
+				select {
+				case <-doneCh:
+					return
+				default:
+				}
+				var ne net.Error
+				if errors.As(rErr, &ne) && ne.Timeout() {
+					if time.Now().Unix()-lastActiveUnix.Load() >= 180 {
+						return
+					}
+					continue
+				}
 				return
 			}
 			if n > 0 {
+				lastActiveUnix.Store(time.Now().Unix())
 				if _, wErr := localConn.WriteToUDP(buf[:n], clientAddr); wErr != nil {
+					if isTransientLocalUdpError(wErr) {
+						continue
+					}
 					return
 				}
 			}
@@ -1213,6 +1282,8 @@ func forwardConn(src net.Conn, target string) {
 	if tc, ok := src.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
 	}
+	enableTcpKeepAlive(dst)
+	enableTcpKeepAlive(src)
 
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -1406,6 +1477,8 @@ func handleSocks5Conn(
 		return
 	}
 	_ = client.SetDeadline(time.Time{})
+	enableTcpKeepAlive(client)
+	enableTcpKeepAlive(remote)
 
 	var wg sync.WaitGroup
 	wg.Add(2)

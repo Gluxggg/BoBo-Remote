@@ -3672,6 +3672,21 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
         }
         bool usedHevc = openFallbackOk && hevcEnc.IsHevc();
         bool noHevcFiller = !hevcChunk.empty() && !HasFillerNal(hevcChunk.data(), hevcChunk.size(), usedHevc);
+        bool midStreamForcedKeyOk = nv12.empty();
+        if (openFallbackOk && !nv12.empty() && !hevcChunk.empty()) {
+            for (int f = 1; f <= 4; ++f) {
+                bool k = false;
+                std::vector<uint8_t> p;
+                hevcEnc.EncodeNv12(nv12.data(), nv12.size(), static_cast<int64_t>(f + 8) * 333333LL, false, p, k, hErr);
+            }
+            for (int retry = 0; retry < 3 && !midStreamForcedKeyOk; ++retry) {
+                bool k = false;
+                std::vector<uint8_t> p;
+                if (hevcEnc.EncodeNv12(nv12.data(), nv12.size(), static_cast<int64_t>(14 + retry) * 333333LL, retry == 0, p, k, hErr) && !p.empty() && k) {
+                    midStreamForcedKeyOk = true;
+                }
+            }
+        }
         int hevcDecoded = 0;
         if (usedHevc && d3dOk && hevcDecAvail && !hevcChunk.empty()) {
             MfHardwareDecoder hDec;
@@ -3692,13 +3707,14 @@ BOBO_API int32_t __stdcall BoBoCore_SelfTest(char* reportBuf, int32_t reportBufL
         }
         std::string encName = hevcEnc.EncoderName();
         hevcEnc.Close();
-        bool loopOk = openFallbackOk && (nv12.empty() || (!hevcChunk.empty() && noHevcFiller)) &&
+        bool loopOk = openFallbackOk && (nv12.empty() || (!hevcChunk.empty() && noHevcFiller && midStreamForcedKeyOk)) &&
                       (!usedHevc || !hevcDecAvail || !d3dOk || hevcDecoded > 0);
         check("MF HEVC (H.265) capability probe & H.264 fallback/loopback",
               loopOk,
               "hevcEnc=" + std::to_string(hevcEncAvail ? 1 : 0) +
                   " hevcDec=" + std::to_string(hevcDecAvail ? 1 : 0) +
                   " used=" + (usedHevc ? "HEVC" : "H264") +
+                  " midKey=" + std::to_string(midStreamForcedKeyOk ? 1 : 0) +
                   " decFrames=" + std::to_string(hevcDecoded) +
                   (encName.empty() ? "" : (" (" + encName + ")")));
     }

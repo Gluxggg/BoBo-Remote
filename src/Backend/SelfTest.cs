@@ -690,6 +690,7 @@ namespace DualRemote
             RunV902AudioPipelineAndRedSelfTests();
             RunV903ReconnectAndWinlogonTests();
             RunCampusNvidiaFixSelfTests();
+            RunV906DisconnectLoopSelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -9893,6 +9894,100 @@ namespace DualRemote
                 && lowBudget == 2200 && floorBudget == 1500;
             Check("校园网：自动重连单候选超时分层上限（直连隔离IP 4s / Tailnet中继 9s）防饿死自检", timeoutCapOk,
                 "alt=" + directAltCap + " ts=" + tailnetCap + " single=" + singleCap + " low=" + lowBudget + " floor=" + floorBudget);
+        }
+
+        private static void RunV906DisconnectLoopSelfTests()
+        {
+            Log("—— V9.0.6 反复断链重连根治回归自检 ——");
+
+            // 1. VideoLossless444 > 2 MiB wire round-trip (up to 16 MiB video cap), while ControlJson > 2 MiB stays rejected
+            bool lossless444LargeOk = false;
+            bool controlOversizeRejected = false;
+            string frameCapDetail = "";
+            try
+            {
+                byte[] large444 = new byte[3 * 1024 * 1024 + 262144]; // 3.25 MiB (>2 MiB control cap, <=4 MiB host 4:4:4 cap)
+                large444[0] = 0x5A;
+                large444[large444.Length - 1] = 0xA5;
+                using (var ms = new MemoryStream())
+                {
+                    BoBoProtocol.WriteFrameAsync(ms, BoBoPacketType.VideoLossless444, 12345u, large444, 0, large444.Length, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                    ms.Position = 0;
+                    BoBoFrame? readBack = BoBoProtocol.ReadOneFrameAsync(ms, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                    lossless444LargeOk = readBack.HasValue
+                        && readBack.Value.Type == BoBoPacketType.VideoLossless444
+                        && readBack.Value.FlagsOrTimestamp == 12345u
+                        && readBack.Value.Payload != null
+                        && readBack.Value.Payload.Length == large444.Length
+                        && readBack.Value.Payload[0] == 0x5A
+                        && readBack.Value.Payload[large444.Length - 1] == 0xA5;
+                }
+                using (var msBad = new MemoryStream())
+                {
+                    byte[] hdr = new byte[BoBoProtocol.HeaderBytes];
+                    hdr[0] = (byte)BoBoPacketType.ControlJson;
+                    int oversize = BoBoProtocol.MaxControlPayloadBytes + 16;
+                    hdr[1] = (byte)(oversize & 0xFF);
+                    hdr[2] = (byte)((oversize >> 8) & 0xFF);
+                    hdr[3] = (byte)((oversize >> 16) & 0xFF);
+                    hdr[4] = (byte)((oversize >> 24) & 0xFF);
+                    msBad.Write(hdr, 0, hdr.Length);
+                    msBad.Position = 0;
+                    try
+                    {
+                        BoBoProtocol.ReadOneFrameAsync(msBad, System.Threading.CancellationToken.None).GetAwaiter().GetResult();
+                    }
+                    catch (InvalidDataException)
+                    {
+                        controlOversizeRejected = true;
+                    }
+                }
+                frameCapDetail = "444=" + lossless444LargeOk + " ctrlRej=" + controlOversizeRejected;
+            }
+            catch (Exception ex) { frameCapDetail = ex.Message; }
+            Check("V9.0.6：真 RGB 4:4:4 超 2MiB 帧协议放行（防反复抛 InvalidDataException 断链）与控制帧 2MiB 硬上限",
+                lossless444LargeOk && controlOversizeRejected, frameCapDetail);
+
+            // 2. Client TCP keepalive PING cadence while UDP active + Host dead-peer detection unmasked by outbound BITRATE_STATS
+            bool tcpPingCadenceOk = BoBoStreamClient.ShouldSendTcpPingTick(false, 0)
+                && BoBoStreamClient.ShouldSendTcpPingTick(false, 1)
+                && BoBoStreamClient.ShouldSendTcpPingTick(true, 0)
+                && !BoBoStreamClient.ShouldSendTcpPingTick(true, 1)
+                && !BoBoStreamClient.ShouldSendTcpPingTick(true, 3)
+                && BoBoStreamClient.ShouldSendTcpPingTick(true, 4);
+            long freq = Stopwatch.Frequency;
+            long tNow = Stopwatch.GetTimestamp();
+            long rx25sAgo = tNow - freq * 25L;
+            long rx5sAgo = tNow - freq * 5L;
+            long act1sAgo = tNow - freq * 1L;
+            bool hostIdleUnmaskedOk = BoBoHostServer.ShouldCloseIdleHostSession(true, true, rx25sAgo, act1sAgo, tNow, freq)
+                && !BoBoHostServer.ShouldCloseIdleHostSession(true, true, rx5sAgo, act1sAgo, tNow, freq)
+                && !BoBoHostServer.ShouldCloseIdleHostSession(false, true, rx25sAgo, act1sAgo, tNow, freq);
+            Check("V9.0.6：UDP 期间 TCP 3s 双向保活节拍与服务端半开死链检测（不被 BITRATE_STATS 屏蔽）",
+                tcpPingCadenceOk && hostIdleUnmaskedOk,
+                "ping=" + tcpPingCadenceOk + " idle=" + hostIdleUnmaskedOk);
+
+            // 3. Embedded Tailnet loopback proxy must not be misclassified as physical gigabit LAN
+            bool proxyDetOk = BoBoHostServer.IsLoopbackTailnetProxy(IPAddress.Loopback, true, "laptop-peer", "host-pc")
+                && !BoBoHostServer.IsLoopbackTailnetProxy(IPAddress.Loopback, true, "host-pc", "host-pc")
+                && !BoBoHostServer.IsLoopbackTailnetProxy(IPAddress.Loopback, false, "laptop-peer", "host-pc")
+                && !BoBoHostServer.IsLoopbackTailnetProxy(IPAddress.Parse("192.168.1.20"), true, "laptop-peer", "host-pc");
+            Check("V9.0.6：内嵌 BoBoTsNet 127.0.0.1 代理识别（禁止跨网隧道被误判为千兆局域网）", proxyDetOk, "ok=" + proxyDetOk);
+
+            // 4. Escalating UDP path demotion cooldown prevents repeated 15s blackhole thrashing
+            double d1 = BoBoUdpPathQualitySelector.ComputeEscalatedDemotionCooldownSec(1);
+            double d2 = BoBoUdpPathQualitySelector.ComputeEscalatedDemotionCooldownSec(2);
+            double d3 = BoBoUdpPathQualitySelector.ComputeEscalatedDemotionCooldownSec(3);
+            double d4 = BoBoUdpPathQualitySelector.ComputeEscalatedDemotionCooldownSec(4);
+            var sel = new BoBoUdpPathQualitySelector();
+            sel.RegisterCandidate(77u, BoBoUdpCandidate.KindDirectIPv6, 50);
+            sel.DemotePath(77u, tNow);
+            sel.DemotePath(77u, tNow);
+            bool demoteEscalated = sel.IsCandidateDemoted(77u, tNow + freq * 30L)
+                && !sel.IsCandidateDemoted(77u, tNow + freq * 46L);
+            Check("V9.0.6：劣质 UDP 候选指数退避冷却（15s->45s->120s->300s 防反复切黑洞震荡）",
+                d1 == 15.0 && d2 == 45.0 && d3 == 120.0 && d4 == 300.0 && demoteEscalated,
+                "d=" + d1 + "/" + d2 + "/" + d3 + "/" + d4 + " esc=" + demoteEscalated);
         }
 
         private static void Check(string name, bool passed, string detail)

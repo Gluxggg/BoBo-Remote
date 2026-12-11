@@ -453,7 +453,7 @@ namespace BoBoSetup
                 }
             }
             catch { }
-            return "9.0.5";
+            return "9.0.6";
         }
 
         internal static Bitmap LoadBrandLogo()

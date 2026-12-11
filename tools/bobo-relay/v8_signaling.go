@@ -904,6 +904,8 @@ func (s *RelayServer) serveV8TcpRoom(conn net.Conn) {
 	defer s.untrackConn(conn)
 	if tc, ok := conn.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(15 * time.Second)
 	}
 
 	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))

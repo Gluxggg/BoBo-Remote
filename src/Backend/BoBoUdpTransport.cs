@@ -3214,7 +3214,29 @@ namespace DualRemote
             internal int AckSamples;
             internal long LastAckTicks;
             internal long DemotedUntilTicks;
+            internal int DemotionCount;
             internal int ConsecutiveWinTicks;
+        }
+
+        internal static double ComputeEscalatedDemotionCooldownSec(int failureCount)
+        {
+            if (failureCount <= 1) return DemotionCooldownSec;
+            if (failureCount == 2) return 45.0;
+            if (failureCount == 3) return 120.0;
+            return 300.0;
+        }
+
+        private void DemoteCandidateLocked(uint probeId, long nowTicks)
+        {
+            if (probeId == 0) return;
+            CandidateMetrics m;
+            if (candidates.TryGetValue(probeId, out m))
+            {
+                m.DemotionCount = Math.Min(6, m.DemotionCount + 1);
+                double cooldownSec = ComputeEscalatedDemotionCooldownSec(m.DemotionCount);
+                m.DemotedUntilTicks = nowTicks + (long)(Stopwatch.Frequency * cooldownSec);
+                m.ConsecutiveWinTicks = 0;
+            }
         }
 
         private readonly object gate = new object();
@@ -3371,12 +3393,7 @@ namespace DualRemote
             if (probeId == 0) return;
             lock (gate)
             {
-                CandidateMetrics m;
-                if (candidates.TryGetValue(probeId, out m))
-                {
-                    m.DemotedUntilTicks = nowTicks + (long)(Stopwatch.Frequency * DemotionCooldownSec);
-                    m.ConsecutiveWinTicks = 0;
-                }
+                DemoteCandidateLocked(probeId, nowTicks);
             }
         }
 
@@ -3440,6 +3457,12 @@ namespace DualRemote
 
                 double activeScore = ComputePathScore(activeKind, effActiveRtt, activeJitterMs, activeLossPct, dropRatioPct);
                 double dwellSec = switchedAtTicks == 0 ? 10.0 : ((nowTicks - switchedAtTicks) / (double)Stopwatch.Frequency);
+                if (dwellSec >= 15.0 && deltaFrames > 0 && !activeBadNow && activeLossPct < 3.0 && activeJitterMs < 35.0)
+                {
+                    CandidateMetrics healthyActive;
+                    if (candidates.TryGetValue(activeProbeId, out healthyActive) && healthyActive.DemotionCount > 0)
+                        healthyActive.DemotionCount = 0;
+                }
 
                 uint bestId = 0;
                 double bestScore = double.MaxValue;
@@ -3484,9 +3507,7 @@ namespace DualRemote
                     {
                         if (activeBadNow)
                         {
-                            CandidateMetrics oldActive;
-                            if (candidates.TryGetValue(activeProbeId, out oldActive))
-                                oldActive.DemotedUntilTicks = nowTicks + (long)(Stopwatch.Frequency * DemotionCooldownSec);
+                            DemoteCandidateLocked(activeProbeId, nowTicks);
                         }
                         decision.Kind = BoBoUdpPathDecisionKind.SwitchCandidate;
                         decision.TargetProbeId = bestId;
@@ -3500,9 +3521,7 @@ namespace DualRemote
                 if (severeFallbackDue)
                 {
                     bool wasStall = stallStreakTicks >= 16;
-                    CandidateMetrics oldActive;
-                    if (candidates.TryGetValue(activeProbeId, out oldActive))
-                        oldActive.DemotedUntilTicks = nowTicks + (long)(Stopwatch.Frequency * DemotionCooldownSec);
+                    DemoteCandidateLocked(activeProbeId, nowTicks);
                     degradedStreakTicks = 0;
                     stallStreakTicks = 0;
                     decision.Kind = BoBoUdpPathDecisionKind.FallbackToTcp;

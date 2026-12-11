@@ -155,6 +155,8 @@ namespace DualRemote
         private long lastPresentedAdvanceTicks;
         private bool stallIdrRequested;
         private bool secondStallIdrRequested;
+        private bool stallTcpFallbackTriggered;
+        private bool wasMinimizedDuringStream;
         private bool stallWarnShown;
         private bool reconnecting;
         private CancellationTokenSource reconnectCts;
@@ -2512,6 +2514,8 @@ namespace DualRemote
             lastPresentedAdvanceTicks = 0;
             stallIdrRequested = false;
             secondStallIdrRequested = false;
+            stallTcpFallbackTriggered = false;
+            wasMinimizedDuringStream = false;
             stallWarnShown = false;
             pendingPolicyAckToast = false;
             lastErrorMessage = "";
@@ -2618,6 +2622,8 @@ namespace DualRemote
                     lastPresentedAdvanceTicks = streamStartedUtcTicks;
                     stallIdrRequested = false;
                     secondStallIdrRequested = false;
+                    stallTcpFallbackTriggered = false;
+                    wasMinimizedDuringStream = false;
                     stallWarnShown = false;
                     client.SendDisconnectPolicy(lockHostOnDisconnect, restoreHostAudioOnDisconnect);
                     SyncChildViewportSize();
@@ -3326,12 +3332,30 @@ namespace DualRemote
                 }
                 else
                 {
-                    if (stats.TotalPresentedFrames > lastPresentedFrameCount)
+                    if (WindowState == FormWindowState.Minimized)
+                    {
+                        wasMinimizedDuringStream = true;
+                        lastPresentedAdvanceTicks = nowTicks;
+                        stats.VideoStalled = false;
+                    }
+                    else if (wasMinimizedDuringStream)
+                    {
+                        wasMinimizedDuringStream = false;
+                        lastPresentedAdvanceTicks = nowTicks;
+                        stallIdrRequested = false;
+                        secondStallIdrRequested = false;
+                        stallTcpFallbackTriggered = false;
+                        stallWarnShown = false;
+                        stats.VideoStalled = false;
+                        sc.SendRequestKeyframe();
+                    }
+                    else if (stats.TotalPresentedFrames > lastPresentedFrameCount)
                     {
                         lastPresentedFrameCount = stats.TotalPresentedFrames;
                         lastPresentedAdvanceTicks = nowTicks;
                         stallIdrRequested = false;
                         secondStallIdrRequested = false;
+                        stallTcpFallbackTriggered = false;
                         stallWarnShown = false;
                         stats.VideoStalled = false;
                     }
@@ -3355,10 +3379,21 @@ namespace DualRemote
                         if (stalledSec >= 8.5 && !secondStallIdrRequested)
                         {
                             secondStallIdrRequested = true;
-                            sc.SendRequestKeyframe();
+                            if (sc.IsUdpActive && sc.ForceFallbackToTcpForStall())
+                            {
+                                stallTcpFallbackTriggered = true;
+                                ShowToastHint("UDP 画面持续停滞，已自动回退 TCP+TLS 并请求关键帧恢复…");
+                            }
+                            else
+                            {
+                                sc.SendRequestKeyframe();
+                            }
                         }
-                        if (stalledSec >= 12.5 && sc.IsConnected)
+                        double stallReconnectSec = stallTcpFallbackTriggered ? 16.0 : 12.5;
+                        if (stalledSec >= stallReconnectSec && sc.IsConnected)
                         {
+                            ConnectionTelemetry.RecordFlightEvent("stall_reconnect",
+                                "stalled=" + Math.Round(stalledSec, 1).ToString(CultureInfo.InvariantCulture) + "s tcpFallback=" + (stallTcpFallbackTriggered ? "1" : "0"));
                             lastStalledEndpoint = Engines.FormatHostPort(host, targetPort);
                             BeginAutoReconnectAsync("控制链路在线但画面长时间未刷新");
                             return;
@@ -3418,6 +3453,8 @@ namespace DualRemote
             weakNetEval.MarkStreamStarted(lastPresentedAdvanceTicks);
             stallIdrRequested = false;
             secondStallIdrRequested = false;
+            stallTcpFallbackTriggered = false;
+            wasMinimizedDuringStream = false;
             stallWarnShown = false;
             if (statsTimer != null) statsTimer.Interval = 500;
             statusOverlay.SetOverlayVisible(false);

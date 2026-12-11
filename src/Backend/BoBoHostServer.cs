@@ -1918,10 +1918,7 @@ namespace DualRemote
                             }
                             long lastRx = Interlocked.Read(ref lastRxTicks);
                             long lastAct = Interlocked.Read(ref lastActivityTicks);
-                            long recentTick = lastAct > lastRx ? lastAct : lastRx;
-                            double idleSec = (nowTicks - recentTick) / (double)Stopwatch.Frequency;
-                            double limitSec = streamNotifiedStarted ? 22.0 : (authedNow ? 60.0 : 10.0);
-                            if (idleSec >= limitSec)
+                            if (ShouldCloseIdleHostSession(streamNotifiedStarted, authedNow, lastRx, lastAct, nowTicks, Stopwatch.Frequency))
                             {
                                 conn.ForceClose("idle timeout");
                                 break;
@@ -2382,9 +2379,12 @@ namespace DualRemote
                             bool isIpParsed = IPAddress.TryParse(remoteIp ?? "", out remoteIpAddr);
                             if (isIpParsed && remoteIpAddr.IsIPv4MappedToIPv6) remoteIpAddr = remoteIpAddr.MapToIPv4();
                             bool isVirtualTailnet = isIpParsed && BoBoEmbeddedTailnet.Default.IsKnownTailnetVirtualIp(remoteIpAddr);
-                            bool isTruePrivateLan = isIpParsed && !isVirtualTailnet && BoBoProtocol.IsPrivateLanIp(remoteIpAddr.ToString());
-                            // Only physical private LAN or loopback (<=18ms) is treated as gigabit LAN;
-                            // public IPv6, CGNAT, and Tailscale always use congestion-guarded WAN pacing.
+                            bool isLoopbackTailnetProxy = isIpParsed && IsLoopbackTailnetProxy(
+                                remoteIpAddr, BoBoEmbeddedTailnet.Default.IsRunning, clientNodeId, identity.NodeId);
+                            bool isTruePrivateLan = isIpParsed && !isVirtualTailnet && !isLoopbackTailnetProxy &&
+                                BoBoProtocol.IsPrivateLanIp(remoteIpAddr.ToString());
+                            // Only physical private LAN or same-host loopback (<=18ms) is treated as gigabit LAN;
+                            // public IPv6, CGNAT, and Tailscale (including local BoBoTsNet loopback proxy) always use WAN pacing.
                             bool isLanClient = isTruePrivateLan && (initRttMs <= 0.0 || initRttMs <= 18.0);
                             wanPixelBudget = isLanClient ? long.MaxValue :
                                 (initRttMs > 110.0 ? 1920L * 1200L : 2880L * 1800L);
@@ -2406,7 +2406,16 @@ namespace DualRemote
                             }
                             if (supersededConn != null)
                             {
-                                supersededConn.SendSessionEndedAndClose("SESSION_SUPERSEDED", "会话已被另一台主控端接管", false);
+                                if (!string.IsNullOrEmpty(clientNodeId) &&
+                                    string.Equals(supersededConn.PeerNodeId, clientNodeId, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    // Same controller reconnecting: immediately close stale half-open socket without 180ms teardown overlap.
+                                    supersededConn.ForceClose("reconnected by same peer");
+                                }
+                                else
+                                {
+                                    supersededConn.SendSessionEndedAndClose("SESSION_SUPERSEDED", "会话已被另一台主控端接管", false);
+                                }
                             }
                             bool hostAutoPrivacy = false;
                             if (QueryAutoPrivacyEnabled != null)
@@ -2653,7 +2662,8 @@ namespace DualRemote
                                     {
                                         BoBoSystemService.BoBoSecureDesktopBridge h = nativeHost;
                                         if (h != null && hostStarted) h.SetTransportBacklogMs(backlogMs);
-                                    });
+                                    },
+                                    isLoopbackTailnetProxy);
                                 uSess.ConfigureRsFec(rsFecNegotiated);
                                 uSess.ConfigureAudioRed(udpAudioRed);
                                 uSess.ApplyWireBudget(ResolveRequestedWireBudgetKbps(abrController, uSess, startBps), abrController.CurrentSignal, out startEncBps);
@@ -4357,6 +4367,38 @@ namespace DualRemote
             return incomingRank > activeRank || (incomingRank == activeRank && forceSelect);
         }
 
+        internal static bool ShouldCloseIdleHostSession(
+            bool streamStarted,
+            bool authed,
+            long lastRxTicks,
+            long lastActivityTicks,
+            long nowTicks,
+            long tickFrequency)
+        {
+            if (tickFrequency <= 0) return false;
+            // Once streaming, ignore host-outbound BITRATE_STATS ticks so dead half-open clients are detected cleanly via lastRxTicks.
+            long refTicks = streamStarted
+                ? lastRxTicks
+                : (lastActivityTicks > lastRxTicks ? lastActivityTicks : lastRxTicks);
+            if (refTicks <= 0) return false;
+            double idleSec = (nowTicks - refTicks) / (double)tickFrequency;
+            double limitSec = streamStarted ? 24.0 : (authed ? 60.0 : 10.0);
+            return idleSec >= limitSec;
+        }
+
+        internal static bool IsLoopbackTailnetProxy(
+            IPAddress remoteAddr,
+            bool embeddedTailnetRunning,
+            string peerNodeId,
+            string hostNodeId)
+        {
+            if (remoteAddr == null || !embeddedTailnetRunning) return false;
+            if (remoteAddr.IsIPv4MappedToIPv6) remoteAddr = remoteAddr.MapToIPv4();
+            if (!IPAddress.IsLoopback(remoteAddr)) return false;
+            if (string.IsNullOrEmpty(peerNodeId)) return false;
+            return !string.Equals(peerNodeId, hostNodeId ?? "", StringComparison.OrdinalIgnoreCase);
+        }
+
         internal static bool ShouldDeactivateStaleHostUdp(
             bool isActivated,
             long lastConfirmedRxTicks,
@@ -5352,6 +5394,7 @@ namespace DualRemote
             private readonly Action<int> onPathPromoted;
             private readonly Action<int> onBacklogChanged;
             private readonly bool initialIsLanClient;
+            private readonly bool loopbackIsTailnetProxy;
             private long nonLanWarmupStartTicks;
             private readonly bool interleavedFec;
             private readonly bool nackEnabled;
@@ -5430,12 +5473,14 @@ namespace DualRemote
                 Action backpressureHandler,
                 Action<int> pathPromotedHandler = null,
                 bool isLanClientHint = false,
-                Action<int> backlogChangedHandler = null)
+                Action<int> backlogChangedHandler = null,
+                bool loopbackIsTailnetProxyHint = false)
             {
                 crypto = new BoBoUdpCrypto(sessionId, key32, true, cipherMode);
                 udp = sharedUdp;
                 pacingBitrateKbps = Math.Max(600, initialBitrateKbps);
                 initialIsLanClient = isLanClientHint;
+                loopbackIsTailnetProxy = loopbackIsTailnetProxyHint;
                 nonLanWarmupStartTicks = isLanClientHint ? 0 : Stopwatch.GetTimestamp();
                 onActivity = activityHandler;
                 onInput = inputHandler;
@@ -5903,7 +5948,10 @@ namespace DualRemote
                         if (incRank >= 40 && (prevRank < 40 || (incRank >= 60 && prevRank < 60)) && onPathPromoted != null)
                         {
                             int promotedRank = incRank;
-                            bool senderIsLan = !BoBoEmbeddedTailnet.Default.IsKnownTailnetVirtualIp(sender.Address) &&
+                            bool senderIsLoopbackProxy = IPAddress.IsLoopback(sender.Address) &&
+                                (loopbackIsTailnetProxy || BoBoEmbeddedTailnet.Default.IsRunning);
+                            bool senderIsLan = !senderIsLoopbackProxy &&
+                                !BoBoEmbeddedTailnet.Default.IsKnownTailnetVirtualIp(sender.Address) &&
                                 (IPAddress.IsLoopback(sender.Address) || BoBoProtocol.IsPrivateLanIp(sender.Address.ToString()));
                             if (promotedRank >= 60 && !senderIsLan) promotedRank = sender.AddressFamily == AddressFamily.InterNetworkV6 ? 50 : 45;
                             activePathRank = promotedRank;
@@ -6047,49 +6095,71 @@ namespace DualRemote
                 if (!IsActivated || h264 == null || h264.Length == 0) return;
 
                 long now = Stopwatch.GetTimestamp();
-                bool overflow;
+                bool overflow = false;
+                bool deferredDropPli = false;
                 lock (videoQueueGate)
                 {
-                    if (!IsActivated || (dropUntilKeyframe && !isKey)) return;
-                    if (isKey)
+                    if (!IsActivated) return;
+                    if (dropUntilKeyframe && !isKey)
                     {
-                        videoQueue.Clear();
-                        queuedVideoBytes = 0;
-                        dropUntilKeyframe = false;
-                    }
-
-                    // Bitrate-aware queue age: allow an IDR to finish pacing on 2-6 Mbps cross-ISP links without killing following P-frames.
-                    bool highRate = pacingBitrateKbps >= 30000;
-                    int maxQueueFrames = highRate ? 16 : 12;
-                    bool headIsKey = videoQueue.Count > 0 && videoQueue.Peek().IsKey;
-                    bool pacingKeyNow = pacingKeyframeActive;
-                    long keyBudgetMs = (long)((Math.Max(120000L, Interlocked.Read(ref pacingInFlightBytes)) * 8.0) / Math.Max(600, pacingBitrateKbps)) + 180L;
-                    long maxQueueAgeMs = (headIsKey || pacingKeyNow)
-                        ? Math.Max(450L, Math.Min(1200L, keyBudgetMs))
-                        : Math.Max(140L, Math.Min(360L, highRate ? 140L : (pacingBitrateKbps < 6000 ? 320L : 180L)));
-                    overflow = videoQueue.Count >= maxQueueFrames || (videoQueue.Count > 0 &&
-                        now - videoQueue.Peek().EnqueuedTicks >= Stopwatch.Frequency * maxQueueAgeMs / 1000L);
-                    if (overflow)
-                    {
-                        videoQueue.Clear();
-                        queuedVideoBytes = 0;
-                        dropUntilKeyframe = true;
+                        deferredDropPli = true;
                     }
                     else
                     {
-                        videoQueue.Enqueue(new QueuedVideoFrame
+                        if (isKey)
                         {
-                            H264 = h264,
-                            IsKey = isKey,
-                            IsHevc = isHevc,
-                            Width = w,
-                            Height = h,
-                            TimestampMs = tsMs,
-                            EnqueuedTicks = now
-                        });
-                        queuedVideoBytes += h264.Length;
-                        try { videoWake.Set(); } catch (ObjectDisposedException) { }
+                            videoQueue.Clear();
+                            queuedVideoBytes = 0;
+                            dropUntilKeyframe = false;
+                        }
+
+                        // Bitrate-aware queue age: allow an IDR to finish pacing on 2-6 Mbps cross-ISP links without killing following P-frames.
+                        bool highRate = pacingBitrateKbps >= 30000;
+                        int maxQueueFrames = highRate ? 16 : 12;
+                        bool headIsKey = videoQueue.Count > 0 && videoQueue.Peek().IsKey;
+                        bool pacingKeyNow = pacingKeyframeActive;
+                        long keyBudgetMs = (long)((Math.Max(120000L, Interlocked.Read(ref pacingInFlightBytes)) * 8.0) / Math.Max(600, pacingBitrateKbps)) + 180L;
+                        long maxQueueAgeMs = (headIsKey || pacingKeyNow)
+                            ? Math.Max(450L, Math.Min(1200L, keyBudgetMs))
+                            : Math.Max(140L, Math.Min(360L, highRate ? 140L : (pacingBitrateKbps < 6000 ? 320L : 180L)));
+                        overflow = videoQueue.Count >= maxQueueFrames || (videoQueue.Count > 0 &&
+                            now - videoQueue.Peek().EnqueuedTicks >= Stopwatch.Frequency * maxQueueAgeMs / 1000L);
+                        if (overflow)
+                        {
+                            videoQueue.Clear();
+                            queuedVideoBytes = 0;
+                            dropUntilKeyframe = true;
+                        }
+                        else
+                        {
+                            videoQueue.Enqueue(new QueuedVideoFrame
+                            {
+                                H264 = h264,
+                                IsKey = isKey,
+                                IsHevc = isHevc,
+                                Width = w,
+                                Height = h,
+                                TimestampMs = tsMs,
+                                EnqueuedTicks = now
+                            });
+                            queuedVideoBytes += h264.Length;
+                            try { videoWake.Set(); } catch (ObjectDisposedException) { }
+                        }
                     }
+                }
+                if (deferredDropPli)
+                {
+                    // Ensure dropUntilKeyframe never stalls silently if the original overflow PLI was rate-limited.
+                    double minDropPliMs = Math.Max(850.0, Volatile.Read(ref recentRttMs) * 1.6);
+                    long prevOv = Interlocked.Read(ref lastOverflowPliTicks);
+                    double elapsedOvMs = prevOv == 0 ? 10000.0 : ((now - prevOv) * 1000.0 / Stopwatch.Frequency);
+                    if (elapsedOvMs >= minDropPliMs &&
+                        Interlocked.CompareExchange(ref lastOverflowPliTicks, now, prevOv) == prevOv)
+                    {
+                        Interlocked.Exchange(ref lastPliTicks, now);
+                        if (onRequestKeyframe != null) { try { onRequestKeyframe(); } catch { } }
+                    }
+                    return;
                 }
                 ReportTransportBacklog(now, isKey || overflow);
 

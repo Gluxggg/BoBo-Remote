@@ -286,6 +286,7 @@ void MfH264Encoder::ResetMediaObjects() {
     cachedSps_.clear();
     cachedPps_.clear();
     pendingOutputs_.clear();
+    consecutiveKeyDrops_ = 0;
     isAsync_ = false;
     isHardware_ = false;
     isD3D11ZeroCopy_ = false;
@@ -1351,7 +1352,7 @@ void MfH264Encoder::FilterAndInspectAnnexB(std::vector<uint8_t>& annexB, bool& h
             dst.push_back(1);
             dst.insert(dst.end(), data + nalStart, data + nextSc);
         };
-        const bool isIdrNal = isHevc ? (nalType >= 19 && nalType <= 21) : (nalType == 5);
+        const bool isIdrNal = isHevc ? (nalType >= 16 && nalType <= 21) : (nalType == 5);
         if (isIdrNal) hasIdr = true;
         if (isHevc) {
             if (nalType == 32) { seenVps = true; cacheParam(cachedVps_); }
@@ -1465,7 +1466,7 @@ bool MfH264Encoder::ContainsIdrNal(const uint8_t* data, size_t len) const {
         uint8_t nalType = isHevc_
             ? static_cast<uint8_t>((data[nalStart] >> 1) & 0x3F)
             : static_cast<uint8_t>(data[nalStart] & 0x1F);
-        if (isHevc_ ? (nalType >= 19 && nalType <= 21) : (nalType == 5)) {
+        if (isHevc_ ? (nalType >= 16 && nalType <= 21) : (nalType == 5)) {
             return true;
         }
         i = nalStart + 1;
@@ -1519,6 +1520,7 @@ bool MfH264Encoder::EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe
     outAnnexB.clear();
     outIsKeyframe = false;
     bool wantKey = forceKeyframe || keyframeRequested_.exchange(false);
+    const bool allowNonIdrFallback = wantKey && (consecutiveKeyDrops_ >= 2u);
 
     auto pullOutputSample = [&](std::vector<uint8_t>& singleSample) -> HRESULT {
         singleSample.clear();
@@ -1611,6 +1613,8 @@ bool MfH264Encoder::EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe
                 pullOutputSample(tmp);
                 if (!wantKey) {
                     enqueueOutput(std::move(tmp));
+                } else if (!tmp.empty()) {
+                    IngestParameterSetsFromAnnexB(tmp.data(), tmp.size());
                 }
             }
             if (hasIn) break;
@@ -1667,8 +1671,10 @@ bool MfH264Encoder::EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe
                 if (tmp.empty()) continue;
                 if (wantKey) {
                     if (outAnnexB.empty()) {
-                        if (ContainsIdrNal(tmp.data(), tmp.size())) {
+                        if (ContainsIdrNal(tmp.data(), tmp.size()) || allowNonIdrFallback) {
                             outAnnexB = std::move(tmp);
+                        } else {
+                            IngestParameterSetsFromAnnexB(tmp.data(), tmp.size());
                         }
                     } else {
                         enqueueOutput(std::move(tmp));
@@ -1697,6 +1703,8 @@ bool MfH264Encoder::EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe
             pullOutputSample(tmp);
             if (!wantKey) {
                 enqueueOutput(std::move(tmp));
+            } else if (!tmp.empty()) {
+                IngestParameterSetsFromAnnexB(tmp.data(), tmp.size());
             }
             if (wantKey) {
                 applyForceKeyBeforeInput();
@@ -1713,8 +1721,10 @@ bool MfH264Encoder::EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe
             if (!tmp.empty()) {
                 if (wantKey) {
                     if (outAnnexB.empty()) {
-                        if (ContainsIdrNal(tmp.data(), tmp.size())) {
+                        if (ContainsIdrNal(tmp.data(), tmp.size()) || allowNonIdrFallback) {
                             outAnnexB = std::move(tmp);
+                        } else {
+                            IngestParameterSetsFromAnnexB(tmp.data(), tmp.size());
                         }
                     } else {
                         enqueueOutput(std::move(tmp));
@@ -1733,6 +1743,14 @@ bool MfH264Encoder::EncodeSampleInternal(IMFSample* inSample, bool forceKeyframe
 
     if (!outAnnexB.empty()) {
         FinalizeAnnexB(outAnnexB, outIsKeyframe);
+        if (outIsKeyframe || allowNonIdrFallback) {
+            consecutiveKeyDrops_ = 0;
+        }
+    } else if (wantKey) {
+        ++consecutiveKeyDrops_;
+        if (consecutiveKeyDrops_ <= 2u) {
+            keyframeRequested_.store(true);
+        }
     }
     return true;
 }

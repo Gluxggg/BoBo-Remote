@@ -241,6 +241,12 @@ namespace DualRemote
             return silentVideoMs >= 5000.0;
         }
 
+        internal static bool ShouldSendTcpPingTick(bool isUdpActive, int tickIndex)
+        {
+            if (!isUdpActive) return true;
+            return tickIndex >= 0 && (tickIndex % 4) == 0;
+        }
+
         internal static bool ShouldSendUdpHelloProbe(
             bool isUdpActive,
             long nowTicks,
@@ -2968,6 +2974,8 @@ namespace DualRemote
                 string reason = !string.IsNullOrEmpty(forcedDisconnectReason) ? forcedDisconnectReason : disconnectReason;
                 if (wasConnected)
                 {
+                    ConnectionTelemetry.RecordFlightEvent("client_disconnected",
+                        (string.IsNullOrEmpty(lastDisconnectCode) ? "" : (lastDisconnectCode + " ")) + (reason ?? ""));
                     Action<string> discEv = Disconnected;
                     if (discEv != null) { try { discEv(reason); } catch { } }
                 }
@@ -2998,6 +3006,7 @@ namespace DualRemote
 
         private async Task PingLoopAsync(CancellationToken ct)
         {
+            int pingTick = 0;
             while (!ct.IsCancellationRequested && connected)
             {
                 try
@@ -3009,23 +3018,25 @@ namespace DualRemote
                         try { if (tcp != null) tcp.Close(); } catch { }
                         break;
                     }
-                    if (!udpActive)
+                    bool usingUdp = udpActive;
+                    if (ShouldSendTcpPingTick(usingUdp, pingTick))
                     {
+                        // Keep TCP control channel bidirectionally warm across NAT/firewall/Tailscale even while UDP carries media.
                         var ping = new Dictionary<string, object>();
                         ping["type"] = "PING";
                         ping["ts"] = Stopwatch.GetTimestamp();
                         await SendJsonInternalAsync(ping, ct).ConfigureAwait(false);
-
-                        if (latestRttMs > 0.1)
-                        {
-                            var tel = new Dictionary<string, object>();
-                            tel["type"] = "TELEMETRY";
-                            tel["rttMs"] = Math.Round(latestRttMs, 1);
-                            tel["lossPct"] = 0.0;
-                            tel["recvKbps"] = Math.Max(0, ClientMeasuredRecvKbps);
-                            SendJsonFireAndForget(tel);
-                        }
                     }
+                    if (!usingUdp && latestRttMs > 0.1)
+                    {
+                        var tel = new Dictionary<string, object>();
+                        tel["type"] = "TELEMETRY";
+                        tel["rttMs"] = Math.Round(latestRttMs, 1);
+                        tel["lossPct"] = 0.0;
+                        tel["recvKbps"] = Math.Max(0, ClientMeasuredRecvKbps);
+                        SendJsonFireAndForget(tel);
+                    }
+                    pingTick++;
                     await Task.Delay(750, ct).ConfigureAwait(false);
                 }
                 catch
@@ -4611,6 +4622,31 @@ namespace DualRemote
             SendJsonFireAndForget(cmd);
         }
 
+        internal bool ForceFallbackToTcpForStall()
+        {
+            if (!connected || !udpActive) return false;
+            long nowTicks = Stopwatch.GetTimestamp();
+            uint prevId = activeUdpProbeId;
+            if (prevId != 0) udpPathSelector.DemotePath(prevId, nowTicks);
+            Interlocked.Exchange(ref udpFallbackSuppressUntilTicks,
+                nowTicks + (long)(Stopwatch.Frequency * 15.0));
+            udpActive = false;
+            Interlocked.Increment(ref transportFallbackCount);
+            ConnectionTelemetry.RecordFlightEvent("transport_fallback", "stall-forced-tcp-fallback");
+            activeUdpProbeId = 0;
+            activeUdpPathKind = "";
+            activeUdpPathRank = 0;
+            latestPacketLossPct = 0.0;
+            latestJitterMs = 0.0;
+            prevUdpRttMs = 0.0;
+            if (latestTlsRttMs > 0.1) latestRttMs = latestTlsRttMs;
+            var fb = new Dictionary<string, object>();
+            fb["type"] = "TRANSPORT_FALLBACK";
+            SendJsonFireAndForget(fb);
+            SendRequestKeyframe();
+            return true;
+        }
+
         internal int SendSetMuteHost(bool mute)
         {
             int reqId = Interlocked.Increment(ref nextControlRequestId);
@@ -4944,6 +4980,15 @@ namespace DualRemote
                     catch (Exception ex)
                     {
                         if (item.Completion != null) item.Completion.TrySetException(ex);
+                        if (!item.BypassCancellation && !ct.IsCancellationRequested && connected)
+                        {
+                            if (string.IsNullOrEmpty(forcedDisconnectReason))
+                            {
+                                forcedDisconnectReason = "控制通道写入中断：" + ex.Message;
+                            }
+                            try { if (tcp != null) tcp.Close(); } catch { }
+                            break;
+                        }
                     }
                     finally
                     {

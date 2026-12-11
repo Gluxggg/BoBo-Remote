@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -615,4 +616,27 @@ func TestShouldUseSystemProxySplitHorizon(t *testing.T) {
 	if got := filterDeadLoopbackProxy(deadURL); got != nil {
 		t.Fatalf("expected dead loopback proxy %s to fall back to nil, got %v", deadURL, got)
 	}
+}
+
+func TestTransientLocalUdpErrorAndKeepAlive(t *testing.T) {
+	if !isTransientLocalUdpError(timeoutNetErr{}) {
+		t.Fatalf("expected timeout error to be transient")
+	}
+	if !isTransientLocalUdpError(errors.New("wsarecvfrom: An existing connection was forcibly closed by the remote host")) {
+		t.Fatalf("expected Windows WSAECONNRESET message to be transient")
+	}
+	if isTransientLocalUdpError(io.EOF) {
+		t.Fatalf("expected io.EOF not to be transient")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	c, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	enableTcpKeepAlive(c)
 }

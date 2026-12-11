@@ -139,6 +139,7 @@ private:
     std::vector<uint8_t> cachedPps_;
     std::deque<std::vector<uint8_t>> pendingOutputs_;
     std::atomic<bool> keyframeRequested_{ true };
+    uint32_t consecutiveKeyDrops_ = 0;
 };
 
 } // namespace bobo

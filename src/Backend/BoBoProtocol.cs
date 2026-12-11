@@ -275,7 +275,9 @@ namespace DualRemote
             int length = ReadInt32LE(header, 1);
             uint flags = ReadUInt32LE(header, 5);
 
-            int maxAllowed = (type == BoBoPacketType.VideoH264 || type == BoBoPacketType.VideoHevc)
+            int maxAllowed = (type == BoBoPacketType.VideoH264 ||
+                              type == BoBoPacketType.VideoHevc ||
+                              type == BoBoPacketType.VideoLossless444)
                 ? MaxVideoPayloadBytes
                 : MaxControlPayloadBytes;
             if (maxPayloadOverride > 0 && maxPayloadOverride < maxAllowed)

@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	relayVersion    = "9.0.5"
+	relayVersion    = "9.0.6"
 	stunMagicCookie = uint32(0x2112A442)
 )
 
@@ -664,6 +664,8 @@ func (s *RelayServer) relayConn(client net.Conn) {
 	defer s.untrackConn(client)
 	if tc, ok := client.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(15 * time.Second)
 	}
 
 	dialer := net.Dialer{Timeout: s.cfg.DialTimeout}
@@ -678,6 +680,8 @@ func (s *RelayServer) relayConn(client net.Conn) {
 	defer s.untrackConn(upstream)
 	if tc, ok := upstream.(*net.TCPConn); ok {
 		_ = tc.SetNoDelay(true)
+		_ = tc.SetKeepAlive(true)
+		_ = tc.SetKeepAlivePeriod(15 * time.Second)
 	}
 
 	var pipeWg sync.WaitGroup
