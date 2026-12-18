@@ -691,6 +691,7 @@ namespace DualRemote
             RunV903ReconnectAndWinlogonTests();
             RunCampusNvidiaFixSelfTests();
             RunV906DisconnectLoopSelfTests();
+            RunV907CrossNetReachabilitySelfTests();
 
             Log("");
             Log(_failures == 0 ? "结果：全部通过" : "结果：失败 " + _failures + " 项");
@@ -9988,6 +9989,85 @@ namespace DualRemote
             Check("V9.0.6：劣质 UDP 候选指数退避冷却（15s->45s->120s->300s 防反复切黑洞震荡）",
                 d1 == 15.0 && d2 == 45.0 && d3 == 120.0 && d4 == 300.0 && demoteEscalated,
                 "d=" + d1 + "/" + d2 + "/" + d3 + "/" + d4 + " esc=" + demoteEscalated);
+        }
+
+        private static void RunV907CrossNetReachabilitySelfTests()
+        {
+            Log("—— V9.0.7 跨网多网卡黑洞与设备别名自动关联回归自检 ——");
+
+            // 1. Tailnet alias matching links LAN-paired/rotated peers (e.g. GLUX-WERRIHT -> bobo-glux-werriht / -1)
+            string a1 = BoBoEmbeddedTailnet.NormalizeTailnetAlias("GLUX-WERRIHT");
+            string a2 = BoBoEmbeddedTailnet.NormalizeTailnetAlias("bobo-glux-werriht");
+            string a3 = BoBoEmbeddedTailnet.NormalizeTailnetAlias("bobo-glux-werriht-2.tail0b2cf3.ts.net");
+            bool aliasOk = a1 == "glux-werriht" && a2 == "glux-werriht" && a3 == "glux-werriht-2"
+                && BoBoEmbeddedTailnet.TailnetAliasMatches(a1, a2)
+                && BoBoEmbeddedTailnet.TailnetAliasMatches(a1, a3)
+                && !BoBoEmbeddedTailnet.TailnetAliasMatches(a1, "other-pc");
+            var snap = new EmbeddedTailnetSnapshot { BackendState = "Running", SelfIp4 = "100.79.51.10" };
+            snap.Peers.Add(new EmbeddedTailnetPeer { HostName = "bobo-glux-werriht", Ip4 = "100.72.12.63", Online = false });
+            snap.Peers.Add(new EmbeddedTailnetPeer { HostName = "bobo-glux-werriht-1", Ip4 = "100.79.51.51", Online = true });
+            snap.Peers.Add(new EmbeddedTailnetPeer { HostName = "bobo-other-host", Ip4 = "100.88.1.9", Online = true });
+            List<string> matchedEps = BoBoEmbeddedTailnet.FindTailnetEndpointsForDeviceName(snap, "GLUX-WERRIHT", null);
+            bool onlineFirstOk = matchedEps.Count >= 2
+                && matchedEps[0] == "100.79.51.51"
+                && matchedEps[1] == "100.72.12.63"
+                && BoBoEmbeddedTailnet.ContainsPeerHost(snap, "100.79.51.51")
+                && !BoBoEmbeddedTailnet.ContainsPeerHost(snap, "100.64.99.99");
+            Check("V9.0.7：跨网节点别名匹配与在线优先排序（GLUX-WERRIHT <-> bobo-glux-werriht-1）",
+                aliasOk && onlineFirstOk,
+                "alias=" + aliasOk + " eps=" + string.Join(",", matchedEps.ToArray()));
+
+            // 2. HELLO_OK tailnetIps extraction + AuthorizeOrUpdatePeer & RecordVerifiedEndpoint persistence
+            bool persistOk = false;
+            string persistDetail = "";
+            string tmpDir = Path.Combine(Path.GetTempPath(), "bobo-v907-id-" + Guid.NewGuid().ToString("N"));
+            try
+            {
+                var ack = new Dictionary<string, object>();
+                ack["tcpPort"] = 49820;
+                ack["tailnetIps"] = new object[] { "100.79.51.51", "192.168.0.55" };
+                ack["lanIps"] = new object[] { "10.39.239.101", "192.168.0.55", "8.8.8.8" };
+                ack["publicIpv6s"] = new object[] { "2001:da8:208:38::1" };
+                List<string> builtEps = BoBoStreamClient.BuildKnownEndpointsFromHelloAck(ack, 49810);
+                bool builtOk = builtEps.Count == 4
+                    && builtEps[0] == "100.79.51.51"
+                    && builtEps[1] == "10.39.239.101:49820"
+                    && builtEps[2] == "192.168.0.55:49820";
+
+                var store = new BoBoIdentityStore(tmpDir);
+                string fakeThumb = new string('a', 64);
+                bool saved = store.AuthorizeOrUpdatePeer(new BoBoAuthorizedPeer
+                {
+                    NodeId = "host-v907",
+                    DeviceCode = "340641307",
+                    DeviceName = "GLUX-WERRIHT",
+                    CertThumbprint = fakeThumb,
+                    LastHost = "10.39.239.101",
+                    LastPort = 49820,
+                    KnownEndpoints = builtEps
+                });
+                bool rec = store.RecordVerifiedEndpoint("host-v907", fakeThumb, "100.90.1.2", 49810);
+                var reloaded = new BoBoIdentityStore(tmpDir);
+                BoBoAuthorizedPeer foundByTs = reloaded.FindPeerByAddress("100.79.51.51");
+                BoBoAuthorizedPeer foundByNewTs = reloaded.FindPeerByAddress("100.90.1.2");
+                persistOk = builtOk && saved && rec && foundByTs != null && foundByNewTs != null
+                    && foundByTs.NodeId == "host-v907" && foundByNewTs.LastHost == "10.39.239.101";
+                persistDetail = "built=" + builtOk + " saved=" + saved + " rec=" + rec
+                    + " byTs=" + (foundByTs != null) + " byNewTs=" + (foundByNewTs != null);
+            }
+            catch (Exception ex) { persistDetail = ex.Message; }
+            finally { try { if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, true); } catch { } }
+            Check("V9.0.7：HELLO_OK 跨网地址提取与授权记录 KnownEndpoints 持久化", persistOk, persistDetail);
+
+            // 3. Actionable probe failure must not blame "同一局域网" when Tailnet was also tried or active
+            string msgBoth = MainForm.FormatActionableProbeFailure(null, "10.39.239.101", 49810, 2, "100.79.51.51", true);
+            string msgLanWithTs = MainForm.FormatActionableProbeFailure(null, "10.39.239.101", 49810, 1, "", true);
+            string msgLanOnly = MainForm.FormatActionableProbeFailure(null, "10.39.239.101", 49810, 1, "", false);
+            bool msgOk = msgBoth.IndexOf("100.79.51.51", StringComparison.Ordinal) >= 0
+                && msgBoth.IndexOf("同一局域网", StringComparison.Ordinal) < 0
+                && msgLanWithTs.IndexOf("跨网账号", StringComparison.Ordinal) >= 0
+                && msgLanOnly.IndexOf("同一局域网", StringComparison.Ordinal) >= 0;
+            Check("V9.0.7：双路探测失败提示精准区分跨网通道与局域网（防误报没在同一网）", msgOk, "ok=" + msgOk);
         }
 
         private static void Check(string name, bool passed, string detail)

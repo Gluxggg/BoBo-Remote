@@ -1162,10 +1162,41 @@ namespace DualRemote
                     }
                 }
             }
+            if (pinByIdentity)
+            {
+                string aliasName = (saved != null && !string.IsNullOrWhiteSpace(saved.DeviceName))
+                    ? saved.DeviceName
+                    : (sourcePeer != null ? sourcePeer.HostName : "");
+                if (!string.IsNullOrWhiteSpace(aliasName))
+                {
+                    // Protected by expectedNodeId + expectedThumbprint TLS pinning; rescues LAN-paired or rotated Tailnet peers.
+                    System.Collections.Generic.List<string> liveTailnetEps =
+                        BoBoEmbeddedTailnet.Default.FindLiveTailnetEndpointsForDeviceName(aliasName, cachedPeers);
+                    for (int i = 0; i < liveTailnetEps.Count; i++)
+                    {
+                        string epHost;
+                        int epPort;
+                        string epErr;
+                        if (Engines.TryNormalizeHostAndPort(liveTailnetEps[i], BoBoProtocol.DefaultTcpPort, out epHost, out epPort, out epErr))
+                            AddUniqueEndpoint(alternateEndpoints, epHost, epPort, primaryEp);
+                    }
+                }
+            }
             return true;
         }
 
         internal static string FormatActionableProbeFailure(BoBoHostProbeResult probe, string targetHost, int targetPort, int totalTriedCount)
+        {
+            return FormatActionableProbeFailure(probe, targetHost, targetPort, totalTriedCount, null, BoBoEmbeddedTailnet.Default.IsRunning);
+        }
+
+        internal static string FormatActionableProbeFailure(
+            BoBoHostProbeResult probe,
+            string targetHost,
+            int targetPort,
+            int totalTriedCount,
+            string triedTailnetHost,
+            bool embeddedTailnetRunning)
         {
             if (probe != null && probe.Reachable && probe.IsBoBoHost && !probe.AllowIncoming)
             {
@@ -1188,8 +1219,16 @@ namespace DualRemote
             {
                 return "【请检查双端跨网通道】无法连通对方组网地址 " + targetHost + triedTag + "：请确认双端已加入同一跨网通道，且被控端已打开 BoBo远程。";
             }
+            if (!string.IsNullOrEmpty(triedTailnetHost) && Tailscale.IsTailnetAddress(triedTailnetHost))
+            {
+                return "【请检查双端跨网通道】局域网地址 " + targetHost + " 与跨网地址 " + triedTailnetHost + " 均未连通" + triedTag + "：请确认双端已登录同一跨网账号且均在线，并确认被控端已打开 BoBo远程。";
+            }
             if (!string.IsNullOrEmpty(targetHost) && BoBoProtocol.IsPrivateLanIp(targetHost))
             {
+                if (embeddedTailnetRunning)
+                {
+                    return "【请检查双端跨网状态】连接局域网地址 " + targetHost + " 失败" + triedTag + "：双端不在同一局域网，且跨网列表中暂未匹配到对方在线节点；请确认被控端已登录同一跨网账号并保持 BoBo远程 在线。";
+                }
                 return "【请检查双端网络】连接局域网地址 " + targetHost + " 失败" + triedTag + "：请确认双端处于同一局域网，且被控端已打开 BoBo远程 并放行防火墙。";
             }
             string baseErr = (probe != null && !string.IsNullOrEmpty(probe.Error))
@@ -1396,6 +1435,7 @@ namespace DualRemote
             BoBoCustomRelay selectedRelay = null;
 
             int totalEndpointsTried = 0;
+            string firstTriedTailnetHost = "";
             bool usedV8DynamicRoom = false;
             string activeV8BaseUrl = "";
             string activeV8Code = "";
@@ -1413,6 +1453,8 @@ namespace DualRemote
             {
                 string targetLabel = string.IsNullOrEmpty(hostName) ? clientPairDisplayInput : hostName;
                 BoBoEndpointCategory primaryCat = BoBoNetworkIntelligence.ClassifyHost(cleanHost, false, false);
+                if (Tailscale.IsTailnetAddress(cleanHost) && string.IsNullOrEmpty(firstTriedTailnetHost))
+                    firstTriedTailnetHost = cleanHost;
                 string primaryKey = Engines.FormatHostPort(cleanHost, targetPort);
                 seenRaceEps.Add(primaryKey);
                 int primaryStagger = BoBoNetworkIntelligence.DefaultStaggerMs(primaryCat, peerHint);
@@ -1439,6 +1481,8 @@ namespace DualRemote
                     string altKey = Engines.FormatHostPort(altHost, altPort);
                     if (!seenRaceEps.Add(altKey)) continue;
                     BoBoEndpointCategory altCat = BoBoNetworkIntelligence.ClassifyHost(altHost, false, false);
+                    if (Tailscale.IsTailnetAddress(altHost) && string.IsNullOrEmpty(firstTriedTailnetHost))
+                        firstTriedTailnetHost = altHost;
                     int altStagger = BoBoNetworkIntelligence.DefaultStaggerMs(altCat, peerHint);
                     if (peerHint != null && string.Equals(peerHint.LastWinningEndpoint, altKey, StringComparison.OrdinalIgnoreCase))
                         altStagger = 0;
@@ -1812,7 +1856,9 @@ namespace DualRemote
                     DrawPeerRows(cachedPeers);
                     UpdateQuickDeviceShortcut();
                 }
-                string offlineMsg = FormatActionableProbeFailure(probe, cleanHost, targetPort, totalEndpointsTried);
+                string offlineMsg = FormatActionableProbeFailure(
+                    probe, cleanHost, targetPort, totalEndpointsTried,
+                    firstTriedTailnetHost, BoBoEmbeddedTailnet.Default.IsRunning);
                 SetStatus(offlineMsg, Theme.PillTone.Alert);
                 deviceBanner.Set(offlineMsg, Theme.PillTone.Alert);
                 return;
@@ -1826,7 +1872,9 @@ namespace DualRemote
                     DrawPeerRows(cachedPeers);
                     UpdateQuickDeviceShortcut();
                 }
-                string disabledMsg = FormatActionableProbeFailure(probe, cleanHost, targetPort, totalEndpointsTried);
+                string disabledMsg = FormatActionableProbeFailure(
+                    probe, cleanHost, targetPort, totalEndpointsTried,
+                    firstTriedTailnetHost, BoBoEmbeddedTailnet.Default.IsRunning);
                 SetStatus(disabledMsg, Theme.PillTone.Warning);
                 deviceBanner.Set(disabledMsg, Theme.PillTone.Warning);
                 return;
@@ -1945,6 +1993,11 @@ namespace DualRemote
                 int lanAdvPort = (probe.HostListeningTcpPort > 0 && probe.HostListeningTcpPort <= 65535)
                     ? probe.HostListeningTcpPort
                     : clientPairPort;
+                if (probe.TailnetIps != null)
+                {
+                    for (int ti = 0; ti < probe.TailnetIps.Count; ti++)
+                        AddUniqueEndpoint(clientPairAlternateEndpoints, probe.TailnetIps[ti], BoBoProtocol.DefaultTcpPort, activeEp);
+                }
                 if (probe.LanIps != null)
                 {
                     for (int li = 0; li < probe.LanIps.Count; li++)

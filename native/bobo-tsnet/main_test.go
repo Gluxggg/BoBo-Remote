@@ -15,6 +15,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"tailscale.com/net/netmon"
+	"tailscale.com/net/netns"
 )
 
 func TestSanitizeHostname(t *testing.T) {
@@ -639,4 +642,59 @@ func TestTransientLocalUdpErrorAndKeepAlive(t *testing.T) {
 	}
 	defer c.Close()
 	enableTcpKeepAlive(c)
+}
+
+func TestNetnsDisabledAndAdaptiveDerpProxyFallback(t *testing.T) {
+	// Pure userspace tsnet must keep netns disabled so Windows IP_UNICAST_IF never pins DERP/UDP to a dead lower-metric NIC.
+	lc := netns.Listener(func(string, ...any) {}, &netmon.Monitor{})
+	if lc.Control != nil {
+		t.Fatalf("expected netns.Listener Control to be nil when netns is disabled")
+	}
+
+	derpFailStreak.Store(0)
+	derpProxyFallbackUntilUnix.Store(0)
+	t.Cleanup(func() {
+		derpFailStreak.Store(0)
+		derpProxyFallbackUntilUnix.Store(0)
+	})
+
+	derpURL, _ := url.Parse("https://derp20c.tailscale.com/derp")
+	ipURL, _ := url.Parse("https://205.147.105.30/derp")
+	if shouldUseSystemProxyWithDerpFallback(derpURL, false) {
+		t.Fatalf("expected DERP direct-first when fallback is inactive")
+	}
+	if !shouldUseSystemProxyWithDerpFallback(derpURL, true) {
+		t.Fatalf("expected DERP to use proxy when fallback is active")
+	}
+	if shouldUseSystemProxyWithDerpFallback(ipURL, true) {
+		t.Fatalf("expected raw IP URL to stay direct even during DERP proxy fallback")
+	}
+
+	now := int64(1700000000)
+	errLine := "magicsock: [0x1] derp.Recv(derp-20): derphttp.Client.Recv connect to region 20 (hkg): context deadline exceeded"
+	observeTsnetDerpLog(errLine, now)
+	observeTsnetDerpLog(errLine, now+1)
+	if derpProxyFallbackUntilUnix.Load() > now {
+		t.Fatalf("expected fallback not to trigger before 3 consecutive DERP failures")
+	}
+	observeTsnetDerpLog("magicsock: derp-20 connected; connGen=1", now+2)
+	if derpFailStreak.Load() != 0 {
+		t.Fatalf("expected connected log to reset DERP failure streak")
+	}
+
+	// 3 consecutive direct failures activate 300s proxy fallback
+	observeTsnetDerpLog(errLine, now+3)
+	observeTsnetDerpLog(errLine, now+4)
+	observeTsnetDerpLog(errLine, now+5)
+	if until := derpProxyFallbackUntilUnix.Load(); until != now+305 {
+		t.Fatalf("expected DERP proxy fallback until %d, got %d", now+305, until)
+	}
+
+	// 3 consecutive failures while in proxy fallback roll back to direct
+	observeTsnetDerpLog(errLine, now+10)
+	observeTsnetDerpLog(errLine, now+11)
+	observeTsnetDerpLog(errLine, now+12)
+	if until := derpProxyFallbackUntilUnix.Load(); until != 0 {
+		t.Fatalf("expected proxy fallback rollback to 0 on consecutive proxy failures, got %d", until)
+	}
 }

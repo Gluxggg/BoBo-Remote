@@ -26,7 +26,11 @@
 
 **BoBo Remote（BoBo远程）** 是一款从零自主研发、MIT 开源的四端原生远程桌面与加密文件传输软件：包含 **Windows（C++17 原生媒体内核 + 纯 Go `tsnet` + C# WinForms）**、**Android（Kotlin + Jetpack Compose）** 与 **macOS / iOS / iPadOS（Swift / SwiftUI）**。四端共享同一套确定性二进制协议 [**BoBo6.2**](protocol/BOBO6-SPEC.md) 与跨语言测试向量 [`golden-vectors.json`](protocol/golden-vectors.json)，**无需注册 BoBo 官方账号**，安装包**不含任何外置第三方远程桌面引擎二进制**。
 
-### 核心速览（`v9.0.6`）
+### 核心速览（`v9.0.7`）
+
+- **双端登录却提示「不在同一局域网」跨网不可达根因修复（`v9.0.7` 稳定性热修）**：
+  - **内置 `BoBoTsNet` 多网卡黑洞消除与 DERP 自动代理回退（[main.go](native/bobo-tsnet/main.go)）**：纯用户态 `tsnet` 启动即调用 `netns.SetEnabled(false)`，彻底避免 Windows 将 DERP TCP 与 WireGuard UDP 强绑到低跃点失效网卡（如无外网 USB 共享/虚拟网卡）造成全量 DERP 超时假活；同时保留直连优先策略，连续 3 次 DERP 直连失败自动切换至可用本地代理兜底，代理同样失败则自动回退直连。
+  - **跨网地址持久化、设备别名自动关联与快照防竞态（[BoBoHostServer.cs](src/Backend/BoBoHostServer.cs) · [BoBoIdentity.cs](src/Backend/BoBoIdentity.cs) · [BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs) · [BoBoEmbeddedTailnet.cs](src/Backend/BoBoEmbeddedTailnet.cs) · [MainForm.Connection.cs](src/MainForm.Connection.cs) · [MainForm.Devices.cs](src/MainForm.Devices.cs)）**：`HELLO_OK` 新增广播 `tailnetIps` 并写入 `KnownEndpoints`；已授权设备连接与列表构建自动关联同名在线跨网节点（受 `NodeId` + 证书指纹强钉扎保护，兼容重新登录后的 IP 轮换与 `-1/-2` 重名后缀）；按需刷新陈旧跨网快照消除 12 秒盲窗；双路探测全败时精准提示跨网状态，不再误报“请确认双端处于同一局域网”。
 
 - **全链路反反复复断链重连根治（`v9.0.6` 稳定性热修）**：
   - **4:4:4 帧上限放行与控制通道长连接保活（[BoBoProtocol.cs](src/Backend/BoBoProtocol.cs) · [BoBoStreamClient.cs](src/Backend/BoBoStreamClient.cs) · [BoBoHostServer.cs](src/Backend/BoBoHostServer.cs) · [main.go](native/bobo-tsnet/main.go) · [main.go](tools/bobo-relay/main.go)）**：将 `VideoLossless444` 纳入 16 MiB 视频帧配额消除静止 85ms 后 2 MiB 错杀；UDP 活跃期保持 3s 轻量化 TCP `PING` 与 `BoBoTsNet`/`bobo-relay` 15s TCP KeepAlive；宿主空闲看门狗改以真实入站心跳判活，写失败即刻感知并支持同 peer 秒级无缝顶替。
@@ -329,7 +333,7 @@
 
 ## 对比传统商业方案与同类开源
 
-| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v9.0.6`) |
+| 对比维度 | 商业闭源远控 | 开源套壳 / 单协议串流 | BoBo Remote (`v9.0.7`) |
 | --- | --- | --- | --- |
 | **账号体系与控制权** | 强制注册厂商云账号，设备列表与路由受第三方控制 | 仅专注本地游戏串流或依赖第三方完整 Daemon | **零 BoBo 官方账号、零遥测**：配置与密钥全存本机；内置免安装用户态 `tsnet` + **IPv6/STUN 打洞** + **自建 VPS TCP+UDP 盲中转（含时间窗丢包监测）** |
 | **功能限制与授权** | 高刷、2K/4K、防窥屏、移动端、高速传文件常设会员付费墙 | 缺少防窥、双向文件浏览器或跨端移动宿主 | **MIT 100% 开源全解锁**：**硬件 H.265 / H.264**、**2.8K/4K @ 240 Hz（最高 200 Mbps + GPU CAS 锐化）**、**登录后锁屏/UAC 穿透**、超级屏、物理键鼠锁防窥、**会内双向文件浏览/多选拖拽/跨重启断点续传 (2 GiB)** 全部开放 |
@@ -377,7 +381,7 @@
 
 ## 四端矩阵与发行产物
 
-| 平台 | 系统要求 | `v9.0.6` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
+| 平台 | 系统要求 | `v9.0.7` 发行产物 | 作为主控端 (接收方) | 作为被控端 (推流方) | 核心特性 |
 | --- | --- | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 x64 | `BoBoRemote-Setup-x64.exe` (~9.5 MB)<br>`BoBoRemote-Portable-x64.zip` (~9.2 MB)<br>`BoBoRemote-Update-x64.zip` (~9.2 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>含 Android 导航、iOS 观看与双向文件浏览器 | ✅ **完整功能 · 支持加密 UDP+FEC/NACK 推流与 TLS 回退**<br>DXGI/GDI + MF HEVC/H.264/AAC + WASAPI + **`Program Files` 受保护 `SYSTEM` 服务** | 内嵌 `BoBoCore.dll`（240 Hz / 200M + `GPU CAS` + `CABAC`/静止精修 + 原子防抖双击 + `Per-Monitor v2`）+ 无状态 `BOP7`/IPv6/UPnP/`PortDelta` 打洞 + 会内双向/批量断点续传 + `:49813` `BoBoTsNet` + 2ms 防窥 |
 | **Android** | Android 8.0+ (API 26+) | `BoBoRemote-Android.apk` (~1.1 MB) | ✅ **完整功能 · 支持加密 UDP 接收与 TLS 回退**<br>`MediaCodec` 硬解 + 48kHz 立体声 | ✅ **免 Root 完整宿主 · 当前走 TLS 推流**<br>`MediaProjection` + 无障碍触控 | 持久化 `v2+v3` 发布签名、**加密身份/配对备份导出导入**、统一 `RECONFIGURED` 回滚、触控板/直触、悬浮球、PC 快捷键栏与蓝牙键映射 |
@@ -390,11 +394,11 @@
 
 ## 系统架构与协议管线
 
-### 当前已落地架构（`BoBo6.2` · `v9.0.6`）
+### 当前已落地架构（`BoBo6.2` · `v9.0.7`）
 
 ```mermaid
 flowchart LR
-  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v9.0.6)"]
+  subgraph WINHOST["Windows 宿主端双层桌面采编架构 (v9.0.7)"]
     direction TB
     SVC["BoBoRemoteService (Program Files 受保护目录 SYSTEM)"]
     HLP["--desktop-helper (Session Console SYSTEM · 重启自愈)"]

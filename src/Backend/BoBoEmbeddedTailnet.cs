@@ -83,6 +83,7 @@ namespace DualRemote
         private Task startTask;
         private int forwardTargetPort = BoBoProtocol.DefaultTcpPort;
         private int forwardTargetUdpPort = BoBoProtocol.DefaultUdpPort;
+        private long lastOnDemandRefreshTicks;
         private EmbeddedTailnetSnapshot latestSnapshot = new EmbeddedTailnetSnapshot();
 
         private BoBoEmbeddedTailnet() { }
@@ -665,6 +666,179 @@ namespace DualRemote
             return true;
         }
 
+        internal static bool ContainsPeerHost(EmbeddedTailnetSnapshot snap, string host)
+        {
+            if (snap == null || snap.Peers == null || string.IsNullOrWhiteSpace(host)) return false;
+            string needle = host.Trim().TrimEnd('.');
+            for (int i = 0; i < snap.Peers.Count; i++)
+            {
+                EmbeddedTailnetPeer p = snap.Peers[i];
+                if (p == null) continue;
+                if (string.Equals(p.Ip4, needle, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p.Ip6, needle, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(p.DnsName != null ? p.DnsName.TrimEnd('.') : "", needle, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        internal List<string> GetSelfTailnetAddresses()
+        {
+            var result = new List<string>(2);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (IsRunning)
+            {
+                EmbeddedTailnetSnapshot snap = LatestSnapshot;
+                if (snap != null && string.Equals(snap.BackendState, "Running", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.IsNullOrWhiteSpace(snap.SelfIp4) && Tailscale.IsTailnetAddress(snap.SelfIp4) && seen.Add(snap.SelfIp4.Trim()))
+                        result.Add(snap.SelfIp4.Trim());
+                    if (!string.IsNullOrWhiteSpace(snap.SelfIp6) && Tailscale.IsTailnetAddress(snap.SelfIp6) && seen.Add(snap.SelfIp6.Trim()))
+                        result.Add(snap.SelfIp6.Trim());
+                }
+            }
+            if (result.Count == 0 && Tailscale.IsSystemDaemonRunningCached())
+            {
+                try
+                {
+                    foreach (System.Net.NetworkInformation.NetworkInterface nic in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                    {
+                        if (nic.OperationalStatus != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+                        string n = nic.Name ?? "";
+                        string d = nic.Description ?? "";
+                        if (n.IndexOf("Tailscale", StringComparison.OrdinalIgnoreCase) < 0 &&
+                            d.IndexOf("Tailscale", StringComparison.OrdinalIgnoreCase) < 0) continue;
+                        var props = nic.GetIPProperties();
+                        if (props == null) continue;
+                        foreach (System.Net.NetworkInformation.UnicastIPAddressInformation uni in props.UnicastAddresses)
+                        {
+                            if (uni == null || uni.Address == null) continue;
+                            string s = uni.Address.ToString();
+                            if (Tailscale.IsTailnetAddress(s) && seen.Add(s)) result.Add(s);
+                        }
+                    }
+                }
+                catch { }
+            }
+            return result;
+        }
+
+        internal static string NormalizeTailnetAlias(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "";
+            string s = raw.Trim().TrimEnd('.').ToLowerInvariant();
+            if (s.EndsWith(".ts.net", StringComparison.OrdinalIgnoreCase))
+            {
+                int dot = s.IndexOf('.');
+                if (dot > 0) s = s.Substring(0, dot);
+            }
+            var sb = new StringBuilder(s.Length);
+            bool lastDash = false;
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))
+                {
+                    sb.Append(c);
+                    lastDash = false;
+                }
+                else if (c == '-' || c == '_' || c == ' ' || c == '.')
+                {
+                    if (sb.Length > 0 && !lastDash)
+                    {
+                        sb.Append('-');
+                        lastDash = true;
+                    }
+                }
+            }
+            string clean = sb.ToString().Trim('-');
+            if (clean.StartsWith("bobo-", StringComparison.Ordinal))
+                clean = clean.Substring(5).Trim('-');
+            return clean;
+        }
+
+        internal static bool TailnetAliasMatches(string deviceAlias, string peerAlias)
+        {
+            if (string.IsNullOrEmpty(deviceAlias) || string.IsNullOrEmpty(peerAlias)) return false;
+            if (string.Equals(peerAlias, deviceAlias, StringComparison.Ordinal)) return true;
+            // Account for bobo-tsnet 32-char cap ("bobo-" + 27 chars)
+            string capped = deviceAlias.Length > 27 ? deviceAlias.Substring(0, 27).TrimEnd('-') : deviceAlias;
+            if (capped.Length >= 3 && string.Equals(peerAlias, capped, StringComparison.Ordinal)) return true;
+            // Account for Tailscale duplicate-hostname suffix (-1, -2, ..., -99)
+            if (peerAlias.Length > capped.Length + 1 &&
+                peerAlias.StartsWith(capped + "-", StringComparison.Ordinal))
+            {
+                string suffix = peerAlias.Substring(capped.Length + 1);
+                if (suffix.Length >= 1 && suffix.Length <= 2)
+                {
+                    bool allDigits = true;
+                    for (int i = 0; i < suffix.Length; i++)
+                    {
+                        if (suffix[i] < '0' || suffix[i] > '9') { allDigits = false; break; }
+                    }
+                    if (allDigits) return true;
+                }
+            }
+            return false;
+        }
+
+        internal List<string> FindLiveTailnetEndpointsForDeviceName(string deviceName, IEnumerable<TsPeer> extraPeers = null)
+        {
+            return FindTailnetEndpointsForDeviceName(LatestSnapshot, deviceName, extraPeers);
+        }
+
+        internal static List<string> FindTailnetEndpointsForDeviceName(
+            EmbeddedTailnetSnapshot snap,
+            string deviceName,
+            IEnumerable<TsPeer> extraPeers = null)
+        {
+            var onlineEps = new List<string>();
+            var fallbackEps = new List<string>();
+            string targetAlias = NormalizeTailnetAlias(deviceName);
+            if (targetAlias.Length < 2) return onlineEps;
+
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            Action<string, string, string, bool> consider = delegate(string hName, string dnsName, string ip, bool isOnline)
+            {
+                if (string.IsNullOrWhiteSpace(ip) || !Tailscale.IsTailnetAddress(ip)) return;
+                string a1 = NormalizeTailnetAlias(hName);
+                string a2 = NormalizeTailnetAlias(dnsName);
+                if (!TailnetAliasMatches(targetAlias, a1) && !TailnetAliasMatches(targetAlias, a2)) return;
+                string ep = Engines.FormatHostPort(ip.Trim(), BoBoProtocol.DefaultTcpPort);
+                if (string.IsNullOrEmpty(ep) || !seen.Add(ep)) return;
+                if (isOnline) onlineEps.Add(ep);
+                else fallbackEps.Add(ep);
+            };
+
+            if (snap != null && snap.Peers != null)
+            {
+                for (int i = 0; i < snap.Peers.Count; i++)
+                {
+                    EmbeddedTailnetPeer p = snap.Peers[i];
+                    if (p == null) continue;
+                    consider(p.HostName, p.DnsName, p.PreferredIp, p.Online);
+                }
+            }
+            if (extraPeers != null)
+            {
+                foreach (TsPeer tp in extraPeers)
+                {
+                    if (tp == null) continue;
+                    consider(tp.HostName, tp.DnsName, tp.Ip, tp.TailscaleOnline || tp.Online);
+                }
+            }
+
+            if (onlineEps.Count > 0)
+            {
+                for (int i = 0; i < fallbackEps.Count && onlineEps.Count < 3; i++)
+                    onlineEps.Add(fallbackEps[i]);
+                return onlineEps;
+            }
+            return fallbackEps;
+        }
+
         internal bool ShouldRouteHost(string host)
         {
             if (string.IsNullOrWhiteSpace(host) || !IsRunning) return false;
@@ -674,19 +848,7 @@ namespace DualRemote
             if (snap == null || !string.Equals(snap.BackendState, "Running", StringComparison.OrdinalIgnoreCase))
                 return false;
 
-            bool inEmbeddedPeers = false;
-            for (int i = 0; i < snap.Peers.Count; i++)
-            {
-                EmbeddedTailnetPeer p = snap.Peers[i];
-                if (string.Equals(p.Ip4, host, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(p.Ip6, host, StringComparison.OrdinalIgnoreCase)
-                    || string.Equals(p.DnsName, host, StringComparison.OrdinalIgnoreCase))
-                {
-                    inEmbeddedPeers = true;
-                    break;
-                }
-            }
-            if (inEmbeddedPeers) return true;
+            if (ContainsPeerHost(snap, host)) return true;
             IPAddress parsedHostIp;
             if (IPAddress.TryParse(host, out parsedHostIp) && BoBoNatTraversal.IsCgnatIPv4(parsedHostIp) &&
                 (!string.IsNullOrEmpty(snap.SelfIp4) || snap.Peers.Count > 0))
@@ -715,6 +877,19 @@ namespace DualRemote
                 if (SocksPort > 0 && snap != null &&
                     string.Equals(snap.BackendState, "Running", StringComparison.OrdinalIgnoreCase))
                 {
+                    // Avoid 12s stale-snapshot blind spot when target peer just came online or rotated Tailnet IP.
+                    if (!ContainsPeerHost(snap, host))
+                    {
+                        long nowTicks = Stopwatch.GetTimestamp();
+                        long prevTicks = Interlocked.Read(ref lastOnDemandRefreshTicks);
+                        if (prevTicks == 0 || (nowTicks - prevTicks) >= Stopwatch.Frequency * 25 / 10)
+                        {
+                            if (Interlocked.CompareExchange(ref lastOnDemandRefreshTicks, nowTicks, prevTicks) == prevTicks)
+                            {
+                                try { await RefreshStatusAsync(ct).ConfigureAwait(false); } catch { }
+                            }
+                        }
+                    }
                     return;
                 }
                 if (!refreshedOnce && snap != null &&

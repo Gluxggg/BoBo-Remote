@@ -36,6 +36,7 @@ namespace DualRemote
         internal List<BoBoMonitorDescriptor> Monitors = new List<BoBoMonitorDescriptor>();
         internal List<string> LanIps = new List<string>();
         internal List<string> PublicIpv6s = new List<string>();
+        internal List<string> TailnetIps = new List<string>();
         internal int HostListeningTcpPort;
         internal bool UdpSupported;
         internal double HandshakeRttMs;
@@ -720,6 +721,7 @@ namespace DualRemote
                             res.Monitors = BoBoProtocol.ParseMonitors(ack, "monitors");
                             res.LanIps = BoBoProtocol.ParseStringList(ack, "lanIps");
                             res.PublicIpv6s = BoBoProtocol.ParseStringList(ack, "publicIpv6s");
+                            res.TailnetIps = BoBoProtocol.ParseStringList(ack, "tailnetIps");
                             int advTcpPort = BoBoProtocol.GetInt(ack, "tcpPort", 0);
                             res.HostListeningTcpPort = (advTcpPort > 0 && advTcpPort <= 65535) ? advTcpPort : res.Port;
                             res.UdpSupported = BoBoProtocol.GetBool(ack, "udpSupported", false);
@@ -739,6 +741,45 @@ namespace DualRemote
                     }
                 }
             }
+        }
+
+        internal static List<string> BuildKnownEndpointsFromHelloAck(Dictionary<string, object> ack, int fallbackTcpPort)
+        {
+            var eps = new List<string>();
+            if (ack == null) return eps;
+            int advPort = BoBoProtocol.GetInt(ack, "tcpPort", 0);
+            int directPort = (advPort > 0 && advPort <= 65535)
+                ? advPort
+                : ((fallbackTcpPort > 0 && fallbackTcpPort <= 65535) ? fallbackTcpPort : BoBoProtocol.DefaultTcpPort);
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // Preserve Tailnet IPs first (BoBoTsNet always listens on DefaultTcpPort 49810 inside tailnet)
+            List<string> tailnetIps = BoBoProtocol.ParseStringList(ack, "tailnetIps");
+            for (int i = 0; i < tailnetIps.Count && eps.Count < 2; i++)
+            {
+                string tip = (tailnetIps[i] ?? "").Trim();
+                if (!Tailscale.IsTailnetAddress(tip)) continue;
+                string ep = Engines.FormatHostPort(tip, BoBoProtocol.DefaultTcpPort);
+                if (!string.IsNullOrEmpty(ep) && seen.Add(ep)) eps.Add(ep);
+            }
+            List<string> lanIps = BoBoProtocol.ParseStringList(ack, "lanIps");
+            for (int i = 0; i < lanIps.Count && eps.Count < 5; i++)
+            {
+                string lip = (lanIps[i] ?? "").Trim();
+                if (!BoBoProtocol.IsPrivateLanIp(lip)) continue;
+                string ep = Engines.FormatHostPort(lip, directPort);
+                if (!string.IsNullOrEmpty(ep) && seen.Add(ep)) eps.Add(ep);
+            }
+            List<string> v6Ips = BoBoProtocol.ParseStringList(ack, "publicIpv6s");
+            for (int i = 0; i < v6Ips.Count && eps.Count < 7; i++)
+            {
+                IPAddress ip6;
+                string s6 = (v6Ips[i] ?? "").Trim();
+                if (!IPAddress.TryParse(s6, out ip6) || ip6.AddressFamily != AddressFamily.InterNetworkV6) continue;
+                string ep = Engines.FormatHostPort(ip6.ToString(), directPort);
+                if (!string.IsNullOrEmpty(ep) && seen.Add(ep)) eps.Add(ep);
+            }
+            return eps;
         }
 
         internal static List<IPAddress> BuildOrderedDirectProbeTargets(
@@ -969,6 +1010,8 @@ namespace DualRemote
                                 CertThumbprint = hostThumb,
                                 LastHost = host,
                                 LastPort = targetPort,
+                                MacAddress = BoBoWakeOnLan.NormalizeMacAddress(BoBoProtocol.GetStr(ack, "macAddress", "")),
+                                KnownEndpoints = BuildKnownEndpointsFromHelloAck(ack, targetPort),
                                 IsSessionOnly = sessionOnly
                             };
                             bool savedOk = sessionOnly
@@ -2460,6 +2503,7 @@ namespace DualRemote
                             LastHost = options.Host,
                             LastPort = targetPort,
                             MacAddress = hostMac,
+                            KnownEndpoints = BuildKnownEndpointsFromHelloAck(ack, targetPort),
                             IsSessionOnly = ackSessionOnly
                         };
                         if (ackSessionOnly)

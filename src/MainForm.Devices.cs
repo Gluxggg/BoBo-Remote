@@ -2023,6 +2023,18 @@ namespace DualRemote
                                 authPeer.AddEndpoint(kh, kp);
                         }
                     }
+                    if (!string.IsNullOrWhiteSpace(ap.DeviceName))
+                    {
+                        List<string> liveTsEps = BoBoEmbeddedTailnet.Default.FindLiveTailnetEndpointsForDeviceName(ap.DeviceName, merged);
+                        for (int k = 0; k < liveTsEps.Count; k++)
+                        {
+                            string kh;
+                            int kp;
+                            string ke;
+                            if (Engines.TryNormalizeHostAndPort(liveTsEps[k], BoBoProtocol.DefaultTcpPort, out kh, out kp, out ke))
+                                authPeer.AddEndpoint(kh, kp);
+                        }
+                    }
                     MergeDedupPeer(merged, identityIndexMap, endpointIndexMap, localIps, selfNodeId, selfDeviceCode, deviceCatalog, authPeer);
                 }
 
@@ -2407,6 +2419,15 @@ namespace DualRemote
                 if (string.IsNullOrEmpty(peer.CertThumbprint) && !string.IsNullOrEmpty(probe.HostThumbprint))
                     peer.CertThumbprint = probe.HostThumbprint;
                 if (probe.Port > 0 && probe.Port <= 65535) peer.Port = probe.Port;
+                if (probe.Authorized && !string.IsNullOrEmpty(peer.NodeId) && !string.IsNullOrEmpty(peer.CertThumbprint))
+                {
+                    BoBoIdentityStore.Default.RecordVerifiedEndpoint(peer.NodeId, peer.CertThumbprint, peer.Ip, peer.Port);
+                    if (probe.TailnetIps != null)
+                    {
+                        for (int ti = 0; ti < probe.TailnetIps.Count; ti++)
+                            BoBoIdentityStore.Default.RecordVerifiedEndpoint(peer.NodeId, peer.CertThumbprint, probe.TailnetIps[ti], BoBoProtocol.DefaultTcpPort);
+                    }
+                }
                 string codeTag = !string.IsNullOrEmpty(peer.DeviceCode)
                     ? (" · 码 " + BoBoIdentityStore.FormatDeviceCode(peer.DeviceCode))
                     : "";

@@ -478,7 +478,7 @@ namespace DualRemote
                     target.RemoveAt(i);
             }
             target.Insert(0, ep);
-            while (target.Count > 6) target.RemoveAt(target.Count - 1);
+            while (target.Count > 8) target.RemoveAt(target.Count - 1);
         }
 
         private void LoadPeersUnlocked()
@@ -744,11 +744,23 @@ namespace DualRemote
                             : (existing.LastPort > 0 && existing.LastPort <= 65535 ? existing.LastPort : BoBoProtocol.DefaultTcpPort);
                         existing.LastPort = effPort;
                         if (existing.KnownEndpoints == null) existing.KnownEndpoints = new List<string>();
+                        if (peer.KnownEndpoints != null)
+                        {
+                            for (int k = peer.KnownEndpoints.Count - 1; k >= 0; k--)
+                                PrependUniqueEndpoint(existing.KnownEndpoints, peer.KnownEndpoints[k]);
+                        }
                         PrependUniqueEndpoint(existing.KnownEndpoints, Engines.FormatHostPort(peer.LastHost, effPort));
                     }
-                    else if (peer.LastPort > 0 && peer.LastPort <= 65535)
+                    else
                     {
-                        existing.LastPort = peer.LastPort;
+                        if (peer.LastPort > 0 && peer.LastPort <= 65535)
+                            existing.LastPort = peer.LastPort;
+                        if (peer.KnownEndpoints != null && peer.KnownEndpoints.Count > 0)
+                        {
+                            if (existing.KnownEndpoints == null) existing.KnownEndpoints = new List<string>();
+                            for (int k = peer.KnownEndpoints.Count - 1; k >= 0; k--)
+                                PrependUniqueEndpoint(existing.KnownEndpoints, peer.KnownEndpoints[k]);
+                        }
                     }
                     existing.LastConnectedUtc = nowIso;
                 }
@@ -756,6 +768,11 @@ namespace DualRemote
                 {
                     int effPort = (peer.LastPort > 0 && peer.LastPort <= 65535) ? peer.LastPort : BoBoProtocol.DefaultTcpPort;
                     var eps = new List<string>();
+                    if (peer.KnownEndpoints != null)
+                    {
+                        for (int k = peer.KnownEndpoints.Count - 1; k >= 0; k--)
+                            PrependUniqueEndpoint(eps, peer.KnownEndpoints[k]);
+                    }
                     if (!string.IsNullOrWhiteSpace(peer.LastHost))
                         PrependUniqueEndpoint(eps, Engines.FormatHostPort(peer.LastHost, effPort));
                     peers.Insert(0, new BoBoAuthorizedPeer
@@ -775,6 +792,50 @@ namespace DualRemote
                 SavePeersUnlocked();
                 return true;
             }
+        }
+
+        internal bool RecordVerifiedEndpoint(string peerNodeId, string certThumbprint, string host, int port)
+        {
+            if (string.IsNullOrWhiteSpace(peerNodeId) || !BoBoProtocol.IsValidHexSha256(certThumbprint) || string.IsNullOrWhiteSpace(host))
+                return false;
+            int effPort = (port > 0 && port <= 65535) ? port : BoBoProtocol.DefaultTcpPort;
+            string ep = Engines.FormatHostPort(host.Trim(), effPort);
+            if (string.IsNullOrEmpty(ep)) return false;
+            EnsureLoaded();
+            lock (gate)
+            {
+                for (int i = 0; i < peers.Count; i++)
+                {
+                    BoBoAuthorizedPeer existing = peers[i];
+                    if (!string.Equals(existing.NodeId, peerNodeId, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (!FixedTimeEqualsHex(existing.CertThumbprint, certThumbprint)) return false;
+                    if (existing.KnownEndpoints == null) existing.KnownEndpoints = new List<string>();
+                    bool alreadyPresent = false;
+                    for (int k = 0; k < existing.KnownEndpoints.Count; k++)
+                    {
+                        if (string.Equals(existing.KnownEndpoints[k], ep, StringComparison.OrdinalIgnoreCase))
+                        {
+                            alreadyPresent = true;
+                            break;
+                        }
+                    }
+                    bool updated = false;
+                    if (string.IsNullOrWhiteSpace(existing.LastHost))
+                    {
+                        existing.LastHost = host.Trim();
+                        existing.LastPort = effPort;
+                        updated = true;
+                    }
+                    if (!alreadyPresent)
+                    {
+                        PrependUniqueEndpoint(existing.KnownEndpoints, ep);
+                        updated = true;
+                    }
+                    if (updated) SavePeersUnlocked();
+                    return true;
+                }
+            }
+            return false;
         }
 
         internal bool RevokePeer(string peerNodeId)

@@ -28,6 +28,7 @@ import (
 	"tailscale.com/client/local"
 	"tailscale.com/feature"
 	"tailscale.com/ipn"
+	"tailscale.com/net/netns"
 	"tailscale.com/net/tshttpproxy"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
@@ -43,8 +44,10 @@ var (
 	tsnetIPv4Prefix = netip.MustParsePrefix("100.64.0.0/10")
 	tsnetIPv6Prefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
 
-	proxyProbeMu    sync.Mutex
-	proxyProbeCache = make(map[string]proxyProbeEntry)
+	proxyProbeMu               sync.Mutex
+	proxyProbeCache            = make(map[string]proxyProbeEntry)
+	derpFailStreak             atomic.Int32
+	derpProxyFallbackUntilUnix atomic.Int64
 )
 
 type proxyProbeEntry struct {
@@ -112,6 +115,15 @@ func filterDeadLoopbackProxy(proxyURL *url.URL) *url.URL {
 	return proxyURL
 }
 
+func isTailscaleDerpHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" || net.ParseIP(h) != nil {
+		return false
+	}
+	return strings.HasPrefix(h, "derp") &&
+		(strings.HasSuffix(h, ".tailscale.com") || strings.HasSuffix(h, ".tailscale.io"))
+}
+
 func shouldUseSystemProxy(u *url.URL) bool {
 	if u == nil {
 		return false
@@ -128,8 +140,46 @@ func shouldUseSystemProxy(u *url.URL) bool {
 		strings.HasSuffix(host, ".controlplane.tailscale.com")
 }
 
+func shouldUseSystemProxyWithDerpFallback(u *url.URL, allowDerpProxy bool) bool {
+	if shouldUseSystemProxy(u) {
+		return true
+	}
+	return allowDerpProxy && u != nil && isTailscaleDerpHost(u.Hostname())
+}
+
+func observeTsnetDerpLog(msg string, nowUnix int64) {
+	if !strings.Contains(msg, "derp") {
+		return
+	}
+	if strings.Contains(msg, "connected; connGen=") {
+		derpFailStreak.Store(0)
+		return
+	}
+	isDerpErr := (strings.Contains(msg, "derp.Recv(") || strings.Contains(msg, "derp.Send(") || strings.Contains(msg, "derphttp.Client.")) &&
+		(strings.Contains(msg, "context deadline exceeded") ||
+			strings.Contains(msg, "i/o timeout") ||
+			strings.Contains(msg, "connection refused") ||
+			strings.Contains(msg, "forcibly closed") ||
+			strings.Contains(msg, "proxyconnect") ||
+			strings.Contains(msg, "EOF"))
+	if !isDerpErr {
+		return
+	}
+	if derpFailStreak.Add(1) >= 3 {
+		derpFailStreak.Store(0)
+		if derpProxyFallbackUntilUnix.Load() > nowUnix {
+			// Proxy DERP path also failed repeatedly: roll back to direct routing.
+			derpProxyFallbackUntilUnix.Store(0)
+		} else {
+			// Direct DERP blocked/unreachable: temporarily route DERP HTTPS through live system proxy.
+			derpProxyFallbackUntilUnix.Store(nowUnix + 300)
+		}
+	}
+}
+
 func boboSmartProxyFromEnv(req *http.Request) (*url.URL, error) {
-	if req == nil || !shouldUseSystemProxy(req.URL) {
+	allowDerpProxy := derpProxyFallbackUntilUnix.Load() > time.Now().Unix()
+	if req == nil || !shouldUseSystemProxyWithDerpFallback(req.URL, allowDerpProxy) {
 		return nil, nil
 	}
 	proxyURL, err := tshttpproxy.ProxyFromEnvironment(req)
@@ -140,9 +190,14 @@ func boboSmartProxyFromEnv(req *http.Request) (*url.URL, error) {
 }
 
 func init() {
+	// BoBoTsNet is a pure userspace tsnet process (no OS TUN interface, zero self-routing loop).
+	// Disable netns interface pinning (IP_UNICAST_IF) so multi-NIC Windows hosts with a dead
+	// lower-metric adapter (e.g. offline USB RNDIS / virtual NIC) follow the OS real route table.
+	netns.SetEnabled(false)
+
 	// BoBoEmbeddedTailnet passes TS_DISABLE_FEATURE=useproxy so Tailscale's blanket system proxy hook
-	// stays unset; register split-horizon hooks so DERP relays/IPs bypass Clash/FlClash 127.0.0.1:7890
-	// while controlplane/login auth still works when direct DNS/443 is filtered.
+	// stays unset; register split-horizon hooks so DERP relays/IPs prefer direct routing (with automatic
+	// proxy fallback on consecutive DERP failures) while controlplane/login auth always honors live proxy.
 	if !feature.HookProxyFromEnvironment.IsSet() {
 		feature.HookProxyFromEnvironment.Set(boboSmartProxyFromEnv)
 	}
@@ -391,7 +446,11 @@ func (m *tsManager) ensureStarted() (*tsnet.Server, *local.Client, error) {
 				m.mu.Unlock()
 			}
 		},
-		Logf: func(string, ...any) {},
+		Logf: func(format string, args ...any) {
+			if strings.Contains(format, "derp") || strings.Contains(format, "DERP") || len(args) > 0 {
+				observeTsnetDerpLog(fmt.Sprintf(format, args...), time.Now().Unix())
+			}
+		},
 	}
 	if err := srv.Start(); err != nil {
 		m.lastErr = err.Error()

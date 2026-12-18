@@ -1888,6 +1888,7 @@ namespace DualRemote
                     ack["monitors"] = BoBoProtocol.SerializeMonitors(monitors);
                     ack["lanIps"] = BoBoProtocol.GetLocalLanIpv4Addresses().ToArray();
                     ack["publicIpv6s"] = BoBoNatTraversal.GetLocalGlobalIpv6Addresses().ToArray();
+                    ack["tailnetIps"] = BoBoEmbeddedTailnet.Default.GetSelfTailnetAddresses().ToArray();
                     string localMac = BoBoWakeOnLan.GetPrimaryLocalMacAddress();
                     if (!string.IsNullOrEmpty(localMac)) ack["macAddress"] = localMac;
                     ack["tcpPort"] = boundPort;
